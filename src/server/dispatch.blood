@@ -1,0 +1,722 @@
+namespace bcache;
+
+/// An empty name removes the name.
+priv fn rename_client(mut s: State, name: [u8]) {
+    if s.tx.whole && s.asks.len() > 0 {
+        // A preceding rename in this batch belongs before the first inspection.
+        if s.client.renamed { s.client.notes.push((.Name, owned(s.client.name.view_of()))) }
+        s.client.renamed = false
+        client_note(mut s, .Name, name)
+    } else {
+        s.client.renamed = true
+    }
+    s.client.name.clear()
+    s.client.name.push_bytes(name)
+}
+
+/// Negotiate the protocol and return the server identity.
+priv fn hello(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let v = s.client.proto.to_i64()
+    let named: u64 = 0 // where the new name is; it is stored only after every check
+    let user: u64 = 0 // where the user name is, before the password
+    if n > 1 {
+        let .Some(w) = int(arg(d, a, 1)) else {
+            out.push_str("-ERR Protocol version is not an integer or out of range\r\n")
+            return
+        }
+        v = w
+        if v != 2 && v != 3 {
+            out.push_str("-NOPROTO unsupported protocol version\r\n")
+            return
+        }
+        let j: u64 = 2
+        while j < n {
+            let o = arg(d, a, j)
+            if eq(o, "setname") && j + 1 < n {
+                if !printable(arg(d, a, j + 1)) {
+                    out.push_str(BAD_NAME)
+                    return
+                }
+                named = j + 1
+                j += 2
+            }
+            else if eq(o, "auth") && j + 2 < n {
+                user = j + 1
+                j += 3
+            }
+            else {
+                out.push_str("-ERR Syntax error in HELLO option '")
+                quote(mut out, o, NONE)
+                out.push_str("'\r\n")
+                return
+            }
+        }
+    }
+    if user != 0 && !admit(arg(d, a, user), arg(d, a, user + 1), arg(d, a, 0), mut s) {
+        out.push_str(WRONGPASS)
+        return
+    }
+    if !s.client.entered {
+        out.push_str(HELLO_FIRST)
+        return
+    }
+    if named != 0 { rename_client(mut s, arg(d, a, named)) }
+    s.client.proto = if v == 3 { 3 } else { 2 }
+    pairs(mut out, s.client.proto, 7)
+    text(mut out, "server")
+    text(mut out, "bcache")
+    text(mut out, "version")
+    text(mut out, VERSION)
+    text(mut out, "proto")
+    count(mut out, s.client.proto)
+    text(mut out, "id")
+    count(mut out, s.client.id)
+    text(mut out, "mode")
+    text(mut out, if s.c.on { "cluster" } else { "standalone" })
+    text(mut out, "role")
+    text(mut out, if follows(s) { "replica" } else { "master" })
+    text(mut out, "modules")
+    vector_module(mut out, s.client.proto)
+}
+
+/// Makes room before a command. Who keeps a key that goes hears of it before the reply, which may be about the same key.
+priv fn room_for(mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool {
+    let good = make_room(mut s, now)
+    if s.k.traced && !s.l.inside && !s.b.again && s.client.quiet == 0 {
+        let id = s.client.id
+        tell_trackers(mut s, id, id)
+        tell_self(mut s, id)
+        let _ = pub_self(mut s, mut out)
+    }
+    good
+}
+
+/// Send to local subscribers before recording the message for other servers.
+priv fn publish_message(name: str, channel: [u8], message: [u8], mut s: State, mut out: std.bytes.Bytes) {
+    let found = if name == "publish" {
+        pub_publish(channel, message, mut s, s.client.id)
+    } else {
+        pub_spublish(channel, message, mut s, s.client.id)
+    }
+    pub_record(name, channel, message, mut s)
+    count(mut out, found)
+}
+
+/// Set the routing flags for this client without changing its subscriptions.
+priv fn cluster_mode(name: str, mut s: State, mut out: std.bytes.Bytes) {
+    if !s.c.on {
+        out.push_str(NO_CLUSTER)
+        return
+    }
+    if name == "asking" { s.c.asking = true } else { s.c.reader = name == "readonly" }
+    out.push_str("+OK\r\n")
+}
+
+/// Dispatch commands that operate on the connection or server.
+priv fn connection(name: str, d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    match name {
+        "ping" => ping(d, a, n, s, mut out),
+        "subscribe" | "unsubscribe" | "psubscribe" | "punsubscribe" | "ssubscribe" | "sunsubscribe" => pub_subscribe(name, d, a, n, mut s, mut out),
+        "publish" | "spublish" => publish_message(name, arg(d, a, 1), arg(d, a, 2), mut s, mut out),
+        "pubsub" => pub_command(d, a, n, mut s, mut out),
+        "reset" => pub_reset(mut s, mut out)
+        "echo" => bulk(mut out, arg(d, a, 1)),
+        "bgrewriteaof" => ask_rewrite(mut s, mut out),
+        "backup" => backup(d, a, n, mut s, mut out),
+        "save" | "bgsave" => snapshot_command(name, d, a, n, mut s, mut out, now),
+        "lastsave" => count(mut out, s.copy.stored),
+        "role" => role(s, mut out),
+        "wait" => wait_command(d, a, mut s, mut out, now),
+        "waitaof" => wait_log(d, a, mut s, mut out, now),
+        "shutdown" => shutdown(d, a, n, mut s, mut out, now),
+        "failover" => failover(d, a, n, mut s, mut out, now),
+        "cluster" => cluster_command(d, a, n, mut s, mut out, now),
+        "debug" => debug(d, a, n, mut s, mut out, now),
+        "module" => module(d, a, n, s, mut out),
+        "lolwut" => lolwut(d, a, n, mut s, mut out),
+        "pfselftest" => pfselftest(mut s, mut out),
+        "asking" | "readonly" | "readwrite" => cluster_mode(name, mut s, mut out),
+        "migrate" => migrate(d, a, n, mut s, mut out, now),
+        "trimslots" => trimslots(d, a, n, mut s, mut out),
+        "replicaof" | "slaveof" => if s.c.on { say_fault(mut out, "REPLICAOF not allowed in cluster mode.") } else { replicaof(d, a, mut s, mut out, now) },
+        "psync" => psync(d, a, n, mut s, mut out),
+        "sync" => sync(mut s, mut out),
+        "replconf" => replconf(d, a, n, mut s, mut out),
+        "quit" => out.push_str("+OK\r\n"),
+        "select" => select(arg(d, a, 1), mut s, mut out),
+        "swapdb" => swapdb(d, a, mut s, mut out, now),
+        "auth" => auth(d, a, n, mut s, mut out),
+        "acl" => acl(d, a, n, mut s, mut out),
+        "hello" => hello(d, a, n, mut s, mut out),
+        "client" => {
+            let asked = s.asks.len()
+            client(d, a, n, mut s, mut out, now)
+            if s.tx.part > 0 && s.asks.len() > asked { s.asks[asked].part = s.tx.part }
+        }
+        "multi" => multi(mut s, mut out),
+        // What its client did last is EXEC, not the last command inside.
+        "exec" => {
+            let last = s.client.last
+            exec(mut s, mut out, now)
+            s.client.last = last
+        }
+        "discard" => discard(mut s, mut out),
+        "unwatch" => unwatch(mut s, mut out),
+        "slowlog" => slowlog(d, a, n, mut s, mut out),
+        "latency" => latency(d, a, n, mut s, mut out),
+        "hotkeys" => hotkeys(d, a, n, mut s, mut out, now),
+        "monitor" => monitor(mut s, mut out),
+        "config" => config(d, a, n, mut s, mut out, now),
+        "script" => script(d, a, n, mut s, mut out),
+        "function" => function(d, a, n, mut s, mut out),
+        "command" => command_command(d, a, n, s, mut out),
+        "time" => time_command(s, mut out),
+        "info" => info(d, a, n, mut s, mut out, now),
+        "dbsize" => {
+            reclaim(mut s.k, now)
+            count(mut out, shown_rows(s.k))
+        }
+        "keys" => every_key(d, a, s.k, mut out, now),
+        "scan" => {
+            let spares = s.tx.whole && s.x.spares
+            scan(d, a, n, spares, mut s.k, mut out, now)
+        }
+        "randomkey" => random_key(mut s, mut out, now),
+        "flushdb" | "flushall" => flush_command(name, d, a, n, mut s, mut out, now),
+        _ => say_fault(mut out, "no handler for '${name}'"),
+    }
+}
+
+/// Reply to PING in the format of the current subscription mode.
+priv fn ping(d: [u8], a: Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    if n > 2 {
+        wrong_count(mut out, "ping")
+        return
+    }
+    let listens = s.client.subscribed > 0 && s.client.proto == 2 && !s.l.inside
+    if listens {
+        array(mut out, 2)
+        text(mut out, "pong")
+        bulk(mut out, if n == 1 { d[0..0] } else { arg(d, a, 1) })
+        return
+    }
+    if n == 1 { out.push_str("+PONG\r\n") } else { bulk(mut out, arg(d, a, 1)) }
+}
+
+/// Return the wall clock in seconds and microseconds.
+priv fn time_command(s: State, mut out: std.bytes.Bytes) {
+    array(mut out, 2)
+    text(mut out, "${s.k.wall / 1000000}")
+    text(mut out, "${s.k.wall % 1000000}")
+}
+
+/// Clear one database or all databases and notify watchers and followers.
+priv fn flush_command(name: str, d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Outside } {
+    if n > 2 || (n == 2 && !eq(arg(d, a, 1), "sync") && !eq(arg(d, a, 1), "async")) {
+        out.push_str(SYNTAX)
+        return
+    }
+    let whole = name == "flushall"
+    if whole {
+        clear_all(mut s.k)
+        // The next command can add keys or disable saves, even within EXEC or a script.
+        if !s.fx.replaying && (s.snap.on || s.snap.child != 0) { Outside.flushed_all(mut s, now) }
+    } else { clear(mut s.k) }
+    if s.k.traced {
+        s.k.moved.clear()
+        s.k.wiped = true
+    }
+    if s.fx.on { if whole { emptied(mut s) } else { emptied_one(mut s) } }
+    touched_all(mut s, if whole { NONE } else { s.k.db })
+    if !s.k.applying { flushed(mut s) }
+    out.push_str("+OK\r\n")
+}
+
+/// Advance the hash table once and route a command to its keyspace operation.
+priv fn keyspace(name: str, d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua } {
+    advance_table(mut s.k.cache)
+    match name {
+        "get" => {
+            let i = live(mut s.k, key(d, a, 1), now)
+            if untext(s.k, i, mut out) { return }
+            value(mut out, s, i)
+        }
+        "set" => set(d, a, n, mut s, mut out, now),
+        "hexpire" | "hpexpire" | "hexpireat" | "hpexpireat" | "sexpire" | "spexpire" | "sexpireat" | "spexpireat" => {
+            let keep_past = !for_sets(name) && own_writes(s)
+            hexpire(name, d, a, n, mut s.k, mut out, now, keep_past)
+        }
+        "saddex" => saddex(d, a, n, mut s.k, mut out, now),
+        "httl" | "hpttl" | "hexpiretime" | "hpexpiretime" | "hpersist" | "sttl" | "spttl" | "sexpiretime" | "spexpiretime" | "spersist" => httl(name, d, a, n, mut s.k, mut out, now),
+        "hgetex" => hgetex(d, a, n, mut s, mut out, now),
+        "hsetex" => hsetex(d, a, n, mut s.k, mut out, now),
+        "hgetdel" => hgetdel(d, a, n, mut s, mut out, now),
+        "hset" | "hmset" | "hsetnx" => hset(name, d, a, n, mut s.k, mut out, now),
+        "hget" | "hmget" | "hgetall" | "hkeys" | "hvals" | "hlen" | "hexists" | "hstrlen" => hread(name, d, a, n, mut s, mut out, now),
+        "hdel" => hdel(d, a, n, mut s.k, mut out, now),
+        "hscan" | "sscan" | "zscan" => members_scan(name, d, a, n, mut s.k, mut out, now),
+        "sadd" => sadd(d, a, n, mut s.k, mut out, now),
+        "srem" => srem(d, a, n, mut s.k, mut out, now),
+        "scard" | "sismember" | "smismember" | "smembers" => sread(name, d, a, n, mut s, mut out, now),
+        "srandmember" => srandmember(d, a, n, mut s, mut out, now),
+        "spop" => spop(d, a, n, mut s, mut out, now),
+        "smove" => smove(d, a, mut s.k, mut out, now),
+        "lpush" | "rpush" | "lpushx" | "rpushx" => lpush(name, d, a, n, mut s.k, mut out, now),
+        "lpop" | "rpop" => lpop(name, d, a, n, mut s, mut out, now),
+        "llen" => llen(d, a, mut s.k, mut out, now),
+        "lrange" => lrange(d, a, mut s.k, mut out, now),
+        "watch" => watch(d, a, n, mut s, mut out, now),
+        "ltrim" => ltrim(d, a, mut s, mut out, now),
+        "lindex" => lindex(d, a, mut s, mut out, now),
+        "lset" => lset(d, a, mut s.k, mut out, now),
+        "linsert" => linsert(d, a, mut s.k, mut out, now),
+        "lrem" => lrem(d, a, mut s.k, mut out, now),
+        "lpos" => lpos(d, a, n, mut s, mut out, now),
+        "lmove" | "rpoplpush" => lmove(d, a, n, mut s, mut out, now),
+        "lmovem" => lmovem(d, a, n, mut s, mut out, now),
+        "zmove" => zmove(d, a, n, mut s, mut out, now),
+        "zmovemember" => zmovemember(d, a, n, mut s, mut out, now),
+        "himport" => himport(d, a, n, mut s, mut out, now),
+        "xadd" | "xlen" | "xrange" | "xrevrange" | "xdel" | "xtrim" | "xsetid" | "xread" | "xreadgroup" | "xgroup" | "xack"
+            | "xpending" | "xclaim" | "xautoclaim" | "xinfo" | "xdelex" | "xackdel" | "xnack" | "xcfgset" | "xidmprecord" => stream(name, d, a, n, mut s, mut out, now),
+        "pfdebug" => pfdebug(d, a, n, mut s, mut out, now),
+        "bless" => bless(d, a, n, mut s, mut out, now),
+        "object" => object(d, a, n, mut s, mut out, now),
+        "zadd" | "zincrby" => zadd(name, d, a, n, mut s, mut out, now),
+        "zrem" => zrem(d, a, n, mut s.k, mut out, now),
+        "zscore" | "zmscore" | "zcard" => zread(name, d, a, n, mut s, mut out, now),
+        "zrank" | "zrevrank" => zrank(name, d, a, n, mut s, mut out, now),
+        "zlexcount" => zlexcount(d, a, mut s.k, mut out, now),
+        "zunion" | "zunionstore" => zcombine(name, SetOp.Union, name == "zunionstore", d, a, n, mut s, mut out, now),
+        "zinter" | "zinterstore" => zcombine(name, SetOp.Intersection, name == "zinterstore", d, a, n, mut s, mut out, now),
+        "zintercard" => zintercard(d, a, n, mut s, mut out, now),
+        "zdiff" | "zdiffstore" => zcombine(name, SetOp.Difference, name == "zdiffstore", d, a, n, mut s, mut out, now),
+        "geoadd" => geoadd(d, a, n, mut s, mut out, now),
+        "geopos" | "geohash" | "geodist" => georead(name, d, a, n, mut s, mut out, now),
+        "geosearch" | "geosearchstore" | "georadius" | "georadius_ro" | "georadiusbymember" | "georadiusbymember_ro" => geosearch(name, d, a, n, mut s, mut out, now),
+        "arget" => arget(d, a, mut s, mut out, now),
+        "armget" => armget(d, a, n, mut s, mut out, now),
+        "argetrange" => argetrange(d, a, mut s, mut out, now),
+        "arscan" => arscan(d, a, n, mut s, mut out, now),
+        "arop" => arop(d, a, n, mut s, mut out, now),
+        "arlastitems" => arlastitems(d, a, n, mut s, mut out, now),
+        "arinfo" => arinfo(d, a, n, mut s, mut out, now),
+        "arlen" => arlen(d, a, mut s, mut out, now),
+        "arcount" => arcount(d, a, mut s, mut out, now),
+        "arnext" => arnext(d, a, mut s, mut out, now),
+        "vadd" => vector_add(d, a, n, mut s, mut out, now),
+        "vrem" | "vsetattr" => vector_change(name, d, a, mut s, mut out, now),
+        "vsim" => vector_near(d, a, n, mut s, mut out, now),
+        "vrange" => vector_range(d, a, n, mut s, mut out, now),
+        "vrandmember" => vector_random(d, a, n, mut s, mut out, now),
+        "vcard" | "vdim" | "vemb" | "vgetattr" | "vinfo" | "vismember" | "vlinks" => vector_read(name, d, a, n, mut s, mut out, now),
+        "arset" => arset(d, a, n, mut s, mut out, now),
+        "armset" => armset(d, a, n, mut s, mut out, now),
+        "ardel" => ardel(d, a, n, mut s, mut out, now),
+        "ardelrange" => ardelrange(d, a, n, mut s, mut out, now),
+        "arinsert" => arinsert(d, a, n, mut s, mut out, now),
+        "arring" => arring(d, a, n, mut s, mut out, now),
+        "arseek" => arseek(d, a, mut s, mut out, now),
+        "argrep" => argrep(d, a, n, mut s, mut out, now),
+        "pfadd" => pfadd(d, a, n, mut s.k, mut out, now),
+        "pfcount" => pfcount(d, a, n, mut s.k, mut out, now),
+        "pfmerge" => pfmerge(d, a, n, mut s.k, mut out, now),
+        "sort" | "sort_ro" => sort_command(name, d, a, n, mut s, mut out, now),
+        "zrandmember" => zrandmember(d, a, n, mut s, mut out, now),
+        "zcount" => zcount(d, a, mut s.k, mut out, now),
+        "zrange" => zrange(.Range, d, a, n, mut s, mut out, now),
+        "zrangestore" => zrange(.Store, d, a, n, mut s, mut out, now),
+        "zrevrange" => zrange(.Reverse, d, a, n, mut s, mut out, now),
+        "zrangebyscore" => zrange(.Scores, d, a, n, mut s, mut out, now),
+        "zrevrangebyscore" => zrange(.ReverseScores, d, a, n, mut s, mut out, now),
+        "zrangebylex" => zrange(.Names, d, a, n, mut s, mut out, now),
+        "zrevrangebylex" => zrange(.ReverseNames, d, a, n, mut s, mut out, now),
+        "zpopmin" | "zpopmax" => zpop(name, d, a, n, mut s, mut out, now),
+        "zremrangebyrank" | "zremrangebyscore" | "zremrangebylex" => zcut(name, d, a, mut s.k, mut out, now),
+        "sinter" => sets_reply(SetOp.Intersection, d, a, n, mut s, mut out, now),
+        "sinterstore" => sets_store(SetOp.Intersection, d, a, n, mut s, mut out, now),
+        "sunion" => sets_reply(SetOp.Union, d, a, n, mut s, mut out, now),
+        "sunionstore" => sets_store(SetOp.Union, d, a, n, mut s, mut out, now),
+        "sdiff" => sets_reply(SetOp.Difference, d, a, n, mut s, mut out, now),
+        "sdiffstore" => sets_store(SetOp.Difference, d, a, n, mut s, mut out, now),
+        "sintercard" | "sunioncard" | "sdiffcard" => setcard(name, d, a, n, mut s.k, mut out, now),
+        "hincrby" => hincr(d, a, mut s.k, mut out, now),
+        "hincrbyfloat" => hincr_float(d, a, mut s.k, mut out, now),
+        "hrandfield" => hrandfield(d, a, n, mut s, mut out, now),
+        "getex" => getex(d, a, n, mut s, mut out, now),
+        "getrange" | "substr" => getrange(d, a, mut s.k, mut out, now),
+        "expire" => expire(d, a, n, "expire", 1000, false, mut s.k, mut out, now),
+        "pexpire" => expire(d, a, n, "pexpire", 1, false, mut s.k, mut out, now),
+        "expireat" => expire(d, a, n, "expireat", 1000, true, mut s.k, mut out, now),
+        "pexpireat" => expire(d, a, n, "pexpireat", 1, true, mut s.k, mut out, now),
+        "expiretime" => lapse_date(key(d, a, 1), 1000, mut s.k, mut out, now),
+        "pexpiretime" => lapse_date(key(d, a, 1), 1, mut s.k, mut out, now),
+        "copy" => copy(d, a, n, s.c.on, mut s.k, mut out, now),
+        "move" => carry_over(d, a, mut s, mut out, now),
+        "dump" => dump(d, a, mut s, mut out, now),
+        "restore" | "restore-asking" => restore(d, a, n, mut s, mut out, now),
+        "rename" | "renamenx" => rename(d, a, name == "renamenx", mut s.k, mut out, now),
+        "incrbyfloat" => add_float(d, a, mut s.k, mut out, now),
+        "mset" | "msetnx" => mset(d, a, n, name == "msetnx", mut s, mut out, now),
+        "incr" => add(key(d, a, 1), 1, mut s.k, mut out, now),
+        "decr" => add(key(d, a, 1), -1, mut s.k, mut out, now),
+        "incrby" | "decrby" => add_by(name, d, a, mut s.k, mut out, now),
+        "append" => write(key(d, a, 1), NONE, arg(d, a, 2), mut s.k, mut out, now),
+        "setbit" => setbit(d, a, mut s, mut out, now),
+        "getbit" => getbit(d, a, mut s.k, mut out, now),
+        "bitcount" => bitcount(d, a, n, mut s.k, mut out, now),
+        "bitpos" => bitpos(d, a, n, mut s.k, mut out, now),
+        "bitop" | "bitroarop" => bitop(d, a, n, name == "bitroarop", mut s, mut out, now),
+        "bitconvert" => bitconvert(d, a, mut s.k, mut out, now),
+        "bitfield" | "bitfield_ro" => bitfield(d, a, n, name == "bitfield_ro", mut s, mut out, now),
+        "bitrangeintarray" => bitplaces(d, a, n, mut s.k, mut out, now),
+        "lcs" => lcs(d, a, n, mut s, mut out, now),
+        "digest" => digest_command(d, a, mut s, mut out, now),
+        "delex" => delex(d, a, n, mut s.k, mut out, now),
+        "increx" => increx(d, a, n, mut s, mut out, now),
+        "msetex" => msetex(d, a, n, mut s, mut out, now),
+        "setrange" => setrange(d, a, mut s.k, mut out, now),
+        "setnx" => setnx(key(d, a, 1), arg(d, a, 2), mut s.k, mut out, now),
+        "setex" | "psetex" => setex(name, d, a, mut s.k, mut out, now),
+        "getset" => getset(key(d, a, 1), arg(d, a, 2), mut s, mut out, now),
+        "getdel" => getdel(key(d, a, 1), mut s, mut out, now),
+        "mget" => mget(d, a, n, mut s, mut out, now),
+        "del" | "unlink" => delete(d, a, n, mut s.k, mut out, now),
+        "exists" | "touch" => count_present(name, d, a, n, mut s.k, mut out, now),
+        "strlen" => strlen(key(d, a, 1), mut s.k, mut out, now),
+        "type" => type_command(key(d, a, 1), mut s.k, mut out, now),
+        "ttl" => time_left(key(d, a, 1), 1000, mut s.k, mut out, now),
+        "pttl" => time_left(key(d, a, 1), 1, mut s.k, mut out, now),
+        "persist" => persist(key(d, a, 1), mut s.k, mut out, now),
+        _ => say_fault(mut out, "no handler for '${name}'"),
+    }
+}
+
+/// A command name in lower case, or "" when it is too long or not ASCII.
+priv fn lowered(op: [u8]) -> str {
+    let name: str = ""
+    if op.len() > 16 { return name }
+    for c in op {
+        if c >= 128 { return "" }
+        name.push_byte(lower(c))
+    }
+    name
+}
+
+/// Runs one command and counts how it went. False closes the connection once its replies are sent.
+priv fn run(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool needs { Lua, Outside } {
+    let mark = out.len()
+    let ended = s.f.ended
+    let open = serve(d, a, n, mut s, mut out, now)
+    if s.k.used > s.f.peak { new_peak(mut s) }
+    if out.len() > mark && out.view_of()[mark] == 45 && !s.fx.replaying {
+        if from_browser(s, arg(d, a, 0)) {
+            out.truncate(mark)
+            return false
+        }
+        if !s.client.entered { name_bad_subcommand(d, a, n, s, mut out, mark) }
+        // A command rejected before routing still consumes ASKING outside a transaction.
+        if s.c.asking && s.c.on && !s.tx.whole && !s.k.applying && !waiting(s) && !eq(arg(d, a, 0), "asking") { s.c.asking = false }
+        add_fault(mut s, out.view_range(mark, out.len()), d, a, n, ended)
+    }
+    open
+}
+
+/// Whether a browser was tricked into talking to this server. Such a connection ends without a word.
+priv fn from_browser(s: State, word: [u8]) -> bool {
+    (eq(word, "post") || eq(word, "host:")) && command_in(s, word).is_none()
+}
+
+/// As in Redis, a wrong subcommand is named to a client that has yet to log in too.
+priv fn name_bad_subcommand(d: [u8], a: Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes, mark: u64) {
+    if !same(out.view_range(mark, out.len()), NOAUTH) { return }
+    let fault = std.bytes.Bytes.new()
+    if subcommand_fault(s.who, s.client.last - 1, d, a, n, "", mut fault) {
+        out.truncate(mark)
+        out.push_bytes(fault)
+    }
+}
+
+/// Says that a transaction is over, and passes on the error that ended it.
+priv fn discarded_because(error: str, mut out: std.bytes.Bytes) {
+    out.push_str("-EXECABORT Transaction discarded because of: ")
+    out.push_str(error[1..error.len])
+}
+
+/// Tells of what the command changed, and notes what its client read.
+priv fn after_tracked(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, edits: u64) {
+    if s.k.edits != edits { edited_keys(name, x, d, a, n, mut s, edits) }
+    let id = s.client.id
+    let mine = if s.b.again { NONE } else { id }
+    tell_trackers(mut s, id, mine)
+    if x.reads { remember_reader(name, x, d, a, n, mut s) }
+    if s.t.most > 0 && s.t.keys.len() > s.t.most { trim_tracked(mut s, mine) }
+}
+
+/// Reads a line that somebody typed, without the frame of the protocol: words with blanks between them, and quotes around
+/// a word that has some. Puts the words into w, and where each starts and ends into a. False when quotes do not match.
+priv fn split_typed(v: [u8], mut w: std.bytes.Bytes, mut a: Vec<u64>) -> bool {
+    a.clear()
+    w.clear()
+    let i: u64 = 0
+    loop {
+        while i < v.len() && blank_typed(v[i]) { i += 1 }
+        if i == v.len() { return true }
+        a.push(w.len())
+        let quote: u8 = 0
+        loop {
+            if i == v.len() {
+                if quote != 0 { return false }
+                break
+            }
+            let c = v[i]
+            if quote == 0 {
+                if c == 32 || c == 9 || c == 13 || c == 10 { break }
+                if c == 34 || c == 39 { quote = c } else { w.push_byte(c) }
+                i += 1
+            } else if c == quote {
+                if i + 1 < v.len() && !blank_typed(v[i + 1]) { return false }
+                i += 1
+                break
+            } else if c == 92 && i + 1 < v.len() && (quote == 34 || v[i + 1] == 39) {
+                let e = v[i + 1]
+                if quote == 34 && e == 120 && i + 3 < v.len() && hex_pair(v[i + 2], v[i + 3]) is .Some(byte) {
+                    w.push_byte(byte)
+                    i += 4
+                    continue
+                }
+                w.push_byte(if quote == 39 { e } else { match e { 110 => 10, 114 => 13, 116 => 9, 98 => 8, 97 => 7, _ => e } })
+                i += 2
+            } else {
+                w.push_byte(c)
+                i += 1
+            }
+        }
+        a.push(w.len())
+    }
+    true
+}
+
+/// Recognize whitespace between words of a typed command.
+priv fn blank_typed(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+/// What makes a request unreadable. Its client is told, and the connection ends.
+priv enum Garbled { Badly { how: str }, NoDollar { byte: u8 } }
+
+/// Report a malformed request and count the protocol error.
+priv fn complain_of(garbled: Garbled, mut s: State, mut out: std.bytes.Bytes) {
+    add_wrong(mut s)
+    if s.client.quiet != 0 { return }
+    out.push_str("-ERR Protocol error: ")
+    match garbled {
+        .Badly { how } => out.push_str(how),
+        .NoDollar { byte } => {
+            out.push_str("expected '$', got '")
+            out.push_byte(if byte == '\r' || byte == '\n' { ' ' } else { byte })
+            out.push_str("'")
+        }
+    }
+    out.push_str("\r\n")
+}
+
+/// Whether to read on after a command: go on, serve others first, or close the connection.
+@derive(Copy, Eq)
+priv enum Next { Command, Pause, Close, After }
+
+/// Runs every complete command in d, up to one that waits, and returns the bytes used, or CLOSE. x says where to go on in
+/// the first command, and then how far an unfinished last one was read.
+priv fn batch(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 needs { Lua, Outside } {
+    let start = if s.o.least > 0 { std.perf.now_ns() } else { 0 }
+    if !s.l.busy {
+        sweep_some(mut s.k, CHECKS, now)
+        if soonest_field(s.k) <= now { fade_all(mut s.k, now) }
+        if s.k.sweep_at <= now { sweep_senders(mut s.k, now) }
+    }
+    if start > 0 { spike_since(mut s, "expire-cycle", start) }
+    rouse(mut s, now, NONE)
+    s.o.clock = 0
+    s.l.late = false
+    x.need = 0
+    try { run_all(d, mut x, mut s, mut out, now)? } catch { garbled => {
+        complain_of(garbled, mut s, mut out)
+        CLOSE
+    } }
+}
+
+/// Consume complete commands until the client pauses or needs more input.
+priv fn run_all(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 needs { Lua, Outside } fails { Garbled } {
+    let pos: u64 = 0
+    let typed = std.bytes.Bytes.new() // the words of a line that somebody typed
+    while pos < d.len() && out.len() < PAUSE {
+        let start = pos
+        let framed = x.todo > 0 || d[start] == '*'
+        let read = if framed { read_framed(d, start, mut x, s)? } else { read_typed(d, start, mut typed, mut x)? }
+        let .Some(end) = read else { return start }
+        pos = end
+        let n = x.args.len() / 2
+        if n == 0 { continue }
+        let words = if framed { d } else { typed.view_of() }
+        if s.z.paused && postponed(words, x.args, n, s) is .Some(pending) {
+            s.client.last = pending.id + 1
+            s.z.held = true
+            return start
+        }
+        s.f.piped += 1
+        if framed && n == 1 && answers_ping(s) && eq(arg(d, x.args, 0), "ping") {
+            pong(mut s, mut out)
+            continue
+        }
+        let next = if framed { run_framed(d, x.args, n, end - start, mut s, mut out, now) } else { run_typed(words, x.args, n, mut s, mut out, now) }
+        match next {
+            .Command => (),
+            .Pause => return pos,
+            .Close => return CLOSE,
+            .After => { s.f.piped -= 1; return start }
+        }
+    }
+    pos
+}
+
+/// Finds the carriage return and reads the count after '*' or '$'. A single digit needs no scan.
+@inline
+priv fn frame_count(d: [u8], start: u64) -> (u64, Option<i64>) {
+    if start + 2 < d.len() && d[start + 2] == '\r' {
+        let digit = d[start + 1]
+        if digit >= '0' && digit <= '9' && d[start] != '\r' {
+            return (start + 2, .Some((digit - '0').to_i64()))
+        }
+    }
+    let end = if start < d.len() { ending(d, start) } else { start }
+    (end, if end > start + 1 && end + 1 < d.len() { int(d[start + 1..end]) } else { .None })
+}
+
+/// Reads one command in the frame of the protocol. Gives its end, or `.None` until the rest of it has come.
+/// As in Redis, the two bytes after a word and the one after a carriage return are passed over, whatever they are.
+priv fn read_framed(d: [u8], start: u64, mut x: bcache.net.Parse, s: State) -> Option<u64> fails { Garbled } {
+    if x.todo > 0 {
+        let (from, count) = (x.at, x.todo)
+        return read_words(d, start, from, count, mut x, s)?
+    }
+    let (end, count) = frame_count(d, start)
+    if end + 1 >= d.len() {
+        x.need = d.len() - start + 1
+        return .None
+    }
+    if d[end] != '\r' { fail Garbled.Badly { how: "too big mbulk count string" } }
+    let .Some(n) = count else { fail Garbled.Badly { how: "invalid multibulk length" } }
+    if n > ANY.to_i64() { fail Garbled.Badly { how: "invalid multibulk length" } }
+    // Until a client gives the password, it can send only short commands.
+    if n > 10 && !s.client.entered { fail Garbled.Badly { how: "unauthenticated multibulk length" } }
+    x.args.clear()
+    if n <= 0 { return .Some(end + 2) }
+    read_words(d, start, end + 2, n.to_u64(), mut x, s)?
+}
+
+/// Reads the last `count` words of the command at `start`, of which the first is at `from`.
+priv fn read_words(d: [u8], start: u64, from: u64, count: u64, mut x: bcache.net.Parse, s: State) -> Option<u64> fails { Garbled } {
+    x.todo = 0
+    let pos = from
+    let todo = count
+    while todo > 0 {
+        let (end, length) = frame_count(d, pos)
+        if end + 1 >= d.len() {
+            keep(mut x, start, pos, todo, pos - start + 6 * todo, d.len())
+            return .None
+        }
+        if d[end] != '\r' { fail Garbled.Badly { how: "too big bulk count string" } }
+        if d[pos] != '$' { fail Garbled.NoDollar { byte: d[pos] } }
+        let size = length ?? -1
+        if size < 0 || size > longest(s.k).to_i64() { fail Garbled.Badly { how: "invalid bulk length" } }
+        if size > STRANGER.to_i64() && !s.client.entered { fail Garbled.Badly { how: "unauthenticated bulk length" } }
+        let to = end + 2 + size.to_u64()
+        if to + 2 > d.len() {
+            keep(mut x, start, pos, todo, to + 2 - start + 6 * (todo - 1), d.len())
+            return .None
+        }
+        x.args.push(end + 2)
+        x.args.push(to)
+        pos = to + 2
+        todo -= 1
+    }
+    .Some(pos)
+}
+
+/// Reads one line that somebody typed, and puts its words into `typed`.
+priv fn read_typed(d: [u8], start: u64, mut typed: std.bytes.Bytes, mut x: bcache.net.Parse) -> Option<u64> fails { Garbled } {
+    // A line ends at its first zero byte, if it has any, so that one has no end.
+    let end = d.find_byte(start, d.len(), '\n')
+    if end == d.len() || d.find_byte(start, end, 0) < end {
+        if d.len() - start > LINE { fail Garbled.Badly { how: "too big inline request" } }
+        x.need = d.len() - start + 1
+        return .None
+    }
+    if !split_typed(d[start..end], mut typed, mut x.args) { fail Garbled.Badly { how: "unbalanced quotes in request" } }
+    .Some(end + 1)
+}
+
+/// Notes how far the command at `start` was read. Short ones are read again from the start.
+priv fn keep(mut x: bcache.net.Parse, start: u64, pos: u64, todo: u64, least: u64, len: u64) {
+    x.need = if least > len - start { least } else { len - start + 1 }
+    if x.args.len() <= 128 { return }
+    if start > 0 { for i in 0..x.args.len() { x.args[i] -= start } }
+    x.at = pos - start
+    x.todo = todo
+}
+
+/// Where the line at `pos` ends: at its carriage return, or where it is too long.
+priv fn ending(d: [u8], pos: u64) -> u64 { d.find_byte(pos, if d.len() - pos > LINE { pos + LINE } else { d.len() }, '\r') }
+
+/// Whether PING gets its answer at once: nothing stands in its way, and nobody has to hear of it.
+priv fn answers_ping(s: State) -> bool {
+    s.client.free && !s.commands.touched && s.client.quiet == 0 && !s.z.paused && !s.z.filling.on && !s.l.busy && s.tx.sessions.len() == 0 && s.client.subscribed == 0
+        && s.save.error == 0 && !s.snap.failed && s.p.lines[PUB_MONITOR].len() == 0 && s.o.slower != 0 && s.r.filled && !s.r.strict && !full(s.k)
+}
+
+/// Answer a plain PING and account for the reply.
+priv fn pong(mut s: State, mut out: std.bytes.Bytes) {
+    pinged(mut s)
+    s.client.last = PINGED
+    out.push_str("+PONG\r\n")
+    if s.t.on.len() > 0 { unsaid(mut s) }
+}
+
+/// Runs a command that came in the frame of the protocol, where it took `size` bytes.
+priv fn run_framed(d: [u8], a: Vec<u64>, n: u64, size: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) -> Next needs { Lua, Outside } {
+    let mark = out.len()
+    let streamed = s.fx.out.len()
+    let open = run(d, a, n, mut s, mut out, now)
+    if s.z.lets { return .After }
+    if s.c.loads & LOAD_NET != 0 { slot_traffic(d, a, size, out.len() - mark, s.fx.out.len() - streamed, mut s) }
+    after_command(open, mark, mut s, mut out, now)
+}
+
+/// Runs a command that somebody typed.
+priv fn run_typed(words: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) -> Next needs { Lua, Outside } {
+    let mark = out.len()
+    let open = run(words, a, n, mut s, mut out, now)
+    if s.z.lets { return .After }
+    after_command(open, mark, mut s, mut out, now)
+}
+
+/// What follows every command: its reply is finished, and whoever waited for what it wrote is served.
+priv fn after_command(open: bool, mark: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) -> Next needs { Lua, Outside } {
+    let urgent = finish_reply(mut s, mut out, mark)
+    let id = s.client.id
+    rouse(mut s, now, id)
+    if !open { return .Close }
+    // What the served clients changed, this one may listen for.
+    if pub_self(mut s, mut out) || urgent || must_pause(s) { .Pause } else { .Command }
+}
+
+/// Withholds the reply from a client that wants none, and adds the messages for this client. True when these are to go at once.
+priv fn finish_reply(mut s: State, mut out: std.bytes.Bytes, mark: u64) -> bool {
+    if s.client.quiet != 0 { silence(mut s, mut out, mark) }
+    if s.t.on.len() > 0 || s.t.own.bodies.len() > 0 {
+        said_once(mut s)
+        let me = s.client.id
+        tell_self(mut s, me)
+    }
+    pub_self(mut s, mut out)
+}
+
+/// Whether the last command left something to the event loop, or took so long that others come first.
+priv fn must_pause(s: State) -> bool { s.b.parked != 0 || s.asks.len() > 0 || s.who.stop || s.l.late }

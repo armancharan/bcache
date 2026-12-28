@@ -1,0 +1,102 @@
+namespace bcache;
+
+// What a copy of the process tells the server while it writes a file: how many keys it is through with, and how much memory
+// the two no longer share. After the copy is made they have all of it in common. The system gives a page of its own to whoever
+// changes one, so a server that takes many writes meanwhile needs that much more.
+// Each number is where the copy stands in a file without a name. That place is one for both processes, and nothing is ever
+// written there. Without such a file the numbers stay at 0.
+
+// copy: this process is the copy. pace, fd: the two files, or -1. raw: the last thing that the copy said about memory, twice the bytes and one bit that turns each
+// time. now, most, at: the bytes it said last, the most of all, and when it said so. next: when the copy looks again. snapshot, rewrite:
+// the bytes at the end of the last save of each kind.
+priv struct Unshared { priv copy: bool, priv fd: i32, priv raw: u64, priv now: u64, priv most: u64, priv at: u64, priv next: u64, priv snapshot: u64, priv rewrite: u64 }
+priv fn no_unshared() -> Unshared { Unshared { copy: false, fd: -1, raw: 0, now: 0, most: 0, at: 0, next: 0, snapshot: 0, rewrite: 0 } }
+priv const LOOK_AGAIN: u64 = 200000000 // ns between two looks, or as long as 100 of them take
+
+priv fn hidden_file(name: str) -> i32 needs { std.os.Libc } {
+    // An existing file belongs to somebody else. Progress is optional.
+    let fd=try { open_file(name,std.os.O_EXCL)? } catch { std.os.Errno { code: _ } => -1 }
+    if fd >= 0 { try { std.os.Libc.unlink(name)?; () } catch { std.os.Errno { code: _ } => () } }
+    fd
+}
+priv fn stand_at(fd: i32, v: u64) needs { Disk } { if fd >= 0 { try { let _ = Disk.lseek(fd,v.to_i64(),0)?; () } catch { std.os.Errno { code: _ } => () } } }
+priv fn stands_at(fd: i32, had: u64) -> u64 needs { Disk } { if fd < 0 { return had }; try { Disk.lseek(fd,0,1)?.to_u64() } catch { std.os.Errno { code: _ } => had } }
+// Before the copy is made. beside: a name in a folder where files can be made.
+priv fn open_pace(mut s: State, beside: str) needs { bcache.net.Mac, std.os.Libc } {
+    close_pace(mut s)
+    s.snap.pace=hidden_file("${beside}.pace")
+    s.own.fd=hidden_file("${beside}.pages")
+    s.snap.all=all_rows(s.k)
+}
+priv fn close_pace(mut s: State) needs { bcache.net.Mac } {
+    for fd in [s.snap.pace,s.own.fd] { if fd >= 0 { let _ = bcache.net.Mac.close(fd) } }
+    s.snap.pace=-1
+    s.snap.done=0
+    s.snap.all=0
+    let (snapshot,rewrite)=(s.own.snapshot,s.own.rewrite)
+    s.own=no_unshared()
+    s.own.snapshot=snapshot
+    s.own.rewrite=rewrite
+}
+priv fn hear_pace(mut s: State, now: u64) needs { Disk } {
+    s.snap.done=stands_at(s.snap.pace,s.snap.done)
+    let raw=stands_at(s.own.fd,s.own.raw)
+    if raw == s.own.raw { return }
+    s.own.raw=raw
+    s.own.now=raw/2
+    s.own.at=now
+    if s.own.now > s.own.most { s.own.most=s.own.now }
+}
+// In the copy, after some keys and once more at the end.
+priv fn tell_pace(mut s: State, wrote: u64, last: bool) needs { Disk, std.os.Libc, bcache.net.Mac } {
+    if !s.own.copy { return }
+    if s.snap.pace >= 0 && !last { stand_at(s.snap.pace,wrote) }
+    if s.own.fd < 0 { return }
+    let start=std.perf.now_ns()
+    if !last && start < s.own.next { return }
+    let bytes=unshared(s.f.process)
+    let end=std.perf.now_ns()
+    let wait=(end-start)*100
+    s.own.next=end+if wait > LOOK_AGAIN { wait } else { LOOK_AGAIN }
+    s.own.raw=bytes*2+1-s.own.raw%2
+    stand_at(s.own.fd,s.own.raw)
+}
+// The bytes that this process has for itself. On Linux that counts what the server changed as well, since a page that only one
+// of the two still has is its own. macOS counts it for the one that made the change, so the server's are added there.
+priv fn unshared(server: u64) -> u64 needs { Disk, std.os.Libc, bcache.net.Mac } {
+    if LINUX_PAGES { return dirty_pages() }
+    own_pages(Disk.own_number())+own_pages(server.to_i32())
+}
+priv const LINUX_PAGES: bool = std.os.linux()
+priv fn own_pages(pid: i32) -> u64 needs { Disk, bcache.net.Mac } {
+    // One region: 96 bytes, of which the pages of its own are in the 4 at 64, and its place and size in the 8 at 80 and at 88.
+    let r=std.bytes.Bytes.zeroed(96)
+    let from=0u64
+    let pages=0u64
+    while Disk.regions(pid,7,from,mut r.slice_mut(0,96)) == 96 {
+        pages=pages+little(r.view_of(),64,4)
+        let next=little(r.view_of(),80,8)+little(r.view_of(),88,8)
+        if next <= from { break }
+        from=next
+    }
+    pages*bcache.net.Mac.sysconf(29).to_u64()
+}
+priv fn dirty_pages() -> u64 needs { std.os.Libc, bcache.net.Mac } {
+    let text=std.bytes.Bytes.zeroed(4096)
+    let fd=try { std.os.Libc.open("/proc/self/smaps_rollup",std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)? } catch { std.os.Errno { code: _ } => return 0 }
+    let n=try { std.os.Libc.pread(fd,mut text.slice_mut(0,4096),0)? } catch { std.os.Errno { code: _ } => 0 }
+    let _ = bcache.net.Mac.close(fd)
+    if n <= 0 { return 0 }
+    for l in std.text.split(text.to_str() ?? "","\n") {
+        if !std.text.starts_with(l,"Private_Dirty:") { continue }
+        let v=0u64
+        for i in 0..l.len { let c=l.byte(i); if c >= 48 && c <= 57 { v=v*10+(c-48).to_u64() } }
+        return v*1024
+    }
+    0
+}
+priv fn unshared_info(s: State, mut t: std.bytes.Bytes) {
+    line_of(mut t,"current_cow_peak",s.own.most)
+    line_of(mut t,"current_cow_size",s.own.now)
+    line_of(mut t,"current_cow_size_age",if s.own.at == 0 { 0 } else { gone_by(s.k.wall/1000000,s.own.at) })
+}

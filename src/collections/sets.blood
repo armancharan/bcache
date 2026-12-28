@@ -1,0 +1,521 @@
+namespace bcache;
+
+// Sets. A set is a hash whose values are empty, so members share every helper in hashes.blood.
+
+
+// Redis scans compact sets whole. Once converted, a set stays paged even
+// when removal lets our own member table fit in a small buffer again.
+priv const INTSET_CAP: u64 = 1073741824
+priv enum SetLayout { Unset, Integers, Packed, Paged }
+priv struct SetLimits { integers: u64, packed: u64, bytes: u64 }
+
+/// Mixed members follow in a set of integers.
+priv fn mix_set(mut s: Keyspace, h: At<Hashes>) {
+    let layout = if members(s, h) + 1 > s.set_limits.packed || !integers_fit(s, h) { SetLayout.Paged } else { SetLayout.Packed }
+    spell_out(mut s, h, move layout)
+}
+
+/// A batch can reserve a table before its duplicate members are known.
+priv fn prepare_set(mut s: Keyspace, h: At<Hashes>, first: [u8], hint: u64) {
+    match s.hashes[h.at].layout {
+        .Unset => {
+            s.hashes[h.at].layout = if hint <= s.set_limits.integers && int(first) is .Some(_) {
+                .Integers
+            } else if hint <= s.set_limits.packed { .Packed } else { .Paged }
+        }
+        .Integers => { if hint > s.set_limits.integers { spell_out(mut s, h, .Paged) } }
+        .Packed => { if hint > s.set_limits.packed { s.hashes[h.at].layout = .Paged } }
+        .Paged => {}
+    }
+}
+
+/// Only a move from integers to mixed members can require checking
+/// existing lengths. Every signed 64-bit integer fits in twenty bytes.
+priv fn integers_fit(s: Keyspace, h: At<Hashes>) -> bool {
+    if s.set_limits.bytes >= 20 { return true }
+    let at = 0u64
+    for _ in 0..members(s, h) {
+        let digits = no_digits()
+        if member_in(s, h, at, mut digits).len() > s.set_limits.bytes { return false }
+        at = after(s, h, at)
+    }
+    true
+}
+
+/// One-way transitions on insertion also apply to SMOVE and stored set results.
+priv fn added_to_set(mut s: Keyspace, h: At<Hashes>, name: [u8]) {
+    if s.hashes[h.at].layout is .Paged { return }
+    if s.hashes[h.at].layout is .Unset { prepare_set(mut s, h, name, 1) }
+    let size = members(s, h)
+    if is_numeric(s, h) {
+        if size > s.set_limits.integers || size > INTSET_CAP { spell_out(mut s, h, .Paged) }
+        return
+    }
+    if size > s.set_limits.packed || name.len() > s.set_limits.bytes { s.hashes[h.at].layout = .Paged }
+}
+
+/// Whether a set there is holds whole numbers, which are read in numeric order.
+priv fn integer_set(s: Keyspace, h: At<Hashes>) -> bool { !lacks(h) && is_numeric(s, h) }
+
+/// Parse each number once and sort its position, leaving storage and cursors intact.
+/// Positions may be byte offsets in a packed set or rows in a table or result.
+priv fn integer_order(n: u64, next: |u64| -> (i64, u64)) -> std.Vec<(i64, u64)> {
+    let order = std.Vec.with_capacity<(i64, u64)>(n)
+    let at = 0u64
+    let ascending = true
+    for j in 0..n {
+        let (value, following) = next(at)
+        if j > 0 && order[j - 1].0 > value { ascending = false }
+        order.push((value, at))
+        at = following
+    }
+    if !ascending {
+        order.sort_unstable_by(|x: (i64, u64), y: (i64, u64)| -> std.Ordering {
+            if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal }
+        })
+    }
+    move order
+}
+
+/// Add each distinct member once.
+priv fn sadd(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(h) = open_as(mut s, k, SET, now, mut out) else { return }
+    if lacks(h) { h = make_as(mut s, k, SET, now) }
+    prepare_set(mut s, h, arg(d, a, 2), n - 2)
+    let added = 0u64
+    for j in 2..n {
+        let name = arg(d, a, j)
+        if put(mut s, h, name, b"") { added += 1 }
+    }
+    count(mut out, added)
+}
+
+priv fn srem(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let k=key(d,a,1)
+    let .Some(h) = open_as(mut s,k,SET,now,mut out) else { return }
+    let removed: u64 = 0
+    if !lacks(h) {
+        for j in 2..n { if cut(mut s,h,arg(d,a,j)) { removed += 1 } }
+        tidy(mut s,k,h)
+    }
+    count(mut out,removed)
+}
+priv fn has(s: Keyspace, h: At<Hashes>, name: [u8]) -> u64 { if find(s,h,name) == NONE { 0 } else { 1 } }
+// The commands that only read one set.
+priv fn sread(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(h) = open_as(mut s.k,key(d,a,1),SET,now,mut out) else { return }
+    let mark=out.len()
+    let len=members(s.k,h)
+    match name {
+        "scard" => count(mut out,len),
+        "sismember" => count(mut out,has(s.k,h,arg(d,a,2))),
+        "smismember" => { array(mut out,n-2); for j in 2..n { count(mut out,has(s.k,h,arg(d,a,j))) } }
+        _ => { // smembers
+            unordered(mut out,s.client.proto,len)
+            if len > 0 { send_members(mut out, s.k, h, mark) }
+        }
+    }
+}
+/// Write every member in the order the set is read. Packed members have an empty value each, which takes one byte.
+priv fn send_members(mut out: std.bytes.Bytes, s: Keyspace, h: At<Hashes>, mark: u64) {
+    if is_numeric(s, h) {
+        let flat = hash_flat(s, h)
+        let width = number_width(s, h)
+        for i in 0..members(s, h) {
+            let digits = no_digits()
+            bulk(mut out, number_text(number_at(flat, width, i), mut digits))
+            if huge(mut out, mark) { return }
+        }
+    } else if s.hashes[h.at].big == 0 {
+        let flat = hash_flat(s, h)
+        let at = 0u64
+        while at < flat.len() {
+            bulk(mut out, body(flat, at))
+            if huge(mut out, mark) { return }
+            at = past(flat, at) + 1
+        }
+    } else {
+        for i in 0..members(s, h) {
+            bulk(mut out, name_in(s, h, i))
+            if huge(mut out, mark) { return }
+        }
+    }
+}
+priv fn srandmember(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if n > 3 { out.push_str(SYNTAX); return }
+    let k: i64 = 0
+    if n == 3 { let .Some(v) = tally(arg(d,a,2),mut out) else { return }; k=v }
+    random(d,a,k,n == 3,false,SET,mut s,mut out,now)
+}
+priv fn spop(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if n > 3 { out.push_str(SYNTAX); return }
+    let .Some(most) = pop_count(d,a,n,mut out) else { return }
+    let k=key(d,a,1)
+    let .Some(h) = open_as(mut s.k,k,SET,now,mut out) else { return }
+    let len=members(s.k,h)
+    if len == 0 { if n == 3 { unordered(mut out,s.client.proto,0) } else { nil(mut out,s.client.proto) }; return }
+    // Taking all of them reads the set once more in Redis.
+    if n == 3 && most >= len { s.f.hits += 1 }
+    let mark=out.len()
+    let chosen=picks(mut s.k,len,most)
+    if n == 3 { unordered(mut out,s.client.proto,chosen.len()) }
+    // Written out in full before anything is removed: a reply that is too long must change nothing.
+    let names=std.Vec.with_capacity<Vec<u8>>(chosen.len())
+    let spots = places(s.k, h)
+    for j in chosen {
+        let i=spot(spots,j)
+        let digits=no_digits()
+        let name=member_in(s.k,h,i,mut digits)
+        bulk(mut out,name)
+        if beyond(mut out,mark,s) { return }
+        names.push(owned(name))
+    }
+    picked(mut s,k,names,n == 3 && names.len() == len)
+    for x in names { let _ = cut(mut s.k,h,x) }
+    tidy(mut s.k,k,h)
+}
+priv fn smove(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let from=key(d,a,1)
+    let to=key(d,a,2)
+    let name=arg(d,a,3)
+    let .Some(h) = open_as(mut s,from,SET,now,mut out) else { return }
+    if lacks(h) { count(mut out,0); return }
+    let .Some(t) = open_as(mut s,to,SET,now,mut out) else { return }
+    if has(s,h,name) == 0 { count(mut out,0); return }
+    if t == h { count(mut out,1); return }
+    let date=field_date(s,h,name) // goes along, and so does having none
+    let _ = cut(mut s,h,name)
+    tidy(mut s,from,h)
+    if lacks(t) { t=make_as(mut s,to,SET,now) }
+    let _ = put(mut s,t,name,d[0..0])
+    if date != 0 { date_field(mut s,to,t,name,date) } else { let _ = undate(mut s,t,name) }
+    count(mut out,1)
+}
+
+// ---- several sets at once
+
+@derive(Copy, Eq)
+priv enum SetOp { Intersection, Union, Difference }
+
+// The sets at some keys, nowhere() for those missing. No list at all, once the error is written, when a key holds another kind.
+priv fn gather(d: [u8], a: std.Vec<u64>, from: u64, to: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) -> Option<std.Vec<At<Hashes>>> {
+    let v=std.Vec.with_capacity<At<Hashes>>(to-from)
+    for j in from..to {
+        let .Some(h) = open_as(mut s,key(d,a,j),SET,now,mut out) else { return .None }
+        v.push(h)
+    }
+    .Some(move v)
+}
+// Which of the sets is smallest. A missing one is empty.
+priv fn least(s: Keyspace, sets: std.Vec<At<Hashes>>) -> At<Hashes> {
+    let at: u64 = 0
+    for i in 1..sets.len() { if members(s,sets[i]) < members(s,sets[at]) { at=i } }
+    sets[at]
+}
+// Names one after another in one piece of memory, and where each ends.
+priv struct Names { priv text: std.Vec<u8>, priv ends: std.Vec<u64> }
+priv fn new_names() -> Names { Names { text: std.Vec.new<u8>(), ends: std.Vec.new<u64>() } }
+priv fn name_push(mut v: Names, name: [u8]) { v.text.push_bytes(name); v.ends.push(v.text.len()) }
+priv fn name_at(v: Names, i: u64) -> [u8] from { v } { v.text[(if i == 0 { 0 } else { v.ends[i-1] })..v.ends[i]] }
+
+// Whether some of the sets are tables, so that names need a hash.
+priv fn hashed(s: Keyspace, sets: std.Vec<At<Hashes>>) -> bool {
+    for h in sets { if !lacks(h) && s.hashes[h.at].big != 0 { return true } }
+    false
+}
+// The hash of the name at a place in a set. A table has it at hand; it serves for looking in all other tables.
+@inline(always)
+priv fn mark_in(s: Keyspace, h: At<Hashes>, i: u64, name: [u8], hashed: bool) -> u32 {
+    let b=s.hashes[h.at].big.to_u64()
+    if b != 0 { row_at(s.bigs[b-1].table.rows,i).mark } else if hashed { mark_of(s.seed,name) } else { 0 }
+}
+@inline(always)
+priv fn holds(s: Keyspace, h: At<Hashes>, name: [u8], mark: u32) -> bool {
+    if lacks(h) { return false }
+    let b=s.hashes[h.at].big.to_u64()
+    (if b == 0 { find(s,h,name) } else { seek_hashed(s.bigs[b-1].table,name,mark) }) != NONE
+}
+// Whether all the sets have a name that one of them, `from`, has.
+@inline(always)
+priv fn everywhere(s: Keyspace, sets: std.Vec<At<Hashes>>, from: At<Hashes>, name: [u8], mark: u32) -> bool {
+    for h in sets { if h != from && !holds(s,h,name,mark) { return false } }
+    true
+}
+priv fn combine(op: SetOp, s: Keyspace, sets: std.Vec<At<Hashes>>) -> Names {
+    match op {
+        .Intersection => common(s, sets),
+        .Union => if all_integers(s, sets) { united_integers(s, sets) } else { united_names(s, sets) },
+        .Difference => if looks_up(s, sets) { left_by_lookup(s, sets) } else { left_by_striking(s, sets) },
+    }
+}
+
+/// The place after a member that has just been read. Its empty value takes one byte when packed.
+@inline
+priv fn after_member(s: Keyspace, h: At<Hashes>, i: u64, name: [u8]) -> u64 {
+    if s.hashes[h.at].big != 0 || is_numeric(s, h) { i + 1 } else { i + head_size(name.len()) + name.len() + 1 }
+}
+
+/// The members of the smallest set that all the others have.
+priv fn common(s: Keyspace, sets: std.Vec<At<Hashes>>) -> Names {
+    let result = new_names()
+    let hashed = hashed(s, sets)
+    let h = least(s, sets)
+    let next = 0u64
+    for j in 0..members(s, h) {
+        let i = next
+        let digits=no_digits()
+        let x=member_in(s,h,i,mut digits)
+        if everywhere(s, sets, h, x, mark_in(s, h, i, x, hashed)) { name_push(mut result, x) }
+        next = after_member(s, h, i, x)
+    }
+    move result
+}
+
+/// Looks each name of the first set up in the others.
+priv fn left_by_lookup(s: Keyspace, sets: std.Vec<At<Hashes>>) -> Names {
+    let result = new_names()
+    let hashed = hashed(s, sets)
+    let h = sets[0]
+    let next = 0u64
+    for k in 0..members(s, h) {
+        let i = next
+        let digits=no_digits()
+        let x=member_in(s,h,i,mut digits)
+        let mark = mark_in(s, h, i, x, hashed)
+        let found = for j in 1..sets.len() { if holds(s, sets[j], x, mark) { break true } } else { false }
+        if !found { name_push(mut result, x) }
+        next = after_member(s, h, i, x)
+    }
+    move result
+}
+
+/// Whether a difference looks its members up in the other sets, which
+/// keeps them in the order of the first, or strikes them out of a copy.
+/// Copies cost several times as much for each name, but are less work when
+/// many small sets are taken away.
+priv fn looks_up(s: Keyspace, sets: std.Vec<At<Hashes>>) -> bool {
+    let first = members(s, sets[0])
+    let looks = 0u64
+    let reads = first
+    for j in 1..sets.len() {
+        let len = members(s, sets[j])
+        reads += len
+        if len > 0 { looks += first }
+    }
+    looks <= 4 * reads
+}
+
+priv fn all_integers(s: Keyspace, sets: std.Vec<At<Hashes>>) -> bool {
+    for h in sets { if !lacks(h) && !integer_set(s, h) { return false } }
+    true
+}
+
+/// Sorting numbers costs less than hashing their names, and it is the
+/// order in which a union of integers is read.
+priv fn united_integers(s: Keyspace, sets: std.Vec<At<Hashes>>) -> Names {
+    let result = new_names()
+    let total = 0u64
+    for h in sets { total += members(s, h) }
+    let all = std.Vec.with_capacity<i64>(total)
+    for h in sets {
+        let at = 0u64
+        for _ in 0..members(s, h) {
+            all.push(number_at(hash_flat(s, h), number_width(s, h), at))
+            at = after(s, h, at)
+        }
+    }
+    all.sort_unstable()
+    let digits = std.bytes.Bytes.with_capacity(20)
+    for i in 0..total {
+        if i > 0 && all[i] == all[i - 1] { continue }
+        digits.truncate(0)
+        digits.push_i64(all[i])
+        name_push(mut result, digits.view_of())
+    }
+    move result
+}
+
+priv fn add_names(mut names: std.SecureMap<Vec<u8>, u8>, s: Keyspace, h: At<Hashes>) {
+    let i = 0u64
+    for _ in 0..members(s, h) {
+        let digits=no_digits()
+        let x=member_in(s,h,i,mut digits)
+        if !names.contains(owned(x)) { names.insert(owned(x), 0) }
+        i = after(s, h, i)
+    }
+}
+
+priv fn collected(names: std.SecureMap<Vec<u8>, u8>) -> Names {
+    let result = new_names()
+    for x in names.keys_view() { name_push(mut result, x) }
+    move result
+}
+
+priv fn united_names(s: Keyspace, sets: std.Vec<At<Hashes>>) -> Names {
+    let names: std.SecureMap<Vec<u8>, u8> = std.SecureMap.with_key(s.seed)
+    for h in sets { add_names(mut names, s, h) }
+    collected(names)
+}
+
+/// Strikes the members of the other sets out of a copy of the first.
+priv fn left_by_striking(s: Keyspace, sets: std.Vec<At<Hashes>>) -> Names {
+    let names: std.SecureMap<Vec<u8>, u8> = std.SecureMap.with_key(s.seed)
+    add_names(mut names, s, sets[0])
+    for j in 1..sets.len() {
+        let h = sets[j]
+        let n = members(s, h)
+        if n == 0 { continue }
+        // Walk the smaller side.
+        if n < names.len() {
+            let i = 0u64
+            for _ in 0..n {
+                let digits = no_digits()
+                let _ = names.remove(owned(member_in(s, h, i, mut digits)))
+                i = after(s, h, i)
+            }
+        } else { names.retain(|x: Vec<u8>, _value: u8| -> bool { find(s, h, x) == NONE }) }
+    }
+    collected(names)
+}
+
+// The dates that members of a stored result get: of several, the farthest in a union, the nearest in an intersection.
+// Sources without one do not count. Empty when no source has any.
+priv fn merged_dates(op: SetOp, s: Keyspace, sets: std.Vec<At<Hashes>>, r: Names) -> std.Vec<u64> {
+    let v=std.Vec.new<u64>()
+    let from=std.Vec.new<At<Hashes>>()
+    for j in 0..(if op == SetOp.Difference { 1 } else { sets.len() }) { if !lacks(sets[j]) && is_dated(s,sets[j]) { from.push(sets[j]) } }
+    if from.len() == 0 { return move v }
+    for i in 0..r.ends.len() {
+        let best=0u64
+        for h in from {
+            let date=field_date(s,h,name_at(r,i))
+            if date != 0 && (best == 0 || (date > best) == (op == SetOp.Union)) { best=date }
+        }
+        v.push(best)
+    }
+    move v
+}
+/// SINTER, SUNION and SDIFF.
+priv fn sets_reply(op: SetOp, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(from) = gather(d, a, 1, n, mut s.k, mut out, now) else { return }
+    let result = combine(op, s.k, from)
+    let mark = out.len()
+    unordered(mut out, s.client.proto, result.ends.len())
+    // Striking members out of a copy loses the order.
+    if op == .Difference && integer_set(s.k, from[0]) && !looks_up(s.k, from) {
+        let order = integer_order(result.ends.len(), |i: u64| -> (i64, u64) {
+            (int(name_at(result, i)) ?? 0, i + 1)
+        })
+        for (_, j) in order {
+            bulk(mut out, name_at(result, j))
+            if huge(mut out, mark) { return }
+        }
+        return
+    }
+    for j in 0..result.ends.len() {
+        bulk(mut out, name_at(result, j))
+        if huge(mut out, mark) { return }
+    }
+}
+
+/// SINTERSTORE, SUNIONSTORE and SDIFFSTORE, where an empty result deletes the destination.
+priv fn sets_store(op: SetOp, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(from) = gather(d, a, 2, n, mut s.k, mut out, now) else { return }
+    let result = combine(op, s.k, from)
+    let dates = merged_dates(op, s.k, from, result)
+    let k = key(d, a, 1)
+    let i = quietly(mut s.k, k, now)
+    if result.ends.len() == 0 {
+        if i != NONE { drop_at(mut s.k, i) }
+    } else {
+        let h = if i == NONE { make_as(mut s.k, k, SET, now) } else { remake_as(mut s.k, i, SET, now) }
+        for j in 0..result.ends.len() { let _ = put(mut s.k, h, name_at(result, j), d[0..0]) }
+        for j in 0..dates.len() {
+            if dates[j] != 0 { date_field(mut s.k, k, h, name_at(result, j), dates[j]) }
+        }
+    }
+    count(mut out, result.ends.len())
+}
+// SINTERCARD, SUNIONCARD and SDIFFCARD.
+priv fn setcard(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let many: i64 = int(arg(d,a,1)) ?? 0
+    if many <= 0 { out.push_str("-ERR numkeys should be greater than 0\r\n"); return }
+    if many > (n-2).to_i64() { out.push_str("-ERR Number of keys can't be greater than number of args\r\n"); return }
+    let most: u64 = 0
+    let roughly=false
+    let j=2+many.to_u64()
+    while j < n {
+        if name == "sunioncard" && eq(arg(d,a,j),"approx") { roughly=true; j += 1; continue }
+        if !eq(arg(d,a,j),"limit") || j+1 == n { out.push_str(SYNTAX); return }
+        let v: i64 = int(arg(d,a,j+1)) ?? -1
+        if v < 0 { out.push_str("-ERR LIMIT can't be negative\r\n"); return }
+        most=v.to_u64()
+        j += 2
+    }
+    let .Some(from) = gather(d,a,2,2+many.to_u64(),mut s,mut out,now) else { return }
+    if most == 0 { most=NONE }
+    if roughly { count(mut out, std.num.min(guessed(s, from), most)); return }
+    let op = match name {
+        "sintercard" => SetOp.Intersection,
+        "sunioncard" => SetOp.Union,
+        _ => SetOp.Difference,
+    }
+    count(mut out, counted_sets(op, s, from, most))
+}
+// How many members the sets have together, in common, or in the first alone, counted up to `most`.
+priv fn counted_sets(op: SetOp, s: Keyspace, from: std.Vec<At<Hashes>>, most: u64) -> u64 {
+    let hashed=hashed(s,from)
+    let c: u64 = 0
+    if op == SetOp.Intersection {
+        let h=least(s,from)
+        let i: u64 = 0
+        for _ in 0..members(s,h) {
+            let digits=no_digits()
+            let x=member_in(s,h,i,mut digits)
+            if everywhere(s,from,h,x,mark_in(s,h,i,x,hashed)) { c += 1; if c == most { break } }
+            i=after(s,h,i)
+        }
+        return c
+    }
+    // A member is counted in the first set that has it, and in a difference only in the first of all. With many sets,
+    // looking up costs more than bringing them together.
+    let reads: u64 = 0
+    let looks: u64 = 0
+    for j in 0..from.len() {
+        let len=members(s,from[j])
+        reads += len
+        looks=looks+(if op == SetOp.Union { len*j } else if j > 0 && len > 0 { members(s,from[0]) } else { 0 })
+    }
+    if looks > 4*reads { let all=combine(op,s,from).ends.len(); return if all < most { all } else { most } }
+    for j in 0..(if op == SetOp.Union { from.len() } else { 1 }) {
+        let h=from[j]
+        let i: u64 = 0
+        for _ in 0..members(s,h) {
+            let digits=no_digits()
+            let x=member_in(s,h,i,mut digits)
+            let mark=mark_in(s,h,i,x,hashed)
+            let found=for o in (if op == SetOp.Union { 0..j } else { 1..from.len() }) { if holds(s,from[o],x,mark) { break true } } else { false }
+            if !found { c += 1; if c == most { return c } }
+            i=after(s,h,i)
+        }
+    }
+    c
+}
+// The members of all the sets, estimated as PFCOUNT does.
+priv fn guessed(s: Keyspace, from: std.Vec<At<Hashes>>) -> u64 {
+    let raised=no_registers()
+    for h in from {
+        let i: u64 = 0
+        for _ in 0..members(s,h) {
+            let digits=no_digits()
+            let (at,x)=register_of(member_in(s,h,i,mut digits))
+            if x > raised[at] { raised[at]=x }
+            i=after(s,h,i)
+        }
+    }
+    let all=std.Vec.with_capacity<u64>(64)
+    for _ in 0u64..64 { all.push(0) }
+    for x in raised { all[x.to_u64()]=all[x.to_u64()]+1 }
+    estimate(all)
+}

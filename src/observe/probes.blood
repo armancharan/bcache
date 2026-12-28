@@ -1,0 +1,118 @@
+namespace bcache;
+
+// Commands that look inside: PFDEBUG and PFSELFTEST for HyperLogLog. And LOLWUT, which draws, and MODULE, which lists only the vector sets that are built in.
+
+priv fn module(d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    match lowered(arg(d,a,1)) {
+        "list" if n == 2 => vector_module(mut out,s.client.proto),
+        "help" if n == 2 => say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","LIST","    Return a list of loaded modules.",
+            "LOAD <path> [<arg> ...]","    Load a module library from <path>, passing to it any optional arguments.",
+            "LOADEX <path> [[CONFIG NAME VALUE] [CONFIG NAME VALUE]] [ARGS ...]","    Load a module library from <path>, while passing it module configurations and optional arguments.",
+            "UNLOAD <name>","    Unload a module.","HELP","    Print this help."]),
+        "load" if n >= 3 => out.push_str(NO_MODULES),
+        "loadex" if n >= 3 => out.push_str(NO_MODULES),
+        "unload" if n == 3 => out.push_str(NO_MODULES),
+        "list" | "help" | "load" | "loadex" | "unload" => wrong_subcommand_count(mut out,"module",lowered(arg(d,a,1))),
+        _ => unknown_subcommand(mut out,arg(d,a,1),false,called(d,a)),
+    }
+}
+// Redis has its vector sets as a module, so clients look here to find out whether a server knows them.
+priv fn vector_module(mut out: std.bytes.Bytes, proto: u64) {
+    array(mut out,1)
+    pairs(mut out,proto,4)
+    text(mut out,"name"); text(mut out,"vectorset"); text(mut out,"ver"); count(mut out,1); text(mut out,"path"); text(mut out,""); text(mut out,"args"); array(mut out,0)
+}
+// Redis says this until its configuration allows modules, which here it cannot.
+priv const NO_MODULES: str = "-ERR MODULE command not allowed. If the enable-module-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.\r\n"
+
+priv fn pfdebug(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let what=lowered(arg(d,a,1))
+    if what == "simd" {
+        // Nothing here has two ways of counting to choose from.
+        if !eq(arg(d,a,2),"on") && !eq(arg(d,a,2),"off") { say_fault(mut out,"Argument must be ON or OFF"); return }
+        out.push_str("+disabled\r\n")
+        return
+    }
+    let k=key(d,a,2)
+    let i=live(mut s.k,k,now)
+    if i == NONE { say_fault(mut out,"The specified key does not exist"); return }
+    if !is_log(s.k,i,mut out) { return }
+    let v=owned(value_of(s.k.cache,i))
+    let sparse=v[4] == 1
+    match what {
+        "getreg" | "todense" => {
+            if sparse {
+                if !make_dense(mut v) { out.push_str(BAD_LOG); return }
+                // Encoding changes are persisted and replicated without marking the key for WATCH or tracking.
+                let before=entry_bytes(s.k.cache,i)
+                refill(mut s.k.cache,i,v)
+                reweigh(mut s.k,before,entry_bytes(s.k.cache,i))
+                s.k.dirty += 1
+            }
+            if what == "todense" { count(mut out,if sparse { 1 } else { 0 }); return }
+            array(mut out,REGISTERS)
+            for j in 0..REGISTERS { count(mut out,dense_get(v,j).to_u64()) }
+        }
+        "decode" => {
+            if !sparse { say_fault(mut out,"HLL encoding is not sparse"); return }
+            let t=std.bytes.Bytes.new()
+            let at=LOG_HEAD
+            while at < v.len() {
+                let r=run_at(v,at)
+                if t.len() > 0 { t.push_str(" ") }
+                t.push_str(if r.value > 0 { "v:${r.value}," } else if r.bytes == 2 { "Z:" } else { "z:" })
+                t.push_u64(r.many)
+                at += r.bytes
+            }
+            bulk(mut out,t.view_of())
+        }
+        "encoding" => out.push_str(if sparse { "+sparse\r\n" } else { "+dense\r\n" }),
+        _ => { out.push_str("-ERR Unknown PFDEBUG subcommand '"); quote(mut out,arg(d,a,1),MAX_VALUE); out.push_str("'\r\n") }
+    }
+}
+// Registers keep what is written to them, both ways of holding them agree, and the estimates are near enough.
+priv fn pfselftest(mut s: State, mut out: std.bytes.Bytes) {
+    let v=new_log()
+    let _ = make_dense(mut v)
+    for _ in 0..100 {
+        let want=std.Vec.with_capacity<u8>(REGISTERS)
+        for i in 0..REGISTERS { let x=s.k.chance.below(64).to_u8(); want.push(x); dense_put(mut v,i,x) }
+        for i in 0..REGISTERS { if dense_get(v,i) != want[i] { say_fault(mut out,"TESTFAILED Register ${i} should be ${want[i]} but is ${dense_get(v,i)}"); return } }
+    }
+    let dense=new_log()
+    let _ = make_dense(mut dense)
+    let both=new_log()
+    let seed=s.k.chance.below(NONE)
+    let next: u64 = 1
+    for j in 1u64..1000001 {
+        let b=std.bytes.Bytes.with_capacity(8)
+        b.push_u64_le(j^seed)
+        let (at,x)=register_of(b.view_of())
+        let _ = raise_one(mut dense,at,x)
+        let _ = raise_one(mut both,at,x)
+        if j != next { continue }
+        next *= 10
+        if j < SPARSE_MOST/2 && both[4] != 1 { say_fault(mut out,"TESTFAILED sparse encoding not used"); return }
+        let said=estimated(dense) ?? 0
+        if said != (estimated(both) ?? NONE) { say_fault(mut out,"TESTFAILED dense/sparse disagree"); return }
+        let off=if said > j { said-j } else { j-said }
+        // Six times the usual error of 0.81%, and at least one.
+        if off > j*49/1000+1 { say_fault(mut out,"TESTFAILED Too big error. card:${j} abserr:${off}"); return }
+    }
+    out.push_str("+OK\r\n")
+}
+
+// Every row of tiles joins its neighbours, so the lines run through the whole picture. The version that is asked for changes the size.
+priv fn lolwut(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let wide: u64 = 40
+    let high: u64 = 8
+    if n >= 3 && eq(arg(d,a,1),"version") {
+        let .Some(v) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+        high=match v { 5 => 12, 6 => 10, _ => 8 }
+    }
+    let tiles=["╱","╲"]
+    let t=std.bytes.Bytes.new()
+    for _ in 0..high { for _ in 0..wide { t.push_str(tiles[s.k.chance.below(2)]) }; t.push_str("\n") }
+    t.push_str("\nbcache ver. ${VERSION}\n")
+    verbatim(mut out,s.client.proto,t)
+}

@@ -1,0 +1,953 @@
+// Hashes, sets, lists, and sorted sets answer as Redis does.
+
+namespace bcache.compat;
+
+// The number after the type byte at `at`, and where its line ends.
+fn header(d: [u8], at: u64) -> (i64,u64) {
+    let i = at+1
+    let minus = d[i] == 45
+    if minus { i += 1 }
+    let n = 0i64
+    while d[i] != 13 {
+        if d[i] >= 48 && d[i] <= 57 && n < 100000000 { n = n*10+(d[i]-48).to_i64() }
+        i += 1
+    }
+    (if minus { -n } else { n },i+2)
+}
+
+// Where the value starting at `at` ends.
+fn after(d: [u8], at: u64) -> u64 {
+    let (n,next) = header(d,at)
+    let kind = d[at]
+    if kind == 36 { return if n < 0 { next } else { next+n.to_u64()+2 } }
+    let inside = if kind == 42 || kind == 126 { n } else if kind == 37 { n*2 } else { 0i64 }
+    let i = 0i64
+    while i < inside { next = after(d,next); i += 1 }
+    next
+}
+
+// The same reply with its entries sorted.
+fn sorted(d: [u8], size: u64) -> std.Vec<std.Vec<u8>> {
+    let out: std.Vec<std.Vec<u8>> = std.Vec.new()
+    if d[0] != 42 && d[0] != 37 && d[0] != 126 { out.push(d.to_vec()); return out }
+    let (_n,at) = header(d,0)
+    while at < d.len() {
+        let from = at
+        for _ in 0u64..size { if at < d.len() { at = after(d,at) } }
+        out.push(d[from..at].to_vec())
+    }
+    out.sort()
+    out.push(d[0..header(d,0).1].to_vec())
+    out
+}
+
+fn nearly(a: str, b: str) -> bool {
+    let x = std.text.split(a,"\r\n")
+    let y = std.text.split(b,"\r\n")
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i] == y[i] || (std.text.starts_with(x[i],"$$") && std.text.starts_with(y[i],"$$")) { continue }
+        let p = try { std.num.parse_f64(if std.text.starts_with(x[i],",") { x[i][1..x[i].len()] } else { x[i] })? } catch { _ => { return false } }
+        let q = try { std.num.parse_f64(if std.text.starts_with(y[i],",") { y[i][1..y[i].len()] } else { y[i] })? } catch { _ => { return false } }
+        if (p-q).abs() > q.abs()*1e-14 { return false }
+    }
+    true
+}
+
+// How two replies with different bytes may still be the same answer.
+enum Likeness { Vectors, OnePick, Scan, Nearly, AnyOrder(u64), Exact }
+
+fn likeness(command: str, reply: [u8]) -> Likeness {
+    let words = std.text.split(command," ")
+    let first = words[0].clone()
+    if std.text.starts_with(first,"V") {
+        return .Vectors
+    }
+    // Stored distances may differ in their last digit, as they do between Redis on two systems.
+    if command == "ZRANGE K2 0 -1 WITHSCORES" || command == "ZRANGE OUT 0 -1 WITHSCORES" {
+        return .Nearly
+    }
+    // Members with equal weights come in any order.
+    if std.text.contains(command," ALPHA BY H*->F") {
+        return .AnyOrder(1)
+    }
+    match first {
+        "ZSCAN" => .Scan
+        "HRANDFIELD" | "SRANDMEMBER" | "SPOP" => if words.len() == 2 { .OnePick } else { .AnyOrder(entry_size(command,reply)) }
+        "SORT" | "SORT_RO" => {
+            // A set that SORT leaves unsorted has no order.
+            let unsorted = std.text.contains(command," K BY W") || std.text.contains(command," K BY ''")
+            if unsorted && words.len() == 4 && !std.text.contains(command,"*") { .AnyOrder(1) } else { .Exact }
+        }
+        "HGETALL" | "HKEYS" | "HVALS" | "SMEMBERS" | "SINTER" | "SUNION" | "SDIFF" | "KEYS" => .AnyOrder(entry_size(command,reply))
+        _ => .Exact
+    }
+}
+
+/// How many values make up one entry of a reply whose entries have no set order.
+fn entry_size(command: str, reply: [u8]) -> u64 {
+    let paired = std.text.starts_with(command,"HGETALL") || (std.text.contains(command,"WITHVALUES") && reply[0] == 42 && reply.len() > 4 && !nested(reply))
+    if paired { 2 } else { 1 }
+}
+
+// A bulk string other than the missing one.
+fn is_text(reply: [u8]) -> bool {
+    reply.len() > 2 && reply[0] == 36 && reply[1] != 45
+}
+
+fn alike(command: str, a: [u8], b: [u8]) -> bool {
+    if a.len() == 0 || b.len() == 0 {
+        return false
+    }
+    match likeness(command,a) {
+        .Vectors => vectors_alike(command,a,b)
+        // One random pick may be any member: only its being there is compared here, and the tests below check what it is.
+        .OnePick => is_text(a) && is_text(b)
+        .Scan => scan_alike(a,b)
+        .Nearly => nearly(bcache.client.show(a),bcache.client.show(b))
+        .AnyOrder(size) => a.len() == b.len() && sorted(a,size) == sorted(b,size)
+        // The caller has compared the bytes.
+        .Exact => false
+    }
+}
+
+// A whole ZSCAN with the same members and scores. Redis sometimes lists a member twice, which it allows for; bcache may not.
+fn scan_alike(ours: [u8], theirs: [u8]) -> bool {
+    if ours.len() < 11 || theirs.len() < 11 || ours[0..11] != b"*2\r\n$1\r\n0\r\n"[0..11] || theirs[0..11] != ours[0..11] { return false }
+    let x = sorted(ours[11..ours.len()],2)
+    let y = sorted(theirs[11..theirs.len()],2)
+    // The last piece is the count of what follows.
+    let kinds: std.Vec<std.Vec<u8>> = std.Vec.new()
+    for i in 0..y.len()-1 { if i == 0 || y[i] != y[i-1] { kinds.push(y[i].clone()) } }
+    if kinds.len() != x.len()-1 { return false }
+    for i in 0..kinds.len() { if kinds[i] != x[i] { return false } }
+    true
+}
+
+fn nested(d: [u8]) -> bool {
+    let (n,at) = header(d,0)
+    n > 0 && d[at] == 42
+}
+
+// Runs every edge command on every starting state, then looks at what is left.
+fn edges_on(protocol: u64, states: [str], commands: [str], looks: [str]) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p: Pair| -> () {
+        for state in states {
+            for e in commands {
+                let all: std.Vec<str> = std.Vec.new()
+                all.push("FLUSHALL")
+                for one in std.text.split(state,"; ") { all.push(one.clone()) }
+                all.push(e.clone())
+                for a in looks { all.push(a.clone()) }
+                compare(mut p,"on ${state}, after ${bcache.client.short(e)}",all)?
+            }
+        }
+    })?
+}
+
+fn field(mut r: std.rand.Rng) -> str { pick(mut r,["a","b","c","d","e","f","g","h","i","j","k","''","\\xff\\x00","long-name-long-name-long-name"]) }
+
+fn fields(mut r: std.rand.Rng, most: u64) -> str {
+    let s = ""
+    for _ in 0..1+r.below(most) { std.text.push(mut s," ${field(mut r)}") }
+    s
+}
+
+fn number(mut r: std.rand.Rng) -> str {
+    match r.below(5) {
+        0 => pick(mut r,["0.5","-1.25","3.0e3","1e-5","inf","-inf","nan","9223372036854775807","x","''"])
+        1 => "${r.range_i64(-3,4)}.5"
+        _ => "${r.range_i64(-20,21)}"
+    }
+}
+
+// Each kind's own commands four times in five, and any command the rest, so keys change kind,
+// expire, move, and get overwritten along the way.
+fn typed(protocol: u64, seed: u64, own: |mut std.rand.Rng| -> str) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p: Pair| -> () {
+        let r = std.rand.seeded(seed)
+        for round in 0u64..4 {
+            compare(mut p,"start",["FLUSHALL"])?
+            let at = 0u64
+            while at < 2000 {
+                let part: std.Vec<str> = std.Vec.new()
+                for _ in 0..[1u64,7,60][r.below(3)] {
+                    part.push(if r.below(5) == 0 { command(mut r,at) } else { own(mut r) })
+                    at += 1
+                }
+                compare(mut p,"seed ${seed}, mix ${round}",part)?
+            }
+        }
+    })?
+}
+
+// ---- Hashes ----
+
+const HASH_STATES: [str; 5] = ["PING","SET k text","HSET k a 1","HSET k a 1 b 2.5 c text d 9223372036854775807 e ''","HSET k a 1; PEXPIRE k 100000"]
+
+fn hash_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for name in ["HSET","HMSET","HSETNX","HGET","HMGET","HGETALL","HKEYS","HVALS","HLEN","HEXISTS","HDEL","HINCRBY","HINCRBYFLOAT","HSTRLEN","HRANDFIELD"] {
+        for rest in [""," k"," k a"," k a 1"," k a 1 b"," k z 5 a 6"," k a a z z"," k b 1"," k c 1"," k d 1"," k d -1"," k e 1"," k z -7"," k a 1.5"," k a ' 1'"," k a nan"," k a inf"," k a 1e400"] { out.push("${name}${rest}") }
+    }
+    for rest in ["0","100","-0","x","-9223372036854775808","9223372036854775807","99999999999999999999","0 WITHVALUES","100 WITHVALUES","100 withvalues","100 VALUES","100 WITHVALUES x","x WITHVALUES","-9223372036854775808 WITHVALUES","-4611686018427387904 WITHVALUES"] {
+        out.push("HRANDFIELD k ${rest}")
+    }
+    for e in ["HDEL k a b c d e","HSET k a 1 a 2 a 3","HDEL k a a","GET k","APPEND k x","INCR k","GETRANGE k 0 1","SETRANGE k 0 x","STRLEN k","MGET k k","SET k x GET","SET k x NX","SET k x XX","GETSET k x","GETDEL k","GETEX k PERSIST","RENAME k j","RENAMENX k j","TYPE k","EXPIRE k 0","PERSIST k","DEL k","UNLINK k","TOUCH k"] { out.push(e.clone()) }
+    out
+}
+
+const HASH_LOOKS: [str; 7] = ["TYPE k","HGETALL k","HLEN k","TTL k","TYPE j","HGETALL j","DBSIZE"]
+
+fn hash_command(mut r: std.rand.Rng) -> str {
+    let k = key(mut r)
+    match r.below(16) {
+        0 | 1 | 2 => {
+            let s = "${cased(mut r,pick(mut r,["HSET","HMSET"]))} ${k}"
+            for _ in 0..1+r.below(6) { std.text.push(mut s," ${field(mut r)} ${if r.below(2) == 0 { number(mut r) } else { value(mut r) }}") }
+            s
+        }
+        3 => "HSETNX ${k} ${field(mut r)} ${value(mut r)}"
+        4 => "HGET ${k} ${field(mut r)}"
+        5 => "HMGET ${k}${fields(mut r,8)}"
+        6 => "HGETALL ${k}"
+        7 => "${pick(mut r,["HKEYS","HVALS","HLEN"])} ${k}"
+        8 => "HEXISTS ${k} ${field(mut r)}"
+        9 | 10 => "HDEL ${k}${fields(mut r,9)}"
+        11 => "HINCRBY ${k} ${field(mut r)} ${number(mut r)}"
+        12 => "HINCRBYFLOAT ${k} ${field(mut r)} ${number(mut r)}"
+        13 => "HSTRLEN ${k} ${field(mut r)}"
+        14 => "HRANDFIELD ${k} 1000${pick(mut r,[""," WITHVALUES"])}"
+        _ => pick(mut r,["COPY ${k} ${key(mut r)} REPLACE","RENAME ${k} ${key(mut r)}","TYPE ${k}","EXPIRE ${k} 100","PEXPIRE ${k} 0","DEL ${k}"])
+    }
+}
+
+test "hash edge cases match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,HASH_STATES,hash_edges(),HASH_LOOKS)? }
+}
+
+test "random hash mixes match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,hash_command)? }
+}
+
+// Every item of a flat reply, as text.
+fn items(d: [u8]) -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    let (n,start) = header(d,0)
+    let at = start
+    for _ in 0i64..n {
+        let end = after(d,at)
+        let shown = bcache.client.show(d[at..end])
+        out.push(shown.clone())
+        at = end
+    }
+    out
+}
+
+// Random picks: how many come back, whether they repeat, and that every member turns up in the end.
+fn picked(add: str, name: str) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.client.served(|port: u64| -> () {
+        let c = bcache.client.connect(port)?
+        for i in 0u64..20 { let _ = bcache.client.ask(mut c,"${std.text.replace(add,"#","${i}")}")? }
+        let turns: std.Map<str,u64> = std.Map.new()
+        for round in 0u64..200 {
+            for count in ["1","5","15","19","20","25","-1","-5","-40"] {
+                bcache.client.send(c,bcache.client.frame("${name} k ${count}"))?
+                let r = bcache.client.read(mut c)?
+                let all = items(r.view_of())
+                let asked = std.text.parse_i64(count) ?? 0
+                let wanted = if asked < 0 { (0-asked).to_u64() } else if asked > 20 { 20u64 } else { asked.to_u64() }
+                assert all.len() == wanted
+                let seen: std.Map<str,bool> = std.Map.new()
+                for one in all.view_of() { seen.insert(one.clone(),true) }
+                if asked > 0 { assert seen.len() == wanted }
+                if asked == -40 { assert seen.len() < 40 }
+                if count == "1" || count == "-1" { let n = turns.get_cloned(all[0]) ?? 0; turns.insert(all[0].clone(),n+1) }
+            }
+            let _ = round
+        }
+        assert turns.len() == 20
+        for n in turns.values_view() { assert n < 60 }
+    })?
+}
+
+test "random fields are members, distinct when asked, and spread evenly" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { picked("HSET k m# 1","HRANDFIELD")? }
+}
+
+const SET_STATES: [str; 6] = ["PING","SET k text; SADD j a","SADD k a","SADD k a b c 1 ''; SADD j b c d; SADD i c","SADD k a b; SET j text","HSET k a 1; SADD j a b; PEXPIRE j 100000; SET i text"]
+
+fn set_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for name in ["SADD","SREM","SMEMBERS","SISMEMBER","SMISMEMBER","SCARD","SMOVE","SINTER","SINTERSTORE","SUNION","SUNIONSTORE","SDIFF","SDIFFSTORE"] {
+        for rest in [""," k"," k a"," k a a"," k j"," j k"," k k"," k j i"," i k j"," k nope"," nope k"," nope nope"," k j a"," k j zz"," k k a"," k k zz"," k nope a"," nope k a"," j k b"," k j b"," k i j k"," k '' zz 1"] { out.push("${name}${rest}") }
+    }
+    for rest in ["","0","0 k","-1 k","x k","1","1 k","2 k","2 k j","3 k j i","2 k nope","2 nope k","1 k j","2 k j LIMIT","2 k j LIMIT 0","2 k j limit 1","2 k j LIMIT 2","2 k j LIMIT -1","2 k j LIMIT x","2 k j LIMIT 1 x","2 k j LIMIT 1 LIMIT 2","2 k j x 1","99999999999999999999 k","9223372036854775807 k"] { out.push("SINTERCARD ${rest}") }
+    for rest in ["","i","nope","k 0","k 100","k -1","k x","k 1 2","nope 0","nope 5","nope -1","nope x","k 99999999999999999999","k 9223372036854775807"] { out.push("SPOP ${rest}") }
+    for rest in ["","k","nope","k 0","k 100","k x","k 1 2","nope 0","nope 5","nope -5","nope x","k -9223372036854775808","k 9223372036854775807","k 99999999999999999999"] { out.push("SRANDMEMBER ${rest}") }
+    move out
+}
+
+const SET_LOOKS: [str; 9] = ["TYPE k","SMEMBERS k","SCARD k","TTL k","TYPE j","SMEMBERS j","TTL j","SMEMBERS i","DBSIZE"]
+
+fn set_command(mut r: std.rand.Rng) -> str {
+    let k = key(mut r)
+    match r.below(18) {
+        0 | 1 | 2 | 3 => "SADD ${k} ${fields(mut r,5)}",
+        4 | 5 => "SREM ${k} ${fields(mut r,3)}",
+        6 => "SMEMBERS ${k}",
+        7 => "SISMEMBER ${k} ${field(mut r)}",
+        8 => "SMISMEMBER ${k} ${fields(mut r,4)}",
+        9 => "SCARD ${k}",
+        10 => "SMOVE ${k} ${key(mut r)} ${field(mut r)}",
+        11 | 12 => "${pick(mut r,["SINTER","SUNION","SDIFF"])} ${k} ${keys(mut r,3)}",
+        13 | 14 => "${pick(mut r,["SINTERSTORE","SUNIONSTORE","SDIFFSTORE"])} ${k} ${keys(mut r,3)}",
+        15 => "SINTERCARD 2 ${k} ${key(mut r)} LIMIT ${r.below(4)}",
+        16 => pick(mut r,["SPOP ${k} 1000","SPOP ${k} 0","SRANDMEMBER ${k} 1000","SRANDMEMBER ${k} 0"]),
+        _ => pick(mut r,["COPY ${k} ${key(mut r)} REPLACE","RENAME ${k} ${key(mut r)}","TYPE ${k}","EXPIRE ${k} 100","PEXPIRE ${k} 0","DEL ${k}"]),
+    }
+}
+
+test "set edge cases match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,SET_STATES,set_edges(),SET_LOOKS)? }
+}
+
+test "random set mixes match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,set_command)? }
+}
+
+test "random members are members, distinct when asked, and spread evenly" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { picked("SADD k m#","SRANDMEMBER")? }
+}
+
+test "popped members leave the set, and every member gets its turn" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let first: std.Map<str,bool> = std.Map.new()
+            for round in 0u64..300 {
+                for i in 0u64..20 { let _ = bcache.client.ask(mut c,"SADD k m${i}")? }
+                let seen: std.Map<str,bool> = std.Map.new()
+                let left = 20u64
+                for count in [1u64,5,3,11] {
+                    bcache.client.send(c,bcache.client.frame("SPOP k ${count}"))?
+                    let r = bcache.client.read(mut c)?
+                    let got = items(r.view_of())
+                    assert got.len() == count
+                    if count == 1 { first.insert(got[0].clone(),true) }
+                    for one in got.view_of() {
+                        assert !seen.contains(one)
+                        seen.insert(one.clone(),true)
+                        bcache.client.expect(mut c,[("SISMEMBER k ${one}",":0\r\n")])?
+                    }
+                    left = left-count
+                    bcache.client.expect(mut c,[("SCARD k",":${left}\r\n")])?
+                }
+                bcache.client.expect(mut c,[("EXISTS k",":0\r\n")])?
+                let _ = round
+            }
+            assert first.len() == 20
+        })?
+    }
+}
+
+const LIST_STATES: [str; 6] = ["PING","RPUSH k a","RPUSH k a b c b 1 '' b; RPUSH j x y","RPUSH k a b; SET j text","SET k text; RPUSH j a b","RPUSH k b a b; PEXPIRE k 100000; RPUSH j b; PEXPIRE j 100000"]
+fn list_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for name in ["LPUSH","RPUSH","LPUSHX","RPUSHX","LPOP","RPOP","LLEN","LRANGE","LINDEX","LSET","LINSERT","LREM","LTRIM","LPOS","LMOVE","RPOPLPUSH"] {
+        for rest in [""," k"," k 0"," k 1"," k 2"," k -1"," k 99"," k -99"," k x"," k 9223372036854775807"," k -9223372036854775808"," k 9223372036854775808"," k 1 2"," k 0 -1"," k -2 -1"," k 2 1"," k -99 99"," k 5 9"," k x 1"," k 1 x"," k 0 b"," k 1 b"," k -1 b"," k -2 b"," k 9 b"," k -9 b"," k x b"," k -9223372036854775808 b"," k -9223372036854775807 b"," k 0 ''"," k 1 2 3"," none"," none 0"," none x"," none 0 1"," none 0 x"," j"," k j"," k k"," j k"," none k"," k none"] { out.push("${name}${rest}") }
+    }
+    for x in ["LINSERT k BEFORE b new","LINSERT k after b new","LINSERT k AFTER c new","LINSERT k before a new","LINSERT k AFTER none new","LINSERT k beside b new","LINSERT none BEFORE b new","LINSERT none beside b new","LINSERT k BEFORE b new more",
+        "LMOVE k j LEFT LEFT","LMOVE k j left right","LMOVE k j RIGHT LEFT","LMOVE k j RIGHT RIGHT","LMOVE k k LEFT RIGHT","LMOVE k k RIGHT LEFT","LMOVE k k LEFT LEFT","LMOVE k k RIGHT RIGHT","LMOVE k none LEFT LEFT","LMOVE none j LEFT LEFT","LMOVE k j UP LEFT","LMOVE k j LEFT UP","LMOVE none j UP LEFT","LMOVE k j LEFT",
+        "LPOS k b RANK 1","LPOS k b RANK 2","LPOS k b RANK -1","LPOS k b RANK -2","LPOS k b RANK 9","LPOS k b RANK 0","LPOS k b RANK x","LPOS k b RANK -9223372036854775808","LPOS k b RANK -9223372036854775807","LPOS k b RANK","LPOS k b COUNT 0","LPOS k b COUNT 1","LPOS k b count 2","LPOS k b COUNT -1","LPOS k b COUNT x","LPOS k b COUNT",
+        "LPOS k b MAXLEN 0","LPOS k b MAXLEN 1","LPOS k b MAXLEN 3","LPOS k b MAXLEN -1","LPOS k b MAXLEN x","LPOS k b RANK -1 COUNT 0","LPOS k b RANK -2 COUNT 0 MAXLEN 4","LPOS k b RANK 2 COUNT 2 MAXLEN 99","LPOS k b OTHER 1","LPOS none b COUNT 0","LPOS none b RANK 0","LPOS none b","LPOS k '' COUNT 0",
+        "RPUSH k 1 2 3","LPUSH k 1 2 3","LPUSH new 1 2 3","GET k","APPEND k x","HSET k a 1","SADD k a","RENAME k j","SET k v","INCR k","GETDEL k","TYPE k"] { out.push(x.clone()) }
+    move out
+}
+const LIST_LOOKS: [str; 9] = ["TYPE k","LRANGE k 0 -1","LLEN k","TTL k","TYPE j","LRANGE j 0 -1","TTL j","LRANGE new 0 -1","DBSIZE"]
+fn list_index(mut r: std.rand.Rng) -> str { "${r.range_i64(-12,12)}" }
+fn end(mut r: std.rand.Rng) -> str { pick(mut r,["LEFT","RIGHT"]) }
+fn list_command(mut r: std.rand.Rng) -> str {
+    let k = key(mut r)
+    match r.below(26) {
+        0 | 1 | 2 | 3 => "RPUSH ${k} ${fields(mut r,5)}",
+        4 | 5 | 6 => "LPUSH ${k} ${fields(mut r,5)}",
+        7 => "LPUSHX ${k} ${fields(mut r,3)}",
+        8 => "RPUSHX ${k} ${fields(mut r,3)}",
+        9 => "LPOP ${k}",
+        10 => "RPOP ${k}",
+        11 => "LPOP ${k} ${r.below(6)}",
+        12 => "RPOP ${k} ${r.below(6)}",
+        13 => "LRANGE ${k} ${list_index(mut r)} ${list_index(mut r)}",
+        14 => "LINDEX ${k} ${list_index(mut r)}",
+        15 => "LSET ${k} ${list_index(mut r)} ${field(mut r)}",
+        16 | 17 => "LINSERT ${k} ${pick(mut r,["BEFORE","AFTER"])} ${field(mut r)} ${field(mut r)}",
+        18 => "LREM ${k} ${r.range_i64(-3,3)} ${field(mut r)}",
+        19 => "LTRIM ${k} ${r.range_i64(0,3)} ${r.range_i64(-3,20)}",
+        20 => "LPOS ${k} ${field(mut r)} RANK ${pick(mut r,["1","2","-1","-2"])} COUNT ${r.below(4)} MAXLEN ${r.below(12)}",
+        21 | 22 => "LMOVE ${k} ${key(mut r)} ${end(mut r)} ${end(mut r)}",
+        23 => "RPOPLPUSH ${k} ${key(mut r)}",
+        24 => "LRANGE ${k} 0 -1",
+        _ => pick(mut r,["COPY ${k} ${key(mut r)} REPLACE","RENAME ${k} ${key(mut r)}","TYPE ${k}","EXPIRE ${k} 100","PEXPIRE ${k} 0","DEL ${k}","LLEN ${k}"]),
+    }
+}
+test "list edge cases match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,LIST_STATES,list_edges(),LIST_LOOKS)? }
+}
+test "random list mixes match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,list_command)? }
+}
+const ZSET_STATES: [str; 7] = ["PING","ZADD k 1 b","ZADD k 1 a 1 b 1 c 2 d 2.5 '' inf top -inf low; ZADD j 0 x -0 y","ZADD k 0 a 0 b 0 bb 0 c 0 d; SET j text","SET k text; ZADD j 1 b","ZADD k 1 b 3 a; PEXPIRE k 100000; ZADD j 1 b; PEXPIRE j 100000","RPUSH k b"]
+fn zset_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for name in ["ZADD","ZREM","ZSCORE","ZMSCORE","ZINCRBY","ZCARD","ZCOUNT","ZRANK","ZREVRANK","ZRANGE","ZREVRANGE","ZRANGEBYSCORE","ZREVRANGEBYSCORE","ZREMRANGEBYRANK","ZREMRANGEBYSCORE","ZPOPMIN","ZPOPMAX"] {
+        for rest in [""," k"," k b"," k none"," k 0"," k 1"," k -1"," k 99"," k x"," k 9223372036854775807"," k 9223372036854775808"," none"," none b"," none 0 1"," k 0 -1"," k -2 -1"," k 2 1"," k -99 99"," k 5 9"," k x 1"," k 1 x"," k 1 b"," k x b"," k nan b"," k inf b"," k -inf top"," k 0 1 2"," k 0 -1 WITHSCORES"," k 0 -1 withscores more"," k b WITHSCORE"," k none WITHSCORE"," none b WITHSCORE"," k b other"," k b WITHSCORE x"," k a b c none"," k (1 2"," k 1 (2"," k (1 (2"," k (1 (1"," k 2 (1"," k (2 1"," k -inf +inf"," k +inf -inf"," k (-inf (+inf"," k (inf inf"," k ( 1"," k '' 1"," k 1 ''"," k ' 1' 2"," k 0x1 0x10"," k 1e400 2"," k infinity 1"," k -infinity INF"," k nan 1"," k 1 nan"," k ((1 2"," k 1 1 b"," k -inf +inf WITHSCORES"," k -inf +inf LIMIT 1 2"," k +inf -inf LIMIT 1 2"," k -inf +inf LIMIT 0 -1"," k -inf +inf LIMIT -1 2"," k -inf +inf LIMIT 1"," k -inf +inf LIMIT x 1"," k -inf +inf LIMIT 1 x"," k -inf +inf LIMIT 1 2 WITHSCORES"," k -inf +inf WITHSCORES LIMIT 1 2"," k -inf +inf LIMIT 1 0"," k -inf +inf LIMIT 99 1"," k 0 9223372036854775807"," k -9223372036854775808 9223372036854775807"] { out.push("${name}${rest}") }
+    }
+    for rest in ["NX 5 b","XX 5 b","NX 5 new","XX 5 new","NX XX 5 b","GT 5 b","GT 0 b","LT 5 b","LT 0 b","GT LT 1 b","GT NX 1 b","LT NX 1 b","XX GT 9 b 9 new","GT 9 new","LT 9 new","CH 5 b 5 new","CH 1 b","XX CH 5 b","GT CH 5 b 0 a","INCR 1 b","INCR 1 new","INCR 1 b 2 c","NX INCR 1 b","NX INCR 1 new","XX INCR 1 b","XX INCR 1 new","GT INCR -1 b","GT INCR 1 b","LT INCR -1 b","LT INCR 1 b","incr ch 1 b","nx nx 1 b","INCR nan b","INCR inf top","INCR -inf top","INCR inf low","1 b 2","1 b x c","x b","1 b 2 b 3 b","1 new 2 new 1 new","CH 1 new 2 new","NX","NX 1","NX CH","5 NX b","OTHER 1 b","0 b -0 b","-0 z","-0 b","1e308 b","1e309 b","4.9e-324 b","1e-400 b","0x10 b","'' b"," 1 ''","+1 b","1. b",".5 b","1e b","+inf b","Infinity b","1_0 b","4611686018427387904 b","9223372036854775807 b","9007199254740993 b","0.1 b","1e20 b","1e21 b","1e22 b","1e-5 b","1e-7 b","123456789012345680 b","1237883170597375.8 b","-347.49726707579657 b","2.7481925140040452e247 b"] { out.push("ZADD k ${rest}") }
+    for rest in ["1 b","-1 b","0 b","-0 b","1 new","nan b","inf top","-inf top","-inf low","inf low","1e308 b","0.1 b","x b","1.5 new"] { out.push("ZINCRBY k ${rest}") }
+    for rest in ["0 -1 REV","0 -1 REV WITHSCORES","1 2 REV","-inf +inf BYSCORE","+inf -inf BYSCORE REV","-inf +inf BYSCORE REV","(1 2 BYSCORE","2 (1 BYSCORE REV WITHSCORES","-inf +inf BYSCORE LIMIT 1 2","-inf +inf LIMIT 1 2 BYSCORE","+inf -inf BYSCORE REV LIMIT 1 2 WITHSCORES","0 -1 LIMIT 1 2","0 -1 LIMIT 0 -1","x y BYSCORE","0 -1 BYSCORE BYLEX","0 -1 BYLEX","0 -1 BYLEX WITHSCORES","- + BYLEX WITHSCORES","0 -1 REV REV","0 -1 OTHER","0 -1 BYSCORE LIMIT","none none BYSCORE","0 -1 byscore withscores rev"] { out.push("ZRANGE k ${rest}") }
+    for x in ["ZRANGE none - + BYLEX","ZRANGE none x y BYLEX","ZRANGE none 0 -1 BYSCORE REV","ZPOPMIN k 2","ZPOPMAX k 2","ZPOPMIN k 0","ZPOPMAX k 99","ZPOPMIN none 2","ZPOPMIN k 1 2","GET k","APPEND k x","HSET k a 1","SADD k a","RPUSH k a","RENAME k j","SET k v","INCR k","GETDEL k","TYPE k","ZADD new 1 a","ZADD new XX 1 a","ZADD new 1 a x b"] { out.push(x.clone()) }
+    move out
+}
+// Order by name is defined only when every score is the same.
+const NAME_STATES: [str; 2] = ["ZADD k 0 '' 0 a 0 aa 0 b 0 ba 0 c 0 \\xff","ZADD k 7 b"]
+fn name_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for low in ["-","+","[a","(a","[","(","[b","(b","(\\xff","[zz","a","","-x"] {
+        for high in ["-","+","[a","(a","[c","(c","[b","(b","[\\xff","b",""] {
+            for more in [""," REV"," LIMIT 1 2"," REV LIMIT 1 -1"] {
+                out.push("ZRANGE k ${if low.len() == 0 { "''" } else { low }} ${if high.len() == 0 { "''" } else { high }} BYLEX${more}")
+            }
+            let ends = "${if low.len() == 0 { "''" } else { low }} ${if high.len() == 0 { "''" } else { high }}"
+            for one in ["ZLEXCOUNT k #","ZRANGEBYLEX k #","ZRANGEBYLEX k # LIMIT 1 2","ZREVRANGEBYLEX k #","ZREVRANGEBYLEX k # LIMIT 0 2","ZREMRANGEBYLEX k #","ZRANGESTORE k k # BYLEX","ZRANGESTORE j k # BYLEX REV LIMIT 1 2"] { out.push(std.text.replace(one,"#",ends)) }
+        }
+    }
+    move out
+}
+const ZSET_LOOKS: [str; 8] = ["TYPE k","ZRANGE k 0 -1 WITHSCORES","ZCARD k","TTL k","TYPE j","ZRANGE j 0 -1 WITHSCORES","ZRANGE new 0 -1 WITHSCORES","DBSIZE"]
+fn score_word(mut r: std.rand.Rng) -> str {
+    match r.below(10) {
+        0 | 1 | 2 | 3 => "${r.range_i64(-4,5)}",
+        4 => pick(mut r,["inf","-inf","0","-0","0.5"]),
+        5 => "${r.range_i64(-999999999,999999999)}.${r.below(99999999)}",
+        6 => "${r.range_i64(-999999999,999999999)}${r.below(999999999)}e${r.range_i64(-300,280)}",
+        7 => "${r.range_i64(-9223372036854775807,9223372036854775807)}",
+        _ => "${r.range_i64(-40,40)}.${r.below(10)}",
+    }
+}
+fn bound(mut r: std.rand.Rng) -> str { "${pick(mut r,["","("])}${pick(mut r,["-inf","-3","-1","0","1","2","3","4.5","30","inf"])}" }
+fn scored(mut r: std.rand.Rng, most: u64) -> str {
+    let out=""
+    for _i in 0..(1+r.below(most)) { out.push(" ${score_word(mut r)} ${field(mut r)}") }
+    move out
+}
+fn zset_command(mut r: std.rand.Rng) -> str {
+    let k = key(mut r)
+    match r.below(30) {
+        0 | 1 | 2 | 3 | 4 | 5 => "ZADD ${k}${scored(mut r,6)}",
+        6 | 7 => "ZADD ${k} ${pick(mut r,["NX","XX","GT","LT","CH","XX GT CH","LT CH","NX CH"])}${scored(mut r,4)}",
+        8 => "ZADD ${k} ${pick(mut r,["INCR","XX INCR","NX INCR","GT INCR","LT INCR"])} ${score_word(mut r)} ${field(mut r)}",
+        9 | 10 => "ZINCRBY ${k} ${score_word(mut r)} ${field(mut r)}",
+        11 | 12 => "ZREM ${k} ${fields(mut r,3)}",
+        13 => "ZSCORE ${k} ${field(mut r)}",
+        14 => "ZMSCORE ${k} ${fields(mut r,4)}",
+        15 => "${pick(mut r,["ZRANK","ZREVRANK"])} ${k} ${field(mut r)}${pick(mut r,[""," WITHSCORE"])}",
+        16 => "ZCOUNT ${k} ${bound(mut r)} ${bound(mut r)}",
+        17 | 18 => "ZRANGE ${k} ${list_index(mut r)} ${list_index(mut r)}${pick(mut r,[""," REV"])}${pick(mut r,[""," WITHSCORES"])}",
+        19 => "ZREVRANGE ${k} ${list_index(mut r)} ${list_index(mut r)} WITHSCORES",
+        20 | 21 => "${pick(mut r,["ZRANGEBYSCORE","ZREVRANGEBYSCORE"])} ${k} ${bound(mut r)} ${bound(mut r)}${pick(mut r,[""," WITHSCORES"," LIMIT 1 3"," LIMIT 2 -1 WITHSCORES"])}",
+        22 => "ZRANGE ${k} ${bound(mut r)} ${bound(mut r)} BYSCORE${pick(mut r,[""," REV"])}${pick(mut r,[""," LIMIT 1 2"])}",
+        23 => "ZREMRANGEBYRANK ${k} ${list_index(mut r)} ${list_index(mut r)}",
+        24 => "ZREMRANGEBYSCORE ${k} ${bound(mut r)} ${bound(mut r)}",
+        25 => "${pick(mut r,["ZPOPMIN","ZPOPMAX"])} ${k}${pick(mut r,[""," 1"," 3"," 0"])}",
+        26 | 27 => "ZRANGE ${k} 0 -1 WITHSCORES",
+        _ => pick(mut r,["COPY ${k} ${key(mut r)} REPLACE","RENAME ${k} ${key(mut r)}","TYPE ${k}","EXPIRE ${k} 100","PEXPIRE ${k} 0","DEL ${k}","ZCARD ${k}","SET ${k} x"]),
+    }
+}
+// Two keys, thousands of members, and few distinct scores, so members tie and blocks fill, split, and empty.
+fn crowd(mut r: std.rand.Rng) -> str {
+    let k = pick(mut r,["k0","k1"])
+    match r.below(20) {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => {
+            let out="ZADD ${k}"
+            for _i in 0..60 { out.push(" ${r.below(40)} m${r.below(6000)}") }
+            move out
+        },
+        8 | 9 | 10 => {
+            let out="ZREM ${k}"
+            for _i in 0..30 { out.push(" m${r.below(6000)}") }
+            move out
+        },
+        11 => "ZINCRBY ${k} ${r.range_i64(-9,9)} m${r.below(6000)}",
+        12 => "ZRANK ${k} m${r.below(6000)} WITHSCORE",
+        13 => "ZREVRANK ${k} m${r.below(6000)}",
+        14 => "ZCOUNT ${k} ${r.below(20)} (${r.below(45)}",
+        15 => { let from=r.below(3000); "ZRANGE ${k} ${from} ${from+r.below(700)} WITHSCORES" },
+        16 => "ZREVRANGEBYSCORE ${k} ${r.below(45)} ${r.below(20)} LIMIT ${r.below(900)} 40",
+        17 => "${pick(mut r,["ZPOPMIN","ZPOPMAX"])} ${k} ${r.below(50)}",
+        18 => { let from=r.below(3000); "ZREMRANGEBYRANK ${k} ${from} ${from+r.below(120)}" },
+        _ => pick(mut r,["COPY k0 k1 REPLACE","ZCARD ${k}","ZREMRANGEBYSCORE ${k} (${r.below(40)} ${r.below(40)}","ZRANGE ${k} -20 -1"]),
+    }
+}
+test "sorted set edge cases match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,ZSET_STATES,zset_edges(),ZSET_LOOKS)? }
+}
+test "ZADD accepts Redis decimal score limits without changing validation or rounding" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let zeros=std.text.repeat("0",5120)
+            let above_halfway="1.00000000000000011102230246251565404236316680908203125${zeros}1"
+            let invalid="-ERR value is not a valid float\r\n"
+            for (command, expected) in [
+                ("ZADD z 2e308 high",":1\r\n"),("ZSCORE z high","$$3\r\ninf\r\n"),
+                ("ZADD z 1e-330 low",":1\r\n"),("ZSCORE z low","$$1\r\n0\r\n"),
+                ("ZADD z 1e-342 edge",":1\r\n"),("ZSCORE z edge","$$1\r\n0\r\n"),
+                ("ZADD z 1e309 rejected",invalid.clone()),("ZADD z 1e-343 rejected",invalid.clone()),
+                ("ZADD z ' 1' rejected",invalid.clone()),("ZADD z NaN rejected",invalid.clone()),
+                ("ZADD z 9 untouched 1e309 rejected",invalid.clone()),("ZSCORE z untouched","$$-1\r\n"),
+                ("ZSCORE z rejected","$$-1\r\n"),
+                ("ZADD z 1.${zeros} long",":1\r\n"),("ZSCORE z long","$$1\r\n1\r\n"),
+                ("ZADD z ${above_halfway} rounded",":1\r\n"),
+                ("ZSCORE z rounded","$$18\r\n1.0000000000000002\r\n"),
+                ("ZADD z 1.${zeros}x rejected",invalid.clone()),("ZSCORE z rejected","$$-1\r\n"),
+            ] {
+                let label=bcache.client.short(command)
+                bcache.client.same(label,bcache.client.ask(mut p.theirs,command)?,expected)
+                bcache.client.same(label,bcache.client.ask(mut p.ours,command)?,expected)
+                p.compared += 1
+            }
+        })?
+    }
+}
+test "sorted sets in name order match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,NAME_STATES,name_edges(),["ZRANGE k 0 -1","ZRANGE j 0 -1"])? }
+}
+test "random sorted set mixes match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,zset_command)? }
+}
+// Sorted sets made from others, with plain sets among them.
+const COMBINED: [str; 4] = ["PING","ZADD k 1 a 2 b inf c -0 d; ZADD j -1 b -inf c 0.1 d 7 e; SADD s a c f","ZADD k 1 a; SET j x; RPUSH s a; SET out v PX 100000","ZADD k 0.1 a 0.2 b; ZADD j 0.7 a 1e308 b; ZADD s 1e-300 a 1e308 b; ZADD out 5 old; PEXPIRE out 100000"]
+fn combined_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for op in ["ZUNION","ZINTER","ZDIFF"] {
+        for rest in [""," 0"," 0 k"," -1 k"," x k"," 1"," 1 k"," 1 none"," 2 k"," 2 k j"," 3 k j s"," 3 s j k"," 2 k k"," 2 none j"," 2 none s"," 3 k j s s"," 2 k j WITHSCORES"," 3 k j s WITHSCORES"," 2 s k withscores"," 1 k WITHSCORES WITHSCORES",
+            " 2 k j WEIGHTS 2 3 WITHSCORES"," 2 k j WEIGHTS 0 0.5 WITHSCORES"," 2 k j WEIGHTS -1 -1 WITHSCORES"," 2 k j WEIGHTS inf -inf WITHSCORES"," 2 k j WEIGHTS 2"," 2 k j WEIGHTS"," 2 k j WEIGHTS 2 x"," 2 k j WEIGHTS 2 nan"," 2 k j WEIGHTS 1 2 3",
+            " 2 k j AGGREGATE SUM WITHSCORES"," 2 k j AGGREGATE MIN WITHSCORES"," 2 k j AGGREGATE max WITHSCORES"," 3 k j s AGGREGATE COUNT WITHSCORES"," 2 k j AGGREGATE"," 2 k j AGGREGATE avg"," 3 k j s WEIGHTS 2 3 5 AGGREGATE COUNT WITHSCORES"," 2 k j AGGREGATE MIN WEIGHTS 2 3 WITHSCORES"," 2 k j LIMIT 1"," 2 k j WITHSCORES OTHER"," 9223372036854775807 k"," 9223372036854775808 k"] { out.push("${op}${rest}") }
+        for rest in [""," out"," out 0 k"," out x k"," out 1 none"," out 1 k"," out 2 k j"," k 2 k j"," s 2 k s"," out 3 k j s"," out 2 k j WITHSCORES"," out 2 k j WEIGHTS 2 3 AGGREGATE MAX"," out 2 k j AGGREGATE MIN"," out 3 k j"," none 1 none"," j 1 k"] { out.push("${op}STORE${rest}") }
+    }
+    for rest in [""," 0 k"," x k"," 1 k"," 2 k j"," 3 k j s"," 2 k j LIMIT 1"," 2 k j LIMIT 0"," 2 k j LIMIT -1"," 2 k j LIMIT x"," 2 k j LIMIT"," 2 k j LIMIT 1 LIMIT 0"," 2 k j WITHSCORES"," 2 k j WEIGHTS 1 1"," 2 k none"," 1 none"," 3 k j"] { out.push("ZINTERCARD${rest}") }
+    for rest in [""," out k 0"," out k 0 -1"," out k 1 1 REV"," k k 0 1"," out none 0 -1"," out k 9 10"," out k 0 -1 WITHSCORES"," out k 0 -1 LIMIT 0 1"," out k 1 2 BYSCORE"," out k (1 inf BYSCORE LIMIT 0 1"," out k inf (1 BYSCORE REV LIMIT 0 1"," out k x 1"," out k 1 x BYSCORE"," out k - x BYLEX"," out j 0 -1"," out s 0 -1"," s k 0 0"," out k 0 1 OTHER"] { out.push("ZRANGESTORE${rest}") }
+    for rest in [""," none"," none 2"," none 2 WITHSCORES"," k 0"," k x"," k 1 OTHER"," k 1 WITHSCORES x"," s 0"," k 9223372036854775807 WITHSCORES"," k -9223372036854775808"] { out.push("ZRANDMEMBER${rest}") }
+    for one in ["ZUNION 2 k j","ZUNIONSTORE out 2 k j","ZINTERCARD 1 k","ZDIFFSTORE out 0 k","ZRANGESTORE out k 0 1"] { out.push("COMMAND GETKEYS ${one}") }
+    move out
+}
+fn combining(mut r: std.rand.Rng) -> str {
+    let k = key(mut r)
+    let op = pick(mut r,["ZUNION","ZINTER","ZDIFF"])
+    let many = 1+r.below(4)
+    let from = "${many}"
+    let weights = ""
+    for _ in 0..many { from.push(" ${key(mut r)}"); weights.push(" ${pick(mut r,["1","2","0.1","-3","0","1e3"])}") }
+    let how = if op == "ZDIFF" { "" } else { "${if r.below(3) == 0 { " WEIGHTS${weights}" } else { "" }}${pick(mut r,[""," AGGREGATE MIN"," AGGREGATE MAX"," AGGREGATE COUNT"])}" }
+    match r.below(14) {
+        0 | 1 => "${op} ${from}${how} WITHSCORES",
+        2 | 3 => "${op}STORE ${k} ${from}${how}",
+        4 => "ZINTERCARD ${from} LIMIT ${r.below(4)}",
+        5 | 6 => "SADD ${k} ${fields(mut r,5)}",
+        7 => "ZRANGESTORE ${k} ${key(mut r)} ${list_index(mut r)} ${list_index(mut r)}${pick(mut r,[""," REV"])}",
+        8 => "ZRANGESTORE ${k} ${key(mut r)} ${bound(mut r)} ${bound(mut r)} BYSCORE${pick(mut r,[""," REV"])}${pick(mut r,[""," LIMIT 1 3"])}",
+        _ => zset_command(mut r),
+    }
+}
+// The same for sets of thousands, which are kept in another form.
+fn combining_crowds(mut r: std.rand.Rng) -> str {
+    match r.below(12) {
+        0 => "ZUNIONSTORE ${pick(mut r,["k0","k1","k2"])} 2 k0 k1 WEIGHTS 1 ${r.below(3)} AGGREGATE ${pick(mut r,["SUM","MIN","MAX"])}",
+        1 => "ZINTER 3 k0 k1 k2 WITHSCORES",
+        2 => "ZDIFFSTORE k2 2 k0 k1",
+        3 => { let from = r.below(2000); "ZRANGESTORE k2 k0 ${from} ${from+r.below(900)}${pick(mut r,[""," REV"])}" },
+        4 => "ZINTERCARD 2 k0 k1",
+        5 => "ZRANGE k2 0 -1 WITHSCORES",
+        _ => crowd(mut r),
+    }
+}
+test "sorted sets made from others match Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,COMBINED,combined_edges(),["TYPE out","ZRANGE out 0 -1 WITHSCORES","TTL out","ZRANGE k 0 -1 WITHSCORES","TYPE s","DBSIZE"])? }
+}
+test "sorted sets made from others match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,combining)? }
+}
+test "large sorted sets made from others match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,combining_crowds)? }
+}
+// Dates of single fields. Dates are far off or long gone, so that replies do not depend on the moment.
+const DATED_STATES: [str; 4] = ["PING","HSET k a 1 b 2 c 3","HSET k a 1 b 2 c 3; HPEXPIREAT k 4000000000123 FIELDS 1 a; HEXPIREAT k 5000000000 FIELDS 1 b","SET k text"]
+fn dated_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for name in ["HEXPIREAT","HPEXPIREAT"] {
+        let far = if name == "HEXPIREAT" { "4500000000" } else { "4500000000000" }
+        for rest in [""," k"," k #"," k # FIELDS"," k # FIELDS 1"," k # FIELDS 1 a"," k # FIELDS 2 a zz"," k # FIELDS 3 a b c"," k # NX FIELDS 3 a b c"," k # XX FIELDS 3 a b c"," k # GT FIELDS 3 a b c"," k # LT FIELDS 3 a b c"," k # fields 1 a NX"," k # NX XX FIELDS 1 a"," k # GT LT FIELDS 1 a"," k # NX NX FIELDS 1 c",
+            " k # FIELDS 2 a"," k # FIELDS 1 a b"," k # FIELDS 0 a"," k # FIELDS x a"," k # FIELDS -1 a"," k # FOO FIELDS 1 a"," k # FIELDS 1 a FIELDS 1 b"," k # NX GT LT XX"," k # a b c"," k 1 FIELDS 1 a"," k 1 FIELDS 3 a b c"," k 0 FIELDS 2 a a"," k -1 FIELDS 1 a"," k x FIELDS 1 a"," k 1 GT FIELDS 3 a b c"," k 1 LT FIELDS 3 a b c"," k 9223372036854775807 FIELDS 1 a"," k 70368744177663 FIELDS 1 a"," k 70368744177664 FIELDS 1 a"," k 70368744177 FIELDS 1 a"," k 70368744178 FIELDS 1 a"," k # FIELDS 2 a a"," none # FIELDS 2 a b"," none x FIELDS 1 a"] { out.push("${name}${std.text.replace(rest,"#",far)}") }
+    }
+    for x in ["HEXPIRE k 0 FIELDS 2 a b","HPEXPIRE k 0 FIELDS 3 a b c","HEXPIRE k 9223372036854775807 FIELDS 1 a","HPEXPIRE k 70368744177663 FIELDS 1 a","HEXPIRE k 100 FIELDS 1 a b"] { out.push(x.clone()) }
+    for name in ["HTTL","HPTTL","HEXPIRETIME","HPEXPIRETIME","HPERSIST","HGETDEL"] {
+        for rest in [""," k"," k FIELDS 1"," k FIELDS 1 c"," k FIELDS 2 c zz"," k FIELDS 0 a"," k FIELDS x a"," k FIELDS 2 a"," k FIELDS 1 a b"," k FOO 1 a"," none FIELDS 2 a b"," none FOO 1 a"] { out.push("${name}${rest}") }
+    }
+    for x in ["HEXPIRETIME k FIELDS 3 a b c","HPEXPIRETIME k FIELDS 3 a b c","HPERSIST k FIELDS 4 a b c zz","HPERSIST k FIELDS 2 a a","HGETDEL k FIELDS 3 a b c","HGETDEL k FIELDS 3 a a zz","HGETDEL k FIELDS 4 a b c zz"] { out.push(x.clone()) }
+    for name in ["HGETEX k","HSETEX k"] {
+        let one = if name == "HGETEX k" { "FIELDS 1 a" } else { "FIELDS 1 a 9" }
+        let two = if name == "HGETEX k" { "FIELDS 2 b zz" } else { "FIELDS 2 b 8 zz 9" }
+        for rest in ["#","@","EXAT 4500000000 #","PXAT 4500000000000 @","PXAT 4500000000000 EXAT 1 #","PERSIST #","PERSIST @","KEEPTTL #","KEEPTTL @","PERSIST PERSIST #","KEEPTTL KEEPTTL #","KEEPTTL PXAT 4500000000000 #","EXAT 1 #","PXAT 1 @","EX 0 #","EX -1 #","PX x #","EX","FXX #","FNX #","FXX @","FNX @","FXX FNX #","FXX FXX #","# PXAT 4500000000000","# #","# OTHER","OTHER #","EX 9223372036854775807 #","PXAT 70368744177664 #"] { out.push("${name} ${std.text.replace(std.text.replace(rest,"#",one),"@",two)}") }
+    }
+    for x in ["HGETEX","HGETEX k","HGETEX k PERSIST","HGETEX k FIELDS","HGETEX k FIELDS 1","HGETEX k FIELDS 2 a","HGETEX k FIELDS 0 a","HGETEX k PERSIST PERSIST FIELDS 1 a","HGETEX none FIELDS 2 a b","HGETEX none OTHER FIELDS 1 a","HGETEX k PXAT 1 FIELDS 2 a a",
+        "HSETEX","HSETEX k FIELDS 1 a","HSETEX k FIELDS 1 a 1 b","HSETEX k FIELDS 2 a 1","HSETEX k FIELDS 0 a 1","HSETEX none FIELDS 1 a 1","HSETEX none FXX FIELDS 1 a 1","HSETEX none FNX FIELDS 2 a 1 b 2","HSETEX none PXAT 1 FIELDS 1 a 1","HSETEX k FIELDS 2 a 1 a 2",
+        "HSET k a 9","HSET k a 9 b 9 d 9","HSETNX k a 9","HINCRBY k a 1","HINCRBYFLOAT k a 0.5","HDEL k a","HDEL k a b c","RENAME k j","COPY k j","DEL k","HRANDFIELD k -3 x"] { out.push(x.clone()) }
+    move out
+}
+fn dating(mut r: std.rand.Rng) -> str {
+    let k = key(mut r)
+    let many = 1+r.below(4)
+    let list = "FIELDS ${many}"
+    let pairs = "FIELDS ${many}"
+    for _ in 0..many { let f = field(mut r); list.push(" ${f}"); pairs.push(" ${f} ${r.below(50)}") }
+    let when = pick(mut r,["4000000000000","4500000000000","5000000000123","1"])
+    match r.below(16) {
+        0 | 1 | 2 => "HPEXPIREAT ${k} ${when} ${pick(mut r,["","NX ","XX ","GT ","LT "])}${list}",
+        3 => "HPERSIST ${k} ${list}",
+        4 | 5 => "HPEXPIRETIME ${k} ${list}",
+        6 => "HGETEX ${k} ${pick(mut r,["","PERSIST ","PXAT ${when} "])}${list}",
+        7 | 8 => "HSETEX ${k} ${pick(mut r,["","KEEPTTL ","FXX ","FNX ","PXAT ${when} ","FXX PXAT ${when} "])}${pairs}",
+        9 => "HGETDEL ${k} ${list}",
+        10 => "COPY ${k} ${key(mut r)} REPLACE",
+        11 => "RENAME ${k} ${key(mut r)}",
+        _ => hash_command(mut r),
+    }
+}
+test "dates of fields answer as Redis does on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,DATED_STATES,dated_edges(),["HGETALL k","HLEN k","HPEXPIRETIME k FIELDS 4 a b c zz","HPEXPIRETIME none FIELDS 1 a","HPEXPIRETIME j FIELDS 3 a b c","TYPE k","DBSIZE"])? }
+}
+test "dates of fields match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,dating)? }
+}
+// The same for members of a set.
+const MEMBER_STATES: [str; 5] = ["PING","SADD k a b c","SADD k a b c; SPEXPIREAT k 4000000000123 MEMBERS 1 a; SEXPIREAT k 5000000000 MEMBERS 1 b","SADDEX k PXAT 4000000000000 MEMBERS 2 a b; SADDEX j PXAT 4400000000000 MEMBERS 2 b c; SADD j a","SET k text"]
+fn as_members(line: str) -> str { std.text.replace(std.text.replace(std.text.replace(std.text.replace(std.text.replace(std.text.replace(std.text.replace(line,"HPEXPIRE","SPEXPIRE"),"HEXPIRE","SEXPIRE"),"HPTTL","SPTTL"),"HTTL","STTL"),"HPERSIST","SPERSIST"),"FIELDS","MEMBERS"),"fields","members") }
+fn member_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for line in dated_edges() { if !std.text.contains(line,"HGET") && !std.text.contains(line,"HSET") && !std.text.contains(line,"HINCR") && !std.text.contains(line,"HDEL") && !std.text.contains(line,"HRAND") { out.push(as_members(line)) } }
+    for rest in ["#","@","EXAT 4500000000 #","PXAT 4500000000000 @","PXAT 4500000000000 EXAT 1 #","KEEPTTL #","KEEPTTL @","KEEPTTL KEEPTTL #","KEEPTTL PXAT 4500000000000 #","EXAT 1 #","PXAT 1 @","EX 0 #","EX -1 #","PX x #","EX","MXX #","MNX #","MXX @","MNX @","MXX MNX #","MNX MNX #","# PXAT 4500000000000","# #","# OTHER","OTHER #","FXX #","EX 9223372036854775807 #","PXAT 70368744177664 #","PXAT 4000000000000 #","MEMBERS","MEMBERS 1","MEMBERS 0 a","MEMBERS x a","MEMBERS 2 a","MEMBERS 2 a a","MNX PXAT 4500000000000 MEMBERS 2 new more","MXX PXAT 1 MEMBERS 2 a b"] {
+        for k in ["k","none"] { out.push("SADDEX ${k} ${std.text.replace(std.text.replace(rest,"#","MEMBERS 1 a"),"@","MEMBERS 2 b zz")}") }
+    }
+    for name in ["SUNIONCARD","SDIFFCARD","SINTERCARD"] {
+        for rest in [""," 1"," 1 k"," 2 k j"," 2 j k"," 2 k k"," 2 k none"," 2 none k"," 3 k j k"," 0 k"," -1 k"," x k"," 3 k j"," 2 k j LIMIT"," 2 k j LIMIT 0"," 2 k j LIMIT 1"," 2 k j LIMIT 2"," 2 k j LIMIT -1"," 2 k j LIMIT x"," 2 k j LIMIT 1 LIMIT 9"," 2 k j APPROX"," 2 k j LIMIT 1 APPROX"," 2 k j APPROX LIMIT 9 APPROX"," 2 k j foo"] { out.push("${name}${rest}") }
+        out.push("COMMAND GETKEYS ${name} 2 k j LIMIT 1")
+    }
+    for name in ["SUNIONSTORE","SINTERSTORE","SDIFFSTORE"] { for rest in ["new k j","new j k","k k j","j k j","new k","k k","new k none"] { out.push("${name} ${rest}") } }
+    for one in ["SADD k a","SADD k a z","SREM k a","SREM k a b c","SMOVE k j a","SMOVE k j b","SMOVE j k c","SMOVE j k a","SMOVE k new a","SMOVE k k a","SMOVE k new c","RENAME k j","RENAME k new","COPY k new","COPY k j REPLACE","SPOP k 9","DEL k","SORT k ALPHA STORE j","ZUNIONSTORE new 1 k","ZUNION 2 none k","ZINTERCARD 1 k","ZDIFF 1 j","ZINTERSTORE new 2 k wrong"] { out.push(one.clone()) }
+    move out
+}
+fn a_member(mut r: std.rand.Rng) -> str { pick(mut r,["a","b","c","d","7","-70000","''","zebra"]) }
+fn member_dating(mut r: std.rand.Rng) -> str {
+    let k = key(mut r)
+    let many = 1+r.below(4)
+    let list = "MEMBERS ${many}"
+    for _ in 0..many { let m = a_member(mut r); list.push(" ${m}") }
+    let when = pick(mut r,["4000000000000","4500000000000","5000000000123","1"])
+    match r.below(18) {
+        0 | 1 | 2 => "SPEXPIREAT ${k} ${when} ${pick(mut r,["","NX ","XX ","GT ","LT "])}${list}",
+        3 => "SPERSIST ${k} ${list}",
+        4 | 5 => "SPEXPIRETIME ${k} ${list}",
+        6 | 7 | 8 => "SADDEX ${k} ${pick(mut r,["","KEEPTTL ","MXX ","MNX ","PXAT ${when} ","PXAT ${when} ","MXX PXAT ${when} "])}${list}",
+        9 => "COPY ${k} ${key(mut r)} REPLACE",
+        10 => "RENAME ${k} ${key(mut r)}",
+        11 | 12 => "${pick(mut r,["SUNIONSTORE","SINTERSTORE","SDIFFSTORE"])} ${k} ${key(mut r)} ${key(mut r)}",
+        13 => "SMOVE ${k} ${key(mut r)} ${a_member(mut r)}",
+        14 => "${pick(mut r,["SUNIONCARD","SDIFFCARD","SINTERCARD"])} 2 ${k} ${key(mut r)}${pick(mut r,[""," LIMIT 2"])}",
+        15 => "SADD ${k} ${a_member(mut r)} ${a_member(mut r)}",
+        16 => "SREM ${k} ${a_member(mut r)}",
+        _ => set_command(mut r),
+    }
+}
+test "dates of members answer as Redis does on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,MEMBER_STATES,member_edges(),["SMEMBERS k","SCARD k","SPEXPIRETIME k MEMBERS 4 a b c zz","SPEXPIRETIME j MEMBERS 3 a b c","SPEXPIRETIME new MEMBERS 3 a b c","SMEMBERS j","SMEMBERS new","TYPE k","DBSIZE"])? }
+}
+test "dates of members match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,member_dating)? }
+}
+// Enough members and sets for each way of counting: looking up, bringing together, and estimating.
+test "SUNIONCARD and SDIFFCARD count as Redis does over many and large sets" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let lines: std.Vec<str> = std.Vec.new()
+            let all = ""
+            for k in 0u64..24 {
+                let line = "SADD s${k}"
+                for i in 0u64..(if k < 4 { 3000 } else { 40 }) { line.push(" m${i*(k+3)%7001}") }
+                lines.push(move line)
+                all.push(" s${k}")
+            }
+            for name in ["SUNIONCARD","SDIFFCARD"] {
+                for sets in ["1 s0","2 s0 s1","2 s5 s1","2 s1 s5","4 s0 s1 s2 s3","24${all}","3 s7 none s8"] { for more in [""," LIMIT 1"," LIMIT 25"," LIMIT 2500"," LIMIT 100000"] { lines.push("${name} ${sets}${more}"); if name == "SUNIONCARD" { lines.push("${name} ${sets} APPROX${more}") } } }
+            }
+            compare(mut p,"counting",lines)?
+        })?
+    }
+}
+test "fields lapse at their time and take their key with the last one" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            // More than are removed before one batch, so that a command must clear its own hash.
+            for size in [3u64,5000] {
+                let line = "HSET k stays v"
+                let names = ""
+                for i in 0..size { line.push(" f${i} v"); names.push(" f${i}") }
+                let _ = bcache.client.ask(mut c,"DEL k gone")?
+                let _ = bcache.client.ask(mut c,line)?
+                let _ = bcache.client.ask(mut c,"HSET gone a 1 b 2")?
+                let _ = bcache.client.ask(mut c,"HPEXPIRE gone 150 FIELDS 2 a b")?
+                let _ = bcache.client.ask(mut c,"HPEXPIRE k 150 FIELDS ${size}${names}")?
+                bcache.client.expect(mut c,[("HLEN k",":${size+1}\r\n"),("HGET k f1","$$1\r\nv\r\n"),("EXISTS gone",":1\r\n")])?
+                std.sys.Clock.sleep(std.time.millis(200))
+                bcache.client.expect(mut c,[("HLEN k",":1\r\n"),("HGET k f1","$$-1\r\n"),("HKEYS k","*1\r\n$$5\r\nstays\r\n"),("HTTL k FIELDS 2 f1 stays","*2\r\n:-2\r\n:-1\r\n"),("EXISTS gone",":0\r\n"),("DBSIZE",":1\r\n")])?
+            }
+        })?
+    }
+}
+test "members lapse while no command comes, and do not slow other sets down" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let lines: std.Vec<str> = std.Vec.new()
+            for i in 0u64..20000 { lines.push("SADDEX k${i} PX 300 MEMBERS 1 m") }
+            bcache.client.send(c,bcache.client.frames(lines))?
+            for _ in 0u64..20000 { let _ = bcache.client.read(mut c)? }
+            std.sys.Clock.sleep(std.time.millis(900))
+            bcache.client.expect(mut c,[("DBSIZE",":0\r\n")])?
+            // The last time that a date can have.
+            bcache.client.expect(mut c,[("SADD last a",":1\r\n"),("SPEXPIREAT last 70368744177663 MEMBERS 1 a","*1\r\n:1\r\n")])?
+            std.sys.Clock.sleep(std.time.millis(20))
+            bcache.client.expect(mut c,[("DEL last",":1\r\n")])?
+            // A large set with dates far away, and as many members of another that are due.
+            for (name,time) in [("far",9000000u64),("due",600)] {
+                let line = "SADDEX ${name} PX ${time} MEMBERS 50000"
+                for i in 0u64..50000 { line.push(" m${i}") }
+                bcache.client.expect(mut c,[(line,":1\r\n")])?
+            }
+            std.sys.Clock.sleep(std.time.millis(560))
+            let asks: std.Vec<str> = std.Vec.new()
+            for _ in 0u64..3000 { asks.push("SISMEMBER far m1") }
+            let begun = std.sys.Clock.now()
+            bcache.client.send(c,bcache.client.frames(asks))?
+            for _ in 0u64..3000 { assert bcache.client.read(mut c)?.into_str_lossy() == ":1\r\n" }
+            // Looking at every date of the set each time would take several seconds.
+            assert (std.sys.Clock.now()-begun)/1000000 < 1000
+            bcache.client.close(c)
+        })?
+    }
+}
+// Nobody asks for the renamed keys, so they go only when their dates know the new name.
+test "a renamed key keeps the dates of its fields and members" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for (add,one,date) in [("HSET","a 1","HPEXPIRE % 150 FIELDS 1 a"),("SADD","a","SPEXPIRE % 150 MEMBERS 1 a")] {
+                for name in ["old","part"] {
+                    let _ = bcache.client.ask(mut c,"${add} ${name} ${one}")?
+                    if name == "part" { let _ = bcache.client.ask(mut c,"${add} ${name} ${std.text.replace(one,"a","b")}")? }
+                    bcache.client.expect(mut c,[(std.text.replace(date,"%",name),"*1\r\n:1\r\n"),("RENAME ${name} new-and-longer-${name}","+OK\r\n")])?
+                    let _ = bcache.client.ask(mut c,"${add} ${name} ${one}")?
+                }
+                bcache.client.expect(mut c,[("DBSIZE",":4\r\n")])?
+                std.sys.Clock.sleep(std.time.millis(220))
+                bcache.client.expect(mut c,[("DBSIZE",":3\r\n"),("EXISTS old",":1\r\n"),(if add == "SADD" { "SMEMBERS new-and-longer-part" } else { "HKEYS new-and-longer-part" },"*1\r\n$$1\r\nb\r\n"),("DEL old part new-and-longer-part",":3\r\n")])?
+            }
+        })?
+    }
+}
+// Texts as rows of bits. Some are longer than the sixteen bytes that are worked on at once, and end between two steps.
+const BIT_STATES: [str; 6] = ["PING","SET k \\x00\\x0f\\xf0; SET j \\xff","SET k \\xff\\xff\\xff; SET j abcdefghijklmnopqrstuvwxyz0123456789; PEXPIRE j 100000","SET k 0; SET j ''","SET k 0; SETRANGE k 40 \\x01; SET j text; EXPIRE j 1000","RPUSH k a; SET j x"]
+fn bit_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for x in ["SETBIT","SETBIT k","SETBIT k 1","SETBIT k 1 1 1","SETBIT k 7 1","SETBIT k 7 0","SETBIT k 0 1","SETBIT k 100 0","SETBIT k 1000 1","SETBIT j 3 1","SETBIT none 0 0","SETBIT none 9 1","SETBIT k -1 1","SETBIT k x 1","SETBIT k 4294967296 1","SETBIT k 9223372036854775807 1","SETBIT k 1 2","SETBIT k 1 -1","SETBIT k 1 x","SETBIT k x x",
+        "GETBIT","GETBIT k","GETBIT k 0","GETBIT k 12","GETBIT k 13","GETBIT k 4294967295","GETBIT k 4294967296","GETBIT k -1","GETBIT k x","GETBIT none 5","GETBIT k 1 2","BITCOUNT","BITCOUNT k","BITCOUNT j","BITCOUNT none","BITCOUNT k 0","BITCOUNT k 0 x","BITCOUNT k x 0","BITCOUNT k 0 0 X","BITCOUNT none 0 0 X","BITCOUNT none x 0","BITCOUNT k 0 0 BIT 1",
+        "BITPOS","BITPOS k","BITPOS k 1","BITPOS k 0","BITPOS j 1","BITPOS j 0","BITPOS none 1","BITPOS none 0","BITPOS none 0 0 1","BITPOS none 2","BITPOS k 2","BITPOS k -1","BITPOS k x","BITPOS k 1 x","BITPOS k 1 0 x","BITPOS k 1 0 1 X","BITPOS k 1 0 x X","BITPOS k 1 0 1 BIT 1","BITPOS k 0 0 BIT",
+        "BITOP","BITOP AND","BITOP AND d","BITOP FOO d k","BITOP NOT d k","BITOP NOT d j","BITOP NOT d k j","BITOP NOT d none","BITOP NOT k k","BITOP not d j","BITOP DIFF d k","BITOP diff1 d k","BITOP AndOr d k","BITOP AND k none","BITOP OR k none none","BITOP OR j none","GETDEL k","OBJECT ENCODING j"] { out.push(x.clone()) }
+    for name in ["AND","OR","XOR","ONE","DIFF","DIFF1","ANDOR"] {
+        for rest in ["d k j","d j k","d k k","d j j j","k k j","j k j","d k none","d none k","d k j none","d none none","d j k j k","d k j k j j"] { out.push("BITOP ${name} ${rest}") }
+    }
+    for start in ["0","1","2","-1","-2","5","-100","100","7","-9223372036854775808","9223372036854775807"] {
+        for bit in ["0","1"] { out.push("BITPOS k ${bit} ${start}"); out.push("BITPOS j ${bit} ${start}") }
+        for end in ["0","1","-1","-3","9","23","-100","100","9223372036854775807"] {
+            for unit in [""," BYTE"," bit"] { out.push("BITCOUNT k ${start} ${end}${unit}"); out.push("BITCOUNT j ${start} ${end}${unit}"); out.push("BITPOS k 0 ${start} ${end}${unit}"); out.push("BITPOS k 1 ${start} ${end}${unit}") }
+        }
+    }
+    move out
+}
+fn bitting(mut r: std.rand.Rng) -> str {
+    let k = "k${r.below(3)}"
+    let size = r.below(700)
+    match r.below(14) {
+        0 | 1 | 2 => "SETBIT ${k} ${size} ${r.below(2)}",
+        3 => "SETRANGE ${k} ${r.below(70)} ${pick(mut r,["\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff","abcdefghijklmnopqrstuvwxyz","\\x00\\x00\\x00"])}",
+        4 => "GETBIT ${k} ${size}",
+        5 | 6 => "BITCOUNT ${k}${pick(mut r,[""," ${r.range_i64(-90,90)} ${r.range_i64(-90,90)}"," ${r.range_i64(-700,700)} ${r.range_i64(-700,700)} BIT"])}",
+        7 | 8 => "BITPOS ${k} ${r.below(2)}${pick(mut r,[""," ${r.range_i64(-90,90)}"," ${r.range_i64(-90,90)} ${r.range_i64(-90,90)}"," ${r.range_i64(-700,700)} ${r.range_i64(-700,700)} BIT"])}",
+        9 => "BITOP NOT ${k} k${r.below(3)}",
+        10 => "GET ${k}",
+        11 => pick(mut r,["DEL ${k}","GET ${k}","STRLEN ${k}","GETBIT ${k} 9"]),
+        _ => {
+            let line = "BITOP ${pick(mut r,["AND","OR","XOR","ONE","DIFF","DIFF1","ANDOR"])} ${k}"
+            for _ in 0..2+r.below(4) { line.push(" k${r.below(4)}") }
+            move line
+        }
+    }
+}
+test "bits of texts answer as Redis does on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,BIT_STATES,bit_edges(),["GET k","GET j","GET d","GET none","TTL j","TTL d","DBSIZE"])? }
+}
+test "bits of texts match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,bitting)? }
+}
+const COPIED: [str; 9] = ["PING","SET k v PX 100000; SET j w","HSET k a 1 b 2; SADD j x","SADD k a b 1; PEXPIRE k 100000","RPUSH k a b c; SET j w PX 100000","ZADD k 1 a 2 b; RPUSH j x","XADD k 1-1 f a; XADD k 1-2 f b; XGROUP CREATE k g 0; XREADGROUP GROUP g u COUNT 1 STREAMS k >; XADD j 1-1 a b","SET k 12","SET k ''"]
+test "COPY answers as Redis does and leaves two separate keys" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        edges_on(2+seed%2,COPIED,["COPY","COPY k","COPY k j","COPY k new","COPY k j REPLACE","COPY k k","COPY k k REPLACE","COPY none j","COPY none none","COPY none j REPLACE","COPY k j DB 0 REPLACE","COPY k new DB 99","COPY k new DB x","COPY k new DB -1","COPY k new DB","COPY k new DB 4294967296","COPY k new OTHER","COPY k new REPLACE REPLACE","COMMAND GETKEYS COPY k j"],
+            ["TTL new","TTL j","GET new","TYPE j","HGETALL new","SMEMBERS new","LRANGE new 0 -1","ZRANGE new 0 -1 WITHSCORES","XRANGE new - +","XPENDING new g","XINFO GROUPS new",
+                "APPEND new x","HSET new a 9 c 3","SADD new c","SREM new a","RPUSH new d","LPOP new","ZADD new 9 a 3 c","XADD new 9-1 f c","XACK new g 1-1","XREADGROUP GROUP g w STREAMS new >",
+                "GET k","HGETALL k","SMEMBERS k","LRANGE k 0 -1","ZRANGE k 0 -1 WITHSCORES","XRANGE k - +","XPENDING k g","XINFO GROUPS k","DEL k","GET new","HGETALL new","SMEMBERS new","LRANGE new 0 -1","ZRANGE new 0 -1 WITHSCORES","XRANGE new - +","XPENDING new g","DBSIZE"])?
+    }
+}
+test "ZRANDMEMBER gives members of the set, each at most once for a positive count" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for size in [5u64,3000] {
+                let _ = bcache.client.ask(mut c,"DEL k seen")?
+                for i in 0..size { let _ = bcache.client.ask(mut c,"ZADD k ${i} m${i}")? }
+                for _ in 0..200 {
+                    let one = bcache.client.ask(mut c,"ZRANDMEMBER k")?
+                    let name = std.text.split(one,"\r\n")[1].clone()
+                    assert std.text.starts_with(bcache.client.ask(mut c,"ZSCORE k ${name}")?,"$$")
+                    let _ = bcache.client.ask(mut c,"SADD seen ${name}")?
+                }
+                // 200 throws at 5 members meet all of them; at 3000 they meet far more than 100.
+                let met = number_of(bcache.client.ask(mut c,"SCARD seen")?)
+                assert if size == 5 { met == 5 } else { met > 100 }
+                for count in [3i64,size.to_i64(),9999,-7] {
+                    let parts = std.text.split(bcache.client.ask(mut c,"ZRANDMEMBER k ${count} WITHSCORES")?,"\r\n")
+                    let want = if count < 0 { 7u64 } else if count.to_u64() > size { size } else { count.to_u64() }
+                    assert parts[0] == "*${want*2}"
+                    let names: std.Map<str,bool> = std.Map.new()
+                    for i in 0..want {
+                        // A member's name is m and its score.
+                        assert parts[2+i*4] == "m${parts[4+i*4]}"
+                        names.insert(parts[2+i*4].clone(),true)
+                    }
+                    assert count < 0 || names.len() == want
+                }
+            }
+        })?
+    }
+}
+fn number_of(reply: str) -> u64 { try { std.text.parse_u64(std.text.trim_view(reply[1..reply.len()]))? } catch { _ => 0 } }
+test "large sorted sets match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,crowd)? }
+}
+
+test "Redis decimal limits apply to increments and sorted set weights" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            let long = std.text.repeat("0", 5120)
+            for (command, expected) in [
+                ("ZINCRBY z 2e308 high", "$$3\r\ninf\r\n"),
+                ("ZSCORE z high", "$$3\r\ninf\r\n"),
+                ("ZINCRBY z 1e-342 low", "$$1\r\n0\r\n"),
+                ("ZINCRBY z 1e-343 bad", "-ERR value is not a valid float\r\n"),
+                ("ZSCORE z bad", "$$-1\r\n"),
+                ("ZINCRBY seed 1.${long} x", "$$1\r\n1\r\n"),
+                ("ZUNION 1 seed WEIGHTS 2e308 WITHSCORES", "*2\r\n$$1\r\nx\r\n$$3\r\ninf\r\n"),
+                ("ZINTERSTORE out 1 seed WEIGHTS 1e-330", ":1\r\n"),
+                ("ZSCORE out x", "$$1\r\n0\r\n"),
+                ("ZINTERSTORE out 1 seed WEIGHTS 1.${long}", ":1\r\n"),
+                ("ZINTERSTORE out 1 seed WEIGHTS 1e309", "-ERR weight value is not a float\r\n"),
+                ("ZSCORE out x", "$$1\r\n1\r\n"),
+                ("INCRBYFLOAT strict 1e-330", "-ERR value is not a valid float\r\n"),
+            ] {
+                let label = bcache.client.short(command)
+                bcache.client.same(label, bcache.client.ask(mut p.theirs, command)?, expected)
+                bcache.client.same(label, bcache.client.ask(mut p.ours, command)?, expected)
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "Redis decimal limits apply to geographic coordinates and search bounds" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            let long = std.text.repeat("0", 5120)
+            for (command, expected) in [
+                ("GEOADD g 1e-330 0 x", ":1\r\n"),
+                ("GEOADD g 2e308 0 bad", "-ERR invalid longitude,latitude pair inf,0.000000\r\n"),
+                ("GEOADD other 0 1.${long} x", ":1\r\n"),
+                ("GEOSEARCH g FROMLONLAT 0 1e-330 BYRADIUS 2e308 m", "*1\r\n$$1\r\nx\r\n"),
+                ("GEOSEARCH g FROMMEMBER x BYBOX 1.${long} 1e-342 m", "*1\r\n$$1\r\nx\r\n"),
+                ("GEOSEARCH g FROMMEMBER x BYRADIUS 1e-343 m", "-ERR need numeric radius\r\n"),
+                ("GEORADIUS g 0 0 1.${long} m", "*1\r\n$$1\r\nx\r\n"),
+            ] {
+                let label = bcache.client.short(command)
+                bcache.client.same(label, bcache.client.ask(mut p.theirs, command)?, expected)
+                bcache.client.same(label, bcache.client.ask(mut p.ours, command)?, expected)
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "BYLEX guards compact endpoints before counting or removing mixed scores" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            for (command, expected) in [
+                ("ZADD k 1 b 2 a", ":2\r\n"),
+                ("ZRANGEBYLEX k [b [b", "*0\r\n"),
+                ("ZRANGE k [b [b BYLEX", "*0\r\n"),
+                ("ZLEXCOUNT k [b [b", ":0\r\n"),
+                ("ZREMRANGEBYLEX k [b [b", ":0\r\n"),
+                ("ZRANGE k 0 -1 WITHSCORES", "*4\r\n$$1\r\nb\r\n$$1\r\n1\r\n$$1\r\na\r\n$$1\r\n2\r\n"),
+                ("ZADD offset 1 a 2 d 3 b 4 c", ":4\r\n"),
+                ("ZRANGE offset [a [b BYLEX LIMIT 2 2", "*1\r\n$$1\r\nb\r\n"),
+                ("ZREMRANGEBYLEX offset [a [b", ":1\r\n"),
+                ("ZRANGE offset 0 -1", "*3\r\n$$1\r\nd\r\n$$1\r\nb\r\n$$1\r\nc\r\n"),
+            ] {
+                bcache.client.same(command, bcache.client.ask(mut p.theirs, command)?, expected)
+                bcache.client.same(command, bcache.client.ask(mut p.ours, command)?, expected)
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "BYLEX reverse seeks from the high end and applies the offset before the far bound" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            for (command, expected) in [
+                ("ZADD k 1 a 2 c 3 b", ":3\r\n"),
+                ("ZREVRANGEBYLEX k [b [b", "*2\r\n$$1\r\nb\r\n$$1\r\nc\r\n"),
+                ("ZRANGE k [b [b BYLEX REV", "*2\r\n$$1\r\nb\r\n$$1\r\nc\r\n"),
+                ("ZLEXCOUNT k [b [b", ":0\r\n"),
+                ("ZADD src 1 a 2 d 3 b 4 c", ":4\r\n"),
+                ("ZRANGESTORE out src [b [a BYLEX REV LIMIT 2 2", ":1\r\n"),
+                ("ZRANGE out 0 -1 WITHSCORES", "*2\r\n$$1\r\na\r\n$$1\r\n1\r\n"),
+                ("ZADD tied 1 a 1 b 1 c 1 d", ":4\r\n"),
+                ("ZREVRANGEBYLEX tied [c (a LIMIT 1 1", "*1\r\n$$1\r\nb\r\n"),
+                ("ZREMRANGEBYLEX tied (a [c", ":2\r\n"),
+                ("ZRANGE tied 0 -1", "*2\r\n$$1\r\na\r\n$$1\r\nd\r\n"),
+            ] {
+                bcache.client.same(command, bcache.client.ask(mut p.theirs, command)?, expected)
+                bcache.client.same(command, bcache.client.ask(mut p.ours, command)?, expected)
+                p.compared += 1
+            }
+        })?
+    }
+}

@@ -1,0 +1,539 @@
+namespace bcache;
+
+/// The settings that can be read, by Redis's names. fixed: those that only a start can change.
+priv fn settings(s: State) -> std.Vec<(str, str, bool)> {
+    let v = std.Vec.new<(str, str, bool)>()
+    v.push(("maxmemory", "${if s.k.limit == NONE { 0 } else { s.k.limit }}", true))
+    v.push(("maxmemory-policy", policy_name(s.k), true))
+    v.push(("appendonly", if keeps_log(s) { "yes" } else { "no" }, true))
+    v.push(("appendfsync", match s.save.sync { .Always => "always", .Second => "everysec", .No => "no" }, true))
+    v.push(("auto-aof-rewrite-min-size", "${if s.save.least == NONE { 0 } else { s.save.least }}", true))
+    v.push(("save", times_text(s), true))
+    v.push(("stop-writes-on-bgsave-error", if s.snap.stops { "yes" } else { "no" }, true))
+    v.push(("stream-idmp-duration", "${s.k.life}", true))
+    v.push(("stream-idmp-maxsize", "${s.k.most}", true))
+    v.push(("notify-keyspace-events", news_letters(s.n.flags), true))
+    v.push(("busy-reply-threshold", "${s.l.slow}", true))
+    v.push(("lua-time-limit", "${s.l.slow}", true))
+    v.push(("databases", "${s.k.databases}", true))
+    v.push(("slowlog-log-slower-than", "${s.o.slower}", true))
+    v.push(("slowlog-max-len", "${s.o.most}", true))
+    v.push(("tracking-table-max-keys", "${s.t.most}", true))
+    v.push(("replica-serve-stale-data", if s.r.strict { "no" } else { "yes" }, true))
+    v.push(("slave-serve-stale-data", if s.r.strict { "no" } else { "yes" }, true))
+    v.push(("min-replicas-to-write", "${s.r.quorum}", true))
+    v.push(("min-slaves-to-write", "${s.r.quorum}", true))
+    v.push(("min-replicas-max-lag", "${s.r.slack}", true))
+    v.push(("min-slaves-max-lag", "${s.r.slack}", true))
+    v.push(("slowlog-entry-max-argc", "${s.o.words}", true))
+    v.push(("slowlog-entry-max-string-len", "${s.o.letters}", true))
+    v.push(("latency-monitor-threshold", "${s.o.least}", true))
+    v.push(("shutdown-timeout", "${s.z.patience / 1000}", true))
+    v.push(("latency-tracking", if s.o.timed { "yes" } else { "no" }, true))
+    v.push(("off-cpu-tracking", if s.o.measures { "yes" } else { "no" }, true))
+    v.push(("aclfile", s.who.path.clone(), true))
+    v.push(("requirepass", s.who.word.clone(), true))
+    v.push(("masteruser", s.who.link_user.clone(), true))
+    v.push(("masterauth", s.who.link_word.clone(), true))
+    v.push(("port", "${s.r.own}", true))
+    v.push(("maxclients", "${s.most}", true))
+    v.push(("repl-backlog-size", "${s.r.room}", true))
+    show_knobs(s, mut v)
+    v.push(("cluster-enabled", if s.c.on { "yes" } else { "no" }, true))
+    v.push(("cluster-node-timeout", "${s.c.patience}", true))
+    move v
+}
+
+/// A setting with two names is one setting.
+priv fn one_setting(name: str) -> str {
+    match name {
+        "lua-time-limit" => "busy-reply-threshold",
+        "min-slaves-to-write" => "min-replicas-to-write",
+        "min-slaves-max-lag" => "min-replicas-max-lag",
+        "slave-serve-stale-data" => "replica-serve-stale-data",
+        _ => {
+            let i = row_of(name)
+            if i == NONE { name.clone() } else { SETTINGS[i].name.clone() }
+        }
+    }
+}
+
+/// Fold ASCII case in a setting name.
+priv fn setting_name(d: [u8]) -> str { std.text.ascii_lower_str(std.text.from_utf8_lossy(d)) }
+// What CONFIG does outside of the data: where the server listens, the folder it runs in, and the file of its settings.
+service Outside default Outside.Live {
+    /// Write the snapshot at the point FLUSHALL takes effect.
+    fn flushed_all(mut s: State, now: u64)
+    /// Apply a CONFIG SET request including changes to the listening sockets.
+    fn set(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64)
+    /// Persist the active configuration and return any diagnostic.
+    fn rewrite(s: State) -> str
+}
+layer Outside.Live: Outside needs { Twin, Lua, bcache.net.Mac, std.os.Libc, std.sys.Fs, Disk, Drive, Begin, std.sys.Dns } {
+    /// Cancel any older save and replace its snapshot if saving is enabled.
+    fn flushed_all(mut s: State, now: u64) { keep_nothing(mut s, now) }
+
+    /// Validate the request and roll back failed changes as a group.
+    fn set(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) { set_all(d, a, n, mut s, mut out, now) }
+
+    /// Format a rewrite error for the client.
+    fn rewrite(s: State) -> str {
+        let wrong = rewrite_settings(s, false)
+        if wrong == "" { "" } else { "Rewriting config file: ${wrong}" }
+    }
+}
+
+/// Handle CONFIG requests and defer file work to the event loop.
+priv fn config(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    let o = arg(d, a, 1)
+    if eq(o, "get") {
+        if n < 3 {
+            out.push_str("-ERR wrong number of arguments for 'config|get' command\r\n")
+            return
+        }
+        let found = std.Vec.new<(str, str)>()
+        for (name, value, listed) in settings(s) {
+            // Asked for by its whole name, a setting goes by the letters that were typed.
+            for i in 2..n { if (if !listed { setting_name(arg(d, a, i)) == name } else { matches(setting_name(arg(d, a, i)), name) }) {
+                found.push((if arg(d, a, i).len() == name.len && eq(arg(d, a, i), name) { std.text.from_utf8_lossy(arg(d, a, i)) } else { name.clone() }, value.clone()))
+                break
+            } }
+        }
+        pairs(mut out, s.client.proto, found.len())
+        for (name, value) in found {
+            text(mut out, name)
+            if any_bytes(setting_name(std.bytes.of_str(name))) { bulk(mut out, as_given(value).view_of()) } else { text(mut out, value) }
+        }
+    } else if eq(o, "set") {
+        if n < 4 {
+            out.push_str("-ERR wrong number of arguments for 'config|set' command\r\n")
+            return
+        }
+        if n % 2 != 0 {
+            out.push_str(SYNTAX)
+            return
+        }
+        Outside.set(d, a, n, mut s, mut out, now)
+    } else if eq(o, "resetstat") {
+        if n != 2 {
+            out.push_str("-ERR wrong number of arguments for 'config|resetstat' command\r\n")
+            return
+        }
+        forget_loads(mut s)
+        for count in mut s.o.tally { count = 0 }
+        reset_figures(mut s)
+        s.r.fulls = 0
+        s.r.parts = 0
+        s.r.refused = 0
+        s.r.refusals = 0
+        out.push_str("+OK\r\n")
+    } else if eq(o, "rewrite") {
+        if n != 2 { wrong_subcommand_count(mut out, "config", "rewrite") } else if s.g.file == "" { say_fault(mut out, "The server is running without a config file") } else {
+            let wrong = Outside.rewrite(s)
+            if wrong == "" { out.push_str("+OK\r\n") } else { say_fault(mut out, wrong) }
+        }
+    } else if eq(o, "help") {
+        if n != 2 {
+            wrong_subcommand_count(mut out, "config", "help")
+            return
+        }
+        say_help(mut out, called(d, a), [" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", "GET <pattern>", "    Return parameters matching the glob-like <pattern> and their values.",
+            "SET <directive> <value>", "    Set the configuration <directive> to <value>.", "RESETSTAT", "    Reset statistics reported by the INFO command.",
+            "REWRITE", "    Rewrite the configuration file.", "HELP", "    Print this help."])
+    } else { unknown_subcommand(mut out, o, false, called(d, a)) }
+}
+
+/// Explain why a setting could not be applied.
+priv fn not_set(mut out: std.bytes.Bytes, name: [u8], why: str) {
+    out.push_str("-ERR CONFIG SET failed (possibly related to argument '")
+    quote(mut out, name, NONE)
+    out.push_str("') - ${why}\r\n")
+}
+
+/// Whether a setting that guards others lets the client that runs now through: yes, no, or only clients on this computer.
+priv fn trusts(s: State, name: str) -> bool {
+    let v = knob_text(s, row_of(name))
+    v == "yes" || (v == "local" && bcache.net.near(s.o.from))
+}
+
+/// A lower limit holds from now on.
+priv fn hold_to_limits(mut s: State, now: u64) {
+    if full(s.k) && s.k.evicts { let _ = make_room(mut s, now) }
+    if s.t.most > 0 && s.t.keys.len() > s.t.most {
+        let id = s.client.id
+        trim_tracked(mut s, id)
+    }
+}
+
+/// What was changed goes back, the last first.
+priv fn set_back(mut s: State, old: std.Vec<(str, str)>, folder: str, now: u64) needs { Lua, Disk, Begin } {
+    let j = old.len()
+    while j > 0 {
+        j -= 1
+        let (name, v) = old[j].clone()
+        let _ = set_setting(mut s, name, std.bytes.of_str(v), true, now)
+    }
+    if s.f.folder != folder { let _ = go_to(mut s, folder) }
+}
+
+/// One setting that a CONFIG SET names.
+priv struct Change {
+    priv name: str,
+    /// The name as the client typed it.
+    priv typed: std.Vec<u8>,
+    priv value: std.Vec<u8>,
+    /// What the setting was before the command.
+    priv was: str,
+}
+
+/// The setting that stops a CONFIG SET while it is applied, and why.
+priv struct NotSet {
+    priv name: str,
+    priv why: str,
+}
+
+/// What applying a CONFIG SET has done and found so far.
+priv struct Trial {
+    /// What to put back when a later change is refused.
+    priv old: std.Vec<(str, str)>,
+    priv folder: str,
+    priv binds: str,
+    priv port: u64,
+    /// Kept until the event loop has what a new port needs.
+    priv tls: u64,
+    /// The first change that is about listening.
+    priv listens: Option<u64>,
+}
+
+/// Validate names, then values, then changes that the operating system can refuse.
+priv fn set_all(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, bcache.net.Mac, std.os.Libc, Disk, Drive, Begin, std.sys.Dns } {
+    let .Some(changes) = read_changes(d, a, n, mut s, mut out, now) else { return }
+    let files_were_on = s.aof.yes
+    let trial = Trial { old: std.Vec.new<(str, str)>(), folder: s.f.folder.clone(), binds: s.f.bind.clone(), port: s.r.own, tls: knob(s, "tls-port"), listens: .None }
+    try {
+        apply_undoable(changes, mut trial, mut s, now)?
+        apply_last(changes, mut trial, mut s, now)?
+    } catch {
+        NotSet { name, why } => {
+            set_back(mut s, trial.old, trial.folder, now)
+            not_set(mut out, std.bytes.of_str(name), why)
+            return
+        }
+    }
+    s.r.own = trial.port
+    s.f.bind = trial.binds.clone()
+    if s.c.on { announce(mut s) }
+    finish_settings(mut changes, files_were_on, mut s, mut out, now)
+}
+
+/// Checks the entire request before even its first setting applies. A refusal is answered here.
+priv fn read_changes(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) -> Option<std.Vec<Change>> needs { Lua } {
+    let known = settings(s)
+    let changes = std.Vec.new<Change>()
+    let canonical = std.Vec.new<str>()
+    for i in 1..n / 2 {
+        let name = setting_name(arg(d, a, 2 * i))
+        let found: Option<str> = .None
+        for (k, v, _) in known {
+            if k != name { continue }
+            found = .Some(v.clone())
+            break
+        }
+        let .Some(was) = found else {
+            out.push_str("-ERR Unknown option or number of arguments for CONFIG SET - '")
+            quote(mut out, arg(d, a, 2 * i), NONE)
+            out.push_str("'\r\n")
+            return .None
+        }
+        let fault = if (name == "dir" || name == "dbfilename") && !trusts(s, "enable-protected-configs") { "can't set protected config" } else { "" }
+        if fault == "" && set_setting(mut s, name, arg(d, a, 2 * i + 1), false, now) == FIXED { fault = FIXED }
+        if fault == "" && s.z.filling.on && (name == "dir" || name == "repl-diskless-load") {
+            out.push_str(LOADING)
+            return .None
+        }
+        if fault == "" {
+            let key = one_setting(name)
+            if canonical.contains(key) { fault = "duplicate parameter" }
+            canonical.push(key)
+        }
+        if fault != "" {
+            not_set(mut out, arg(d, a, 2 * i), fault)
+            return .None
+        }
+        changes.push(Change { name, typed: owned(arg(d, a, 2 * i)), value: owned(arg(d, a, 2 * i + 1)), was: was.clone() })
+    }
+    .Some(move changes)
+}
+
+/// Applies what can be taken back, and notes what the command asks about listening. Settings that have to wait are left for later.
+priv fn apply_undoable(changes: std.Vec<Change>, mut trial: Trial, mut s: State, now: u64) needs { Lua, Disk, Begin } fails { NotSet } {
+    for i in 0..changes.len() {
+        let name = changes[i].name.clone()
+        let v = changes[i].value.view_of()
+        let last = any_bytes(name) // Keep credentials unchanged until all fallible steps succeed.
+        for x in ["port", "bind", "maxclients", "repl-backlog-size"] { if name == x { last = true } }
+        let fault = set_setting(mut s, name, v, !last && name != "dir", now)
+        if fault == "" && name == "dir" { fault = go_to(mut s, std.text.from_utf8_lossy(v)) }
+        if fault != "" { fail NotSet { name, why: fault } }
+        if name == "port" { trial.port = (int(v) ?? 0).to_u64() }
+        if name == "bind" { trial.binds = std.text.from_utf8_lossy(v) }
+        if trial.listens.is_none() && (name == "bind" || (name == "port" && trial.port != s.r.own)) { trial.listens = .Some(i) }
+        if !last && name != "dir" { trial.old.push((name.clone(), changes[i].was.clone())) }
+    }
+}
+
+/// Opens the new doors and sets the client limit, in the order of the command, and then the backlog, which nothing can refuse.
+priv fn apply_last(changes: std.Vec<Change>, mut trial: Trial, mut s: State, now: u64) needs { Lua, bcache.net.Mac, std.os.Libc, std.sys.Dns } fails { NotSet } {
+    for i in 0..changes.len() {
+        let name = changes[i].name.clone()
+        let fault = ""
+        let (opens, opened) = match trial.listens { .Some(at) => (at == i, at < i), .None => (false, false) }
+        if opens && bcache.net.open_doors(mut s.doors, trial.binds, trial.port, trial.tls, knob(s, "tcp-backlog"), true) != "" { fault = if name == "port" { "Unable to listen on this port. Check server logs." } else { "Failed to bind to specified addresses." } }
+        if name == "maxclients" {
+            fault = set_setting(mut s, name, changes[i].value.view_of(), true, now)
+            trial.old.push((name.clone(), changes[i].was.clone()))
+        }
+        if fault == "" { continue }
+        if opened { let _ = bcache.net.open_doors(mut s.doors, s.f.bind, s.r.own, trial.tls, knob(s, "tcp-backlog"), true) }
+        fail NotSet { name, why: fault }
+    }
+    for i in 0..changes.len() { if changes[i].name == "repl-backlog-size" { let _ = set_setting(mut s, changes[i].name, changes[i].value.view_of(), true, now) } }
+}
+
+/// CONFIG GET cannot reconstruct an ACL user's password set. Commit credentials only on success.
+priv fn apply_credentials(mut s: State, changes: std.Vec<(str, std.Vec<u8>)>, now: u64) needs { Lua } {
+    for (name, value) in changes { let _ = set_setting(mut s, name, value, true, now) }
+}
+
+/// Hand settings that need file access to the event loop, retaining the previous values for rollback.
+priv fn finish_settings(mut changes: std.Vec<Change>, files_were_on: bool, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, std.os.Libc, Drive, bcache.net.Mac } {
+    let credentials = std.Vec.new<(str, std.Vec<u8>)>()
+    for i in 0..changes.len() {
+        if !any_bytes(changes[i].name) { continue }
+        let value = std.Vec.new<u8>()
+        std.mem.swap(mut value, mut changes[i].value)
+        credentials.push((changes[i].name.clone(), move value))
+    }
+    // What encrypted connections begin with is read from files, which the event loop does, since it has them.
+    let sealed = false
+    for i in 0..changes.len() { if sealed_setting(changes[i].name) { sealed = true } }
+    if sealed {
+        ask_to_seal(changes, files_were_on, mut credentials, mut s, out.len())
+        if s.aof.yes == files_were_on { return }
+    }
+    for i in 0..changes.len() { if changes[i].name == "aof-disable-auto-gc" { sweep_files(mut s) } }
+    if s.aof.yes != files_were_on {
+        ask_for_files(changes, mut credentials, mut s, out.len())
+        return
+    }
+    apply_credentials(mut s, credentials, now)
+    hold_to_limits(mut s, now)
+    out.push_str("+OK\r\n")
+}
+
+/// Asks the event loop to take on what changed about encrypted connections. When the files of changes are turned on or off by the
+/// same command, the credentials wait for that question.
+priv fn ask_to_seal(changes: std.Vec<Change>, files_were_on: bool, mut credentials: std.Vec<(str, std.Vec<u8>)>, mut s: State, at: u64) {
+    let files_follow = s.aof.yes != files_were_on
+    // The passwords go with the last thing asked.
+    let carried = std.Vec.new<(str, std.Vec<u8>)>()
+    if !files_follow { std.mem.swap(mut carried, mut credentials) }
+    let words = std.Vec.new<std.Vec<u8>>()
+    for i in 0..changes.len() {
+        if any_bytes(changes[i].name) { continue }
+        words.push(owned(changes[i].typed.view_of()))
+        words.push(owned(std.bytes.of_str(changes[i].name)))
+        words.push(owned(std.bytes.of_str(changes[i].was)))
+    }
+    s.asks.push(new_query(.Sealed { words: move words, files_follow, credentials: move carried }, .Some(at)))
+}
+
+/// The event loop starts and stops the files, between two rounds.
+priv fn ask_for_files(changes: std.Vec<Change>, mut credentials: std.Vec<(str, std.Vec<u8>)>, mut s: State, at: u64) {
+    let carried = std.Vec.new<(str, std.Vec<u8>)>()
+    std.mem.swap(mut carried, mut credentials)
+    let words = std.Vec.new<std.Vec<u8>>()
+    for i in 0..changes.len() {
+        if changes[i].name == "appendonly" || any_bytes(changes[i].name) { continue }
+        words.push(owned(std.bytes.of_str(changes[i].name)))
+        words.push(owned(std.bytes.of_str(changes[i].was)))
+    }
+    s.asks.push(new_query(.Files { words: move words, whole: s.tx.whole, credentials: move carried }, .Some(at)))
+}
+
+/// Validate a logging or tracking limit or threshold before applying it.
+priv fn tracking_limit(mut s: State, name: str, v: [u8], change: bool) -> str {
+    let low: i64 = match name { "slowlog-log-slower-than" => -1, "slowlog-entry-max-argc" => 2, "slowlog-entry-max-string-len" => 1, _ => 0 }
+    let top: i64 = if name == "slowlog-entry-max-argc" { 2147483647 } else { 9223372036854775807 }
+    let .Some(x) = int(v) else { return NOT_NUMERIC }
+    if x < low || x > top { return "argument must be between ${low} and ${top} inclusive" }
+    if change {
+        match name {
+            "slowlog-log-slower-than" => { s.o.slower = x }
+            "slowlog-max-len" => { s.o.most = x.to_u64() }
+            "tracking-table-max-keys" => { s.t.most = x.to_u64() }
+            "slowlog-entry-max-argc" => { s.o.words = x.to_u64() }
+            "slowlog-entry-max-string-len" => { s.o.letters = x.to_u64() }
+            _ => {
+                s.o.least = x.to_u64()
+                s.k.timed = x > 0
+            }
+        }
+    }
+    ""
+}
+
+/// Apply the persistence settings shared by startup and CONFIG SET.
+priv fn persistence_setting(mut s: State, name: str, v: [u8], change: bool) -> str {
+    match name {
+        "appendfsync" => {
+            if !eq(v, "always") && !eq(v, "everysec") && !eq(v, "no") { return "argument(s) must be one of the following: everysec, always, no" }
+            if change { s.save.sync = if eq(v, "always") { .Always } else if eq(v, "no") { .No } else { .Second } }
+        }
+        "auto-aof-rewrite-min-size" => {
+            let x = size(v)
+            if x == NONE { return "argument must be a memory value" }
+            if change { s.save.least = if x == 0 { NONE } else { x } }
+        }
+        "save" => {
+            let .Some(t) = snapshot_times(v) else { return "Invalid save parameters" }
+            if t.len() > 0 && !s.snap.on { return NO_SNAPSHOTS }
+            if change { s.snap.times = move t }
+        }
+        "stop-writes-on-bgsave-error" => {
+            if !eq(v, "yes") && !eq(v, "no") { return NOT_YES }
+            if change { s.snap.stops = eq(v, "yes") }
+        }
+        "appendonly" => {
+            if !eq(v, "yes") && !eq(v, "no") { return NOT_YES }
+            if s.save.on && !s.save.plain {
+                if eq(v, "no") { return "BC_SAVE decides this at the start" }
+                return ""
+            }
+            if change { s.aof.yes = eq(v, "yes") }
+        }
+        _ => return FIXED,
+    }
+    ""
+}
+
+/// Why a setting cannot take a value, or "". Takes it when `change`.
+priv fn set_setting(mut s: State, name: str, v: [u8], change: bool, now: u64) -> str needs { Lua } {
+    match name {
+        "maxmemory" => {
+            let x = size_within(v, 9223372036854775807)
+            if x == NONE { return "argument must be a memory value" }
+            if change { s.k.limit = if x == 0 { NONE } else { x } }
+        }
+        "busy-reply-threshold" | "lua-time-limit" => {
+            let .Some(x) = whole_number(v, 0, 9223372036854775807) else { return if int(v) is .Some(_) { "argument must be between 0 and 9223372036854775807 inclusive" } else { "argument couldn't be parsed into an integer" } }
+            if change { s.l.slow = if x > 1000000000000 { 1000000000000 } else { x } }
+        }
+        "maxmemory-policy" => {
+            let policy = setting_name(v)
+            if policy != "noeviction" {
+                let there = false
+                for (known, _) in POLICIES { if known == policy { there = true } }
+                if !there { return "argument(s) must be one of the following: ${POLICY_NAMES}" }
+            }
+            if change { let _ = set_policy(mut s.k, policy, now) }
+        }
+        "appendonly" | "appendfsync" | "auto-aof-rewrite-min-size" | "save" | "stop-writes-on-bgsave-error" =>
+            return persistence_setting(mut s, name, v, change),
+        "notify-keyspace-events" => {
+            let f = news_flags(v)
+            if f == NONE { return BAD_LETTER }
+            if change {
+                s.n.flags = f
+                hear_news(mut s)
+            }
+        }
+        "latency-tracking" | "off-cpu-tracking" => {
+            if !eq(v, "yes") && !eq(v, "no") { return NOT_YES }
+            if change { if name == "latency-tracking" { s.o.timed = eq(v, "yes") } else { s.o.measures = eq(v, "yes") } }
+        }
+        "tracking-table-max-keys" | "slowlog-log-slower-than" | "slowlog-max-len" | "slowlog-entry-max-argc" | "slowlog-entry-max-string-len" | "latency-monitor-threshold" =>
+            return tracking_limit(mut s, name, v, change),
+        _ => return server_setting(mut s, name, v, change),
+    }
+    ""
+}
+
+/// Check network, account and replication settings before falling back to the settings table.
+priv fn server_setting(mut s: State, name: str, v: [u8], change: bool) -> str needs { Lua } {
+    match name {
+        "replica-serve-stale-data" | "slave-serve-stale-data" => {
+            if !eq(v, "yes") && !eq(v, "no") { return NOT_YES }
+            if change { s.r.strict = eq(v, "no") }
+        }
+        "shutdown-timeout" | "min-replicas-to-write" | "min-slaves-to-write" | "min-replicas-max-lag" | "min-slaves-max-lag" => {
+            let .Some(x) = int(v) else { return NOT_NUMERIC }
+            if x < 0 || x > 2147483647 { return "argument must be between 0 and 2147483647 inclusive" }
+            if change {
+                match one_setting(name) {
+                    "shutdown-timeout" => { s.z.patience = 1000 * x.to_u64() }
+                    "min-replicas-to-write" => { s.r.quorum = x.to_u64() }
+                    _ => { s.r.slack = x.to_u64() }
+                }
+            }
+        }
+        // For streams made from now on.
+        "stream-idmp-duration" | "stream-idmp-maxsize" => {
+            let top = if name == "stream-idmp-duration" { LONGEST_LIFE } else { MOST_NAMES }
+            let .Some(x) = int(v) else { return NOT_NUMERIC }
+            if x < 1 || x > top { return "argument must be between 1 and ${top} inclusive" }
+            if change { if name == "stream-idmp-duration" { s.k.life = x.to_u32() } else { s.k.most = x.to_u32() } }
+        }
+        "requirepass" | "masteruser" | "masterauth" => {
+            if change {
+                let word = as_kept(v)
+                match name {
+                    "masteruser" => { s.who.link_user = word.clone() }
+                    "masterauth" => {
+                        s.who.link_word = word.clone()
+                        s.who.link_set = true
+                    }
+                    _ => {
+                        s.who.word = word.clone()
+                        set_only_word(mut s.who.users[0], word)
+                        settle_client(mut s)
+                    }
+                }
+            }
+        }
+        "maxclients" => {
+            let .Some(x) = int(v) else { return NOT_NUMERIC }
+            if x < 1 || x > 4294967295 { return "argument must be between 1 and 4294967295 inclusive" }
+            // Files and memory for so many were set aside at the start.
+            if change && x.to_u64() > s.x.room { return "The operating system is not able to handle the specified number of clients, try with ${s.x.room}" }
+            if change { s.most = x.to_u64() }
+        }
+        "repl-backlog-size" => {
+            let x = size(v)
+            if x == NONE { return "argument must be a memory value" }
+            if x < 1 || x > 9223372036854775807 { return "argument must be between 1 and 9223372036854775807 inclusive" }
+            if change {
+                s.r.room = if x < 16384 { 16384 } else { x }
+                if s.r.ring.len() > 2 * s.r.room {
+                    let over = s.r.ring.len() - s.r.room
+                    s.r.ring.consume(over)
+                }
+            }
+        }
+        "cluster-node-timeout" => {
+            let .Some(x) = int(v) else { return NOT_NUMERIC }
+            if x < 0 { return "argument must be between 0 and 9223372036854775807 inclusive" }
+            if x < 100 || x > 3600000 { return "bcache takes from 100 to 3600000 milliseconds" }
+            if change { s.c.patience = x.to_u64() }
+        }
+        // What these change is up to `set_all`.
+        "port" => return port_amiss(v),
+        "bind" => {
+            if v.len() > 0 && words_in(v) == 0 { return "Failed to bind to specified addresses." }
+            if words_in(v) > 16 { return "Too many bind addresses specified." }
+        }
+        "dir" => { if (v.to_str() ?? "").len != v.len() { return "argument must be text" } }
+        _ => return set_knob(mut s, name, v, change),
+    }
+    ""
+}

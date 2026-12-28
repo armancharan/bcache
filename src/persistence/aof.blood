@@ -1,0 +1,1079 @@
+namespace bcache;
+
+// The append-only files of Redis: in one folder a base file with the data of one moment, files with the commands since
+// then, and a manifest that names them in order. What commands do is written by save.blood, to the last of the files.
+// Off: nothing is written. Waiting: turned on, and the first base file is not finished, so that what comes meanwhile goes
+// to a file without a place in the manifest yet.
+@derive(Copy, Eq)
+priv enum Stand { Off, Waiting, On }
+/// What a file of the manifest holds: the base data, a history file that no longer counts, or commands since the base.
+@derive(Copy, Eq)
+priv enum PieceKind { Base, History, Incremental }
+
+/// The letter that stands for the kind in a manifest.
+priv fn PieceKind.letter(part: PieceKind) -> u8 {
+    match part {
+        .Base => 98,
+        .History => 104,
+        .Incremental => 105,
+    }
+}
+
+priv fn PieceKind.from_letter(letter: u8) -> Option<PieceKind> {
+    match letter {
+        98 => .Some(.Base),
+        104 => .Some(.History),
+        105 => .Some(.Incremental),
+        _ => .None,
+    }
+}
+
+/// A file in the manifest. start, end: where the stream of changes was, when the manifest says.
+priv struct Piece { priv name: str, priv seq: u64, priv kind: PieceKind, priv start: Option<i64>, priv end: Option<i64> }
+
+priv fn base_piece(name: str, seq: u64) -> Piece {
+    Piece { name: name.clone(), seq, kind: .Base, start: .None, end: .None }
+}
+
+priv fn row_piece(name: str, seq: u64, start: i64) -> Piece {
+    Piece { name: name.clone(), seq, kind: .Incremental, start: .Some(start), end: .None }
+}
+
+/// An offset as a manifest has it, where -1 says nothing.
+priv fn told_offset(x: [u8]) -> Option<i64> {
+    let at = int(x) ?? -1
+    if at == -1 { .None } else { .Some(at) }
+}
+
+/// Where the stream stands some bytes after an offset of a manifest. A place below zero can only be a mistake, and counts as the start.
+priv fn place_in_stream(told: i64, bytes: i64) -> u64 {
+    if told >= 0 { return told.to_u64() + bytes.to_u64() }
+    let place = told + bytes
+    if place < 0 { 0 } else { place.to_u64() }
+}
+
+priv struct Listing { priv base: std.Vec<Piece>, priv past: std.Vec<Piece>, priv rows: std.Vec<Piece>, priv first: u64, priv last: u64 }
+// yes: appendonly. guard: the lock on the folder, and guarded: where that is. rest: bytes in the files before the last. child: the process that writes a
+// base file, or 0. from: where the stream was when the file without a place was begun. wanted: a rewrite was asked for.
+// look: when to see to all this again. again, pause: no try before this, and how many minutes the last wait was. doubt: a
+// sync failed in a file that is still needed. at: the database that the written part of the last file ends at. torn: it ends in
+// the middle of a command, and the rest waits. The rest are settings: whole: aof-load-truncated the other way round.
+/// Estimated command replay time in microseconds. Keep the old base's
+/// contribution until the rewrite installs a new manifest.
+priv struct ReplayTime {
+    priv micros: u64,
+    priv previous: u64,
+    priv measured: u64, // end of the last timed effect in the current buffer
+}
+
+priv struct Files {
+    priv replay: ReplayTime,
+    priv stand: Stand, priv yes: bool, priv name: str, priv folder: str, priv list: Listing, priv guard: i32, priv guarded: str,
+    priv rest: u64, priv child: i32, priv from: i64, priv wanted: bool, priv look: u64, priv again: u64, priv pause: u64, priv doubt: bool, priv at: u64, priv torn: bool,
+    priv plain: bool, priv stamps: bool, priv stamped: u64, priv whole: bool, priv tail: u64, priv calm: bool, priv steps: bool, priv late: bool,
+}
+priv fn no_listing() -> Listing { Listing { base: std.Vec.new<Piece>(), past: std.Vec.new<Piece>(), rows: std.Vec.new<Piece>(), first: 0, last: 0 } }
+priv fn new_files() -> Files {
+    Files {
+        replay: ReplayTime { micros: 0, previous: 0, measured: 0 },
+        stand: Stand.Off, yes: false, name: "appendonly.aof", folder: "appendonlydir", list: no_listing(), guard: -1, guarded: "",
+        rest: 0, child: 0, from: 0, wanted: false, look: 0, again: 0, pause: 0, doubt: false, at: NONE, torn: false,
+        plain: false, stamps: false, stamped: 0, whole: false, tail: 0, calm: false, steps: true, late: false,
+    }
+}
+priv const FILE_MODE: u32 = 420 // rw-r--r--, as Redis has it, so that the folder can change hands
+priv const FOLDER_MODE: u32 = 493 // rwxr-xr-x
+priv const LONG_LINE: u64 = 1024
+priv const PATIENT_AFTER: u64 = 3 // failures in a row before a rewrite waits longer and longer
+priv const LONGEST_PAUSE: u64 = 60 // minutes
+
+// Whether what was written can be promised: a log, or the append-only files when they were asked for. BACKUP uses them too for
+// a while, which promises nothing.
+priv fn keeps_log(s: State) -> bool { if s.save.on && !s.save.plain { true } else { s.aof.yes } }
+priv fn file_in(s: State, name: str) -> str { "${s.aof.folder}/${name}" }
+priv fn passing_file(s: State) -> str { file_in(s,"temp-${s.aof.name}.incr") }
+priv fn listing_name(s: State) -> str { "${s.aof.name}.manifest" }
+priv fn raw_base(s: State) -> str { "temp-rewriteaof-bg-${s.f.process}.aof" }
+priv fn say_files(what: str) needs { std.os.Libc } { bcache.net.say("append-only files: ${what}\n") }
+priv fn away(path: str) needs { std.os.Libc } { try { std.os.Libc.unlink(path)?; () } catch { std.os.Errno { code: _ } => () } }
+
+// ---- settings
+
+// Takes a setting that holds from the start on, from wherever it was read. The answer is why it cannot, or "".
+priv fn take_aof_setting(mut s: State, name: str, v: str) -> str needs { Lua } {
+    let raw: [u8]=v
+    match name {
+        "appendonly" => {
+            if v != "yes" && v != "no" { return NOT_YES }
+            s.aof.yes=v == "yes"
+            ""
+        }
+        "appendfilename" | "appenddirname" | "backupdirname" => {
+            if v == "" { return "${name} can't be empty" }
+            for b in raw { if b == 47 { return "${name} can't be a path, just a ${if name == "appendfilename" { "filename" } else { "dirname" }}" } }
+            match name { "appendfilename" => { s.aof.name=v.clone() }, "appenddirname" => { s.aof.folder=v.clone() }, _ => { s.backup.folder=v.clone() } }
+            ""
+        }
+        "aof-rewrite-cpulist" => { let i=row_of(name); keep_knob(mut s,i,v.clone()); "" }
+        "appendfsync" | "auto-aof-rewrite-min-size" => { let why=set_setting(mut s,name,raw,false,0); if why == "" { set_setting(mut s,name,raw,true,0) } else { why } }
+        _ => { let why=set_knob(mut s,name,raw,false); if why == "" { set_knob(mut s,name,raw,true) } else { why } }
+    }
+}
+priv const AOF_VARIABLES: [(str,str); 15] = [
+    ("BC_APPENDONLY","appendonly"),("BC_APPENDFSYNC","appendfsync"),("BC_APPENDFILENAME","appendfilename"),("BC_APPENDDIRNAME","appenddirname"),("BC_BACKUPDIRNAME","backupdirname"),
+    ("BC_AUTO_AOF_REWRITE_PERCENTAGE","auto-aof-rewrite-percentage"),("BC_AUTO_AOF_REWRITE_MIN_SIZE","auto-aof-rewrite-min-size"),("BC_NO_APPENDFSYNC_ON_REWRITE","no-appendfsync-on-rewrite"),
+    ("BC_AOF_LOAD_TRUNCATED","aof-load-truncated"),("BC_AOF_LOAD_CORRUPT_TAIL_MAX_SIZE","aof-load-corrupt-tail-max-size"),("BC_AOF_USE_RDB_PREAMBLE","aof-use-rdb-preamble"),
+    ("BC_AOF_TIMESTAMP_ENABLED","aof-timestamp-enabled"),("BC_AOF_REWRITE_INCREMENTAL_FSYNC","aof-rewrite-incremental-fsync"),("BC_AOF_REWRITE_CPULIST","aof-rewrite-cpulist"),("BC_BACKUP_SEALED_TTL","backup-sealed-ttl"),
+]
+
+// ---- the manifest
+
+priv fn put_piece(mut out: std.bytes.Bytes, p: Piece) {
+    out.push_str("file ")
+    let raw: [u8]=p.name
+    let odd=false
+    for b in raw { if b <= 32 || b >= 127 || b == 34 || b == 39 || b == 92 { odd=true } }
+    if odd { quoted(mut out, raw) } else { out.push_str(p.name) }
+    out.push_str(" seq "); out.push_u64(p.seq); out.push_str(" type "); out.push_byte(PieceKind.letter(p.kind))
+    if p.start is .Some(start) {
+        out.push_str(" startoffset ${start}")
+        if p.end is .Some(end) { out.push_str(" endoffset ${end}") }
+    }
+    out.push_str("\n")
+}
+priv fn listing_text(l: Listing) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.new()
+    for p in l.base { put_piece(mut out,p) }
+    for p in l.past { put_piece(mut out,p) }
+    for p in l.rows { put_piece(mut out,p) }
+    out
+}
+// Reads a manifest. The answer is the line that is wrong, and why, or "".
+priv fn read_listing(d: [u8], mut l: Listing) -> (u64,str) {
+    let bad="Invalid AOF manifest file format"
+    let words=std.bytes.Bytes.new()
+    let a=std.Vec.new<u64>()
+    let (pos,line)=(0u64,0u64)
+    let highest=0u64
+    while pos < d.len() {
+        line += 1
+        let end=d.find_byte(pos,d.len(),10)
+        if d[pos] == 35 && end-pos < LONG_LINE { pos=end+1; continue }
+        if end == d.len() || end-pos >= LONG_LINE { return (line,"The AOF manifest file contains too long line") }
+        if !split_typed(d[pos..end],mut words,mut a) { return (line,bad) }
+        pos=end+1
+        let v=words.view_of()
+        let n=a.len()/2
+        if n < 6 || n%2 != 0 { return (line,bad) }
+        let name=""
+        let seq=0u64
+        let letter=0u8
+        let from: Option<i64>=.None
+        let to: Option<i64>=.None
+        let i=0u64
+        while i < n {
+            let x=arg(v,a,i+1)
+            if eq(arg(v,a,i),"file") {
+                name=x.to_str() ?? return (line,"The name of a file is not text")
+                for b in x { if b == 47 { return (line,"File can't be a path, just a filename") } }
+            }
+            else if eq(arg(v,a,i),"seq") { seq=num(x) }
+            else if eq(arg(v,a,i),"type") { letter=if x.len() > 0 { x[0] } else { 0 } }
+            else if eq(arg(v,a,i),"startoffset") { from=told_offset(x) }
+            else if eq(arg(v,a,i),"endoffset") { to=told_offset(x) }
+            i += 2
+        }
+        if name == "" || seq == 0 || letter == 0 { return (line,bad) }
+        let .Some(part)=PieceKind.from_letter(letter) else { return (line,"Unknown AOF file type") }
+        let p=Piece { name: name.clone(), seq, kind: part, start: from, end: to }
+        match part {
+            .Base => { if l.base.len() > 0 { return (line,"Found duplicate base file information") }; l.first=seq; l.base.push(move p) }
+            .History => l.past.push(move p),
+            .Incremental => { if seq <= highest { return (line,"Found a non-monotonic sequence number") }; highest=seq; l.last=seq; l.rows.push(move p) }
+        }
+    }
+    if line == 0 { return (0,"Found an empty AOF manifest") }
+    (0,"")
+}
+// Puts a file in the place of another one, so that at any point one of them is there. The answer is the error, or 0.
+priv fn put_listing(folder: str, name: str, l: Listing) -> i32 needs { std.os.Libc, Drive, bcache.net.Mac } {
+    let new="${folder}/temp-${name}"
+    let t=listing_text(l)
+    let fd=-1i32
+    let code=try {
+        fd=std.os.Libc.open(new,std.os.O_WRONLY|std.os.O_CREAT|std.os.O_TRUNC|std.os.O_CLOEXEC,FILE_MODE)?
+        let (_,e)=pour(fd,t.view_of())
+        if e != 0 { fail std.os.Errno { code: e } }
+        Drive.sync(fd)?
+        std.os.Libc.rename(new,"${folder}/${name}")?
+        // It is in place now, so an error from here on takes nothing back.
+        try { folder_to_disk("${folder}/${name}")?; () } catch { std.os.Errno { code: c } => say_files("cannot sync the folder ${folder}: ${reason(c)}") }
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+    if fd >= 0 {
+        let _ = bcache.net.Mac.close(fd)
+        if code != 0 { away(new) }
+    }
+    code
+}
+priv fn keep_listing(s: State, l: Listing) -> i32 needs { std.os.Libc, Drive, bcache.net.Mac } {
+    let code=put_listing(s.aof.folder,listing_name(s),l)
+    if code != 0 { say_files("cannot write the manifest in ${s.aof.folder}: ${reason(code)}") }
+    code
+}
+// Deletes the files that no longer count, and then forgets them. With aof-disable-auto-gc they stay, and the manifest names them.
+priv fn sweep_files(mut s: State) needs { std.os.Libc, Drive, bcache.net.Mac } {
+    if s.aof.list.past.len() == 0 || says_yes(s,"aof-disable-auto-gc") { return }
+    for p in s.aof.list.past { away(file_in(s,p.name)) }
+    s.aof.list.past.clear()
+    let _ = keep_listing(s,s.aof.list)
+}
+
+// ---- the folder
+
+// Makes a folder unless it is there. The answer is the error, or 0.
+priv fn make_folder(path: str) -> i32 needs { std.os.Libc, Disk } {
+    try { new_folder(path)?; 0i32 } catch { std.os.Errno { code } => {
+        if code != std.os.EEXIST { return code }
+        try { let _ = std.os.list_dir(path)?; 0i32 } catch { std.os.Errno { code: c } => c }
+    } }
+}
+priv fn files_of(path: str) -> std.Vec<str> needs { std.os.Libc } {
+    let v=std.Vec.new<str>()
+    let all=try { std.os.list_dir(path)? } catch { std.os.Errno { code: _ } => return v }
+    for x in all { v.push(x.name.clone()) }
+    v
+}
+// The manifest goes first, so that a folder with one always has the files it names, whenever a crash comes.
+priv fn remove_listing(path: str, manifest: str) needs { std.os.Libc, bcache.net.Mac } {
+    away("${path}/${manifest}")
+    try { folder_to_disk("${path}/${manifest}")?; () } catch { std.os.Errno { code: _ } => () }
+}
+priv fn empty_folder(path: str, manifest: str) needs { std.os.Libc, bcache.net.Mac } {
+    remove_listing(path,manifest)
+    for name in files_of(path) { away("${path}/${name}") }
+}
+// Has the folder ready, for this server alone. Two servers that write to the same files would spoil them.
+priv fn enter_folder(mut s: State) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
+    let code=make_folder(s.aof.folder)
+    if code != 0 { say_files("cannot make the folder ${s.aof.folder}: ${reason(code)}"); return false }
+    // `dir` may have changed since.
+    let place="${here()}/${s.aof.folder}"
+    if s.aof.guard >= 0 && s.aof.guarded == place { return true }
+    let fd=try { std.os.Libc.open(s.aof.folder,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)? } catch { std.os.Errno { code: c } => { say_files("cannot open the folder ${s.aof.folder}: ${reason(c)}"); return false } }
+    let held=try { std.os.Libc.flock(fd,ALONE)?; 0i32 } catch { std.os.Errno { code: c } => c }
+    if held == std.os.EAGAIN { let _ = bcache.net.Mac.close(fd); say_files("another server is using ${s.aof.folder}"); return false }
+    leave_folder(mut s)
+    s.aof.guard=fd
+    s.aof.guarded=place
+    true
+}
+priv fn leave_folder(mut s: State) needs { bcache.net.Mac } { if s.aof.guard >= 0 { let _ = bcache.net.Mac.close(s.aof.guard); s.aof.guard=-1 } }
+priv fn size_at(path: str) -> i64 needs { std.os.Libc, Disk, bcache.net.Mac } {
+    let fd=try { std.os.Libc.open(path,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)? } catch { std.os.Errno { code: _ } => return -1 }
+    let n=try { Disk.lseek(fd,0,2)? } catch { std.os.Errno { code: _ } => -1 }
+    let _ = bcache.net.Mac.close(fd)
+    n
+}
+/// The length of the file, or 0 when it cannot be told.
+priv fn size_or_zero(path: str) -> u64 needs { std.os.Libc, Disk, bcache.net.Mac } {
+    let n = size_at(path)
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+// ---- start
+
+// Reads the manifest, when there is one. False, with the reason printed, when it is no good.
+priv fn learn_files(mut s: State) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
+    let listing=file_in(s,listing_name(s))
+    let l=no_listing()
+    let fd=try {
+        std.os.Libc.open(listing,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)?
+    } catch { std.os.Errno { code } => {
+        // Only a missing manifest permits the creation of a new base.
+        if code != std.os.ENOENT { say_files("cannot open ${listing}: ${reason(code)}"); return false }
+        -1
+    } }
+    if fd >= 0 {
+        defer bcache.net.shut(fd)
+        let size=try { Disk.lseek(fd,0,2)? } catch { std.os.Errno { code } => { say_files("cannot measure ${listing}: ${reason(code)}"); return false } }
+        let d=std.bytes.Bytes.zeroed(size.to_u64())
+        let code=if d.len() > 0 { fetch(fd,mut d,0,d.len()) } else { 0 }
+        if code != 0 { say_files("cannot read ${listing}: ${reason(code)}"); return false }
+        let (line,why)=read_listing(d.view_of(),mut l)
+        if why != "" { say_files("the manifest ${listing} is wrong at line ${line}: ${why}. Nothing is changed"); return false }
+    }
+    s.aof.list=move l
+    true
+}
+priv fn empty_listing(l: Listing) -> bool { l.base.len() == 0 && l.rows.len() == 0 }
+
+priv fn adopt_old_file(mut s: State) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    // One old file, from before there were folders, becomes the first base file.
+    let recorded=s.aof.list.base.len() == 1 && s.aof.list.past.len()+s.aof.list.rows.len() == 0
+    if empty_listing(s.aof.list) || (recorded && s.aof.list.base[0].name == s.aof.name && size_at(file_in(s,s.aof.name)) < 0) {
+        let n=no_listing()
+        n.base.push(base_piece(s.aof.name,1))
+        n.first=1
+        if keep_listing(s,n) != 0 { return false }
+        s.aof.list=move n
+        let code=try { std.os.Libc.rename(s.aof.name,file_in(s,s.aof.name))?; folder_to_disk(file_in(s,s.aof.name))?; 0i32 } catch { std.os.Errno { code: c } => c }
+        if code != 0 { say_files("cannot move ${s.aof.name} to ${s.aof.folder}: ${reason(code)}"); return false }
+        say_files("${s.aof.name} was moved to ${s.aof.folder}, where it is the base file now")
+    }
+    true
+}
+
+// Loads the files and opens the last one. False, with the reason printed, when the server must not start.
+priv fn begin_files(mut s: State, now: u64, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    s.save.plain=true
+    // Before anything is read: what looks like a torn end may be a write of another server that is still going on.
+    if !enter_folder(mut s) { return false }
+    let old=size_at(s.aof.name) >= 0
+    if !learn_files(mut s) { return false }
+    if old && !adopt_old_file(mut s) { return false }
+    if !empty_listing(s.aof.list) && !load_files(mut s,now,look) { return false }
+    s.save.name=s.aof.folder.clone()
+    let code=if empty_listing(s.aof.list) { first_base(mut s,now) } else { 0 }
+    if code == 0 { code=open_last(mut s) }
+    if code != 0 { say_files("cannot begin the files in ${s.aof.folder}: ${reason(code)}"); return false }
+    sweep_files(mut s)
+    s.save.root=s.aof.rest+s.save.size
+    s.save.synced=now
+    // The last server may have stopped before it synced what was just read.
+    s.save.dirty=true
+    s.save.on=true
+    s.aof.stand=Stand.On
+    s.fx.db=NONE
+    s.aof.at=0
+    retune(mut s)
+    true
+}
+priv fn first_base(mut s: State, now: u64) -> i32 needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    let name=base_file(s,s.aof.list.first+1)
+    let raw=raw_base(s)
+    let code=write_base(mut s,raw,now)
+    if code != 0 { return code }
+    try { std.os.Libc.rename(raw,file_in(s,name))?; 0i32 } catch { std.os.Errno { code: c } => { return c } }
+    s.aof.list.first += 1
+    let seq=s.aof.list.first
+    s.aof.list.base.push(base_piece(name,seq))
+    0
+}
+priv fn base_file(s: State, seq: u64) -> str { "${s.aof.name}.${seq}.base.${if s.aof.plain { "aof" } else { "rdb" }}" }
+priv fn row_name(s: State, seq: u64) -> str { "${s.aof.name}.${seq}.incr.aof" }
+// Opens the last of the files to go on writing, or a new one.
+priv fn open_last(mut s: State) -> i32 needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if s.aof.list.rows.len() == 0 {
+        s.aof.list.last += 1
+        let seq=s.aof.list.last
+        let name=row_name(s,seq)
+        s.aof.list.rows.push(row_piece(name,seq,s.r.offset.to_i64()))
+    }
+    let name=s.aof.list.rows[s.aof.list.rows.len()-1].name.clone()
+    let code=try { s.save.fd=open_row(file_in(s,name),false)?; s.save.size=Disk.lseek(s.save.fd,0,2)?.to_u64(); 0i32 } catch { std.os.Errno { code: c } => c }
+    if code != 0 { return code }
+    s.save.path=file_in(s,name)
+    s.aof.rest=0
+    for p in s.aof.list.base { s.aof.rest=s.aof.rest+size_or_zero(file_in(s,p.name)) }
+    for i in 0..s.aof.list.rows.len()-1 { s.aof.rest=s.aof.rest+size_or_zero(file_in(s,s.aof.list.rows[i].name)) }
+    keep_listing(s,s.aof.list)
+}
+priv fn open_row(path: str, fresh: bool) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let append=if std.os.linux() { LINUX_APPEND } else { APPEND }
+    std.os.Libc.open(path,std.os.O_RDWR|std.os.O_CREAT|std.os.O_CLOEXEC|append|(if fresh { std.os.O_TRUNC } else { 0 }),FILE_MODE)?
+}
+
+// ---- loading
+
+priv fn load_files(mut s: State, now: u64, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    let names=std.Vec.new<str>()
+    for p in s.aof.list.base { names.push(p.name.clone()) }
+    for p in s.aof.list.rows { names.push(p.name.clone()) }
+    let total=0i64
+    for name in names {
+        let n=size_at(file_in(s,name))
+        if n < 0 { say_files("${file_in(s,name)} is in the manifest and not in the folder. Not starting"); return false }
+        total += n
+    }
+    if total > 0 {
+        begin_loading(mut s,total.to_u64())
+        s.k.limit=NONE
+        s.k.evicts=false
+        s.k.base=0
+        s.fx.replaying=true
+        s.client.entered=true // the files are the server's own
+        s.client.db=0
+        let good=true
+        for i in 0..names.len() { if good { good=load_file(mut s,file_in(s,names[i]),i+1 == names.len(),look) } }
+        end_loading(mut s)
+        s.fx.replaying=false
+        s.client.db=0
+        if !good { return false }
+        let base=s.k.base
+        settle_dates(mut s,base,now)
+    }
+    // The stream goes on where it was. What the manifest says of its end holds only until the file grows.
+    let at=s.aof.list.rows.len()
+    if at > 0 {
+        let p=s.aof.list.rows[at-1].clone()
+        if p.end is .Some(end) {
+            s.r.offset=place_in_stream(end, 0)
+            s.aof.list.rows[at-1].end=.None
+        } else if p.start is .Some(start) {
+            let n=size_at(file_in(s,p.name))
+            if n >= 0 { s.r.offset=place_in_stream(start, n) }
+        }
+    }
+    true
+}
+/// Load one AOF segment and release its descriptor even if measuring it fails.
+priv fn load_file(mut s: State, path: str, last: bool, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, bcache.net.Mac } {
+    let fd = try {
+        std.os.Libc.open(path, std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?
+    } catch { std.os.Errno { code } => {
+        say_files("cannot open ${path}: ${reason(code)}. Not starting")
+        return false
+    } }
+    defer bcache.net.shut(fd)
+    let size = try { Disk.lseek(fd, 0, 2)?.to_u64() } catch { std.os.Errno { code } => {
+        say_files("cannot read ${path}: ${reason(code)}. Not starting")
+        return false
+    } }
+    let r = Reader { fd, size, place: 0, buf: std.bytes.Bytes.new(), at: 0, code: 0 }
+    let good = load_reader(mut s, mut r, path, last, look)
+    s.z.filling.past += r.size
+    good
+}
+
+/// A command or note starting here, or why it cannot be read.
+priv enum Written { Command { end: u64 }, Note { end: u64 }, Partial, Damaged }
+
+// Match Redis's file reader: only the start of a line of numbers counts, and the bytes after each word are unchecked.
+priv fn written(d: [u8], pos: u64, last: bool, mut a: std.Vec<u64>) -> Written {
+    a.clear()
+    let e = number_line(d, pos, last)
+    if d[pos] != 42 { return .Damaged }
+    if e == 0 || pos + 1 == d.len() { return .Partial }
+    let n = digits_at(d, pos + 1)
+    if n == 0 { return .Damaged }
+    let at = e
+    for _ in 0..n {
+        if at >= d.len() { return .Partial }
+        if d[at] != 36 { return .Damaged }
+        let from = number_line(d, at, false)
+        if from == 0 { return .Partial }
+        let to = from + digits_at(d, at + 1)
+        if to + 2 > d.len() { return .Partial }
+        a.push(from)
+        a.push(to)
+        at = to + 2
+    }
+    .Command { end: at }
+}
+
+priv fn next_record(d: [u8], pos: u64, mut a: std.Vec<u64>) -> Written {
+    if pos >= d.len() { return .Partial }
+    if d[pos] != 35 { return written(d, pos, false, mut a) }
+    let end = d.find_byte(pos, d.len(), 10)
+    if end < d.len() { .Note { end: end + 1 } } else { .Partial }
+}
+// Where the line after this one starts, or 0. Redis takes a line without an end for as long as its room for one.
+priv fn number_line(d: [u8], pos: u64, last: bool) -> u64 {
+    let most=if pos+ROOM < d.len() { pos+ROOM } else { d.len() }
+    let e=d.find_byte(pos,most,10)
+    if e < most { e+1 } else if most == pos+ROOM || last { most } else { 0 }
+}
+priv const ROOM: u64 = 127
+priv fn digits_at(d: [u8], pos: u64) -> u64 {
+    let (n,at)=(0u64,pos)
+    while at < d.len() && d[at] >= 48 && d[at] <= 57 && n < 1000000000000 { n=10*n+(d[at]-48).to_u64(); at += 1 }
+    n
+}
+// Where the next unread command of the file starts.
+priv fn read_to(r: Reader) -> u64 { r.place-(r.buf.len()-r.at) }
+priv enum LogEnd { Complete, Partial { begun: bool, note: bool }, Damaged { ahead: u64 } }
+
+priv fn load_reader(mut s: State, mut r: Reader, path: str, last: bool, look: |mut State, u64| -> bool) -> bool needs { bcache.net.Mac, Lua, Outside, std.os.Libc, Disk } {
+    if r.size == 0 { return true }
+    let _ = read_more(mut r)
+    s.client.db = 0
+    if r.buf.view_of().starts_with(b"REDIS") {
+        if !read_snapshot(mut s, mut r, path, 0, "append-only files", look) { return false }
+    }
+    let start = std.perf.now_ns()
+    let .Some(end) = replay_commands(mut s, mut r, path, look) else { return false }
+    s.aof.replay.micros += (std.perf.now_ns() - start) / 1000
+    judge_end(s, r, path, last, end)
+}
+
+/// Replay complete commands and transactions. Leave the reader at the first byte still to judge.
+priv fn replay_commands(mut s: State, mut r: Reader, path: str, look: |mut State, u64| -> bool) -> Option<LogEnd> needs { Lua, Outside, std.os.Libc } {
+    let a = std.Vec.new<u64>()
+    let out = std.bytes.Bytes.new()
+    let ahead = 0u64 // bytes already checked in a transaction
+    let begun = false
+    let torn = false
+    let faults = 0u64
+    loop {
+        let pos = r.at + ahead
+        let end = match next_record(r.buf.view_of(), pos, mut a) {
+            .Command { end } => end,
+            .Note { end } => {
+                if begun { ahead = end - r.at } else { r.at = end }
+                continue
+            }
+            .Partial => { if read_more(mut r) { continue }; break }
+            .Damaged => { torn = true; break }
+        }
+        let d = r.buf.view_of()
+        let word = arg(d, a, 0)
+        if eq(word, "multi") { begun = true; ahead = end - r.at; continue }
+        let exec = eq(word, "exec")
+        if !exec && begun { ahead = end - r.at; continue }
+        let from = if exec { r.at } else { pos }
+        if !replay_span(d, from, end, begun, mut s, mut a, mut out, mut faults, path) { return .None }
+        begun = false
+        ahead = 0
+        r.at = end
+        if !look(mut s, read_to(r)) { return .None }
+    }
+    if r.code != 0 { say_files("cannot read ${path}: ${reason(r.code)}. Not starting"); return .None }
+    let left = r.at + ahead
+    let note = left < r.buf.len() && r.buf.view_of()[left] == 35
+    if !torn && !note && left < r.buf.len() {
+        torn = written(r.buf.view_of(), left, true, mut a) is .Damaged
+    }
+    if faults > 0 { say_files("${faults} commands in ${path} gave an error, and were passed over") }
+    if torn { .Some(.Damaged { ahead }) }
+    else if read_to(r) == r.size { .Some(.Complete) }
+    else { .Some(.Partial { begun, note }) }
+}
+
+/// Run a span that was already checked, masking transaction framing from command replay.
+priv fn replay_span(d: [u8], from: u64, end: u64, begun: bool, mut s: State, mut a: std.Vec<u64>, mut out: std.bytes.Bytes, mut faults: u64, path: str) -> bool needs { Lua, Outside, std.os.Libc } {
+    s.tx.whole = begun
+    let at = from
+    while at < end {
+        // The scan above established that this record and its delimiter are in the buffer.
+        match next_record(d, at, mut a) {
+            .Note { end: next } => { at = next; continue }
+            .Command { end: next } => { at = next }
+            _ => { s.tx.whole = false; return false }
+        }
+        let why = take_command(d, a, a.len() / 2, mut s, mut out, mut faults, path)
+        if why != "" {
+            s.tx.whole = false
+            say_files("${why} Not starting, and the file is unchanged")
+            return false
+        }
+    }
+    s.tx.whole = false
+    true
+}
+
+priv fn judge_end(s: State, r: Reader, path: str, last: bool, end: LogEnd) -> bool needs { std.os.Libc, Disk } {
+    if end is .Complete { return true }
+    let sure = read_to(r)
+    let lost = r.size - sure
+    match end {
+        .Damaged { ahead } => {
+            // Cut an unfinished transaction from its start, but measure corruption after its checked bytes.
+            let odd = lost - ahead
+            if !(s.aof.tail > 0 && odd < s.aof.tail) {
+                say_files("${path} is damaged after byte ${sure}: what follows is not a command. Not starting, and the file is unchanged. Make a copy and use redis-check-aof --fix on the manifest, or set aof-load-corrupt-tail-max-size to more than ${odd} to have the end cut off")
+                return false
+            }
+        }
+        .Partial { begun, note } => {
+            if s.aof.whole && (begun || !note) {
+                say_files("${path} ends in the middle of a command or a transaction, after byte ${sure}. Not starting, since aof-load-truncated is no")
+                return false
+            }
+        }
+        .Complete => (),
+    }
+    if !last { say_files("${path} ends too early, and it is not the last file. Not starting, and the file is unchanged"); return false }
+    if !cut_end(r.fd, path, sure) { return false }
+    let torn = end is .Damaged { .. }
+    say_files("${path} ended in the middle of ${if torn { "something that is not a command" } else { "a command or a transaction" }}. Its last ${lost} bytes were cut off and the rest was loaded")
+    true
+}
+
+priv fn cut_end(fd: i32, path: str, sure: u64) -> bool needs { std.os.Libc, Disk } {
+    let code = try { Disk.ftruncate(fd, sure.to_i64())?; to_disk(fd)?; 0i32 } catch { std.os.Errno { code: c } => c }
+    if code != 0 { say_files("cannot shorten ${path}: ${reason(code)}. Not starting"); return false }
+    true
+}
+// Runs one command of a file. The answer is why loading cannot go on, or "". As in Redis a command that gives an error is passed over.
+priv fn take_command(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, mut faults: u64, path: str) -> str needs { Lua, Outside, std.os.Libc } {
+    let name=lowered(arg(d,a,0))
+    if name == "multi" || name == "exec" { return "" }
+    if beyond_last(s,d,a,n) { return "${path} uses database ${num(arg(d,a,1))}, and there are only ${s.k.databases} here. Set BC_DATABASES to ${num(arg(d,a,1))+1} or more." }
+    if any_command(s.commands,arg(d,a,0)) is .None { let t=std.bytes.Bytes.new(); quote(mut t,arg(d,a,0),128); return "${path} has the command '${t.into_str_lossy()}', which is unknown." }
+    out.clear()
+    // With the clock at 0 every date is a time of day. A span of time, which only old files have, counts from today.
+    let _ = run(d,a,n,mut s,mut out,if spans(name,d,a,n) { s.k.wall/1000 } else { 0 })
+    if out.len() > 0 && out.view_of()[0] == 45 {
+        if faults == 0 { let t=std.bytes.Bytes.new(); quote(mut t,out.view_range(0,out.len()-2),256); say_files("${path}: ${name}: ${t.into_str_lossy()}") }
+        faults += 1
+    }
+    ""
+}
+// Whether a command names a span of time and not a date.
+priv fn spans(name: str, d: [u8], a: std.Vec<u64>, n: u64) -> bool {
+    match name {
+        "expire" | "pexpire" | "setex" | "psetex" | "hexpire" | "hpexpire" | "sexpire" | "spexpire" => true
+        "restore" => { if n < 5 { return n == 4 && arg(d,a,2) != b"0" }; for i in 4..n { if eq(arg(d,a,i),"absttl") { return false } }; arg(d,a,2) != b"0" }
+        "set" | "getex" | "hsetex" | "hgetex" | "msetex" | "saddex" => { for i in 2..n { if eq(arg(d,a,i),"ex") || eq(arg(d,a,i),"px") { return true } }; false }
+        _ => false
+    }
+}
+
+// ---- writing, between two rounds
+
+// Moves what commands did since the last time into the buffer of the log. False when it is not well formed.
+priv fn gather_effects(mut s: State) -> bool needs { std.os.Libc } {
+    pass_on(mut s)
+    let from=s.save.told
+    if s.fx.out.len() <= from { return true }
+    s.save.told=s.fx.out.len()
+    s.save.records += 1
+    let kept=std.bytes.Bytes.new()
+    if s.fx.messages {
+        let .Some(rest) = pub_persisted(s.fx.out.view_range(from,s.fx.out.len())) else { bcache.net.say("${s.save.tag}: malformed effect stream\n"); return false }
+        kept=move rest
+    }
+    let d=if s.fx.messages { kept.view_of() } else { s.fx.out.view_range(from,s.fx.out.len()) }
+    if d.len() == 0 { return true }
+    if s.aof.yes && !s.r.feeding && !follows(s) {
+        s.r.offset += logged_commands(d)
+    }
+    if s.save.plain {
+        if s.aof.stamps && s.k.wall/1000000 != s.aof.stamped { s.aof.stamped=s.k.wall/1000000; put_stamp(mut s.save.held,s.aof.stamped) }
+        s.save.held.push_bytes(d)
+    } else {
+        let place=s.save.size+s.save.held.len()
+        seal(mut s.save.held,place,d)
+    }
+    true
+}
+priv fn put_stamp(mut out: std.bytes.Bytes, seconds: u64) { out.push_str("#TS:"); out.push_u64(seconds); out.push_str("\r\n") }
+// Writes and syncs all there is, whatever the settings say. The answer is the error, or 0.
+priv fn settle_file(mut s: State, now: u64) -> i32 needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if !gather_effects(mut s) { return std.os.EIO }
+    let (sync,calm)=(s.save.sync,s.aof.calm)
+    s.save.sync=Sync.Always
+    s.aof.calm=false
+    put_down(mut s,now)
+    s.save.sync=sync
+    s.aof.calm=calm
+    if s.save.error != 0 { s.save.error } else if s.save.held.len() > 0 || s.save.suspect { std.os.EIO } else { 0 }
+}
+// Whether a copy of the process is at work, one of which is enough.
+priv fn twin_out(s: State) -> bool { s.aof.child != 0 || s.snap.child != 0 || s.r.twins.len() > 0 }
+// Goes on with a new file. The one before gets no more commands.
+priv fn next_row(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    let old=settle_file(mut s,now)
+    // A suspect segment may still have an unwritten tail. Keep it on
+    // this descriptor for retry, including any partially written record.
+    if s.save.suspect && s.save.held.len() > 0 { return false }
+    if old != 0 && !s.save.suspect {
+        // What the file did not take goes to one of its own, so that no file begins with commands that a base file has too.
+        say_files("the last file does not take what is left: ${reason(old)}")
+        if s.aof.torn { return false }
+        let left=if s.aof.at == NONE { std.bytes.Bytes.new() } else { words(["SELECT","${s.aof.at}"]) }
+        left.push_bytes(s.save.held.view_of())
+        let synced=try { Drive.sync(s.save.fd)?; true } catch { std.os.Errno { code: _ } => false }
+        if !synced { s.aof.doubt=true }
+        if !open_next(mut s,now) { return false }
+        s.save.held=move left
+        // An older segment can still be in doubt. Only this new segment
+        // must be complete before we can start rebuilding the base.
+        let code = settle_file(mut s,now)
+        if code != 0 && (!s.aof.doubt || s.save.suspect || s.save.dirty || s.save.held.len() > 0) { return false }
+    }
+    open_next(mut s,now)
+}
+priv fn open_next(mut s: State, now: u64) -> bool needs { std.os.Libc, Drive, bcache.net.Mac } {
+    let seq=s.aof.list.last+1
+    let name=row_name(s,seq)
+    let fd=try { open_row(file_in(s,name),true)? } catch { std.os.Errno { code } => { say_files("cannot make ${file_in(s,name)}: ${reason(code)}"); return false } }
+    s.aof.list.rows.push(row_piece(name,seq,s.r.offset.to_i64()))
+    if keep_listing(s,s.aof.list) != 0 {
+        s.aof.list.rows.truncate(s.aof.list.rows.len()-1)
+        let _ = bcache.net.Mac.close(fd)
+        away(file_in(s,name))
+        return false
+    }
+    s.aof.list.last=seq
+    let _ = bcache.net.Mac.close(s.save.fd)
+    s.aof.rest += s.save.size
+    if s.save.suspect { s.aof.doubt=true; s.save.suspect=false }
+    hold_file(mut s,fd,file_in(s,name),now)
+    true
+}
+priv fn hold_file(mut s: State, fd: i32, path: str, now: u64) {
+    s.save.fd=fd
+    s.save.path=path.clone()
+    s.save.size=0
+    s.save.held.clear()
+    s.save.dirty=false
+    s.save.synced=now
+    s.aof.stamped=0
+    s.aof.at=NONE
+    s.aof.torn=false
+    // Each file names its database first.
+    s.fx.db=NONE
+}
+priv fn ready_folder(mut s: State) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
+    // While the folder was not this server's, others may have written there.
+    let new=s.aof.guard < 0
+    if !enter_folder(mut s) { return false }
+    if new && !learn_files(mut s) { leave_folder(mut s); return false }
+    true
+}
+
+// While the child writes the base, later commands must go to a separate log.
+priv fn open_rewrite_log(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    pass_on(mut s)
+    if s.aof.stand == Stand.On { return next_row(mut s,now) }
+    else if s.aof.stand == Stand.Waiting {
+        let path=passing_file(s)
+        let fd=try { open_row(path,true)? } catch { std.os.Errno { code } => { say_files("cannot make ${path}: ${reason(code)}"); return false } }
+        s.save.plain=true
+        s.save.tag="append-only files"
+        s.save.name=s.aof.folder.clone()
+        s.save.on=true
+        s.save.error=0
+        s.save.suspect=false
+        s.save.told=s.fx.out.len() // the base file will have all that
+        s.aof.from=s.r.offset.to_i64()
+        hold_file(mut s,fd,path,now)
+        retune(mut s)
+    }
+    true
+}
+
+// Begins a rewrite: new commands go to a new file, and a copy of the process writes what is stored now.
+priv fn rewrite_files(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if twin_out(s) || s.backup.stand == Phase.Snapshotting || s.backup.stand == Phase.Incrementing { return false }
+    s.aof.look=now+20
+    if !ready_folder(mut s) || !open_rewrite_log(mut s,now) { return failed_rewrite(mut s,false) }
+    let raw=raw_base(s)
+    open_pace(mut s,raw)
+    let start=std.perf.now_ns()
+    let pid=Twin.fork()
+    if pid == 0 {
+        close_all_but(s,s.snap.pace,s.own.fd)
+        s.own.copy=true
+        let code=write_base(mut s,raw,now)
+        tell_pace(mut s,0,true)
+        Twin.leave(if code == 0 { 0 } else { 1 })
+    }
+    spike_since(mut s,"fork",start)
+    if pid < 0 { close_pace(mut s); say_files("the system could not make a copy of the process"); return failed_rewrite(mut s,false) }
+    s.f.twins += 1
+    s.f.twin_took=(std.perf.now_ns()-start)/1000
+    s.aof.replay.previous = s.aof.replay.micros
+    s.aof.replay.micros = 0
+    s.aof.child=pid
+    s.copy.count += 1
+    s.aof.wanted=false
+    s.copy.began=bcache.net.wall()
+    true
+}
+// Writes the data of now to a file of its own, and to the disk. The answer is the error, or 0.
+priv fn write_base(mut s: State, path: str, now: u64) -> i32 needs { Disk, std.os.Libc, Drive, bcache.net.Mac } {
+    let fd=-1i32
+    let code=try {
+        fd=open_row(path,true)?
+        let w=Sink { fd, socket: false, sent: 0, data: true, code: true, at: NONE, base: true, steps: s.aof.steps, kept: 0 }
+        let e=if s.aof.plain { pour_commands(mut s,mut w,now) } else { pour_snapshot(mut s,mut w,now) }
+        if e != 0 { fail std.os.Errno { code: e } }
+        Drive.sync(fd)?
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+    if fd >= 0 { let _ = bcache.net.Mac.close(fd) }
+    if code != 0 { say_files("cannot write ${path}: ${reason(code)}"); away(path) }
+    code
+}
+// Everything stored, as commands.
+priv fn pour_commands(mut s: State, mut w: Sink, now: u64) -> i32 needs { Disk, std.os.Libc, bcache.net.Mac } {
+    let out=std.bytes.Bytes.with_capacity(2*SNAP_PIECE)
+    if s.aof.stamps { put_stamp(mut out,s.k.wall/1000000) }
+    put_libraries(mut out,s)
+    let home=s.k.db
+    let wrote=0u64
+    for db in 0..shelves(s.k) {
+        turn_to(mut s.k,db)
+        if s.k.cache.rows.len() == 0 || (s.c.on && db > 0) { continue }
+        out.push_bytes(words(["SELECT","${db}"]).view_of())
+        for i in 0..s.k.cache.rows.len() {
+            let due=expiry(s.k,i)
+            if due != 0 && due < now { continue }
+            wrote += 1
+            let at=0u64
+            while at != NONE {
+                at=portion(s.k,i,at,mut out)
+                if out.len() < SNAP_PIECE { continue }
+                let e=drain(mut w,out.view_of())
+                if e != 0 { turn_to(mut s.k,home); return e }
+                tell_pace(mut s,wrote,false)
+                if out.cap() > 8*SNAP_PIECE { out=std.bytes.Bytes.with_capacity(2*SNAP_PIECE) } else { out.clear() }
+            }
+            blessing(s.k,name_of(s.k.cache,i),mut out)
+        }
+    }
+    turn_to(mut s.k,home)
+    drain(mut w,out.view_of())
+}
+/// Sees whether the process that writes the base file is done, and ends the rewrite when it is.
+priv fn reap_rewrite(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    let status = Status { v: 0 }
+    let pid = Twin.waitpid(s.aof.child, mut status, 1)
+    hear_pace(mut s, s.k.wall / 1000000)
+    if pid == 0 {
+        s.aof.look = now + 20
+        return
+    }
+    s.aof.child = 0
+    if pid > 0 && status.v == 0 { s.own.rewrite = s.own.now }
+    close_pace(mut s)
+    let why = if pid < 0 {
+        "it was lost"
+    } else if status.v == 0 {
+        ""
+    } else if status.v & 127 != 0 {
+        "child terminated by signal ${status.v & 127}"
+    } else {
+        "child exited with code ${status.v / 256 & 255}"
+    }
+    end_rewrite(mut s, why, now)
+}
+
+/// Whether the files have grown enough since the last base file to ask for a rewrite.
+priv fn has_grown(s: State) -> bool {
+    if s.aof.stand != Stand.On || s.save.growth == 0 || s.aof.wanted { return false }
+    let size = s.aof.rest + s.save.size
+    let root = if s.save.root == 0 { 1 } else { s.save.root }
+    size > (if s.save.least == NONE { 0 } else { s.save.least }) && size / root >= 1 && (size - root) * 100 / root >= s.save.growth
+}
+
+// Looks after the files between two rounds: the copy of the process, BACKUP, and rewrites that are due.
+priv fn tend_files(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if s.save.on && !s.save.plain { return }
+    if s.aof.child != 0 && now >= s.aof.look { reap_rewrite(mut s,now) }
+    tend_backup(mut s,now)
+    if backing_up(s) || twin_out(s) { if s.aof.look <= now { s.aof.look=now+20 }; return }
+    if s.save.on && s.save.suspect && now >= s.save.retry && !s.aof.wanted { s.aof.wanted=true }
+    if (s.aof.wanted || has_grown(s)) && now >= s.aof.look && !held_off(mut s,now) { let _ = rewrite_files(mut s,now) }
+}
+// Whether the last tries failed so often that the next one waits.
+priv fn held_off(mut s: State, now: u64) -> bool needs { std.os.Libc } {
+    if s.copy.failures < PATIENT_AFTER { s.aof.pause=0; s.aof.again=0; return false }
+    if s.aof.again != 0 { if now < s.aof.again { return true }; s.aof.again=0; return false }
+    s.aof.pause=if s.aof.pause == 0 { 1 } else if 2*s.aof.pause > LONGEST_PAUSE { LONGEST_PAUSE } else { 2*s.aof.pause }
+    s.aof.again=now+60000*s.aof.pause
+    say_files("a rewrite failed ${s.copy.failures} times in a row, so the next one waits ${s.aof.pause} minutes")
+    true
+}
+// When to look again, or 0. A moment that has passed stays that moment: one that moves on with the clock never comes while
+// commands keep coming.
+priv fn files_alarm(s: State, now: u64) -> u64 {
+    if s.aof.child != 0 || s.backup.stand == Phase.Pending { return if s.aof.look == 0 { 1 } else { s.aof.look } }
+    if s.aof.wanted && !backing_up(s) { return if s.aof.again > now { s.aof.again } else if s.aof.look > now { s.aof.look } else { 1 } }
+    backup_alarm(s,now)
+}
+priv fn place_rewrite(mut s: State, mut l: Listing, raw: str, name: str, waited: bool, mut path: str) -> i32 needs { std.os.Libc } {
+    try {
+        let start=std.perf.now_ns()
+        std.os.Libc.rename(raw,file_in(s,name))?
+        spike_since(mut s,"aof-rename",start)
+        if waited {
+            l.last += 1
+            let row=row_name(s,l.last)
+            path=file_in(s,row)
+            let start=std.perf.now_ns()
+            std.os.Libc.rename(passing_file(s),path)?
+            spike_since(mut s,"aof-rename",start)
+            l.rows.push(row_piece(row,l.last,s.aof.from))
+        }
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+}
+
+// The current incremental file remains live unless append-only logging is off.
+priv fn retire_files(mut l: Listing, name: str, stand: Stand) {
+    let past=std.Vec.new<Piece>()
+    let keep=if stand == Stand.Off { l.rows.len() } else { l.rows.len()-1 }
+    for i in 0..keep { let p=l.rows[keep-1-i].clone(); p.kind=.History; past.push(move p) }
+    for p in l.base { let q=p.clone(); q.kind=.History; past.push(move q) }
+    for p in l.past { past.push(p.clone()) }
+    let rows=std.Vec.new<Piece>()
+    for i in keep..l.rows.len() { rows.push(l.rows[i].clone()) }
+    l.past=move past
+    l.rows=move rows
+    l.base.clear()
+    l.base.push(base_piece(name,l.first))
+}
+
+// Puts the new base file in its place, or takes back what the rewrite began when `why` says that it failed.
+priv fn end_rewrite(mut s: State, why: str, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    let raw = raw_base(s)
+    let wall = bcache.net.wall()
+    s.copy.took = gone_by(wall, s.copy.began) / 1000
+    if why != "" {
+        say_files("the rewrite failed: ${why}")
+        away(raw)
+        let _ = failed_rewrite(mut s, true)
+        backup_lost(mut s, why)
+        return
+    }
+    let l = s.aof.list.clone()
+    let waited = s.aof.stand == Stand.Waiting
+    l.first += 1
+    let name = base_file(s, l.first)
+    let path = "" // where the commands since the base are, when they had no place in the manifest
+    if publish_rewrite(mut s, mut l, raw, name, waited, mut path) != 0 {
+        // The manifest does not know these names, so nothing is lost with them.
+        away(raw)
+        away(file_in(s, name))
+        if waited && path != "" { away(path) }
+        let _ = failed_rewrite(mut s, true)
+        backup_lost(mut s, "AOFRW failed to persist files")
+        return
+    }
+    s.aof.replay.previous = 0
+    s.aof.list = move l
+    adopt_rewrite(mut s, name, waited, path)
+}
+
+/// Renames the new files to their places and writes the manifest that names them. The answer is the error, or 0.
+priv fn publish_rewrite(mut s: State, mut l: Listing, raw: str, name: str, waited: bool, mut path: str) -> i32 needs { std.os.Libc, Drive, bcache.net.Mac } {
+    let code = place_rewrite(mut s, mut l, raw, name, waited, mut path)
+    if code != 0 {
+        say_files("cannot put ${name} in its place: ${reason(code)}")
+        return code
+    }
+    retire_files(mut l, name, s.aof.stand)
+    keep_listing(s, l)
+}
+
+/// Goes on with the manifest of a finished rewrite, which is on the disk.
+priv fn adopt_rewrite(mut s: State, name: str, waited: bool, path: str) needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if s.aof.stand != Stand.Off {
+        if waited {
+            s.save.path = path.clone()
+            s.aof.stand = Stand.On
+        }
+        let start = std.perf.now_ns()
+        let n = size_or_zero(file_in(s, name))
+        spike_since(mut s, "aof-fstat", start)
+        s.aof.rest = n
+        s.save.root = s.aof.rest + s.save.size
+        s.aof.doubt = false
+    }
+    sweep_files(mut s)
+    s.copy.ok = true
+    s.copy.failures = 0
+    backup_based(mut s, name)
+}
+// Always false. counted: a copy of the process was at work, so what waits for it goes.
+priv fn failed_rewrite(mut s: State, counted: bool) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    if s.aof.stand == .Waiting {
+        s.aof.replay.micros = 0
+    } else if counted {
+        s.aof.replay.micros += s.aof.replay.previous
+    }
+    s.aof.replay.previous = 0
+    s.copy.ok=false
+    s.copy.failures += 1
+    if s.aof.doubt { s.save.suspect=true; s.aof.doubt=false }
+    if s.aof.stand == Stand.Waiting {
+        if s.save.on { drop_file(mut s); away(passing_file(s)) }
+        if counted && s.aof.yes { s.aof.wanted=true }
+    }
+    false
+}
+// The log has no file any more.
+priv fn drop_file(mut s: State) needs { bcache.net.Mac } {
+    let _ = bcache.net.Mac.close(s.save.fd)
+    s.save.fd=-1
+    s.save.on=false
+    s.save.size=0
+    s.save.dirty=false
+    s.save.error=0
+    s.save.suspect=false
+    s.aof.doubt=false
+    s.save.held=std.bytes.Bytes.new()
+    retune(mut s)
+}
+
+// ---- turning on and off
+
+// After the start: what CONFIG SET appendonly asked for while files were loaded.
+priv fn catch_up_files(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if !s.aof.late { return }
+    s.aof.late=false
+    if !s.aof.yes { turn_files_off(mut s,now) } else if !turn_files_on(mut s,false,now) { s.aof.yes=false }
+}
+// appendonly is yes now. False when that fails. later: the commands of a transaction are not all done.
+priv fn turn_files_on(mut s: State, later: bool, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if s.aof.stand != Stand.Off { return true }
+    s.aof.stand=Stand.Waiting
+    // One that began before does not know what comes meanwhile.
+    kill_rewrite(mut s)
+    if later || s.snap.child != 0 || s.r.twins.len() > 0 { s.aof.wanted=true; s.aof.look=now; return true }
+    if rewrite_files(mut s,now) { return true }
+    s.aof.stand=Stand.Off
+    leave_folder(mut s)
+    false
+}
+priv fn kill_rewrite(mut s: State) needs { std.os.Libc, Twin, bcache.net.Mac } {
+    if s.aof.child == 0 { return }
+    let _ = Twin.kill(s.aof.child,9)
+    let status=Status { v: 0 }
+    let _ = Twin.waitpid(s.aof.child,mut status,0)
+    s.aof.child=0
+    close_pace(mut s)
+    away(raw_base(s))
+}
+priv fn turn_files_off(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if s.aof.stand == Stand.Off { return }
+    let passing=s.aof.stand == Stand.Waiting
+    if s.save.on {
+        let code=settle_file(mut s,now)
+        if code != 0 { say_files("the last commands were not all written: ${reason(code)}") }
+    }
+    mark_end(mut s)
+    kill_rewrite(mut s)
+    if s.save.on { drop_file(mut s); if passing { away(passing_file(s)) } }
+    s.aof.replay = ReplayTime { micros: 0, previous: 0, measured: 0 }
+    s.aof.stand=Stand.Off
+    s.aof.wanted=false
+    // Remove only our temporary log, while the folder is still locked.
+    if s.backup.owned && s.aof.guard >= 0 && s.aof.guarded == "${here()}/${s.aof.folder}" {
+        remove_listing(s.aof.folder,listing_name(s))
+        for p in s.aof.list.base { away(file_in(s,p.name)) }
+        for p in s.aof.list.rows { away(file_in(s,p.name)) }
+        for p in s.aof.list.past { away(file_in(s,p.name)) }
+    }
+    leave_folder(mut s)
+    backup_failed(mut s,"appendonly is stopped",now)
+    cancel_local_log_waits(mut s)
+}
+// Says in the manifest where the stream of changes ends.
+priv fn mark_end(mut s: State) needs { std.os.Libc, Drive, bcache.net.Mac } {
+    let at=s.aof.list.rows.len()
+    if s.aof.stand != Stand.On || !s.save.on || at == 0 { return }
+    s.aof.list.rows[at-1].end=.Some(s.r.offset.to_i64())
+    let _ = keep_listing(s,s.aof.list)
+}
+// BGREWRITEAOF for these files, when it cannot start at once. False when it can.
+priv fn rewrite_waits(mut s: State, mut out: std.bytes.Bytes) -> bool {
+    let later="+Background append only file rewriting scheduled\r\n"
+    if backing_up(s) || (s.aof.child == 0 && (twin_out(s) || s.tx.whole)) { s.aof.wanted=true; s.copy.failures=0; out.push_str(later); return true }
+    if s.aof.child != 0 { say_fault(mut out,"Background append only file rewriting already in progress"); return true }
+    false
+}

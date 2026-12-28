@@ -1,0 +1,225 @@
+namespace bcache;
+
+// XINFO.
+
+// ---- XINFO
+
+priv fn x_field(mut out: std.bytes.Bytes, name: str, v: i64) { text(mut out,name); integer(mut out,v) }
+priv fn x_byte(id: Id, at: u64) -> u64 { ((if at < 8 { id.ms } else { id.seq })>>(8*(7-at%8)))&255 }
+// How many bytes two IDs begin with in common.
+priv fn x_prefix(a: Id, b: Id) -> u64 {
+    if a.ms != b.ms { std.u64.leading_zeros(a.ms^b.ms)/8 } else if a.seq != b.seq { 8+std.u64.leading_zeros(a.seq^b.seq)/8 } else { 16 }
+}
+// The nodes Redis would have in its index, a prefix tree of the blocks' first IDs, 8 bytes each half.
+// from..to is a run of blocks that agree on the first `at` bytes.
+priv fn x_nodes(t: Stream, from: u64, to: u64, at: u64) -> u64 {
+    if at == 16 { return 0 }
+    if from+1 == to { return 1 }
+    let end=x_prefix(t.blocks[from].first,t.blocks[to-1].first)
+    if end > at { return 1+x_nodes(t,from,to,end) }
+    let n: u64 = 1
+    let i=from
+    while i < to {
+        let c=x_byte(t.blocks[i].first,at)
+        // The run that shares this byte: often short, so its end is looked for in growing steps.
+        let low=i+1
+        let step: u64 = 1
+        while low+step <= to && x_byte(t.blocks[low+step-1].first,at) == c { low += step; step=2*step }
+        let high=if low+step < to { low+step } else { to }
+        while low < high { let mid=(low+high)/2; if x_byte(t.blocks[mid].first,at) == c { low=mid+1 } else { high=mid } }
+        n=n+x_nodes(t,i,low,at+1)
+        i=low
+    }
+    n
+}
+priv fn x_reads(mut out: std.bytes.Bytes, t: Stream, g: u64, proto: u64) {
+    let read=t.groups[g].read
+    text(mut out,"entries-read")
+    if read == -1 { nil(mut out,proto) } else { integer(mut out,read) }
+    text(mut out,"lag")
+    if x_lag(t,g) is .Some(lag) { integer(mut out,lag) } else { nil(mut out,proto) }
+}
+priv fn xinfo(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if handler_arity(s, "xinfo", d, a, n, "", mut out) { return }
+    let sub=lowered(arg(d,a,1))
+    if sub == "help" {
+        say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","CONSUMERS <key> <groupname>","    Show consumers of <groupname>.",
+            "GROUPS <key>","    Show the stream consumer groups.","STREAM <key> [FULL [COUNT <count>]","    Show information about the stream.","HELP","    Print this help."])
+        return
+    }
+    if quietly(mut s.k,key(d,a,2),now) == NONE { s.k.tallies.absent += 1; out.push_str(NO_KEY); return }
+    let .Some(h) = open<Streams>(mut s.k,key(d,a,2),now,mut out) else { return }
+    let time=x_clock(s.k)
+    let mark=out.len()
+    match sub {
+        "groups" => {
+            array(mut out,s.k.streams[h.at].names.len)
+            for run in s.k.streams[h.at].names.runs { for g in run {
+                pairs(mut out,s.client.proto,6)
+                text(mut out,"name"); bulk(mut out,s.k.streams[h.at].groups[g].name)
+                x_field(mut out,"consumers",s.k.streams[h.at].groups[g].order.len.to_i64())
+                x_field(mut out,"pending",s.k.streams[h.at].groups[g].pel.len.to_i64())
+                text(mut out,"last-delivered-id"); x_show(mut out,s.k.streams[h.at].groups[g].last)
+                x_reads(mut out,s.k.streams[h.at],g,s.client.proto)
+                if huge(mut out,mark) { return }
+            } }
+        }
+        "consumers" => {
+            let g=x_group(s.k.streams[h.at],arg(d,a,3))
+            if g == NONE { x_missing(mut out,arg(d,a,3),key(d,a,2)); return }
+            x_consumers(mut out,s.k.streams[h.at].groups[g],s.client.proto,time)
+        }
+        _ => {
+            let full=n > 3
+            let most: u64 = 10
+            if full {
+                if !eq(arg(d,a,3),"full") || (n != 4 && (n != 6 || !eq(arg(d,a,4),"count"))) { unknown_subcommand(mut out,arg(d,a,1),true,called(d,a)); return }
+                if n == 6 {
+                    let .Some(v) = int(arg(d,a,5)) else { out.push_str(NOT_INT); return }
+                    if v >= 0 { most=v.to_u64() }
+                }
+            }
+            if s.k.streams[h.at].hollow > 0 { x_pack(mut s.k.streams[h.at]); x_moved(mut s.k,h) }
+            x_about(mut out,s.k.streams[h.at],full,most,s.client.proto)
+        }
+    }
+    let _ = huge(mut out,mark)
+}
+priv fn x_consumers(mut out: std.bytes.Bytes, g: Group, proto: u64, time: i64) {
+    array(mut out,g.order.len)
+    for run in g.order.runs { for w in run {
+        pairs(mut out,proto,4)
+        text(mut out,"name"); bulk(mut out,g.users[w].name)
+        x_field(mut out,"pending",g.users[w].pel.len.to_i64())
+        x_field(mut out,"idle",x_since(time,g.users[w].seen))
+        x_field(mut out,"inactive",if g.users[w].active == -1 { -1 } else { x_since(time,g.users[w].active) })
+    } }
+}
+priv fn x_about(mut out: std.bytes.Bytes, t: Stream, full: bool, most: u64, proto: u64) {
+    let mark=out.len()
+    pairs(mut out,proto,if full { 15 } else { 16 })
+    let blocks=t.blocks.len()-t.head
+    x_field(mut out,"length",t.len.to_i64())
+    x_field(mut out,"radix-tree-keys",blocks.to_i64())
+    x_field(mut out,"radix-tree-nodes",if blocks == 0 { 1 } else { x_nodes(t,t.head,t.blocks.len(),0).to_i64() })
+    text(mut out,"last-generated-id"); x_show(mut out,t.last)
+    text(mut out,"max-deleted-entry-id"); x_show(mut out,t.cut)
+    x_field(mut out,"entries-added",t.added)
+    text(mut out,"recorded-first-entry-id"); x_show(mut out,t.first)
+    let names: u64 = 0
+    if t.once.len() > 0 { for m in t.once[0].makers { names += m.ids.len() } }
+    x_field(mut out,"idmp-duration",t.life.to_i64())
+    x_field(mut out,"idmp-maxsize",t.most.to_i64())
+    x_field(mut out,"pids-tracked",if t.once.len() == 0 { 0 } else { t.once[0].makers.len().to_i64() })
+    x_field(mut out,"iids-tracked",names.to_i64())
+    x_field(mut out,"iids-added",if t.once.len() == 0 { 0 } else { t.once[0].added.to_i64() })
+    x_field(mut out,"iids-duplicates",if t.once.len() == 0 { 0 } else { t.once[0].repeats.to_i64() })
+    if !full {
+        x_field(mut out,"groups",t.names.len.to_i64())
+        text(mut out,"first-entry")
+        if t.len == 0 { nil(mut out,proto) } else { x_tell(mut out,t,x_from(t,x_zero())) }
+        text(mut out,"last-entry")
+        if t.len == 0 { nil(mut out,proto) } else { x_tell(mut out,t,x_upto(t,x_top())) }
+        return
+    }
+    text(mut out,"entries")
+    let body=std.bytes.Bytes.new()
+    let k=x_walk(mut body,t,x_zero(),x_top(),most,false)
+    if k == NONE { out.truncate(mark); out.push_bytes(body.view_of()); return }
+    array(mut out,k)
+    out.push_bytes(body.view_of())
+    text(mut out,"groups")
+    array(mut out,t.names.len)
+    for each in t.names.runs { for g in each {
+        pairs(mut out,proto,8)
+        text(mut out,"name"); bulk(mut out,t.groups[g].name)
+        text(mut out,"last-delivered-id"); x_show(mut out,t.groups[g].last)
+        x_reads(mut out,t,g,proto)
+        x_field(mut out,"pel-count",t.groups[g].pel.len.to_i64())
+        x_field(mut out,"nacked-count",t.groups[g].loose.to_i64())
+        text(mut out,"pending")
+        x_pending_in(mut out,t.groups[g],NONE,most)
+        text(mut out,"consumers")
+        array(mut out,t.groups[g].order.len)
+        for run in t.groups[g].order.runs { for w in run {
+            pairs(mut out,proto,5)
+            text(mut out,"name"); bulk(mut out,t.groups[g].users[w].name)
+            x_field(mut out,"seen-time",t.groups[g].users[w].seen)
+            x_field(mut out,"active-time",t.groups[g].users[w].active)
+            x_field(mut out,"pel-count",t.groups[g].users[w].pel.len.to_i64())
+            text(mut out,"pending")
+            x_pending_in(mut out,t.groups[g],w,most)
+            if out.len() > 2*MAX_REPLY { return }
+        } }
+    } }
+}
+priv fn x_pending_in(mut out: std.bytes.Bytes, g: Group, who: u64, most: u64) {
+    let all=if who == NONE { g.pel.len } else { g.users[who].pel.len }
+    let n=if most == 0 || most > all { all } else { most }
+    array(mut out,n)
+    let q=Seat { block: 0, at: 0 }
+    for _ in 0..n {
+        let id=if who == NONE { x_here(g.pel,q) } else { x_here(g.users[who].pel,q) }
+        let note=x_note(g.pel,id)
+        array(mut out,if who == NONE { 4 } else { 3 })
+        x_show(mut out,id)
+        if who == NONE { if note.who == NONE { bulk(mut out,b"") } else { bulk(mut out,g.users[note.who].name) } }
+        integer(mut out,x_when(note))
+        integer(mut out,note.count)
+        if out.len() > 2*MAX_REPLY { return }
+        q=if who == NONE { x_step(g.pel,q) } else { x_step(g.users[who].pel,q) }
+    }
+}
+
+// OBJECT ENCODING, for tools that ask what a key is. Small collections are not packed here, so the
+// answer is the one Redis gives for large ones.
+priv const ADJUST: str = " Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n"
+priv fn object(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if handler_arity(s, "object", d, a, n, "", mut out) { return }
+    if eq(arg(d,a,1),"help") {
+        say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","ENCODING <key>",
+            "    Return the kind of internal representation used in order to store the value","    associated with a <key>.","FREQ <key>","    Return the access frequency index of the <key>. The returned integer is","    proportional to the logarithm of the recent access frequency of the key.","IDLETIME <key>","    Return the idle time of the <key>, that is the approximated number of","    seconds elapsed since the last access to the key.","REFCOUNT <key>","    Return the number of references of the value associated with the specified","    <key>.","HELP","    Print this help."])
+        return
+    }
+    let absent=s.k.tallies.absent
+    let i=still(mut s.k,key(d,a,2),now)
+    if i == NONE {
+        // still returns before counting only when no row exists to look up.
+        if s.k.tallies.absent == absent { s.k.tallies.absent += 1 }
+        nil(mut out,s.client.proto)
+        return
+    }
+    let counts=counts_uses(s.k.policy) && s.k.evicts
+    if eq(arg(d,a,1),"idletime") {
+        if counts { out.push_str("-ERR An LFU maxmemory policy is selected, idle time not tracked.${ADJUST}") } else { count(mut out,age(s.k,i,now)*16/1000) }
+        return
+    }
+    if eq(arg(d,a,1),"freq") {
+        if !counts { out.push_str("-ERR An LFU maxmemory policy is not selected, access frequency not tracked.${ADJUST}") } else { count(mut out,frequency(s.k,i,now)) }
+        return
+    }
+    // Values are never shared between keys.
+    if eq(arg(d,a,1),"refcount") { count(mut out,1); return }
+    text(mut out,encoding_of(s.k,i))
+}
+// How a value is kept, in the words of Redis.
+priv fn encoding_of(s: Keyspace, i: u64) -> str {
+    match kind(s,i) {
+        STREAM => "stream",
+        ARRAY => "sliced-array",
+        VECTORS => "raw",
+        BITMAP => "bitmap-roaring",
+        ZSET => if s.zsets[slot<Zsets>(s,i).at].wide { "btree" } else { "listpack" },
+        LIST => if list_packed(s,slot(s,i)) { "listpack" } else { "quicklist" },
+        TEXT => {
+            let v=value_of(s.cache,i)
+            let form = text_form(s.cache,i)
+            if form is .Raw { "raw" }
+            else if form is .Automatic && v.len() <= 20 && int(v) != .None { "int" }
+            // Redis on Apple silicon fits the key, value, and 23 header bytes within 128 bytes.
+            else if v.len() <= 44 && name_of(s.cache,i).len()+v.len() <= 105 { "embstr" }
+            else { "raw" }
+        }
+        _ => "hashtable",
+    }
+}

@@ -1,0 +1,692 @@
+namespace bcache;
+
+// Key change notifications, as Redis sends them: messages to subscribers about what happened to keys.
+// For most commands each key is looked at before and after it runs, and the difference says what to tell.
+// MSET tells as it goes so that each write follows its own expiration.
+
+// The classes of events, and the kinds of channel, by the letters of notify-keyspace-events. One bit each, in this order.
+priv const NEWS_LETTERS: str = "g$$lshzxetdbanocKEmSTIV"
+priv const TELL_GENERIC: u64 = 1
+priv const TELL_TEXT: u64 = 2
+priv const TELL_LIST: u64 = 4
+priv const TELL_SET: u64 = 8
+priv const TELL_HASH: u64 = 16
+priv const TELL_ZSET: u64 = 32
+priv const TELL_LAPSED: u64 = 64
+priv const TELL_EVICTED: u64 = 128
+priv const TELL_STREAM: u64 = 256
+priv const TELL_BITS: u64 = 1024
+priv const TELL_ARRAY: u64 = 2048
+priv const TELL_ALL: u64 = 4095 // the letter A
+priv const TELL_NEW: u64 = 4096
+priv const TELL_OVER: u64 = 8192
+priv const TELL_KIND: u64 = 16384
+priv const BY_KEY: u64 = 32768
+priv const BY_EVENT: u64 = 65536
+priv const TELL_MISS: u64 = 131072
+priv const PARTS_BY_KEY: u64 = 262144
+priv const PARTS_BY_EVENT: u64 = 524288
+priv const PARTS_ONE: u64 = 1048576
+priv const PARTS_BY_BOTH: u64 = 2097152
+priv const TELL_PARTS: u64 = 3932160 // the four before this
+priv const BAD_LETTER: str = "Invalid event class character. Use 'Ag$$lshzxeKEtmdnocaSTIV'."
+priv const NO_KIND: u8 = 255
+
+// parts: the fields or members it is about, where Redis names them.
+priv struct News { priv db: u64, priv event: str, priv key: std.Vec<u8>, priv parts: std.Vec<std.Vec<u8>> }
+// A key before the command: its kind, when it was changed last, its deadline, and for a stream its length, or how many consumers it has.
+@derive(Copy)
+priv struct Glance { at: u64, kind: u8, edits: u64, expiry: u64, len: u64 }
+// flags: what notify-keyspace-events asks for. parts, dates: the members that the command names, and the date of each, or NONE for one that is not there.
+// again: which of the keys, or of those members, were named before in the same command. later: when to look for lapsed keys again.
+priv struct Newsroom { priv flags: u64, priv later: u64, priv was: u64, priv seen: std.Vec<Glance>, priv parts: std.Vec<std.Vec<u8>>, priv dates: std.Vec<u64>, priv again: std.Vec<bool> }
+priv fn new_newsroom() -> Newsroom { Newsroom { flags: 0, later: 0, was: 0, seen: std.Vec.new<Glance>(), parts: std.Vec.new<std.Vec<u8>>(), dates: std.Vec.new<u64>(), again: std.Vec.new<bool>() } }
+
+// The flags that letters stand for, or NONE when one of them stands for nothing.
+priv fn news_flags(d: [u8]) -> u64 {
+    let flags=0u64
+    for c in d {
+        if c == 65 { flags=flags|TELL_ALL; continue }
+        let there=false
+        for i in 0..NEWS_LETTERS.len { if NEWS_LETTERS.byte(i) == c { flags=flags|(1<<i); there=true } }
+        if !there { return NONE }
+    }
+    flags
+}
+priv fn news_letters(flags: u64) -> str {
+    let v: str = ""
+    let all=flags&TELL_ALL == TELL_ALL
+    if all { v.push_byte(65) }
+    for i in 0..NEWS_LETTERS.len { if flags&(1<<i) != 0 && !(all && (1<<i)&TELL_ALL != 0) { v.push_byte(NEWS_LETTERS.byte(i)) } }
+    v
+}
+// Whether anyone can hear. Called when that or the setting changes.
+priv fn hear_news(mut s: State) {
+    let f=s.n.flags
+    let heard=f&(BY_KEY|BY_EVENT|TELL_PARTS) != 0 && s.p.lines[PUB_CHANNEL].len()+s.p.lines[PUB_PATTERN].len() > 0
+    s.k.hears=if heard { f } else { 0 }
+}
+priv fn tell(mut s: Keyspace, class: u64, event: str, key: [u8]) {
+    if s.hears&class == 0 { return }
+    s.news.push(News { db: s.db, event: event.clone(), key: owned(key), parts: std.Vec.new<std.Vec<u8>>() })
+}
+priv fn tell_parts(mut s: Keyspace, class: u64, event: str, key: [u8], parts: std.Vec<std.Vec<u8>>) {
+    if s.hears&class == 0 || parts.len() == 0 { return }
+    let copies=std.Vec.new<std.Vec<u8>>()
+    if s.hears&TELL_PARTS != 0 { for x in parts { copies.push(x.clone()) } }
+    s.news.push(News { db: s.db, event: event.clone(), key: owned(key), parts: move copies })
+}
+// A field whose time has come. Those of one key that go one after another are told of together.
+priv fn tell_faded(mut s: Keyspace, set: bool, key: [u8], name: [u8]) {
+    let class=if set { TELL_SET } else { TELL_HASH }
+    if s.hears&class == 0 { return }
+    let event=if set { "sexpired" } else { "hexpired" }
+    let n=s.news.len()
+    if n > 0 && s.news[n-1].event == event && s.news[n-1].db == s.db && s.news[n-1].key.view_of() == key { s.news[n-1].parts.push(owned(name)); return }
+    tell_parts(mut s,class,event,key,[owned(name)])
+}
+
+// Finds lapsed keys although no command comes, while someone listens for them: a part of the keys at a time, all of them within five seconds.
+priv const LOOKS: u64 = 20000
+priv fn look_for_lapsed(mut s: State, now: u64) {
+    if (s.k.hears&TELL_LAPSED == 0 && !s.k.traced) || now < lowest_floor(s.k) || now < s.n.later || !s.k.decides || s.k.naps { return }
+    let home=s.k.db
+    let most=0u64
+    for i in 0..shelves(s.k) {
+        let n=rows_in(s.k,i)
+        if n > most { most=n }
+        if n == 0 && i != home { continue }
+        turn_to(mut s.k,i)
+        sweep(mut s.k,if n/50 > LOOKS { n/50 } else { LOOKS },now)
+    }
+    turn_to(mut s.k,home)
+    if s.k.others.len() > 0 { look_away(mut s.k) }
+    s.n.later=now+if most > LOOKS { 100 } else { 10 }
+}
+priv fn lapse_alarm(s: State, now: u64) -> u64 {
+    if (s.k.hears&TELL_LAPSED == 0 && !s.k.traced) || !s.k.decides || s.k.naps { return 0 }
+    let floor=lowest_floor(s.k)
+    if floor == NONE { return 0 }
+    let at=if floor > s.n.later { floor } else { s.n.later }
+    if at <= now { now+1 } else if at > now+LONG_NAP { now+LONG_NAP } else { at }
+}
+
+// ---- sending
+
+priv fn parts_text(mut out: std.bytes.Bytes, parts: std.Vec<std.Vec<u8>>) {
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_u64(parts[i].len()); out.push_str(":"); out.push_bytes(parts[i].view_of())
+    }
+}
+priv fn channel_of(db: u64, kind: str, name: [u8]) -> std.bytes.Bytes {
+    let c=std.bytes.Bytes.with_capacity(name.len()+32)
+    c.push_str("__"); c.push_str(kind); c.push_str("@"); c.push_u64(db); c.push_str("__:"); c.push_bytes(name)
+    c
+}
+// Sends what waits. mine: the client that is being served, or NONE.
+priv fn spread_news(mut s: State, mine: u64) {
+    if s.k.news.len() == 0 { return }
+    let all=std.mem.replace(mut s.k.news,std.Vec.new<News>())
+    let f=s.n.flags
+    for x in all {
+        let event=std.bytes.Bytes.new()
+        event.push_str(x.event)
+        let k=x.key.view_of()
+        if f&BY_KEY != 0 { let _ = pub_publish(channel_of(x.db,"keyspace",k).view_of(),event.view_of(),mut s,mine) }
+        if f&BY_EVENT != 0 { let _ = pub_publish(channel_of(x.db,"keyevent",event.view_of()).view_of(),k,mut s,mine) }
+        if x.parts.len() == 0 { continue }
+        if f&PARTS_BY_KEY != 0 {
+            let v=event.clone()
+            v.push_str("|"); parts_text(mut v,x.parts)
+            let _ = pub_publish(channel_of(x.db,"subkeyspace",k).view_of(),v.view_of(),mut s,mine)
+        }
+        if f&PARTS_BY_EVENT != 0 {
+            let v=std.bytes.Bytes.new()
+            v.push_u64(k.len()); v.push_str(":"); v.push_bytes(k); v.push_str("|"); parts_text(mut v,x.parts)
+            let _ = pub_publish(channel_of(x.db,"subkeyevent",event.view_of()).view_of(),v.view_of(),mut s,mine)
+        }
+        // A line break stands between key and field here, so a key that has one is left out.
+        if f&PARTS_ONE != 0 && k.find_byte(0,k.len(),10) == k.len() {
+            for p in x.parts {
+                let c=channel_of(x.db,"subkeyspaceitem",k)
+                c.push_str("\n"); c.push_bytes(p.view_of())
+                let _ = pub_publish(c.view_of(),event.view_of(),mut s,mine)
+            }
+        }
+        if f&PARTS_BY_BOTH != 0 {
+            let c=channel_of(x.db,"subkeyspaceevent",event.view_of())
+            c.push_str("|"); c.push_bytes(k)
+            let v=std.bytes.Bytes.new()
+            parts_text(mut v,x.parts)
+            let _ = pub_publish(c.view_of(),v.view_of(),mut s,mine)
+        }
+    }
+}
+
+// ---- before a command
+
+priv fn consumers_in(s: Keyspace, h: At<Streams>) -> u64 { let c=0u64; for g in 0..s.streams[h.at].groups.len() { c=c+s.streams[h.at].groups[g].order.len }; c }
+priv fn may_enlist(name: str) -> bool { name == "xreadgroup" || name == "xclaim" || name == "xautoclaim" }
+priv fn glance(s: Keyspace, name: str, k: [u8], at: u64, now: u64) -> Glance {
+    let i=seek(s.cache,k)
+    if i == NONE || (past_due(s, i, now) && !s.applying) { return Glance { at, kind: NO_KIND, edits: 0, expiry: 0, len: 0 } }
+    let len=if kind(s,i) != STREAM { 0 } else if may_enlist(name) { consumers_in(s,slot<Streams>(s,i)) } else { s.streams[slot<Streams>(s,i).at].len }
+    Glance { at, kind: kind(s,i), edits: stamp(s,k), expiry: expiry(s,i), len }
+}
+// Where the fields or members that a command names start, how many words each takes, and how many there are.
+priv fn parts_at(name: str, d: [u8], a: std.Vec<u64>, n: u64) -> (u64,u64,u64) {
+    if name == "hdel" { return (2,1,n-2) }
+    if name == "smove" { return (3,1,1) }
+    let j: u64 = if std.text.contains(name,"expire") { 3 } else { 2 }
+    while j < n && !eq(arg(d,a,j),"fields") && !eq(arg(d,a,j),"members") { j += 1 }
+    let c: i64 = if j+1 < n { int(arg(d,a,j+1)) ?? 0 } else { 0 }
+    let wide: u64 = if name == "hsetex" { 2 } else { 1 }
+    if c < 1 || c.to_u64() > n || j+2+c.to_u64()*wide > n { (0,1,0) } else { (j+2,wide,c.to_u64()) }
+}
+priv fn names_parts(name: str) -> bool {
+    match name {
+        "hdel" | "smove" | "saddex" | "hgetex" | "hgetdel" | "hsetex" | "hexpire" | "hpexpire" | "hexpireat" | "hpexpireat" | "hpersist"
+            | "sexpire" | "spexpire" | "sexpireat" | "spexpireat" | "spersist" => true,
+        _ => false,
+    }
+}
+// Which of some words of a command have come before among them.
+priv fn repeats(seed: std.crypto.SipKey, d: [u8], a: std.Vec<u64>, at: std.Vec<u64>) -> std.Vec<bool> {
+    let v=std.Vec.new<bool>()
+    let size: u64 = 1
+    while size < 2*at.len() { size *= 2 }
+    let places=std.Vec.new<u64>() // the number of a word and one more, by its hash
+    for _ in 0..size { places.push(0) }
+    for i in 0..at.len() {
+        let p=arg(d,a,at[i])
+        let q=mark_of(seed,p).to_u64()%size
+        while places[q] != 0 && arg(d,a,at[places[q]-1]) != p { q=(q+1)%size }
+        v.push(places[q] != 0)
+        if places[q] == 0 { places[q]=i+1 }
+    }
+    v
+}
+priv fn news_before(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, now: u64) {
+    s.n.seen.clear(); s.n.parts.clear(); s.n.dates.clear(); s.n.again.clear()
+    s.n.was=s.k.dirty+s.k.edits
+    if !x.keys || name == "mset" || name == "msetex" { return }
+    // This one replaces a lapsed key without looking.
+    if (name == "rename" || name == "renamenx") && n == 3 && live(mut s.k,key(d,a,1),now) != NONE { let _ = live(mut s.k,key(d,a,2),now) }
+    let w=keys_of(name,d,a,n,x.step)
+    let i=w.first
+    let home=s.k.db
+    while i != 0 && i < n {
+        if i == 2 && name == "copy" { let to=database_of(name,d,a,n,s.k); turn_to(mut s.k,to) }
+        s.n.seen.push(glance(s.k,name,key(d,a,i),i,now)); i=next_key(w.end,w.step,i)
+    }
+    turn_to(mut s.k,home)
+    if name == "msetnx" || name == "del" || name == "unlink" {
+        let at=std.Vec.new<u64>()
+        for seen in s.n.seen { at.push(seen.at) }
+        s.n.again=repeats(s.k.seed,d,a,at)
+    }
+    if s.n.seen.len() == 0 || !names_parts(name) { return }
+    let r=seek(s.k.cache,key(d,a,if name == "smove" { 2 } else { 1 }))
+    let h=if r != NONE && (kind(s.k,r) == HASH || kind(s.k,r) == SET) { slot<Hashes>(s.k,r) } else { nowhere<Hashes>() }
+    let (from,wide,many)=parts_at(name,d,a,n)
+    let at=std.Vec.new<u64>()
+    for j in 0..many { at.push(from+j*wide) }
+    s.n.again=repeats(s.k.seed,d,a,at)
+    for i in at {
+        let p=arg(d,a,i)
+        s.n.parts.push(owned(p))
+        s.n.dates.push(if lacks(h) || find(s.k,h,p) == NONE { NONE } else { field_date(s.k,h,p) })
+    }
+}
+
+// ---- after it
+
+/// GET and expiry options on SET. A condition consumes the next argument
+/// even if that value is itself an option name.
+priv fn set_options(d: [u8], a: std.Vec<u64>, n: u64) -> (bool, bool) {
+    let reads = false
+    let dated = false
+    let i: u64 = 3
+    while i < n {
+        let option = arg(d,a,i)
+        if eq(option,"get") { reads = true }
+        else if term(option) != 0 { dated = true; i += 1 }
+        else if condition(option) is .Some(_) { i += 1 }
+        i += 1
+    }
+    (reads, dated)
+}
+
+/// Whether a command, with these words, counts a key that it does not find as a miss.
+priv fn counts_misses(name: str, d: [u8], a: std.Vec<u64>, n: u64) -> bool {
+    match name {
+        // These do so only in the forms that read.
+        "set" => n > 3 && set_options(d, a, n).0,
+        "bitfield" => only_gets(d, a, n),
+        "delex" => n > 2,
+        "bless" => n == 3 && eq(arg(d, a, 1), "get"),
+        // Keys of any kind, strings and bitmaps.
+        "get" | "mget" | "exists" | "strlen" | "getrange" | "substr" | "ttl" | "pttl" | "expiretime" | "pexpiretime"
+            | "type" | "touch" | "dump" | "getbit" | "bitcount" | "bitpos" | "bitrangeintarray" | "lcs" | "digest"
+            | "bitfield_ro" | "getset" | "getdel" | "getex" | "copy" | "bitop" => true,
+        // Hashes and lists.
+        "hget" | "hmget" | "hgetall" | "hkeys" | "hvals" | "hlen" | "hexists" | "hstrlen" | "hrandfield" | "hscan"
+            | "httl" | "hpttl" | "hexpiretime" | "hpexpiretime" | "llen" | "lrange" | "lindex" | "lpos" => true,
+        // Sets.
+        "scard" | "sismember" | "smismember" | "smembers" | "srandmember" | "sscan" | "sinter" | "sunion" | "sdiff"
+            | "sintercard" | "sunioncard" | "sdiffcard" | "sinterstore" | "sunionstore" | "sdiffstore" | "sttl"
+            | "spttl" | "sexpiretime" | "spexpiretime" => true,
+        // Sorted sets, the places on them included.
+        "zscore" | "zmscore" | "zcard" | "zrank" | "zrevrank" | "zlexcount" | "zcount" | "zrange" | "zrevrange"
+            | "zrangebyscore" | "zrevrangebyscore" | "zrangebylex" | "zrevrangebylex" | "zrandmember" | "zscan"
+            | "zunion" | "zinter" | "zdiff" | "zintercard" | "zunionstore" | "zinterstore" | "zdiffstore"
+            | "zrangestore" | "geopos" | "geodist" | "geohash" | "geosearch" | "geosearchstore" | "georadius"
+            | "georadius_ro" | "georadiusbymember" | "georadiusbymember_ro" => true,
+        // Streams.
+        "xlen" | "xrange" | "xrevrange" | "xread" | "xinfo" | "xack" | "xackdel" | "xpending" | "xclaim"
+            | "xautoclaim" => true,
+        // HyperLogLogs, sorting, arrays and vector sets.
+        "vrange" | "pfmerge" | "pfcount" | "sort" | "sort_ro" | "arget" | "armget" | "arlen" | "arcount" | "arnext"
+            | "arinfo" | "argetrange" | "arscan" | "arlastitems" | "arop" | "argrep" | "vcard" | "vsim" | "vemb"
+            | "vdim" | "vinfo" | "vismember" | "vrandmember" | "vlinks" | "vgetattr" => true,
+        _ => false,
+    }
+}
+
+/// XREADGROUP fails on the first stream or group that is not there, and the error names it. Only a stream that
+/// is not there is a miss.
+priv fn tell_missing_group(d: [u8], a: std.Vec<u64>, mut s: State, r: [u8]) {
+    if !r.starts_with(b"-NOGROUP") { return }
+    for x in s.n.seen.clone() {
+        let said = std.bytes.Bytes.new()
+        said.push_str("-NOGROUP No such key '")
+        quote(mut said, key(d, a, x.at), MAX_VALUE)
+        said.push_str("' or")
+        if r.starts_with(said.view_of()) {
+            if x.kind == NO_KIND { tell(mut s.k, TELL_MISS, "keymiss", key(d, a, x.at)) }
+            return
+        }
+    }
+}
+
+/// Whether an error reply shows that no key was looked at. Errors about what a key holds, or lacks, come later.
+priv fn refused_before_looking(r: [u8]) -> bool {
+    r[0] == 45 && !r.starts_with(b"-INVALIDOBJ") && !r.starts_with(b"-NOGROUP") && !r.starts_with(b"-ERR no such key")
+        && !r.starts_with(b"-ERR key does not exist") && !r.starts_with(b"-ERR The specified keys must")
+}
+
+/// The kind of key that a command reads, told by the first letter of its name: z, s or x. SORT, STRLEN and
+/// SUBSTR therefore count as commands on sets.
+priv fn kind_read_by(name: str) -> u8 {
+    if name.byte(0) == 122 { ZSET } else if name.byte(0) == 115 { SET } else if name.byte(0) == 120 { STREAM } else { TEXT }
+}
+
+/// Tells of the keys that a command looked for and did not find, up to the first that stopped it.
+priv fn tell_misses(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, r: [u8]) {
+    if s.k.hears&TELL_MISS == 0 { return }
+    if name == "xreadgroup" { tell_missing_group(d, a, mut s, r); return }
+    if !counts_misses(name, d, a, n) { return }
+    // Sets whose members have dates refuse some commands in words of their own.
+    let odd = r.starts_with(b"-ERR operation not supported on a set with")
+    let wrong = odd || r.starts_with(b"-WRONGTYPE")
+    // XAUTOCLAIM looks up its key even when parsing arguments will fail.
+    if name != "xautoclaim" && !wrong && refused_before_looking(r) { return }
+    // The first is where the result goes, or the only one that is read.
+    let from: u64 = match name { "bitop" | "bitroarop" | "sinterstore" | "sunionstore" | "sdiffstore" | "zunionstore" | "zinterstore" | "zdiffstore" | "zrangestore" | "geosearchstore" => 1, _ => 0 }
+    let to = if name == "copy" || may_store_last(name) { 1 } else { s.n.seen.len() }
+    let want = kind_read_by(name)
+    // XREAD looks for each key twice, for the ids and then for the entries.
+    let rounds: u64 = if name == "xread" && !wrong { 2 } else { 1 }
+    for _ in 0..rounds {
+        for j in from..to {
+            let x = s.n.seen[j]
+            if x.kind == NO_KIND { tell(mut s.k, TELL_MISS, "keymiss", key(d, a, x.at)) }
+            else if wrong && x.kind != want && !(want == ZSET && x.kind == SET) { return }
+            else if odd && x.kind == SET && is_dated(s.k, slot(s.k, seek(s.k.cache, key(d, a, x.at)))) { return }
+            // PFCOUNT and PFMERGE also refuse a string that is no HyperLogLog.
+            else if wrong && name.byte(0) == 112 {
+                let none = std.bytes.Bytes.new()
+                if !is_log(s.k, seek(s.k.cache, key(d, a, x.at)), mut none) { return }
+            }
+        }
+    }
+}
+priv fn is_there(s: State, k: [u8]) -> bool { seek(s.k.cache,k) != NONE }
+// What key number j was when its turn came: an earlier word may have made it.
+priv fn stood(s: State, j: u64) -> u8 { if j < s.n.again.len() && s.n.again[j] { TEXT } else { s.n.seen[j].kind } }
+// A key that a command made.
+priv fn tell_made(mut s: State, d: [u8], a: std.Vec<u64>, j: u64) { if s.n.seen[j].kind == NO_KIND { tell(mut s.k,TELL_NEW,"new",key(d,a,s.n.seen[j].at)) } }
+priv fn tell_replaced(mut s: State, k: [u8], was: u8) {
+    if was == NO_KIND { return }
+    tell(mut s.k,TELL_OVER,"overwritten",k)
+    let r=seek(s.k.cache,k)
+    if r != NONE && kind(s.k,r) != was { tell(mut s.k,TELL_KIND,"type_changed",k) }
+}
+// One that got a whole new value.
+priv fn tell_set(mut s: State, d: [u8], a: std.Vec<u64>, j: u64) { let was=stood(s,j); tell_put(mut s,key(d,a,s.n.seen[j].at),was) }
+priv fn tell_put(mut s: State, k: [u8], was: u8) {
+    if was == NO_KIND { tell(mut s.k,TELL_NEW,"new",k) } else { tell_replaced(mut s,k,was) }
+}
+// One that went with its last member.
+priv fn tell_left(mut s: State, d: [u8], a: std.Vec<u64>, j: u64) {
+    let k=key(d,a,s.n.seen[j].at)
+    if s.n.seen[j].kind != NO_KIND && !is_there(s,k) { tell(mut s.k,TELL_GENERIC,"del",k) }
+}
+priv fn altered(s: State, d: [u8], a: std.Vec<u64>, j: u64) -> bool {
+    let k=key(d,a,s.n.seen[j].at)
+    is_there(s,k) != (s.n.seen[j].kind != NO_KIND) || stamp(s.k,k) != s.n.seen[j].edits
+}
+priv fn tell_taken(mut s: State, d: [u8], a: std.Vec<u64>, class: u64, event: str) { tell(mut s.k,class,event,key(d,a,s.n.seen[0].at)); tell_left(mut s,d,a,0) }
+priv fn tell_stored(mut s: State, d: [u8], a: std.Vec<u64>, j: u64, class: u64, event: str) {
+    let k=key(d,a,s.n.seen[j].at)
+    if is_there(s,k) { let was=s.n.seen[j].kind; tell_put(mut s,k,was); tell(mut s.k,class,event,k) } else { tell_left(mut s,d,a,j) }
+}
+// Whether a date is among the options from word j on.
+priv fn asks_date(d: [u8], a: std.Vec<u64>, n: u64, from: u64) -> bool { for j in from..n { if term(arg(d,a,j)) != 0 { return true } }; false }
+// The whole numbers in a reply that is a list of them.
+priv fn numbers(r: [u8]) -> std.Vec<i64> {
+    let v=std.Vec.new<i64>()
+    let at=0u64
+    while at < r.len() {
+        let end=r.find_byte(at,r.len(),13)
+        if r[at] == 58 { v.push(int(r[at+1..end]) ?? 0) }
+        at=end+2
+    }
+    v
+}
+// The streams that got a consumer.
+priv fn tell_enlisted(mut s: State, d: [u8], a: std.Vec<u64>) {
+    for j in 0..s.n.seen.len() {
+        let x=s.n.seen[j]
+        let i=seek(s.k.cache,key(d,a,x.at))
+        if i != NONE && kind(s.k,i) == STREAM && consumers_in(s.k,slot<Streams>(s.k,i)) > x.len { tell(mut s.k,TELL_STREAM,"xgroup-createconsumer",key(d,a,x.at)) }
+    }
+}
+priv fn tell_after(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, out: std.bytes.Bytes, at: u64) {
+    // Some run another command, which tells of itself.
+    if s.n.seen.len() == 0 || x.turns { return }
+    if out.len() <= at {
+        // It waits.
+        if name == "xread" { tell_misses(name,d,a,n,mut s,b"*") } else if name == "xreadgroup" { tell_enlisted(mut s,d,a) }
+        return
+    }
+    let r=out.view_of()[at..out.len()]
+    tell_misses(name,d,a,n,mut s,r)
+    if r[0] == 45 { return }
+    // These tell also when nothing changed.
+    match name {
+        "xreadgroup" | "xclaim" | "xautoclaim" => { tell_enlisted(mut s,d,a); return }
+        "ltrim" => { if s.n.seen[0].kind != NO_KIND { tell_taken(mut s,d,a,TELL_LIST,name) }; return }
+        _ => {}
+    }
+    if s.k.dirty+s.k.edits != s.n.was { tell_change(name,d,a,n,mut s,r) }
+}
+// A row for each command that can change a key. The names of the events are those of Redis.
+priv fn tell_change(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, r: [u8]) {
+    let k=key(d,a,s.n.seen[0].at)
+    match name {
+        "set" => tell_text(mut s,d,a,k,set_options(d,a,n).1),
+        "setex" | "psetex" => tell_text(mut s,d,a,k,true),
+        "setnx" | "getset" => tell_text(mut s,d,a,k,false),
+        "msetnx" => { for j in 0..s.n.seen.len() { tell_set(mut s,d,a,j); tell(mut s.k,TELL_TEXT,"set",key(d,a,s.n.seen[j].at)) } }
+        // One on a compressed bitmap tells of itself, in the order of Redis.
+        "setbit" | "bitfield" if kind(s.k,seek(s.k.cache,k)) == BITMAP => {}
+        "setbit" | "bitfield" => tell_grown(mut s,d,a,TELL_TEXT,"setbit"),
+        "append" | "setrange" | "incrbyfloat" => tell_grown(mut s,d,a,TELL_TEXT,name),
+        "incr" | "decr" | "incrby" | "decrby" => tell_grown(mut s,d,a,TELL_TEXT,"incrby"),
+        "pfadd" | "pfmerge" => tell_grown(mut s,d,a,TELL_TEXT,"pfadd"),
+        "increx" => tell_increx(mut s,d,a,n,k),
+        "bitop" | "bitroarop" => { let class=if is_bitmap(s.k,seek(s.k.cache,k)) { TELL_BITS } else { TELL_TEXT }; tell_stored(mut s,d,a,0,class,"set") }
+
+        "getdel" | "delex" => tell_left(mut s,d,a,0),
+        "del" | "unlink" => { for j in 0..s.n.seen.len() { if !s.n.again[j] { tell_left(mut s,d,a,j) } } }
+        "expire" | "pexpire" | "expireat" | "pexpireat" | "getex" | "persist" => tell_dated(mut s,d,a,k),
+        "rename" | "renamenx" => tell_renamed(mut s,d,a),
+        "move" => tell_moved(mut s,d,a,k),
+        "copy" => tell_copied(mut s,name,d,a,n,1,"copy_to"),
+        "restore" | "restore-asking" => tell_copied(mut s,name,d,a,n,0,"restore"),
+        "sort" => { if s.n.seen.len() > 1 { tell_stored(mut s,d,a,1,TELL_LIST,"sortstore") } }
+
+        "hset" | "hmset" => tell_put_fields(mut s,d,a,"hset",[owned(arg(d,a,j)) for j in 2..n if j%2 == 0]),
+        "hsetnx" => tell_put_fields(mut s,d,a,"hset",[owned(arg(d,a,2))]),
+        "hincrby" | "hincrbyfloat" => tell_put_fields(mut s,d,a,name,[owned(arg(d,a,2))]),
+        "himport" => tell_imported(mut s,d,a,k),
+        "hdel" | "hgetdel" | "hgetex" | "hsetex" | "hexpire" | "hpexpire" | "hexpireat" | "hpexpireat" | "hpersist" | "sexpire" | "spexpire" | "sexpireat" | "spexpireat" | "spersist" | "saddex" => tell_fields(name,d,a,n,mut s,r),
+
+        "lpush" | "lpushx" => tell_grown(mut s,d,a,TELL_LIST,"lpush"),
+        "rpush" | "rpushx" => tell_grown(mut s,d,a,TELL_LIST,"rpush"),
+        "linsert" | "lset" => tell(mut s.k,TELL_LIST,name,k),
+        "lrem" | "lpop" | "rpop" => tell_taken(mut s,d,a,TELL_LIST,name),
+        "lmove" | "lmovem" => tell_shifted(mut s,d,a,if eq(arg(d,a,3),"left") { "lpop" } else { "rpop" },if eq(arg(d,a,4),"left") { "lpush" } else { "rpush" }),
+        "rpoplpush" => tell_shifted(mut s,d,a,"rpop","lpush"),
+
+        "sadd" => tell_grown(mut s,d,a,TELL_SET,name),
+        "srem" | "spop" => tell_taken(mut s,d,a,TELL_SET,name),
+        "smove" => tell_smove(mut s,d,a),
+        "sinterstore" | "sunionstore" | "sdiffstore" => tell_stored(mut s,d,a,0,TELL_SET,name),
+
+        "zadd" => tell_grown(mut s,d,a,TELL_ZSET,if zadd_adds(d,a,n) { "zincr" } else { name }),
+        "geoadd" => tell_grown(mut s,d,a,TELL_ZSET,"zadd"),
+        "zincrby" => tell_grown(mut s,d,a,TELL_ZSET,"zincr"),
+        "zrem" | "zremrangebyrank" | "zremrangebyscore" | "zremrangebylex" | "zpopmin" | "zpopmax" => tell_taken(mut s,d,a,TELL_ZSET,name),
+        "zmove" => tell_zmoved(mut s,d,a,if eq(arg(d,a,3),"min") { "zpopmin" } else if eq(arg(d,a,3),"max") { "zpopmax" } else { "zrem" }),
+        "zmovemember" => tell_zmoved(mut s,d,a,"zrem"),
+        "zunionstore" | "zinterstore" | "zdiffstore" | "zrangestore" | "geosearchstore" => tell_stored(mut s,d,a,0,TELL_ZSET,name),
+        "georadius" | "georadiusbymember" => { if s.n.seen.len() > 1 { tell_stored(mut s,d,a,1,TELL_ZSET,"georadiusstore") } }
+
+        "xadd" => {
+            // A repeated producer ID updates statistics without appending or trimming.
+            if s.n.seen[0].kind == STREAM && stamp(s.k, k) == s.n.seen[0].edits { return }
+            tell_grown(mut s,d,a,TELL_STREAM,name)
+            if entries_there(s,k) is .Some(len) && len < s.n.seen[0].len+1 { tell(mut s.k,TELL_STREAM,"xtrim",k) }
+        }
+        "xdel" | "xdelex" | "xackdel" | "xtrim" => {
+            if entries_there(s,k) is .Some(len) && len < s.n.seen[0].len { tell(mut s.k,TELL_STREAM,if name == "xtrim" { name } else { "xdel" },k) }
+        }
+        "xsetid" => tell(mut s.k,TELL_STREAM,name,k),
+        "xgroup" => tell_grown(mut s,d,a,TELL_STREAM,"xgroup-${lowered(arg(d,a,1))}"),
+
+        "arset" | "armset" | "arinsert" | "arring" | "arseek" => tell_grown(mut s,d,a,TELL_ARRAY,name),
+        "ardel" | "ardelrange" => tell_taken(mut s,d,a,TELL_ARRAY,name),
+        "vadd" => tell_made(mut s,d,a,0),
+        _ => {}
+    }
+}
+// One that a command added to, and that it may have made.
+priv fn tell_grown(mut s: State, d: [u8], a: std.Vec<u64>, class: u64, event: str) { tell_made(mut s,d,a,0); tell(mut s.k,class,event,key(d,a,s.n.seen[0].at)) }
+priv fn tell_text(mut s: State, d: [u8], a: std.Vec<u64>, k: [u8], dated: bool) {
+    if !is_there(s,k) { tell_left(mut s,d,a,0); return }
+    tell_set(mut s,d,a,0)
+    tell(mut s.k,TELL_TEXT,"set",k)
+    if dated { tell(mut s.k,TELL_GENERIC,"expire",k) }
+}
+priv fn tell_increx(mut s: State, d: [u8], a: std.Vec<u64>, n: u64, k: [u8]) {
+    if !is_there(s,k) { tell_left(mut s,d,a,0); return }
+    let had=s.n.seen[0].expiry != 0
+    tell_grown(mut s,d,a,TELL_TEXT,if has_option(d,a,n,"byfloat") { "incrbyfloat" } else { "incrby" })
+    if had && expiry(s.k,seek(s.k.cache,k)) == 0 { tell(mut s.k,TELL_GENERIC,"persist",k) }
+    if asks_date(d,a,n,2) && !(had && has_option(d,a,n,"enx")) { tell(mut s.k,TELL_GENERIC,"expire",k) }
+}
+// Whether an option of INCREX is among its words.
+priv fn has_option(d: [u8], a: std.Vec<u64>, n: u64, option: str) -> bool { for j in 2..n { if eq(arg(d,a,j),option) { return true } }; false }
+priv fn tell_dated(mut s: State, d: [u8], a: std.Vec<u64>, k: [u8]) {
+    if !is_there(s,k) { tell_left(mut s,d,a,0); return }
+    tell(mut s.k,TELL_GENERIC,if expiry(s.k,seek(s.k.cache,k)) == 0 { "persist" } else { "expire" },k)
+}
+priv fn tell_renamed(mut s: State, d: [u8], a: std.Vec<u64>) {
+    let to=key(d,a,s.n.seen[1].at)
+    let was=s.n.seen[1].kind
+    tell(mut s.k,TELL_NEW,"new",to)
+    tell(mut s.k,TELL_GENERIC,"rename_from",key(d,a,s.n.seen[0].at))
+    tell(mut s.k,TELL_GENERIC,"rename_to",to)
+    tell_replaced(mut s,to,was)
+}
+// Each event names the database that it happened in.
+priv fn tell_moved(mut s: State, d: [u8], a: std.Vec<u64>, k: [u8]) {
+    if is_there(s,k) { return }
+    let home=s.k.db
+    let to=(int(arg(d,a,2)) ?? 0).to_u64()
+    turn_to(mut s.k,to)
+    tell(mut s.k,TELL_NEW,"new",k)
+    turn_to(mut s.k,home)
+    tell(mut s.k,TELL_GENERIC,"move_from",k)
+    turn_to(mut s.k,to)
+    tell(mut s.k,TELL_GENERIC,"move_to",k)
+    turn_to(mut s.k,home)
+}
+// j: which of the keys is the one that was written.
+priv fn tell_copied(mut s: State, name: str, d: [u8], a: std.Vec<u64>, n: u64, j: u64, event: str) {
+    let home=s.k.db
+    let target=database_of(name,d,a,n,s.k)
+    let k=key(d,a,s.n.seen[j].at)
+    let was=s.n.seen[j].kind
+    turn_to(mut s.k,target)
+    if is_there(s,k) {
+        tell(mut s.k,TELL_NEW,"new",k)
+        tell(mut s.k,TELL_GENERIC,event,k)
+        tell_replaced(mut s,k,was)
+    } else { tell_left(mut s,d,a,j) }
+    turn_to(mut s.k,home)
+}
+priv fn tell_put_fields(mut s: State, d: [u8], a: std.Vec<u64>, event: str, names: std.Vec<std.Vec<u8>>) { tell_made(mut s,d,a,0); tell_parts(mut s.k,TELL_HASH,event,key(d,a,s.n.seen[0].at),names) }
+priv fn tell_imported(mut s: State, d: [u8], a: std.Vec<u64>, k: [u8]) {
+    tell_set(mut s,d,a,0)
+    let h=slot(s.k,seek(s.k.cache,k))
+    let names=std.Vec.new<std.Vec<u8>>()
+    let i=0u64
+    for _ in 0..members(s.k,h) { names.push(owned(name_in(s.k,h,i))); i=after(s.k,h,i) }
+    tell_parts(mut s.k,TELL_HASH,"hset",k,names)
+}
+// From one list to another. off, on: the events of leaving and of arriving.
+priv fn tell_shifted(mut s: State, d: [u8], a: std.Vec<u64>, off: str, on: str) {
+    tell_made(mut s,d,a,1)
+    tell(mut s.k,TELL_LIST,on,key(d,a,s.n.seen[1].at))
+    tell_taken(mut s,d,a,TELL_LIST,off)
+}
+priv fn tell_zmoved(mut s: State, d: [u8], a: std.Vec<u64>, event: str) {
+    tell_made(mut s,d,a,1)
+    tell_taken(mut s,d,a,TELL_ZSET,event)
+    if altered(s,d,a,1) { tell(mut s.k,TELL_ZSET,"zadd",key(d,a,s.n.seen[1].at)) }
+}
+priv fn tell_smove(mut s: State, d: [u8], a: std.Vec<u64>) {
+    let to=key(d,a,s.n.seen[1].at)
+    tell_taken(mut s,d,a,TELL_SET,"srem")
+    tell_made(mut s,d,a,1)
+    let was=s.n.dates[0] // of the member at `to`: NONE when it was not there, 0 without a date
+    if was == NONE { tell(mut s.k,TELL_SET,"sadd",to) }
+    let i=seek(s.k.cache,to)
+    let date=if i == NONE { 0 } else { field_date(s.k,slot(s.k,i),arg(d,a,3)) }
+    if date != 0 { tell(mut s.k,TELL_SET,"sexpire",to) } else if was != 0 && was != NONE { tell(mut s.k,TELL_SET,"spersist",to) }
+}
+// Whether ZADD has INCR before its first score.
+priv fn zadd_adds(d: [u8], a: std.Vec<u64>, n: u64) -> bool {
+    for j in 2..n {
+        if eq(arg(d,a,j),"incr") { return true }
+        if sorted_number(arg(d,a,j)) is .Some(_) { return false }
+    }
+    false
+}
+// How long a stream is now, if it is there.
+priv fn entries_there(s: State, k: [u8]) -> Option<u64> {
+    let i=seek(s.k.cache,k)
+    if i == NONE { .None } else { .Some(s.k.streams[slot<Streams>(s.k,i).at].len) }
+}
+/// What a command did to one field of a hash, or member of a set, that it names.
+priv enum Fate { Same, Given, GivenDated, GivenGone, Gone, Dated, Kept }
+
+/// One of them: its date before the command, or NONE when it was not there, whether it was named before in the
+/// same command, whether it is there afterwards, and its date then.
+priv struct Member { priv had: u64, priv again: bool, priv stays: bool, priv has: u64 }
+
+/// The fields or members that a command changed, in one list for each event.
+priv struct Changed {
+    priv given: std.Vec<std.Vec<u8>>, priv gone: std.Vec<std.Vec<u8>>, priv dated: std.Vec<std.Vec<u8>>,
+    priv kept: std.Vec<std.Vec<u8>>,
+}
+
+/// codes: the numbers in the reply, one for each member where a command gives them. asks: HSETEX sets a date.
+priv fn fate_of(name: str, x: Member, codes: std.Vec<i64>, j: u64, asks: bool) -> Fate {
+    match name {
+        "hexpire" | "hpexpire" | "hexpireat" | "hpexpireat" | "sexpire" | "spexpire" | "sexpireat" | "spexpireat" =>
+            if codes[j] == 2 { .Gone } else if codes[j] == 1 { .Dated } else { .Same },
+        "hpersist" | "spersist" => if codes[j] == 1 { .Kept } else { .Same },
+        // A field given a date that has passed is told of as given and as gone.
+        "hsetex" => if !x.stays { .GivenGone } else if asks { .GivenDated } else { .Given },
+        "saddex" =>
+            if x.again { .Same }
+            else if !x.stays { if x.had != NONE { .Gone } else { .Same } }
+            else if x.had == x.has { .Same }
+            else if x.has != 0 { .GivenDated }
+            else { .Given },
+        "hgetex" =>
+            if x.had == NONE { .Same }
+            else if !x.stays { if x.again { .Same } else { .Gone } }
+            else if x.has != 0 { .Dated }
+            else if x.had != 0 && !x.again { .Kept }
+            else { .Same },
+        // HDEL and HGETDEL.
+        _ => if x.had != NONE && !x.again { .Gone } else { .Same },
+    }
+}
+
+/// Compares each member that the command names with what `news_before` saw of it. h: the hash or set, if it is there.
+priv fn changed_fields(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: State, h: At<Hashes>, r: [u8]) -> Changed {
+    let c = Changed {
+        given: std.Vec.new<std.Vec<u8>>(), gone: std.Vec.new<std.Vec<u8>>(), dated: std.Vec.new<std.Vec<u8>>(),
+        kept: std.Vec.new<std.Vec<u8>>(),
+    }
+    let codes = numbers(r)
+    // The names and values of fields are no options.
+    let (from, wide, many) = if name == "hsetex" { parts_at(name, d, a, n) } else { (2u64, 1u64, 0u64) }
+    let asks = name == "hsetex" && (asks_date(d, a, from, 2) || asks_date(d, a, n, from + wide * many))
+    for j in 0..s.n.parts.len() {
+        let p = s.n.parts[j].clone()
+        let x = Member { had: s.n.dates[j], again: s.n.again[j], stays: find(s.k, h, p) != NONE, has: field_date(s.k, h, p) }
+        match fate_of(name, x, codes, j, asks) {
+            .Same => {}
+            .Given => c.given.push(move p),
+            .GivenDated => { c.given.push(p.clone()); c.dated.push(move p) }
+            .GivenGone => { c.given.push(p.clone()); c.gone.push(move p) }
+            .Gone => c.gone.push(move p),
+            .Dated => c.dated.push(move p),
+            .Kept => c.kept.push(move p),
+        }
+    }
+    move c
+}
+
+/// Whether the last two messages that wait say that the last field of this hash lapsed and the key went with it.
+priv fn lapsed_whole(s: Keyspace, k: [u8]) -> bool {
+    let m = s.news.len()
+    m > 1 && s.news[m - 1].event == "del" && s.news[m - 2].event == "hexpired"
+        && s.news[m - 1].db == s.db && s.news[m - 2].db == s.db
+        && s.news[m - 1].key.view_of() == k && s.news[m - 2].key.view_of() == k
+}
+
+/// The commands about single fields of a hash, or members of a set.
+priv fn tell_fields(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, r: [u8]) {
+    let k = key(d, a, 1)
+    let set = for_sets(name)
+    let class = if set { TELL_SET } else { TELL_HASH }
+    let i = seek(s.k.cache, k)
+    let h = if i == NONE { nowhere<Hashes>() } else { slot<Hashes>(s.k, i) }
+    let c = changed_fields(name, d, a, n, s, h, r)
+    let given = c.given.len() > 0
+    if given {
+        // A hash whose last field lapsed before HSETEX and that has fields again was never away, so the `del`
+        // that waits is taken back.
+        if name == "hsetex" && lapsed_whole(s.k, k) {
+            let m = s.k.news.len()
+            s.k.news.truncate(m - 1)
+        } else {
+            tell_made(mut s, d, a, 0)
+        }
+    }
+    let gone = c.gone.len() > 0
+    tell_parts(mut s.k, class, if set { "sadd" } else { "hset" }, k, c.given)
+    tell_parts(mut s.k, class, if set { "srem" } else { "hdel" }, k, c.gone)
+    tell_parts(mut s.k, class, if set { "sexpire" } else { "hexpire" }, k, c.dated)
+    tell_parts(mut s.k, class, if set { "spersist" } else { "hpersist" }, k, c.kept)
+    if given && gone && i == NONE { tell(mut s.k, TELL_GENERIC, "del", k) } else { tell_left(mut s, d, a, 0) }
+}

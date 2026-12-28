@@ -1,0 +1,116 @@
+/// Keys that a password protects. The files are RSRP_P384_KEY as OpenSSL 4.1.1 locked it with the password "open".
+namespace tls
+
+priv const KUT_256: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBJDBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQyhEF1w4CKLFD64O/
+IoFVJQICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEDxWbDHrNCM4mhLM
+wbPdOsAEgcBlUBAzH7jVDzv9B8Q5kQgIxC+G1NnNhQ9aCqj1Hu4Y3x/j/3djNUVN
+WROGvP0fp8TIvV3Mye2icvK4LyqSqId9vCcAlz1/NUk9O5XnQIlph99tMOK/5lGX
+RJfdvLey8+0oyJmjDbTpqO4k+gy4SwIVVFfRPNtoee0WWhXZuC2NJ/OwvG2FrUMC
+FgkSoASwDtFsOtbdTrdN2TeZ/iIkw6nub79l3rkWYEf/xNm8KK6tHpgSPwtaqzZn
+xz4icJuPzoY=
+-----END ENCRYPTED PRIVATE KEY-----
+"
+priv const KUT_128: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBJDBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQH+HHDxQns13XG2af
+JHQFoAICA+gwDAYIKoZIhvcNAgsFADAdBglghkgBZQMEAQIEED7bsFzpeenvfhgw
+kZuofYAEgcBMpkiywd5ot/BSZgQ7+RtoSGEAMY0anY9SXYYqVezJfniy58CwNago
+VCbKGMqZnx/BJPhcsjAeE2mlSZopdv8u60PazatlrM9fQbr5sKwxzQdr+ChcdnB/
++Ds9B0uGhmHYNXydZ83DGYvN0td1NSMsM495KW5IofKdFj2OwBtBJOZdRKDxaHPP
+K4Gu9pPWfPMy4sH01cwSiQOdKAi2gFS4pTXnLuG5HT/UyQSCfe9rdPMtW9OqWX12
+WOU0hffpQ/A=
+-----END ENCRYPTED PRIVATE KEY-----
+"
+priv const KUT_192: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBIzBeBgkqhkiG9w0BBQ0wUTAwBgkqhkiG9w0BBQwwIwQQUPfqIYgqUa1O9T74
+ziq8vgIBTTAMBggqhkiG9w0CCgUAMB0GCWCGSAFlAwQBFgQQ3baPt3cWbb3ggg8k
+pmJDoASBwJtGsmd5QURQtNJG/zSNkfzylLB8WiHwlMpJCsTUDYX9oRllJ9Rug/96
+GLW2NerbaFVDewz84MLDUkpM7ScQ/s9V26dYraefxBTYytJVNQA70eTC6bfmxy1B
+RjRhMwbew/0npiB/Tsb9e9rKWeqnQa1xuigXA69KDw9eBioAbhhYYWk3YMZqdjEl
++8DNq4Q60bRAb5pwzq77dFU6336Gu+YjcQgdErjc5LyumqAlDEtgtcOEcLNeiu7b
+56Whk5KcJA==
+-----END ENCRYPTED PRIVATE KEY-----
+"
+priv const KUT_DES: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBGzBWBgkqhkiG9w0BBQ0wSTAxBgkqhkiG9w0BBQwwJAQQJlwPisiwHLtilJwF
+K+Y7/QICCAAwDAYIKoZIhvcNAgkFADAUBggqhkiG9w0DBwQIc7UQBcltXqkEgcBG
+BcwusYLnktXctnsG6RHPsPS2jNMWt3+nzDzJlYt+lKHF6HConCz91svI3hJe05T6
+mDTWAZwgv24B9erSom6QglnswtQ6DzC7x7eABzIRtBcLJU6nQVDX7vTsiN26NB0c
+QH0l+1b8RV6h+89EY2ccnZB2la7YTqDOaqBWh5DDbYAT8J67NyUsnaWFoz08TJjH
+0E5QggfIlLfyLcZJ8+CVfact74/Mbwx2MC0tTZHMctxFLMONdaWOKrKlecXiDDg=
+-----END ENCRYPTED PRIVATE KEY-----
+"
+priv const KUT_SCRYPT: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBHDBXBgkqhkiG9w0BBQ0wSjApBgkrBgEEAdpHBAswHAQQAlGZQjcUPZGFOBcq
+609QNwICQAACAQgCAQEwHQYJYIZIAWUDBAEqBBCRInNhoURYS1w83hH255RrBIHA
+HHZNTib3TMy+fi5djQyuLxRCFtfGoTISHAgYQDb+0yF6w6gqEKobIDQK2tGyLNC7
+b3jmmI8A0rgmzRn0XwSTI/BUyim15jpFHzzbThQ3+D27RbKTBDfSQgBWSUmqfmy4
+H6O63XQu/s695p8Yq2ISWibzzS2oDzlIFqJ6wEeuwKvrb0NXraRHqiX7/P/NAMJ2
+1oudBSmxTT8IFbWXCI5paWFGxXj/b5u4psEk0u1RJIxXYpGhmoRoZFGrXfAC+LI+
+-----END ENCRYPTED PRIVATE KEY-----
+"
+priv const KUT_SHA1: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBFjBRBgkqhkiG9w0BBQ0wRDAjBgkqhkiG9w0BBQwwFgQQL/RuigE0BY9VtHUZ
+slniugICCAAwHQYJYIZIAWUDBAEqBBBmNmB2yzKPKg5Q4VhQOIDLBIHAfmw5yECV
+ljnTjmPliL9GmHjWoaFwdbIpWCdkETaw000oRQwv8wtV2tlfBV+YDI7zSwMsGTx1
+3nk093qq7Ee2/p12H6F053zBmR0IUeDaHja2T/YPpIUBVIseh6o6ngWOVSrpum9A
+NCA6411oI/hlNylhan2AGhG09ulVWF+wDG5XBhiLyyBVSOkSgLWrjfV3vpsYcovC
+PE2ZBo45cYCNeHsRlAJt5R7q1zmDSFf5+vj744jhUPdslvDyxFHUx7I4
+-----END ENCRYPTED PRIVATE KEY-----
+"
+
+priv fn kut_try(pem: str, password: str) -> str {
+    try { let k = ServerKey.from_locked_pem(pem, std.bytes.of_str(password))?; k.wipe(); "ok" } catch { err => std.text.show(err) }
+}
+
+test "PBKDF2 as in RFC 7914 and with the longer hashes" {
+    let a: [u8; 64] = [0; 64]
+    pbkdf2_into(HashAlg.Sha256, "passwd", "salt", 1, mut a)
+    assert a.eq(hex("55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783").view_of())
+    let b: [u8; 20] = [0; 20]
+    pbkdf2_into(HashAlg.Sha512, "password", "salt", 4096, mut b)
+    assert b.eq(hex("d197b1b33db0143e018b12f3d1d1479e6cdebdcc").view_of())
+    let c: [u8; 70] = [0; 70]
+    pbkdf2_into(HashAlg.Sha384, "password", "salt", 3, mut c)
+    assert c.eq(hex("1bfb451b6087e5d24eeffb57d7284448da95b581d35a1887d9a6e756af559b1fb4798a4529502f87cdf71f435d66d25e344483fb1f24ab37be82ed35c43762d01520cd6457ab").view_of())
+}
+
+test "AES-CBC is undone, and padding that is not right is refused" {
+    let key = hex("2b7e151628aed2a6abf7158809cf4f3c")
+    let iv = hex("000102030405060708090a0b0c0d0e0f")
+    let sealed = hex("64768548007aef9f3d258e5c34cdc21bc3bfd9720f5f3cfabd520327fc897bec")
+    assert aes_cbc_open(key.view_of(), iv.view_of(), sealed.view_of()) is .Some(p) && p.view_of().eq("0123456789abcdef0123456789")
+    assert aes_cbc_open(key.view_of(), iv.view_of(), sealed.view_of()[0..16]) is .None
+    assert aes_cbc_open(key.view_of(), iv.view_of(), sealed.view_of()[0..31]) is .None
+    assert aes_cbc_open(key.view_of(), iv.view_of(), "") is .None
+}
+
+test "a locked key opens with its password and is the key of its certificate" {
+    for pem in [KUT_256, KUT_128, KUT_192] {
+        assert kut_try(pem, "open") == "ok"
+        assert kut_try(pem, "Open") == std.text.show(ServerConfigError.EncryptedKey)
+        assert kut_try(pem, "") == std.text.show(ServerConfigError.EncryptedKey)
+        let id = ServerIdentity.any_from_pem(RSRP_P384_CHAIN, pem, [], "open")?
+        id.wipe()
+    }
+    // A password that is not needed does no harm, as with OpenSSL.
+    assert kut_try(RSRP_P384_KEY, "open") == "ok"
+    for i in 0..600u64 { assert kut_try(KUT_192, "wrong ${i}") == std.text.show(ServerConfigError.EncryptedKey) }
+}
+
+test "older ways to lock a key, and files that are cut or changed, are refused" {
+    for pem in [KUT_DES, KUT_SCRYPT, KUT_SHA1] { assert kut_try(pem, "open") == std.text.show(ServerConfigError.UnsupportedKey) }
+    assert kut_try(RSRP_RSA2048_ENC_TRAD, "open") == std.text.show(ServerConfigError.EncryptedKey)
+    let locked = cfg_key_pem_any(KUT_192, true)?
+    let der = locked.0
+    for at in 0..der.len() {
+        assert (try { let k = key_unlock(der.view_of()[0..at], "open")?; k.len() } catch { _ => 0 }) == 0
+    }
+    // Any byte of the frame, up to the last block of the key, whose damage the key itself shows or its parser finds.
+    for at in 0..100u64 {
+        let bad = der.clone()
+        bad[at] = bad[at] ^ 0x41
+        let same: bool = try { let k = key_unlock(bad.view_of(), "open")?; k.view_of().eq(key_unlock(der.view_of(), "open")?.view_of()) } catch { _ => false }
+        assert !same
+    }
+}

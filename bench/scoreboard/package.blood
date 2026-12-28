@@ -1,0 +1,6 @@
+Package {
+    name: "scoreboard"
+    src: "."
+    entry: "scoreboard.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+}

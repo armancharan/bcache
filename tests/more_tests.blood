@@ -1,0 +1,239 @@
+// Names and ids of connections, dates, renames, and sums of decimals.
+// Replies are checked against the text below, or against a real Redis with the helpers in compat_tests.blood.
+namespace bcache.more;
+
+test "every connection has an id and a name of its own" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let a = bcache.client.connect(port)?
+            let b = bcache.client.connect(port)?
+            let first = number(bcache.client.ask(mut a,"CLIENT ID")?)
+            assert first > 0
+            assert number(bcache.client.ask(mut b,"CLIENT ID")?) == first+1
+            assert number(bcache.client.ask(mut a,"CLIENT ID")?) == first
+            let hello = bcache.client.ask(mut a,"HELLO")?
+            assert std.text.contains(hello,"$$2\r\nid\r\n:${first}\r\n")
+            bcache.client.expect(mut a,[
+                ("CLIENT GETNAME","$$-1\r\n"),
+                ("CLIENT SETNAME one","+OK\r\n"),
+                ("CLIENT SETNAME 'a b'","-ERR"),
+                ("CLIENT GETNAME","$$3\r\none\r\n"),
+                // A refused HELLO changes neither the name nor the reply format.
+                ("HELLO 3 SETNAME x BOGUS","-ERR"),
+                ("HELLO 3 AUTH wrong x SETNAME y","-WRONGPASS"),
+                ("CLIENT GETNAME","$$3\r\none\r\n"),
+                ("GET none","$$-1\r\n"),
+                ("HELLO 2 SETNAME two SETNAME three","*14\r\n"),
+                ("CLIENT GETNAME","$$5\r\nthree\r\n"),
+            ])?
+            bcache.client.expect(mut b,[("CLIENT GETNAME","$$-1\r\n")])?
+            let long = std.text.repeat("n",60000)
+            bcache.client.expect(mut a,[
+                ("CLIENT SETNAME ${long}","+OK\r\n"),
+                ("CLIENT GETNAME","$$60000\r\n${long}\r\n"),
+                ("CLIENT SETNAME ''","+OK\r\n"),
+                ("CLIENT GETNAME","$$-1\r\n"),
+                ("CLIENT SETNAME last","+OK\r\n"),
+            ])?
+            // The next connection may get the old one's place, but neither its name nor its id.
+            bcache.client.close(a)
+            bcache.client.close(b)
+            std.sys.Clock.sleep(std.time.millis(50))
+            for i in 0u64..5 {
+                let c = bcache.client.connect(port)?
+                bcache.client.expect(mut c,[("CLIENT GETNAME","$$-1\r\n"),("CLIENT ID",":${first+2+i}\r\n")])?
+            }
+        })?
+    }
+}
+
+fn number(reply: str) -> u64 {
+    try { std.text.parse_u64(std.text.trim_view(reply[1..reply.len()]))? } catch { _ => 0 }
+}
+
+// Commands that the tests of the log go through.
+const COMMANDS: [str; 289] = ["xnack","xcfgset","xidmprecord","lmovem","blmovem","zmove","zmovemember","bzmove","himport","saddex","sdiffcard","sunioncard","sexpire","spexpire","sexpireat","spexpireat","sexpiretime","spexpiretime","sttl","spttl","spersist","bitfield","bitfield_ro","bitrangeintarray","lcs","substr","digest","delex","increx","msetex","vadd","vcard","vdim","vemb","vgetattr","vinfo","vismember","vlinks","vrandmember","vrange","vrem","vsetattr","vsim","arcount","ardel","ardelrange","arget","argetrange","argrep","arinfo","arinsert","arlastitems","arlen","armget","armset","arnext","arop","arring","arscan","arseek","arset","pfadd","pfcount","pfmerge","geoadd","geopos","geohash","geodist","geosearch","geosearchstore","georadius","georadius_ro","georadiusbymember","georadiusbymember_ro","sort","sort_ro","acl","dump","restore","save","bgsave","multi","exec","discard","watch","unwatch","keys","scan","randomkey","hscan","sscan","zscan","append","auth","client","command","config","dbsize","decr","decrby","del","echo","exists","expire","expireat","expiretime",
+    "flushall","flushdb","get","getdel","getex","getrange","getset","hello","incr","incrby","incrbyfloat","info","mget","mset","msetnx","persist","pexpire",
+    "pexpireat","pexpiretime","ping","psetex","pttl","quit","rename","renamenx","select","set","setex","setnx","setrange","strlen","time","touch","ttl","type","unlink","sadd","srem","smembers","sismember","smismember","scard","smove","sinter","sinterstore","sintercard","sunion","sunionstore","sdiff","sdiffstore","spop","srandmember",
+    "hset","hmset","hsetnx","hget","hmget","hgetall","hkeys","hvals","hlen","hexists","hdel","hincrby","hincrbyfloat","hstrlen","hrandfield",
+    "lpush","rpush","lpushx","rpushx","lpop","rpop","llen","lrange","lindex","lset","linsert","lrem","ltrim","lpos","lmove","rpoplpush",
+    "zadd","zrem","zscore","zmscore","zincrby","zcard","zcount","zrank","zrevrank","zrange","zrevrange","zrangebyscore","zrevrangebyscore",
+    "zremrangebyrank","zremrangebyscore","zpopmin","zpopmax",
+    "zlexcount","zrangebylex","zrevrangebylex","zremrangebylex","zrangestore","zunion","zinter","zdiff","zintercard","zunionstore","zinterstore","zdiffstore","zrandmember","copy",
+    "hexpire","hpexpire","hexpireat","hpexpireat","httl","hpttl","hexpiretime","hpexpiretime","hpersist","hgetex","hsetex","hgetdel","setbit","getbit","bitcount","bitpos","bitop","memory",
+    "xlen","xsetid","xdel","xpending","xrange","xrevrange","xtrim","xack","xread","xadd","xdelex","xclaim","xautoclaim","xackdel","xreadgroup","xgroup","xinfo","object","blpop","brpop","bzpopmin","bzpopmax","blmove","brpoplpush","lmpop","zmpop","blmpop","bzmpop","bgrewriteaof","lastsave","role","wait","replicaof","slaveof","cluster","asking","readonly","readwrite","migrate","psync","replconf","subscribe","unsubscribe","psubscribe","punsubscribe","publish","pubsub","reset","ssubscribe","sunsubscribe","spublish"]
+
+test "a full cache still renames and adds to the keys it has" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=100kb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let big = std.text.repeat("v",60000)
+            bcache.client.expect(mut c,[("SET big ${big}","+OK\r\n")])?
+            let kept = 0u64
+            while kept < 2000 && bcache.client.ask(mut c,"SET n${kept} ${kept}")? == "+OK\r\n" { kept += 1 }
+            assert kept > 10 && kept < 2000
+            bcache.client.expect(mut c,[
+                ("DBSIZE",":${kept+1}\r\n"),("INCRBYFLOAT more 1","-OOM"),("INCRBYFLOAT n3 0.5","-OOM"),("GET n3","$$1\r\n3\r\n"),
+                ("RENAME n1 new","+OK\r\n"),("GET new","$$1\r\n1\r\n"),("GET n1","$$-1\r\n"),("DBSIZE",":${kept+1}\r\n"),
+                ("RENAMENX n2 new2",":1\r\n"),("GET new2","$$1\r\n2\r\n"),("DBSIZE",":${kept+1}\r\n"),
+                ("RENAME big n6","+OK\r\n"),("GET n6","$$60000\r\n${big}\r\n"),("DBSIZE",":${kept}\r\n"),
+                // The key that was replaced leaves room for a little more.
+                ("INCRBYFLOAT n3 0.5","$$3\r\n3.5\r\n"),("RENAME n3 n4","+OK\r\n"),("GET n4","$$3\r\n3.5\r\n"),("DBSIZE",":${kept-1}\r\n"),
+            ])?
+        })?
+    }
+}
+
+test "TIME moves on, and dates come back as they were set" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let redis = moment(bcache.client.ask(mut p.theirs,"TIME")?)
+            let ours = moment(bcache.client.ask(mut p.ours,"TIME")?)
+            let after = moment(bcache.client.ask(mut p.theirs,"TIME")?)
+            assert redis > 0 && redis <= ours && ours <= after
+            std.sys.Clock.sleep(std.time.millis(20))
+            let later = moment(bcache.client.ask(mut p.ours,"TIME")?)
+            assert later-ours >= 20000 && later-ours < 2000000
+            p.compared += 1
+
+            // A key lives until its date, and no longer.
+            let date = later/1000+300
+            bcache.client.expect(mut p.ours,[("SET k v","+OK\r\n"),("PEXPIREAT k ${date}",":1\r\n"),("PEXPIRETIME k",":${date}\r\n"),("GET k","$$1\r\nv\r\n")])?
+            let left = number(bcache.client.ask(mut p.ours,"PTTL k")?)
+            assert left > 0 && left <= 300
+            std.sys.Clock.sleep(std.time.millis(310))
+            bcache.client.expect(mut p.ours,[
+                ("PEXPIRETIME k",":-2\r\n"),("EXPIRETIME k",":-2\r\n"),("RENAME k j","-ERR no such key\r\n"),
+                // A sum on an expired key starts afresh, and the new key has no date.
+                ("SET n 5 PX 1","+OK\r\n"),
+            ])?
+            std.sys.Clock.sleep(std.time.millis(10))
+            bcache.client.expect(mut p.ours,[("INCRBYFLOAT n 1","$$1\r\n1\r\n"),("PTTL n",":-1\r\n"),("SET to old PX 1","+OK\r\n"),("SET from new","+OK\r\n")])?
+            std.sys.Clock.sleep(std.time.millis(10))
+            bcache.client.expect(mut p.ours,[("RENAMENX from to",":1\r\n"),("GET to","$$3\r\nnew\r\n")])?
+        })?
+    }
+}
+
+// Microseconds since 1970 in a reply to TIME.
+fn moment(reply: str) -> u64 {
+    let lines = std.text.split(reply,"\r\n")
+    if lines.len() < 5 { return 0 }
+    number(":${lines[2]}")*1000000+number(":${lines[4]}")
+}
+
+// Dates are kept on a clock that only moves forward. `rebase` keeps the difference to the clock on the wall.
+test "small steps of the clock on the wall change no date, larger ones do" {
+    let now = 5000u64
+    let base = bcache.net.rebase(0,1700000000000,now)
+    assert base == 1700000000000-now
+    for step in [0u64,1,50,100] {
+        assert bcache.net.rebase(base,base+now+step,now) == base
+        assert bcache.net.rebase(base,base+now-step,now) == base
+    }
+    for step in [101u64,5000,3600000] {
+        assert bcache.net.rebase(base,base+now+step,now) == base+step
+        assert bcache.net.rebase(base,base+now-step,now) == base-step
+    }
+    // Time passing is not a step.
+    assert bcache.net.rebase(base,base+now+9000,now+9000) == base
+    // A clock set before 1970 plus the time since start.
+    assert bcache.net.rebase(base,10,now) == 0
+}
+
+// ---- Awkward dates, names and decimals, in each of these states, against Redis ----
+
+// @ is this second, plus 1000.
+const STATES: [str; 9] = ["","SET k v","SET k 1.5","SET k 10|PEXPIREAT k @000","SET k v|SET j w|PEXPIREAT j @500","SET k v|PEXPIREAT k @500|SET j w",
+    "SET k 0x1p3|EXPIREAT k @","SET k ' 1'","SET k 1e4931"]
+const AFTER: [str; 9] = ["GET k","GET j","GET new","EXPIRETIME k","PEXPIRETIME k","PEXPIRETIME j","PEXPIRETIME new","TYPE k","DBSIZE"]
+const DECIMALS: [str; 49] = ["0","-0","1","-1","1.5","-1.5","0.1","0.2","3.0","3.","-.5",".","+1","+","-","''","' 1'","'1 '","1e3","1E3","1e-3","1e","e1","1e400","-1e400","1e-400",
+    "5e-324","1.7976931348623157e308","9007199254740993","9223372036854775807","9223372036854775808","0.30000000000000004","1e17","1e21","inf","-inf","+Infinity","nan","0x10","0x1.8p1","-0X.8P-1","0x","1.5x","1,5",
+    "0x20000000000001","0x20000000000003","0x200000000000011","0x40000000000005","0x0.00000000000008p-1022"]
+
+fn edges(t: str) -> std.Vec<str> {
+    let e: std.Vec<str> = std.Vec.new()
+    for c in ["EXPIREAT","PEXPIREAT"] {
+        let unit = if c == "EXPIREAT" { "" } else { "000" }
+        for d in ["0","1","-1","${t}${unit}","+${t}${unit}","abc","''","1.5","9223372036854775807","-9223372036854775808","9223372036854775808","9223372036854775","9223372036854776"] {
+            for o in [""," NX"," XX"," GT"," LT"," nx xx"," GT LT"," XX GT"," NX GT"," BOGUS"] { e.push("${c} k ${d}${o}") }
+            e.push("${c} no ${d}")
+            let w = if c == "EXPIREAT" { "EXAT" } else { "PXAT" }
+            for o in [""," NX"," XX"," GET"," KEEPTTL"," EX 5"] { e.push("SET k new ${w} ${d}${o}") }
+            for o in [""," PERSIST"," PX 5"] { e.push("GETEX k ${w} ${d}${o}") }
+            e.push("GETEX no ${w} ${d}")
+        }
+        for d in ["${t}499","${t}500","${t}501"] { for o in [""," GT"," LT"] { if unit != "" { e.push("${c} k ${d}${o}") } } }
+    }
+    for c in ["EXPIREAT","PEXPIREAT","EXPIRETIME","PEXPIRETIME","RENAME","RENAMENX","INCRBYFLOAT"] {
+        for rest in [""," k"," no"," k new"," k k"," k j"," j k"," no j"," k new x"," k 1 2 3"] { e.push("${c}${rest}") }
+        let small = std.text.ascii_lower_str(c)
+        e.push("${small} k 1")
+    }
+    e.push("TIME x")
+    for d in DECIMALS { e.push("INCRBYFLOAT k ${d}"); e.push("INCRBYFLOAT new ${d}") }
+    for v in ["1","-3","1e3","0x10"] { e.push("SET k ${v} GET"); e.push("INCRBYFLOAT k ${v}|INCRBYFLOAT k 0.1|INCR k|APPEND k 1") }
+    e.push("SET k -0|INCRBYFLOAT k -0")
+    e
+}
+
+fn every_edge(protocol: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.compat.both(protocol,|mut p: bcache.compat.Pair| -> () {
+        let t = "${moment(bcache.client.ask(mut p.theirs,"TIME")?)/1000000+1000}"
+        for state in STATES {
+            // Without this, a state with a mistake in it would leave the cache empty and still match.
+            if state != "" {
+                bcache.client.ask(mut p.theirs,"FLUSHALL")?
+                for s in std.text.split(std.text.replace(state,"@",t),"|") {
+                    let got = bcache.client.ask(mut p.theirs,s)?
+                    if got != "+OK\r\n" && got != ":1\r\n" { bcache.client.same("setting up '${state}'",got,"+OK or :1") }
+                }
+            }
+            for e in edges(t) {
+                let all: std.Vec<str> = std.Vec.new()
+                all.push("FLUSHALL")
+                if state != "" { for s in std.text.split(std.text.replace(state,"@",t),"|") { all.push(s.clone()) } }
+                for s in std.text.split(e,"|") { all.push(s.clone()) }
+                for a in AFTER { all.push(a.clone()) }
+                bcache.compat.compare(mut p,"on '${state}', ${e}",all)?
+            }
+        }
+    })?
+}
+
+test "dates, renames and decimals match Redis, RESP2" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { every_edge(2)? }
+}
+
+test "dates, renames and decimals match Redis, RESP3" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { every_edge(3)? }
+}
+
+// Leave a minute of headroom at the signed millisecond limit. A fixed
+// allowance for today's date would make this test age out.
+fn long_lifetimes(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let now = moment(bcache.client.ask(mut c,"TIME")?) / 1000
+    assert now > 0
+    let seconds = (9223372036854775807u64 - now - 60000) / 1000
+    let ms = seconds * 1000
+    for command in [
+        "PEXPIRE k ${ms}", "EXPIRE k ${seconds}", "SET k 3 PX ${ms}", "SETEX k ${seconds} 3",
+        "PSETEX k ${ms} 3", "GETEX k PX ${ms}", "MSETEX 1 k 3 PX ${ms}", "INCREX k PX ${ms}"
+    ] {
+        bcache.client.expect(mut c,[("SET k 3","+OK\r\n")])?
+        let reply = bcache.client.ask(mut c,command)?
+        assert !std.text.starts_with(reply,"-")
+        let left = number(bcache.client.ask(mut c,"PTTL k")?)
+        assert left <= ms && left > ms - 60000
+    }
+}
+
+test "relative expiries use the current wall clock when checking that dates fit" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            long_lifetimes(mut p.theirs)?
+            long_lifetimes(mut p.ours)?
+            p.compared += 8
+        })?
+    }
+}

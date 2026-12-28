@@ -1,0 +1,262 @@
+namespace bcache;
+
+// Texts and compressed bitmaps as rows of small numbers (BITFIELD), and the places of the bits in them (BITRANGEINTARRAY).
+
+@derive(Copy)
+priv enum FieldOp { Read, Set { value: i64 }, Add { delta: i64 } }
+@derive(Copy, Eq)
+priv enum FieldOverflow { Wrap, Saturate, Fail }
+@derive(Copy)
+priv struct FieldStep { priv op: FieldOp, priv signed: bool, priv bits: u64, priv at: u64, priv over: FieldOverflow }
+priv const NOT_FIELD: str = "-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n"
+
+// The number that starts at a bit, in the lowest bits. What is past the end counts as zeros.
+priv fn bits_at(v: [u8], at: u64, bits: u64) -> u64 {
+    let x=0u64
+    let left=bits
+    let pos=at
+    while left > 0 {
+        let skip=pos%8
+        let take=if 8-skip < left { 8-skip } else { left }
+        let b: u64 = if pos/8 < v.len() { v[pos/8].to_u64() } else { 0 }
+        x=(x<<take)|((b>>(8-skip-take))&((1<<take)-1))
+        left -= take
+        pos += take
+    }
+    x
+}
+priv fn put_bits(mut t: Table, i: u64, at: u64, bits: u64, x: u64) {
+    let left=bits
+    let pos=at
+    while left > 0 {
+        let skip=pos%8
+        let take=if 8-skip < left { 8-skip } else { left }
+        let mask=((1u64<<take)-1)<<(8-skip-take)
+        let old=value_of(t,i)[pos/8].to_u64()
+        patch(mut t,i,pos/8,[((old&(255-mask))|(((x>>(left-take))<<(8-skip-take))&mask)).to_u8()])
+        left -= take
+        pos += take
+    }
+}
+priv fn low_bits(bits: u64) -> u64 { if bits == 64 { NONE } else { (1<<bits)-1 } }
+// The low bits of a number with a sign, as the same number in 64 bits, and back.
+priv fn to_signed(x: u64) -> i64 { if x <= 9223372036854775807 { x.to_i64() } else { -1-(NONE-x).to_i64() } }
+priv fn to_bits(v: i64) -> u64 { if v >= 0 { v.to_u64() } else { NONE-(-1-v).to_u64() } }
+priv fn widened(x: u64, bits: u64) -> i64 { to_signed(if (x>>(bits-1))&1 == 1 { x|(NONE-low_bits(bits)) } else { x }) }
+
+// What a field holds after a step, in its low bits. None: the step is not made.
+priv fn stepped(f: FieldStep, old: u64) -> Option<u64> {
+    let (adding, by) = match f.op {
+        .Read => return .Some(old),
+        .Set { value } => (false, value),
+        .Add { delta } => (true, delta),
+    }
+    let all=low_bits(f.bits)
+    let from: u64 = if adding { if f.signed { to_bits(widened(old,f.bits)) } else { old } } else { to_bits(by) }
+    let plain=if adding { from.wrapping_add(to_bits(by)) } else { from }
+    let above=false
+    let below=false
+    if f.signed {
+        let top=(all>>1).to_i64()
+        if adding {
+            let v=to_signed(from)
+            above=by > 0 && v > top-by
+            below=by < 0 && v < -top-1-by
+        }
+        // Redis overflows here for a number far below the least, and then takes it for one above the largest.
+        else { above=by > top || (f.bits < 64 && by < top+(-9223372036854775807)); below=!above && by < -top-1 }
+    }
+    else if adding { above=by > 0 && to_bits(by) > all-old; below=by < 0 && NONE-to_bits(by) >= old }
+    else { above=from > all }
+    if !above && !below { return .Some(plain&all) }
+    if f.over == .Fail { return .None }
+    if f.over == .Wrap { return .Some(plain&all) }
+    .Some(if f.signed { if above { all>>1 } else { (all>>1)+1 } } else if above { all } else { 0 })
+}
+priv fn field_reply(mut out: std.bytes.Bytes, f: FieldStep, x: u64) { if f.signed { integer(mut out,widened(x,f.bits)) } else { count(mut out,x) } }
+
+priv fn field_steps(d: [u8], a: std.Vec<u64>, n: u64, most: u64, mut out: std.bytes.Bytes) -> Option<std.Vec<FieldStep>> {
+    let all=std.Vec.new<FieldStep>()
+    let over=FieldOverflow.Wrap
+    let j=2u64
+    while j < n {
+        let o=arg(d,a,j)
+        let left=n-j-1
+        if eq(o,"overflow") && left >= 1 {
+            let w=arg(d,a,j+1)
+            if eq(w,"wrap") { over=.Wrap } else if eq(w,"sat") { over=.Saturate } else if eq(w,"fail") { over=.Fail } else { out.push_str("-ERR Invalid OVERFLOW type specified\r\n"); return .None }
+            j += 2
+            continue
+        }
+        let read = eq(o,"get") && left >= 2
+        let set = !read && eq(o,"set") && left >= 3
+        if !read && !set && !(eq(o,"incrby") && left >= 3) { out.push_str(SYNTAX); return .None }
+        let w=arg(d,a,j+1)
+        let end=1u64
+        while end < w.len() && w[end] != 0 { end += 1 }
+        let signed=w.len() > 0 && w[0] == 105
+        let bits: i64 = if w.len() == 0 || (!signed && w[0] != 117) { 0 } else { int(w[1..end]) ?? 0 }
+        if bits < 1 || bits > (if signed { 64 } else { 63 }) { out.push_str(NOT_FIELD); return .None }
+        let p=arg(d,a,j+2)
+        let counted=p.len() > 0 && p[0] == 35
+        let from: u64 = if counted { 1 } else { 0 }
+        let at: i64 = int(p[from..p.len()]) ?? -1
+        if at < 0 || (counted && at > 9223372036854775807/bits) { out.push_str(NOT_OFFSET); return .None }
+        if counted { at *= bits }
+        if at.to_u64()/8 >= most { out.push_str(NOT_OFFSET); return .None }
+        let op: FieldOp = if read { .Read } else {
+            let .Some(x) = int(arg(d,a,j+3)) else { out.push_str(NOT_INT); return .None }
+            if set { .Set { value: x } } else { .Add { delta: x } }
+        }
+        all.push(FieldStep { op, signed, bits: bits.to_u64(), at: at.to_u64(), over })
+        j += if read { 3 } else { 4 }
+    }
+    .Some(move all)
+}
+priv fn bitfield(d: [u8], a: std.Vec<u64>, n: u64, only_reads: bool, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(steps) = field_steps(d,a,n,longest_bits(s.k),mut out) else { return }
+    let need=0u64 // how long the value has to be
+    for f in steps { if !(f.op is .Read) && (f.at+f.bits+7)/8 > need { need=(f.at+f.bits+7)/8 } }
+    if need > 0 && only_reads { out.push_str("-ERR BITFIELD_RO only supports the GET subcommand\r\n"); return }
+    let k=key(d,a,1)
+    let i=live(mut s.k,k,now)
+    let .Some(bits) = bits_in(s.k,i,mut out) else { return }
+    match bits {
+        .Packed(h) => {
+            packed_fields(steps,k,h,need,s.client.proto,mut s.k,mut out)
+            return
+        }
+        .Missing | .Text(_) => if need > 0 && packs_bits(s) {
+            if bits_name_too_long(k,mut out) { return }
+            begin_packed(mut s,k,i,now)
+            let row=seek(s.k.cache,k)
+            packed_fields(steps,k,slot<Bitmaps>(s.k,row),need,s.client.proto,mut s.k,mut out)
+            return
+        },
+    }
+    if need > MAX_VALUE { out.push_str(TOO_LONG); return }
+    let before=0u64
+    let changed=0u64 // counted as Redis counts: once for each step that wrote something new or into a value that grew
+    let grown=false
+    let was=s.k.dirty
+    if need > 0 {
+        if i == NONE { store(mut s.k,k,std.bytes.Bytes.zeroed(need).view_of(),0,now); i=seek(s.k.cache,k); grown=true }
+        set_form(mut s.k.cache,i,.Raw)
+        before=entry_bytes(s.k.cache,i)
+        if value_of(s.k.cache,i).len() < need { patch(mut s.k.cache,i,need-1,[0u8]); grown=true }
+    }
+    array(mut out,steps.len())
+    for f in steps {
+        let old=if i == NONE { 0 } else { bits_at(value_of(s.k.cache,i),f.at,f.bits) }
+        if f.op is .Read { field_reply(mut out,f,old); continue }
+        let .Some(new) = stepped(f,old) else { nil(mut out,s.client.proto); continue }
+        field_reply(mut out,f,if f.op is .Set { .. } { old } else { new })
+        if new != old { put_bits(mut s.k.cache,i,f.at,f.bits,new) }
+        if new != old || grown { changed += 1 }
+    }
+    if changed > 0 || grown { edited(mut s.k,i,before) }
+    if changed > 0 { s.k.dirty=was+changed }
+}
+
+priv fn packed_fields(steps: std.Vec<FieldStep>, k: [u8], h: At<Bitmaps>, need: u64, proto: u64, mut s: Keyspace, mut out: std.bytes.Bytes) {
+    let before=s.bitmaps[h.at].bytes
+    let changed=need > s.bitmaps[h.at].len
+    if changed { s.bitmaps[h.at].len=need }
+    array(mut out,steps.len())
+    for f in steps {
+        let old=field_in(s.bitmaps[h.at],f.at,f.bits)
+        if f.op is .Read { field_reply(mut out,f,old); continue }
+        let .Some(new) = stepped(f,old) else { nil(mut out,proto); continue }
+        field_reply(mut out,f,if f.op is .Set { .. } { old } else { new })
+        if new != old { put_field(mut s.bitmaps[h.at],f.at,f.bits,new); changed=true }
+    }
+    if changed { bitmap_changed(mut s,h,before); tell(mut s,TELL_BITS,"setbit",k) }
+}
+
+priv fn bitplaces(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(from) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+    let .Some(to) = int(arg(d,a,3)) else { out.push_str(NOT_INT); return }
+    let by_bit=false
+    let clear=false
+    let most: i64 = 9223372036854775807
+    let j=4u64
+    while j < n {
+        let o=arg(d,a,j)
+        if eq(o,"bit") { by_bit=true } else if eq(o,"byte") { by_bit=false } else if eq(o,"zeros") { clear=true }
+        else if eq(o,"limit") && j+1 < n {
+            let .Some(x) = int(arg(d,a,j+1)) else { out.push_str(NOT_INT); return }
+            if x < 0 { out.push_str("-ERR LIMIT can't be negative\r\n"); return }
+            most=x
+            j += 1
+        }
+        else { out.push_str(SYNTAX); return }
+        j += 1
+    }
+    let i=live(mut s,key(d,a,1),now)
+    let .Some(bits) = bits_in(s,i,mut out) else { return }
+    if bits is .Missing || most == 0 || crossed_from_end(from,to) { array(mut out,0); return }
+    let scale: u64 = if by_bit { 1 } else { 8 }
+    let .Some((first, past)) = clamped_range(from,to,bits_len(s,i)*(8/scale)) else { array(mut out,0); return }
+    let at=first*scale
+    let end=past*scale
+    let o=Hunt { found: std.bytes.Bytes.new(), many: 0, most: most.to_u64(), by_bit, clear, end }
+    let mark=out.len()
+    match bits {
+        .Packed(h) => hunt_parts(s,h,at,mut o),
+        .Text(row) => hunt_bits(value_of(s.cache,row),0,at,mut o),
+        .Missing => {}
+    }
+    if o.found.len() > MAX_REPLY { out.push_str(HUGE); return }
+    array(mut out,o.many)
+    out.push_bytes(o.found.view_of())
+    let _ = huge(mut out,mark)
+}
+/// Looks through a compressed bitmap from a bit on. A part that is not there holds only zeros.
+priv fn hunt_parts(s: Keyspace, h: At<Bitmaps>, from: u64, mut o: Hunt) {
+    let at = from
+    let t = std.Vec.new<u8>()
+    let p = part_place(s.bitmaps[h.at], at / B_BITS)
+    while at < o.end && !hunted(o) {
+        let there = has_part(s.bitmaps[h.at], p, at / B_BITS)
+        if !there && !o.clear {
+            if p >= s.bitmaps[h.at].parts.len() { break }
+            at = s.bitmaps[h.at].parts[p].high * B_BITS
+            if at >= o.end { break }
+        }
+        let base = at / B_BITS * B_BITS
+        if there || !o.clear {
+            spread_part(s.bitmaps[h.at].parts[p], mut t)
+            p += 1
+        } else {
+            blank(mut t)
+        }
+        hunt_bits(t, base, at - base, mut o)
+        at = base + B_BITS
+    }
+}
+// The places found so far, how many are wanted, and where the range ends.
+priv struct Hunt { priv found: std.bytes.Bytes, priv many: u64, priv most: u64, priv by_bit: bool, priv clear: bool, priv end: u64 }
+priv fn hunted(o: Hunt) -> bool { (o.many >= o.most && o.by_bit) || o.found.len() > MAX_REPLY }
+// Looks through a text from a bit on. base: the place of its first bit.
+priv fn hunt_bits(v: [u8], base: u64, from: u64, mut o: Hunt) {
+    let at=from
+    let flip: u8 = if o.clear { 255 } else { 0 }
+    let all=v.len()*8
+    while true {
+        let end=if o.end-base < all { o.end-base } else { all }
+        if at >= end || hunted(o) { return }
+        if at%8 == 0 {
+            // Eight bytes at a time where nothing is to be found.
+            while at+64 <= end && std.bytes.load_u64_le(v,at/8) == (if o.clear { NONE } else { 0 }) { at += 64 }
+            if at >= end { return }
+            if (v[at/8]^flip) == 0 { at += 8; continue }
+        }
+        if ((v[at/8]^flip)>>(7-at%8).to_u8())&1 == 1 {
+            count(mut o.found,base+at)
+            o.many += 1
+            // As in Redis, a limit in a range of bytes ends with the byte that it falls in.
+            if o.many == o.most && !o.by_bit { o.end=((base+at)/8+1)*8 }
+        }
+        at += 1
+    }
+}

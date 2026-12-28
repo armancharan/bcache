@@ -1,0 +1,374 @@
+// Vector sets answer as Redis does. Scores may differ in their last digits, and elements that are equally near come in any order.
+namespace bcache.compat;
+
+// The values in a reply, one after another, without the lengths of texts. An array gives its size, a missing value (nil).
+fn flat(d: [u8]) -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    let at = 0u64
+    while at < d.len() {
+        let end = std.bytes.find(d,at,d.len(),b"\r\n")
+        let line = bcache.client.show(d[at+1..end])
+        let kind = d[at]
+        at = end+2
+        if kind == '$' {
+            if line == "-1" { out.push("(nil)"); continue }
+            let n = std.text.parse_u64(line) ?? 0
+            out.push(bcache.client.show(d[at..at+n]))
+            at += n+2
+        }
+        else if kind == '_' || line == "-1" && kind == '*' { out.push("(nil)") }
+        else if kind == '*' || kind == '%' { out.push("(${line})") }
+        else { out.push(line) }
+    }
+    out
+}
+fn about_equal(a: str, b: str) -> bool {
+    if a == b { return true }
+    let x = std.num.parse_f64(a) ?? { return false }
+    let y = std.num.parse_f64(b) ?? { return false }
+    let most = if x > 1.0 { x*3e-6 } else if x < -1.0 { x*(-3e-6) } else { 3e-6 }
+    x-y <= most && y-x <= most
+}
+fn lists_equal(a: std.Vec<str>, b: std.Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !about_equal(a[i],b[i]) { return false } }
+    true
+}
+// Links are chosen at random; tests/recount_tests.blood checks that they hold.
+fn links_alike(a: std.Vec<str>, b: std.Vec<str>, ours: [u8], theirs: [u8]) -> bool {
+    (a[0] == "(nil)") == (b[0] == "(nil)") && (ours[0] == '-') == (theirs[0] == '-')
+}
+// Elements are picked at random: only the kind of reply, and whether there is one, must agree.
+fn picks_alike(a: std.Vec<str>, b: std.Vec<str>, ours: [u8], theirs: [u8]) -> bool {
+    ours[0] == theirs[0] && ours[0] != '-' && (a[0] == "(nil)") == (b[0] == "(nil)") && (ours[0] == '$' || a[0] == b[0])
+}
+// The size of the reply, then names and values by turns. Levels and ids are chosen at random.
+fn info_alike(a: std.Vec<str>, b: std.Vec<str>) -> bool {
+    let i = 1u64
+    while i+1 < a.len() {
+        if a[i] != b[i] { return false }
+        let random = a[i] == "max-level" || a[i] == "vset-uid" || a[i] == "hnsw-max-node-uid"
+        if !random && a[i+1] != b[i+1] { return false }
+        i += 2
+    }
+    a[0] == b[0]
+}
+// Floats as bytes: the last bit depends on how a length was rounded.
+fn floats_alike(a: std.Vec<str>, b: std.Vec<str>, ours: [u8], theirs: [u8]) -> bool {
+    if lists_equal(a,b) { return true }
+    if !(a.len() == 4 && b.len() == 4 && a[1] == "f32" && b[1] == "f32" && about_equal(a[3],b[3]) && ours.len() > 12 && theirs.len() > 12) { return false }
+    let x = std.bytes.find(ours,10,ours.len(),b"\r\n")+2
+    let y = std.bytes.find(theirs,10,theirs.len(),b"\r\n")+2
+    if ours[0..x] != theirs[0..y] { return false }
+    let n = std.text.parse_u64(bcache.client.show(ours[11..x-2])) ?? 0
+    for i in 0..n/4 {
+        let gap = std.f32.from_bits(std.bytes.load_u32_le(ours,x+i*4))-std.f32.from_bits(std.bytes.load_u32_le(theirs,y+i*4))
+        if gap > 0.0000002 || gap < -0.0000002 { return false }
+    }
+    true
+}
+// The COUNT that a command asks for, 10 when it asks for none.
+fn count_of(command: str) -> u64 {
+    let words = std.text.split(command," ")
+    let count = 10u64
+    for k in 1..words.len() { if words[k-1] == "COUNT" { count = std.text.parse_u64(words[k]) ?? 0 } }
+    count
+}
+// VSIM: the same matches. Only the score is approximate, and a tie may change which names fit at the COUNT boundary.
+fn matches_alike(name: str, a: std.Vec<str>, b: std.Vec<str>, ours: [u8], theirs: [u8]) -> bool {
+    if a.len() != b.len() || a[0] != b[0] || ours[0] != theirs[0] || ours[0] == '-' { return false }
+    let scores = std.text.contains(name," WITHSCORES")
+    let notes = std.text.contains(name," WITHATTRIBS")
+    if !scores || a.len() == 1 { return ours == theirs }
+    let pair = scores && notes && ours[0] == '%'
+    let step = 1u64+(if pair { 1 } else { 0 })+(if scores { 1 } else { 0 })+(if notes { 1 } else { 0 })
+    if (a.len()-1)%step != 0 { return false }
+    let full = (a.len()-1)/step == count_of(name)
+    let last = a.len()-step+if pair { 2 } else { 1 }
+    let i = 1u64
+    while i+step <= a.len() {
+        let score = i+if pair { 2 } else { 1 }
+        if !about_equal(a[score],b[score]) { return false }
+        let found = false
+        let j = 1u64
+        while j+step <= b.len() {
+            if j < i && (a[i] == a[j] || b[i] == b[j]) { return false }
+            if a[i] == b[j] {
+                found = true
+                for k in 1..step {
+                    if i+k == score { if !about_equal(a[i+k],b[j+k]) { return false } }
+                    else if a[i+k] != b[j+k] { return false }
+                }
+            }
+            j += step
+        }
+        if !found && (!full || !about_equal(a[score],a[last])) { return false }
+        i += step
+    }
+    true
+}
+fn vectors_alike(name: str, ours: [u8], theirs: [u8]) -> bool {
+    let first = std.text.split(name," ")[0].clone()
+    let a = flat(ours)
+    let b = flat(theirs)
+    if a.len() == 0 || b.len() == 0 { return false }
+    match first {
+        "VLINKS" => links_alike(a,b,ours,theirs),
+        "VRANDMEMBER" => picks_alike(a,b,ours,theirs),
+        "VINFO" => if a.len() == 19 && b.len() == 19 { info_alike(a,b) } else { lists_equal(a,b) },
+        "VEMB" => floats_alike(a,b,ours,theirs),
+        "VSIM" => matches_alike(name,a,b,ours,theirs),
+        _ => lists_equal(a,b),
+    }
+}
+
+test "VSIM compares identities except where COUNT cuts a tie" {
+    let query = "VSIM k ELE e TRUTH WITHSCORES"
+    let a = b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n1\r\n"
+    let swapped = b"*4\r\n$1\r\nb\r\n$1\r\n1\r\n$1\r\na\r\n$1\r\n1\r\n"
+    let different = b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nc\r\n$1\r\n1\r\n"
+    assert vectors_alike(query,a,swapped)
+    assert !vectors_alike(query,a,different)
+    assert vectors_alike("${query} COUNT 2",a,different)
+}
+
+const NOTES: [str; 18] = ["{\"a\":1,\"b\":\"x\"}","{\"a\":2,\"b\":\"xyz\",\"c\":null}","{\"a\":3,\"l\":[1,2,\"q\"],\"n\":-5}","{\"n\":-5.0,\"t\":true,\"f\":false,\"x-y\":3,\"x_y\":\"1\"}","{\"h\":\"0x10\",\"w\":\" 12\"}","{\"o\":{\"a\":9},\"a\":\"2\"}","[1]","not json","{\"a\":1"," { \"a\" : 1e0 , \"b\" : \"\" } ",
+    "{\"o\":{\"x\":[1,{\"y\":\"}\"}]},\"a\":5}","{\"l\":[[1],[]],\"a\":[1,2]}","{\"a\":tru}","{\"a\":+5}","{\"a\":-}","{\"a\":0}","{\"b\":[}],\"a\":1,\"\":7}","{}"]
+const FILTERS: [str; 90] = ["null)","(null)","null<(1)","null/1<2.5","null&&1","null ==null","null==.a","(null )",".","!.",".e / .",". == 7",".==7",".b == 7","1/(-1%1) < 0","1e308 % 3 == 2","7.25 % -2 == 1.25","5e-324 % 1e-323 > 0",".a",".a > 1",".a >= 2 and .b == \"x\"",".a in [1,2,\"x\"]","\"x\" in .b",".b in \"xyz\"","not .a","!.a","!!.a","not not .a","(.a+1)*2 == 4",".a ** 2 ** 1 == 4",".a % 2 == 1","-.a","- 5","-5 == .n",".n - 5 == -10",".n -5 == -10","(.n) -5 == -10",
+    ".c == null",".c",".l","1 in .l","\"q\" in .l",".zz",".a = 1",".a == ","(","())","1 2","1 2 +",".a and","null","null == null","nullx","andx",".a@","@","\"abc","[1,2","[1,\"a\"]","[a]","1.2.3","1e5 > 1","1e-5",".t",".f",".t == 1",".o",".a &&.b",".a||.b",".a|.b",".x-y == 3",".x_y",". a","","0","\"0\"","\"\"",
+    ".h == 16",".w == 12","\"12 \" == 12","5/0 > 1","0/0 == 0","-7 % 3 == -1","2**0.5 > 1.41",".a>1and.b==\"x\"","[1] == [2]","\"\" in \"abc\"",".a!=1",".a in .l",".a==1or.a==2"]
+fn some_vectors(kind: str) -> str {
+    let out = "VADD k VALUES 3 1 0 0 e0${kind}"
+    let places = ["0 1 0","0 0 1","1 1 0.5","-1 -1 -1","0 0 0","3 -4 12","1 0 0","0.001 0.002 -0.007","100 1 0","5 5 5.01","-1 2 -3","7 7 -7","1 -1 0","0.3 0.1 0.2","9 8 7","-9 8 -7","2 0 -5"]
+    for i in 0..places.len() { out.push("; VADD k VALUES 3 ${places[i]} e${i+1}${kind}"); out.push(if i%7 == 6 { "" } else { " SETATTR '${NOTES[i]}'" }) }
+    "${out}; PEXPIRE k 100000"
+}
+fn vector_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for name in ["VCARD","VDIM","VINFO","VRANDMEMBER","VEMB","VGETATTR","VISMEMBER","VLINKS","VREM","VSETATTR","VSIM","VRANGE"] { for rest in [""," k"," none"," k e1"," none e1"," k zz"," k e1 x"," none e1 x"," k e1 x y"," k e1 x y z"] { out.push("${name}${rest}") } }
+    for kind in [""," NOQUANT"," BIN"," Q8"] {
+        for rest in ["VALUES 3 1 2","VALUES 0 e","VALUES x 1 e","VALUES 3 1 2 x e","VALUES 3 1 2 3","FP32 abc e","FP32 '' e","FP32 \\x00\\x00\\x80\\x3f\\x00\\x00\\x80\\x3f\\x00\\x00\\x00\\x00","FP32 \\x00\\x00\\x80\\x3f\\x00\\x00\\x80\\x3f\\x00\\x00\\x00\\x00 e","FOO 1 2","VALUES 65537 1 e","REDUCE 4 VALUES 3 1 2 3 e","REDUCE 0 VALUES 3 1 2 3 e","REDUCE x VALUES 3 1 2 3 e","REDUCE 2",
+            "REDUCE 2 VALUES 3 1 2 3 e","REDUCE 3 VALUES 3 1 2 3 e","VALUES 3 1 2 3 e1","VALUES 3 1 2 3 e1 SETATTR ''","VALUES 3 1 2 3 new SETATTR ''","VALUES 3 1 2 3 e2 SETATTR {\"a\":7}","VALUES 4 1 2 3 4 e","VALUES 3 1 2 3 '' CAS","values 3 1 2 3 e ef 10 cas m 16","VALUES 3 1 2 3 e M 4","VALUES 3 1 2 3 e M 3","VALUES 3 1 2 3 e M 5000","VALUES 3 1 2 3 e M x","VALUES 3 1 2 3 e M","VALUES 3 1 2 3 e EF 0","VALUES 3 1 2 3 e EF x","VALUES 3 1 2 3 e EF 1000001","VALUES 3 1 2 3 e SETATTR"] { out.push("VADD k ${rest}${kind}") }
+    }
+    for a in ["-","+","[e1","(e1","[e","(zz","[","(","x","''","[zz","(e9"] { for b in ["-","+","[e1","(e1","[e","(zz","[","x","(e9"] { for c in [""," 3"," -1"," x"] { out.push("VRANGE k ${a} ${b}${c}") } } }
+    for rest in ["ELE e1","ELE zz","VALUES 3 1 2 3","VALUES 2 1 2","VALUES 3 0 0 0","FP32 \\x00\\x00\\x80\\x3f\\x00\\x00\\x80\\x3f\\x00\\x00\\x00\\x00"] { for more in ["COUNT 100 WITHSCORES","COUNT 100 WITHSCORES WITHATTRIBS","COUNT 100 WITHSCORES TRUTH","COUNT 100 WITHSCORES EPSILON 0.3","COUNT 100 WITHSCORES NOTHREAD","COUNT 100 WITHSCORES EF 1","WITHSCORES EF 100"] { out.push("VSIM k ${rest} ${more}") } }
+    for more in ["COUNT inf","COUNT x","FILTER (","FOO"] { out.push("VSIM k VALUES 3 inf 1 1 ${more}"); out.push("VSIM k ELE zz ${more}") }
+    for more in ["COUNT 0","COUNT","COUNT x","EPSILON 0","EPSILON x","EF 0","EF 1000001","FILTER-EF 0","FILTER","FOO","EPSILON 5 COUNT 100 WITHSCORES"] { out.push("VSIM k VALUES 3 1 2 3.1 ${more}") }
+    for f in FILTERS { out.push("VSIM k VALUES 3 1 2 3.1 COUNT 100 WITHSCORES FILTER '${f}'") }
+    for rest in ["e1 RAW","e1 raw RAW","e5 RAW","e8 RAW","e16 RAW"] { out.push("VEMB k ${rest}") }
+    for rest in [" k 0"," k -3"," k 100"," k 5"," none 5"," none 0"," k -9223372036854775808"] { out.push("VRANDMEMBER${rest}") }
+    for one in ["VSETATTR k e1 {\"a\":5}","VSETATTR k e1 ''","VSETATTR k zz x","VLINKS k e1 WITHSCORES","VLINKS k e1 foo","OBJECT ENCODING k","COMMAND GETKEYS VADD k VALUES 1 1 e","SCAN 0 TYPE vectorset","GET k","SADD k x","RENAME k j","SET k x","APPEND k x"] { out.push(one.clone()) }
+    move out
+}
+const VECTOR_LOOKS: [str; 12] = ["TYPE k","VCARD k","VDIM k","VRANGE k - +","VINFO k","VEMB k e1","VEMB k e1 RAW","VGETATTR k e1","VEMB k e2","VSIM k VALUES 3 1 2 4 COUNT 100 WITHSCORES WITHATTRIBS","PTTL k","DBSIZE"]
+
+test "vector sets match Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,["PING","SET k x",some_vectors("")],vector_edges(),VECTOR_LOOKS)? }
+}
+test "vector sets of floats and of bits match Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(3-seed%2,[some_vectors(" NOQUANT"),some_vectors(" BIN"),"VADD k REDUCE 3 VALUES 5 1 2 3 4 5 e1 SETATTR ''; VADD k REDUCE 3 VALUES 5 -1 0 2 7 1 e2; VADD k REDUCE 3 VALUES 5 0 0 0 0 1 e3"],vector_edges(),VECTOR_LOOKS)? }
+}
+
+// No number is exactly half of another: as a byte it could then go up or down.
+fn a_vector(mut r: std.rand.Rng, n: u64) -> str {
+    let out = "VALUES ${n}"
+    for _ in 0..n { out.push(if r.below(3) == 0 { pick(mut r,[" 0"," 3"," -3"]) } else { " ${r.range_i64(-3,4)}.${r.below(9999)}" }) }
+    out
+}
+fn a_note(mut r: std.rand.Rng) -> str { "'{\"a\":${r.range_i64(-3,9)},\"b\":\"${pick(mut r,["x","xy","","7"])}\",\"l\":[${r.below(4)},\"x\"]}'" }
+fn a_filter(mut r: std.rand.Rng, deep: u64) -> str {
+    if deep == 0 || r.below(4) == 0 { return pick(mut r,[".a",".b",".l",".c","1","2","-1","0.5","\"x\"","\"7\"","[1,2,\"x\"]"]) }
+    if r.below(6) == 0 { return "${pick(mut r,["not ","!","-"])}(${a_filter(mut r,deep-1)})" }
+    let op = pick(mut r,["+","-","*","/","%","**","==","!=","<",">","<=",">=","and","or","in","&&","||"])
+    if r.below(2) == 0 { "(${a_filter(mut r,deep-1)}) ${op} (${a_filter(mut r,deep-1)})" } else { "${a_filter(mut r,deep-1)} ${op} ${a_filter(mut r,deep-1)}" }
+}
+// Sets stay small enough for a search to see all of them, so that both servers must find the same.
+fn vectoring(mut r: std.rand.Rng) -> str {
+    let at = r.below(4)
+    let k = ["v","vf","vb","vr"][at]
+    let kind = [""," NOQUANT"," BIN",""][at]
+    let e = "e${r.below(60)}"
+    let v = a_vector(mut r,if at == 3 { 20 } else { 9 })
+    match r.below(20) {
+        0 | 1 | 2 | 3 | 4 | 5 => "VADD ${k}${if at == 3 { " REDUCE 6" } else { "" }} ${v} ${e}${kind}${if r.below(2) == 0 { " SETATTR ${a_note(mut r)}" } else { "" }}",
+        6 | 7 => "VREM ${k} ${e}",
+        8 => "VSETATTR ${k} ${e} ${if r.below(4) == 0 { "''" } else { a_note(mut r) }}",
+        9 => "VGETATTR ${k} ${e}",
+        10 => "VEMB ${k} ${e}${pick(mut r,[""," RAW"])}",
+        11 => "VRANGE ${k} ${pick(mut r,["-","[e2","(e30","(e5"])} ${pick(mut r,["+","[e4","(e41"])} ${r.range_i64(-1,20)}",
+        12 => "VSIM ${k} ELE ${e} COUNT ${1+r.below(70)} WITHSCORES",
+        13 | 14 | 15 => "VSIM ${k} ${v} COUNT 100 WITHSCORES FILTER '${a_filter(mut r,3)}'",
+        16 => "VSIM ${k} ${v} COUNT ${1+r.below(70)} WITHSCORES WITHATTRIBS${pick(mut r,[""," TRUTH"," EPSILON 0.4"])}",
+        17 => "VINFO ${k}",
+        18 => "VISMEMBER ${k} ${e}",
+        _ => if r.below(12) == 0 { "DEL ${k}" } else { "VCARD ${k}" },
+    }
+}
+test "vector sets match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,vectoring)? }
+}
+
+fn close_to(mut r: std.rand.Rng, middle: std.Vec<i64>) -> str { let v = "VALUES 24"; for x in middle { v.push(" ${x+r.range_i64(-300,300)}") }; v }
+// How many of the ten nearest a quick search finds, beside the search that looks at all, in both servers.
+test "searches in larger vector sets find about as much as those of Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let r = std.rand.seeded(seed)
+            for kind in [" Q8"," NOQUANT"," BIN"] {
+                // In thirty groups, which are hard to leave for a search that has gone wrong.
+                let middles: std.Vec<std.Vec<i64>> = std.Vec.new()
+                for _ in 0u64..30 { let m: std.Vec<i64> = std.Vec.new(); for _ in 0u64..24 { m.push(r.range_i64(-900,900)) }; middles.push(m) }
+                compare(mut p,"start",["FLUSHALL"])?
+                for _ in 0u64..15 {
+                    let adds: std.Vec<str> = std.Vec.new()
+                    for _ in 0u64..200 { let g = r.below(30); adds.push("VADD k ${close_to(mut r,middles[g])} e${r.below(5000)}${kind}") }
+                    for _ in 0u64..40 { adds.push("VREM k e${r.below(5000)}") }
+                    compare(mut p,"filling${kind}",adds)?
+                }
+                let found = [0u64,0]
+                for _ in 0u64..100 {
+                    let g = r.below(30)
+                    let ask = "VSIM k ${close_to(mut r,middles[g])}"
+                    compare(mut p,"all of${kind}",["${ask} TRUTH WITHSCORES"])?
+                    for at in 0u64..2 {
+                        let truth = flat(std.bytes.of_str(if at == 0 { bcache.client.ask(mut p.ours,"${ask} TRUTH WITHSCORES")? } else { bcache.client.ask(mut p.theirs,"${ask} TRUTH WITHSCORES")? }))
+                        let quick = flat(std.bytes.of_str(if at == 0 { bcache.client.ask(mut p.ours,"${ask} WITHSCORES")? } else { bcache.client.ask(mut p.theirs,"${ask} WITHSCORES")? }))
+                        // Every one that is as near as the last of the true ten counts, since many may be equally near.
+                        let last = std.num.parse_f64(truth[truth.len()-1]) ?? 9.0
+                        for i in 1..quick.len() { if i%2 == 0 && (std.num.parse_f64(quick[i]) ?? 0.0) >= last-0.0000001 { found[at] += 1 } }
+                    }
+                }
+                let good = found[0] >= 850 && found[0]+20 >= found[1]
+                assert "${kind}: ${if good { "enough" } else { "${found[0]} of 1000, Redis ${found[1]}, seed ${seed}" }}" == "${kind}: enough"
+            }
+        })?
+    }
+}
+
+// A long search goes on between the commands of others. It answers for the set as it was when it came, whatever becomes of it.
+fn long_ones(more: str) -> str { "VSIM v VALUES 2 3 1 COUNT 40 TRUTH WITHSCORES FILTER .n>5${more}" }
+fn fill_long(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let adds: std.Vec<str> = std.Vec.new()
+    for i in 0u64..40000 { adds.push("VADD v VALUES 2 ${i%200+1} ${i/200} e${i} NOQUANT M 4 EF 1 SETATTR {\"n\":${i%50}}") }
+    bcache.client.send(c,bcache.client.frames(adds).view_of())?
+    bcache.client.skip(mut c,160000)?
+}
+
+// A completed search may never appear in INFO. Keep that outcome separate from transport failure.
+fn search_waits(mut c: bcache.client.Client) -> bool needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    for attempt in 0..200 {
+        let info = bcache.client.ask(mut c,"INFO clients")?
+        if bcache.client.required(info,"blocked_clients")? == "1" { return true }
+        if attempt < 199 { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    false
+}
+
+test "a long search of a vector set holds nobody up, and sees no change that came after it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let a = bcache.client.connect(port)?
+            let b = bcache.client.connect(port)?
+            fill_long(mut b)?
+            bcache.client.expect(mut b,[("COPY v kept",":1\r\n")])?
+            let truth = bcache.client.ask(mut b,long_ones(" NOTHREAD"))?
+            assert truth.len > 500
+            let first = flat(std.bytes.of_str(truth))[1].clone() // the nearest, so that each change would show
+            // The search has nothing to do with what follows it, so it may be overtaken; the next command of its own client may not.
+            let overtaken = 0u64
+            for change in ["PING","VREM v ${first}","VADD v VALUES 2 3 1 new NOQUANT M 4 SETATTR {\"n\":9}","VADD v VALUES 2 -3 1 ${first} NOQUANT M 4","VSETATTR v ${first} {\"n\":1}","DEL v","RENAME v w","EXPIRE v -1","FLUSHALL","SELECT 1","SWAPDB 0 1","COPY v u","MULTI"] {
+                bcache.client.send(a,bcache.client.frames([long_ones(""),"ECHO after"]).view_of())?
+                let seen = search_waits(mut b)?
+                let said = bcache.client.ask(mut b,change)?
+                assert "${change}: ${if std.text.starts_with(said,"-") { said } else { "" }}" == "${change}: "
+                if change == "MULTI" { let _ = bcache.client.ask(mut b,"DEL v")?; let _ = bcache.client.ask(mut b,"EXEC")? }
+                if seen { overtaken += 1 }
+                let got = bcache.client.show(bcache.client.read(mut a)?.view_of())
+                bcache.client.same("search during ${change}",got,truth)
+                bcache.client.same("after ${change}",bcache.client.show(bcache.client.read(mut a)?.view_of()),"$$5\r\nafter\r\n")
+                // The set is put back as it was.
+                if change == "FLUSHALL" { break }
+                if change == "SELECT 1" { let _ = bcache.client.ask(mut b,"SELECT 0")? }
+                if change == "SWAPDB 0 1" { let _ = bcache.client.ask(mut b,change)? }
+                if change != "PING" { let _ = bcache.client.ask(mut b,"DEL v w u")?; bcache.client.expect(mut b,[("COPY kept v",":1\r\n")])? }
+            }
+            assert overtaken >= 9
+        })?
+    }
+}
+test "a long search in a transaction or a script, and one whose client leaves" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let b = bcache.client.connect(port)?
+            fill_long(mut b)?
+            let truth = bcache.client.ask(mut b,long_ones(" NOTHREAD"))?
+            bcache.client.expect(mut b,[("MULTI","+OK\r\n"),(long_ones(""),"+QUEUED\r\n")])?
+            bcache.client.same("in EXEC",bcache.client.ask(mut b,"EXEC")?,"*1\r\n${truth}")
+            for _ in 0u64..10 {
+                let a = bcache.client.connect(port)?
+                bcache.client.send(a,bcache.client.frame(long_ones("")).view_of())?
+                bcache.client.close(a)
+            }
+            bcache.client.same("beside those that left",bcache.client.ask(mut b,long_ones(""))?,truth)
+            let left = ""
+            for _ in 0u64..200 { left=bcache.client.ask(mut b,"INFO clients")?; if std.text.contains(left,"blocked_clients:0") { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+            assert std.text.contains(left,"blocked_clients:0") && std.text.contains(left,"connected_clients:1")
+            bcache.client.expect(mut b,[("VCARD v",":40000\r\n")])?
+        })?
+    }
+}
+
+test "a server that starts to follow drops long searches, and mixes up no replies" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let b = bcache.client.connect(port)?
+            fill_long(mut b)?
+            let other = "VSIM v VALUES 2 1 9 COUNT 7 TRUTH FILTER .n>5"
+            let truth = bcache.client.ask(mut b,other)?
+            let cut = 0u64
+            let observed_wait = 0u64
+            for _ in 0u64..20 {
+                let a = bcache.client.connect(port)?
+                bcache.client.send(a,bcache.client.frames([long_ones(""),other.clone(),"ECHO after"]).view_of())?
+                if search_waits(mut b)? { observed_wait += 1 }
+                // The search may already have completed. REPLICAOF still must preserve reply order.
+                bcache.client.expect(mut b,[("REPLICAOF 127.0.0.1 1","+OK\r\n")])?
+                if std.text.starts_with(bcache.client.show(bcache.client.read(mut a)?.view_of()),"-UNBLOCKED") { cut += 1 }
+                bcache.client.same("the second search",bcache.client.show(bcache.client.read(mut a)?.view_of()),truth)
+                bcache.client.same("after both",bcache.client.show(bcache.client.read(mut a)?.view_of()),"$$5\r\nafter\r\n")
+                bcache.client.expect(mut b,[("REPLICAOF NO ONE","+OK\r\n")])?
+                bcache.client.close(a)
+            }
+            if cut < 10 {
+                bcache.client.same("searches cancelled after REPLICAOF (${observed_wait}/20 seen waiting)", "${cut}", "at least 10")
+            }
+            assert cut >= 10
+        })?
+    }
+}
+
+test "VSIM FILTER preserves NaN text and parses the first 255 bytes of a JSON number" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            let digits = std.text.repeat("0",260)
+            let long_prefix = std.text.repeat("0",253)
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[
+                    ("VADD words VALUES 2 1 0 e SETATTR '{\"a\":\"nan\",\"signed\":\" -NaN\",\"bad\":\"nanx\"}'",":1\r\n"),
+                    ("VSIM words ELE e","*1\r\n$$1\r\ne\r\n"),
+                    ("VSIM words ELE e FILTER '.a < 5'","*0\r\n"),
+                    ("VSIM words ELE e FILTER '.a == 0'","*0\r\n"),
+                    ("VSIM words ELE e FILTER '.signed == 0'","*0\r\n"),
+                    ("VSIM words ELE e FILTER '.bad == 0'","*1\r\n$$1\r\ne\r\n"),
+                    ("VADD nums VALUES 2 1 0 e SETATTR '{\"a\":1.${digits},\"scaled\":1.${long_prefix}e-300}'",":1\r\n"),
+                    ("VSIM nums ELE e","*1\r\n$$1\r\ne\r\n"),
+                    ("VSIM nums ELE e FILTER '.a > 0'","*1\r\n$$1\r\ne\r\n"),
+                    ("VSIM nums ELE e FILTER '.scaled == 1'","*1\r\n$$1\r\ne\r\n")
+                ])?
+            }
+            compare(mut p,"attributes retained",["VGETATTR words e", "VGETATTR nums e"])?
+        })?
+    }
+}

@@ -1,0 +1,254 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+///
+/// Coming back to a session without the server's signature: with a ticket in TLS 1.3 (RFC 8446 §2.2, always with a new
+/// exchange of shares, never with early data), and with a ticket or a session ID in TLS 1.2 (RFC 5077, RFC 5246 §7.4.1.2).
+/// A ticket is only a name of 32 random bytes. Everything else stays with the caller, who keeps every `Past` that
+/// `Session.take_past` gives, looks for those of `offered_sessions`, and forgets them all when the server's settings change.
+/// A client that showed a certificate has it judged again each time, with the anchors and the clock of that moment; only the proof
+/// of its key is replaced by the secret of the session. Whatever does not fit leads to a whole handshake. Tests: resume_tests.blood.
+namespace tls
+
+@derive(Eq, Copy)
+priv enum PastKind { Newer { suite: CipherSuite }, Older { suite: OlderSuite } }
+
+/// The certificates a client showed, as it sent them, the leaf first.
+priv struct Shown { priv src: Vec<u8>, priv certs: Vec<std.bytes.Span> }
+priv fn shown_of(msg: [u8], certs: Vec<std.bytes.Span>) -> Shown {
+    let s = Shown { src: [], certs: [] }
+    let all = std.bytes.Bytes.new()
+    for c in certs {
+        s.certs.push(std.bytes.Span { off: all.len().to_u32(), len: c.len })
+        all.push_bytes(span_bytes(msg, c))
+    }
+    s.src = all.into_vec()
+    s
+}
+priv fn shown_copy(s: Shown) -> Shown { Shown { src: s.src.clone(), certs: s.certs.clone() } }
+
+/// A session that a client may come back to. `wipe` it when it is forgotten.
+pub struct Past {
+    priv id: [u8; 32]
+    priv kind: PastKind
+    /// The pre-shared key of 1.3, or the master secret of 1.2.
+    priv secret: std.bytes.Bytes
+    /// What was asked of the client. Only a connection that asks the same takes it.
+    priv auth: ClientAuth
+    priv shown: Option<Shown>
+    /// When the whole handshake was, in ns. Coming back does not make a session younger.
+    priv born: i64
+    priv lasting: u64
+}
+pub fn Past.id(p: Past) -> [u8; 32] { p.id }
+/// Whether it still counts. A clock that was set back ends it too.
+pub fn Past.lives(p: Past, now: std.time.Timestamp) -> bool { past_left(p.born, p.lasting, now) > 0 }
+/// What it holds in memory.
+pub fn Past.weight(p: Past) -> u64 {
+    let shown: u64 = if p.shown is .Some(s) { s.src.cap() + 8 * s.certs.cap() } else { 0 }
+    160 + p.secret.cap() + shown
+}
+pub fn Past.again(p: Past) -> Past {
+    let secret = std.bytes.Bytes.with_capacity(p.secret.len())
+    secret.push_bytes(p.secret.view_of())
+    Past { id: p.id, kind: p.kind, secret, auth: p.auth, shown: if p.shown is .Some(s) { .Some(shown_copy(s)) } else { .None }, born: p.born, lasting: p.lasting }
+}
+pub fn Past.wipe(mut p: Past) { zeroize_buffer(mut p.secret) }
+
+/// The seconds a session has left.
+priv fn past_left(born: i64, lasting: u64, now: std.time.Timestamp) -> u64 {
+    if now.ns < born { return 0 }
+    let age: u64 = ((now.ns - born) / 1000000000).to_u64()
+    if age >= lasting { 0 } else { lasting - age }
+}
+
+/// What a handshake was given: a session its client may mean, and for how many seconds new ones count, or 0 for none.
+priv struct Resuming { priv past: Option<Past> = .None, priv lasting: u64 = 0 }
+priv fn resuming_wipe(mut r: Resuming) {
+    let taken: Option<Past> = std.mem.replace<Option<Past>>(mut r.past, Option.None)
+    if move taken is .Some(p) { p.wipe() }
+}
+
+/// What a server remembers of a handshake until it can make a `Past` of it.
+priv struct PastPlan { priv id: [u8; 32], priv master: std.bytes.Bytes, priv auth: ClientAuth, priv shown: Option<Shown>, priv born: i64, priv lasting: u64 }
+priv fn plan_wipe(mut plan: Option<PastPlan>) {
+    let taken: Option<PastPlan> = std.mem.replace<Option<PastPlan>>(mut plan, Option.None)
+    if move taken is .Some(p) { zeroize_buffer(mut p.master) }
+}
+priv fn plan_shown(mut plan: Option<PastPlan>, msg: [u8], certs: Vec<std.bytes.Span>) {
+    let taken: Option<PastPlan> = std.mem.replace<Option<PastPlan>>(mut plan, Option.None)
+    if move taken is .Some(p) { p.shown = .Some(shown_of(msg, certs)); plan = .Some(p) }
+}
+
+/// The certificate of `p` judged as in a whole handshake. None: it does not count any more, or it is not what this connection asks for.
+priv fn past_peer(cfg: SharedServerConfig, p: Past, auth: ClientAuth, now: std.time.Timestamp) -> Option<Option<ClientPeer>> {
+    if p.auth != auth || !p.lives(now) { return .None }
+    let .Some(s) = p.shown else { return if auth == ClientAuth.Required { .None } else { .Some(Option<ClientPeer>.None) } }
+    if auth == ClientAuth.None { return .None }
+    let .Some(roots) = cfg.client_roots else { return .None }
+    let v: Verified = try { verify_peer_chain(roots, s.src.view_of(), s.certs, Purpose.Client, now)? } catch { _ => { return .None } }
+    let der: [u8] = span_bytes(s.src.view_of(), s.certs[0])
+    .Some(.Some(ClientPeer { common_name: cert_common_name(v.leaf, der), leaf: std.slice.to_vec(der), not_after: v.leaf.not_after }))
+}
+priv fn past_judged(cfg: std.sync.Shared<SharedServerConfig>, p: Past, auth: ClientAuth, now: std.time.Timestamp) -> Option<Option<ClientPeer>> {
+    std.sync.Shared.with<SharedServerConfig, Option<Option<ClientPeer>>>(cfg, |c: SharedServerConfig| -> Option<Option<ClientPeer>> { past_peer(c, p, auth, now) })
+}
+
+/// At most so many names of a hello are looked for.
+priv const PAST_TRIED: u64 = 4
+/// The sessions that the ClientHello at the front of `rx` names, when all of it is there.
+pub fn offered_sessions(rx: [u8]) -> Vec<[u8; 32]> {
+    let found: Vec<[u8; 32]> = []
+    try {
+        let hello = std.bytes.Bytes.new()
+        if !(old_peek(rx, HS_CLIENT_HELLO, mut hello)? is OldPeek.Whole) { return found }
+        let src: [u8] = hello.view_of()
+        let r: HsReader = hs_body(src)
+        let _ = hs_take(mut r, 34)?
+        let id: HsReader = hs_vec(mut r, src, 1)?
+        if hs_left(id) == 32 { found.push(array32(src[id.at..id.end])) }
+        let _ = hs_vec(mut r, src, 2)?
+        let _ = hs_vec(mut r, src, 1)?
+        let exts: HsReader = old_extensions(src, mut r)?
+        if old_extension(src, exts, OLD_TICKET)? is .Some(t) && hs_left(t) == 32 { found.push(array32(src[t.at..t.end])) }
+        if old_extension(src, exts, hs_ext_code(HsExt.PreSharedKey))? is .Some(body) {
+            let b: HsReader = body
+            let names: HsReader = hs_vec(mut b, src, 2)?
+            while names.at < names.end && found.len() < PAST_TRIED + 2 {
+                let one: HsReader = hs_vec(mut names, src, 2)?
+                let _ = hs_take(mut names, 4)?
+                if hs_left(one) == 32 { found.push(array32(src[one.at..one.end])) }
+            }
+        }
+    } catch { RuleBroken { .. } => () }
+    found
+}
+
+// ---- TLS 1.3
+
+/// The key schedule of RFC 8446 §7.1 that begins with a PSK.
+priv fn past_schedule(hash: HashAlg, psk: [u8]) -> KeySchedule requires hash.len() <= 48 {
+    let ks = KeySchedule.early(hash)
+    let zeros: [u8; 48] = [0; 48]
+    ks.is_early = false
+    hs_extract(hash, zeros[0..hash.len()], psk, mut ks.secret)
+    ks
+}
+/// Whether the binder in `msg` at `binder` is right for `psk` (§4.2.11.2). It covers all of the hello before the list of binders, which
+/// begins at `cut`, and `prefix`, what went before a second hello.
+priv fn past_binds(hash: HashAlg, psk: [u8], prefix: [u8], msg: [u8], cut: u64, binder: [u8]) -> bool {
+    let n: u64 = hash.len()
+    let t = Sha2.new(hash)
+    t.update(prefix)
+    t.update(msg[0..cut])
+    let digest: [u8; 64] = [0; 64]
+    t.finish_into(mut digest[0..n])
+    tls.internal.disarm_sha2(move t)
+    let nothing: [u8; 64] = [0; 64]
+    hash_into(hash, "", mut nothing[0..n])
+    let ks = past_schedule(hash, psk)
+    let key: [u8; 48] = [0; 48]
+    ks.derive("res binder", nothing[0..n], mut key[0..n])
+    ks.wipe()
+    let want: [u8; 48] = [0; 48]
+    finished_mac(hash, key[0..n], digest[0..n], mut want[0..n])
+    zeroize_bytes(mut key)
+    let right: bool = std.crypto.ct_eq(want[0..n], binder)
+    zeroize_bytes(mut want)
+    right
+}
+/// Which of the hello's names is the session at hand, and who its client is. None: a whole handshake. A name that is right with a
+/// binder that is not ends the connection (§4.2.11).
+priv fn srv_pick_past(hello: ServerHello, msg: [u8], ch: ServerClientHello) -> Option<(u16, Option<ClientPeer>)> fails { RuleBroken } {
+    let .Some(p) = hello.resuming.past else { return .None }
+    let PastKind.Newer { suite } = p.kind else { return .None }
+    let .Some(body) = ch.psk else { return .None }
+    let hash: HashAlg = ch.suite.hash()
+    if !ch.psk_dhe || hash != suite.hash() { return .None }
+    let b: HsReader = body
+    let names: HsReader = hs_vec(mut b, msg, 2)?
+    let cut: u64 = b.at
+    let binders: HsReader = hs_vec(mut b, msg, 2)?
+    let k: u16 = 0
+    loop {
+        if names.at >= names.end { return .None }
+        let name: HsReader = hs_vec(mut names, msg, 2)?
+        let _ = hs_take(mut names, 4)?
+        let binder: HsReader = hs_vec(mut binders, msg, 1)?
+        if !msg[name.at..name.end].eq(p.id) { k = k + 1; continue }
+        let before: [u8] = if hello.retry is .Some(retry) { retry.prefix.view_of() } else { "" }
+        if hs_left(binder) != hash.len() || !past_binds(hash, p.secret.view_of(), before, msg, cut, msg[binder.at..binder.end]) { fail RuleBroken { rule: Rule.BadFinished } }
+        let .Some(peer) = past_judged(hello.cfg, p, hello.auth, hello.now) else { return .None }
+        return .Some((k, peer))
+    }
+}
+/// Makes a session to come back to of a handshake that is done, and tells the client its name (§4.6.1).
+priv fn srv_new_ticket(plan: PastPlan, suite: CipherSuite, whole: Sha2, now: std.time.Timestamp, age_add: u32, mut write: HalfConn, mut tx: std.bytes.Bytes) -> Option<Past> {
+    let left: u64 = past_left(plan.born, plan.lasting, now)
+    if left == 0 { return .None }
+    let hash: HashAlg = suite.hash()
+    let n: u64 = hash.len()
+    let digest: [u8; 64] = [0; 64]
+    whole.finish_into(mut digest[0..n])
+    let resumption: [u8; 48] = [0; 48]
+    derive_secret(hash, plan.master.view_of(), "res master", digest[0..n], mut resumption[0..n])
+    let psk: [u8; 48] = [0; 48]
+    hkdf_expand_label(hash, resumption[0..n], "resumption", [0u8], mut psk[0..n])
+    zeroize_bytes(mut resumption)
+    let secret = std.bytes.Bytes.with_capacity(n)
+    secret.push_bytes(psk[0..n])
+    zeroize_bytes(mut psk)
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(HS_NEW_SESSION_TICKET)
+    let body: u64 = hs_open_len(mut msg, 3)
+    past_push32(mut msg, past_told(left))
+    past_push32(mut msg, age_add)
+    msg.push_byte(1) // the nonce: there is one ticket for each connection
+    msg.push_byte(0)
+    push_be16(mut msg, 32)
+    msg.push_bytes(plan.id)
+    push_be16(mut msg, 0)
+    hs_close_len(mut msg, body, 3)
+    write.seal(RecordKind.Handshake, msg.view_of(), mut tx)
+    .Some(Past { id: plan.id, kind: PastKind.Newer { suite }, secret, auth: plan.auth, shown: if plan.shown is .Some(s) { .Some(shown_copy(s)) } else { .None }, born: plan.born, lasting: plan.lasting })
+}
+priv fn past_push32(mut out: std.bytes.Bytes, v: u32) { push_be16(mut out, (v >> 16).to_u16()); push_be16(mut out, (v & 0xffff).to_u16()) }
+/// Nothing longer than seven days may be told (§4.6.1).
+priv fn past_told(left: u64) -> u32 { if left > 604800 { 604800 } else { left.to_u32() } }
+
+// ---- TLS 1.2
+
+priv const OLD_TICKET: u16 = 35
+/// How a client names a session to a server with TLS 1.2: whether it knows of tickets, and which one it has, or which session ID.
+@derive(Copy)
+priv struct OldNamed { priv tickets: bool, priv name: Option<HsReader>, priv id: HsReader }
+priv fn old_named(msg: [u8]) -> OldNamed fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let _ = hs_take(mut r, 34)?
+    let id: HsReader = hs_vec(mut r, msg, 1)?
+    let _ = hs_vec(mut r, msg, 2)?
+    let _ = hs_vec(mut r, msg, 1)?
+    let exts: HsReader = old_extensions(msg, mut r)?
+    // With a ticket the session ID is only something for the server to repeat (RFC 5077 §3.4).
+    match old_extension(msg, exts, OLD_TICKET)? {
+        .Some(t) => OldNamed { tickets: true, name: if hs_left(t) == 0 { .None } else { .Some(t) }, id }
+        .None => OldNamed { tickets: false, name: if hs_left(id) == 0 { .None } else { .Some(id) }, id }
+    }
+}
+/// The session a client comes back to in TLS 1.2, as `srv_pick_past`. Without extended_master_secret none is ever kept, and a client that had it must
+/// still have it (RFC 7627 §5.3).
+priv fn old_pick_past(hs: OlderServer, msg: [u8], c: OldChoice, named: OldNamed) -> Option<Option<ClientPeer>> fails { RuleBroken } {
+    let .Some(p) = hs.resuming.past else { return .None }
+    let PastKind.Older { suite } = p.kind else { return .None }
+    let .Some(name) = named.name else { return .None }
+    if !msg[name.at..name.end].eq(p.id) || suite != c.suite { return .None }
+    if !c.extended { fail RuleBroken { rule: Rule.MissingExtension } }
+    past_judged(hs.cfg, p, hs.auth, hs.now)
+}
+/// NewSessionTicket (RFC 5077 §3.3).
+priv fn old_push_ticket(id: [u8; 32], left: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(HS_NEW_SESSION_TICKET)
+    let body: u64 = hs_open_len(mut out, 3)
+    past_push32(mut out, past_told(left))
+    push_be16(mut out, 32)
+    out.push_bytes(id)
+    hs_close_len(mut out, body, 3)
+}

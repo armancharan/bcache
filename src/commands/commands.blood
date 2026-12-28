@@ -1,0 +1,468 @@
+namespace bcache;
+
+// Every command: its name, the fewest and most words it takes (its name counts), where its keys are, the flags COMMAND
+// shows, and what only this server needs to know:
+//   turns     may wait for a key, and serves waiting clients in order
+//   filling   is answered while a follower's first copy is still coming in
+//   now       acts at once inside MULTI
+//   gives     its reply is the last word of the values it removes or replaces
+//   hands     hands out entries of a stream that stay pending
+//   unlogged  never stands in the log, or in what a leader sends, as it was typed
+//   writes    writes, although COMMAND shows no flags for it
+//   scripts   runs a script
+//   hidden    is not listed
+//   inner     comes only from a leader or a log, and is unknown to clients
+// Its handler is found by name in `connection` or `keyspace`: Blood's constants cannot hold functions.
+priv const COMMANDS: [(str,u64,u64,u64,str,str); 318] = [
+    ("get",2,2,ONE,"readonly fast",""),
+    ("getdel",2,2,ONE,"write fast","gives unlogged"),
+    ("strlen",2,2,ONE,"readonly fast",""),
+    ("incr",2,2,ONE,"write denyoom fast",""),
+    ("decr",2,2,ONE,"write denyoom fast",""),
+    ("dump",2,2,ONE,"readonly",""),
+    ("restore",4,ANY,ONE,"write denyoom","unlogged"),
+    ("restore-asking",4,ANY,ONE,"write denyoom asking","unlogged"),
+    ("pfdebug",3,3,ONE,"write denyoom admin",""),
+    ("pfselftest",1,1,NO_KEYS,"admin",""),
+    ("lolwut",1,ANY,NO_KEYS,"readonly fast",""),
+    ("module",2,ANY,NO_KEYS,"",""),
+    ("type",2,2,ONE,"readonly fast",""),
+    ("ttl",2,2,ONE,"readonly fast",""),
+    ("pttl",2,2,ONE,"readonly fast",""),
+    ("persist",2,2,ONE,"write fast",""),
+    ("expiretime",2,2,ONE,"readonly fast",""),
+    ("pexpiretime",2,2,ONE,"readonly fast",""),
+    ("setnx",3,3,ONE,"write denyoom fast","unlogged"),
+    ("getset",3,3,ONE,"write denyoom fast","gives unlogged"),
+    ("append",3,3,ONE,"write denyoom fast",""),
+    ("incrby",3,3,ONE,"write denyoom fast",""),
+    ("decrby",3,3,ONE,"write denyoom fast",""),
+    ("incrbyfloat",3,3,ONE,"write denyoom fast","unlogged"),
+    ("setex",4,4,ONE,"write denyoom","unlogged"),
+    ("psetex",4,4,ONE,"write denyoom","unlogged"),
+    ("getrange",4,4,ONE,"readonly",""),
+    ("setrange",4,4,ONE,"write denyoom",""),
+    ("setbit",4,4,ONE,"write denyoom",""),
+    ("getbit",3,3,ONE,"readonly fast",""),
+    ("bitcount",2,ANY,ONE,"readonly",""),
+    ("bitpos",3,ANY,ONE,"readonly",""),
+    ("bitop",4,ANY,REST,"write denyoom",""),
+    ("bitfield",2,ANY,ONE,"write denyoom",""),
+    ("bitfield_ro",2,ANY,ONE,"readonly fast",""),
+    ("bitrangeintarray",4,ANY,ONE,"readonly",""),
+    ("substr",4,4,ONE,"readonly",""),
+    ("lcs",3,ANY,PAIR,"readonly",""),
+    ("digest",2,2,ONE,"readonly fast",""),
+    ("delex",2,ANY,ONE,"write fast","unlogged"),
+    ("increx",2,ANY,ONE,"write denyoom fast","unlogged"),
+    ("msetex",4,ANY,ONE,"write denyoom movablekeys","unlogged"),
+    ("set",3,ANY,ONE,"write denyoom","gives"),
+    ("expire",3,ANY,ONE,"write fast","unlogged"),
+    ("pexpire",3,ANY,ONE,"write fast","unlogged"),
+    ("expireat",3,ANY,ONE,"write fast","unlogged"),
+    ("pexpireat",3,ANY,ONE,"write fast",""),
+    ("rename",3,3,REST,"write",""),
+    ("copy",3,ANY,PAIR,"write denyoom","unlogged"),
+    ("move",3,3,ONE,"write fast",""),
+    ("renamenx",3,3,REST,"write fast",""),
+    ("getex",2,ANY,ONE,"write fast","unlogged"),
+    ("mget",2,ANY,REST,"readonly fast",""),
+    ("del",2,ANY,REST,"write",""),
+    ("unlink",2,ANY,REST,"write fast",""),
+    ("exists",2,ANY,REST,"readonly fast",""),
+    ("touch",2,ANY,REST,"readonly fast",""),
+    ("watch",2,ANY,REST,"noscript loading stale fast allow_busy","now"),
+    ("mset",3,ANY,PAIRS,"write denyoom",""),
+    ("msetnx",3,ANY,PAIRS,"write denyoom",""),
+    ("hlen",2,2,ONE,"readonly fast",""),
+    ("hgetall",2,2,ONE,"readonly",""),
+    ("hkeys",2,2,ONE,"readonly",""),
+    ("hvals",2,2,ONE,"readonly",""),
+    ("hget",3,3,ONE,"readonly fast",""),
+    ("hexists",3,3,ONE,"readonly fast",""),
+    ("hstrlen",3,3,ONE,"readonly fast",""),
+    ("hexpire",6,ANY,ONE,"write fast","unlogged"),
+    ("hpexpire",6,ANY,ONE,"write fast","unlogged"),
+    ("hexpireat",6,ANY,ONE,"write fast","unlogged"),
+    ("hpexpireat",6,ANY,ONE,"write fast",""),
+    ("httl",5,ANY,ONE,"readonly fast",""),
+    ("hpttl",5,ANY,ONE,"readonly fast",""),
+    ("hexpiretime",5,ANY,ONE,"readonly fast",""),
+    ("hpexpiretime",5,ANY,ONE,"readonly fast",""),
+    ("hpersist",5,ANY,ONE,"write fast",""),
+    ("hgetex",5,ANY,ONE,"write fast","unlogged"),
+    ("hsetex",6,ANY,ONE,"write denyoom fast",""),
+    ("hgetdel",5,ANY,ONE,"write fast","gives unlogged"),
+    ("hsetnx",4,4,ONE,"write denyoom fast",""),
+    ("hincrby",4,4,ONE,"write denyoom fast",""),
+    ("hincrbyfloat",4,4,ONE,"write denyoom fast","unlogged"),
+    ("hset",4,ANY,ONE,"write denyoom fast",""),
+    ("hmset",4,ANY,ONE,"write denyoom fast",""),
+    ("hmget",3,ANY,ONE,"readonly fast",""),
+    ("hdel",3,ANY,ONE,"write fast",""),
+    ("hrandfield",2,ANY,ONE,"readonly",""),
+    ("scard",2,2,ONE,"readonly fast",""),
+    ("smembers",2,2,ONE,"readonly",""),
+    ("sismember",3,3,ONE,"readonly fast",""),
+    ("sadd",3,ANY,ONE,"write denyoom fast",""),
+    ("srem",3,ANY,ONE,"write fast",""),
+    ("smismember",3,ANY,ONE,"readonly fast",""),
+    ("sintercard",3,ANY,ONE,"readonly movablekeys",""),
+    ("sunioncard",3,ANY,ONE,"readonly movablekeys",""),
+    ("sdiffcard",3,ANY,ONE,"readonly movablekeys",""),
+    ("saddex",5,ANY,ONE,"write denyoom fast",""),
+    ("sexpire",6,ANY,ONE,"write fast","unlogged"),
+    ("spexpire",6,ANY,ONE,"write fast","unlogged"),
+    ("sexpireat",6,ANY,ONE,"write fast","unlogged"),
+    ("spexpireat",6,ANY,ONE,"write fast",""),
+    ("spersist",5,ANY,ONE,"write fast",""),
+    ("sttl",5,ANY,ONE,"readonly fast",""),
+    ("spttl",5,ANY,ONE,"readonly fast",""),
+    ("sexpiretime",5,ANY,ONE,"readonly fast",""),
+    ("spexpiretime",5,ANY,ONE,"readonly fast",""),
+    ("spop",2,ANY,ONE,"write fast","gives unlogged"),
+    ("srandmember",2,ANY,ONE,"readonly",""),
+    ("smove",4,4,PAIR,"write fast",""),
+    ("lpush",3,ANY,ONE,"write denyoom fast",""),
+    ("rpush",3,ANY,ONE,"write denyoom fast",""),
+    ("lpushx",3,ANY,ONE,"write denyoom fast",""),
+    ("rpushx",3,ANY,ONE,"write denyoom fast",""),
+    ("lpos",3,ANY,ONE,"readonly",""),
+    ("lpop",2,ANY,ONE,"write fast","gives"),
+    ("rpop",2,ANY,ONE,"write fast","gives"),
+    ("llen",2,2,ONE,"readonly fast",""),
+    ("lindex",3,3,ONE,"readonly",""),
+    ("lrange",4,4,ONE,"readonly",""),
+    ("ltrim",4,4,ONE,"write",""),
+    ("lset",4,4,ONE,"write denyoom",""),
+    ("lrem",4,4,ONE,"write",""),
+    ("linsert",5,5,ONE,"write denyoom",""),
+    ("lmove",5,5,PAIR,"write denyoom",""),
+    ("rpoplpush",3,3,REST,"write denyoom",""),
+    ("zadd",4,ANY,ONE,"write denyoom fast",""),
+    ("zincrby",4,4,ONE,"write denyoom fast",""),
+    ("zcount",4,4,ONE,"readonly fast",""),
+    ("zremrangebyrank",4,4,ONE,"write",""),
+    ("zremrangebyscore",4,4,ONE,"write",""),
+    ("zrem",3,ANY,ONE,"write fast",""),
+    ("zmscore",3,ANY,ONE,"readonly fast",""),
+    ("zrank",3,ANY,ONE,"readonly fast",""),
+    ("zrevrank",3,ANY,ONE,"readonly fast",""),
+    ("zscore",3,3,ONE,"readonly fast",""),
+    ("zcard",2,2,ONE,"readonly fast",""),
+    ("xlen",2,2,ONE,"readonly fast",""),
+    ("xsetid",3,ANY,ONE,"write denyoom fast",""),
+    ("xdel",3,ANY,ONE,"write fast",""),
+    ("xpending",3,ANY,ONE,"readonly",""),
+    ("xrange",4,ANY,ONE,"readonly",""),
+    ("xrevrange",4,ANY,ONE,"readonly",""),
+    ("xtrim",4,ANY,ONE,"write",""),
+    ("xack",4,ANY,ONE,"write fast",""),
+    ("xnack",7,ANY,ONE,"write fast",""),
+    ("xcfgset",2,ANY,ONE,"write fast",""),
+    ("xidmprecord",5,5,ONE,"write denyoom fast",""),
+    ("xread",4,ANY,ONE,"readonly blocking movablekeys",""),
+    ("xadd",5,ANY,ONE,"write denyoom fast",""),
+    ("xdelex",5,ANY,ONE,"write fast",""),
+    ("xclaim",6,ANY,ONE,"write fast","hands"),
+    ("xautoclaim",6,ANY,ONE,"write fast","hands unlogged"),
+    ("xackdel",6,ANY,ONE,"write fast",""),
+    ("xreadgroup",7,ANY,ONE,"write blocking movablekeys","hands unlogged"),
+    ("xgroup",2,ANY,ONE,"","writes"),
+    ("xinfo",2,ANY,ONE,"",""),
+    ("object",2,ANY,ONE,"",""),
+    ("bless",2,ANY,ONE,"","writes"),
+    ("memory",2,ANY,ONE,"",""),
+    ("zrange",4,ANY,ONE,"readonly",""),
+    ("zrevrange",4,ANY,ONE,"readonly",""),
+    ("zrangebyscore",4,ANY,ONE,"readonly",""),
+    ("zrevrangebyscore",4,ANY,ONE,"readonly",""),
+    ("zrangebylex",4,ANY,ONE,"readonly",""),
+    ("zrevrangebylex",4,ANY,ONE,"readonly",""),
+    ("zlexcount",4,4,ONE,"readonly fast",""),
+    ("zremrangebylex",4,4,ONE,"write",""),
+    ("zrangestore",5,ANY,PAIR,"write denyoom","unlogged"),
+    ("zrandmember",2,ANY,ONE,"readonly",""),
+    ("geoadd",5,ANY,ONE,"write denyoom",""),
+    ("geopos",2,ANY,ONE,"readonly",""),
+    ("geohash",2,ANY,ONE,"readonly",""),
+    ("geodist",4,ANY,ONE,"readonly",""),
+    ("geosearch",7,ANY,ONE,"readonly",""),
+    ("geosearchstore",8,ANY,PAIR,"write denyoom","unlogged"),
+    ("georadius",6,ANY,ONE,"write denyoom movablekeys","unlogged"),
+    ("georadius_ro",6,ANY,ONE,"readonly",""),
+    ("georadiusbymember",5,ANY,ONE,"write denyoom movablekeys","unlogged"),
+    ("georadiusbymember_ro",5,ANY,ONE,"readonly",""),
+    ("arcount",2,2,ONE,"readonly fast",""),
+    ("ardel",3,ANY,ONE,"write fast",""),
+    ("ardelrange",4,ANY,ONE,"write",""),
+    ("vadd",5,ANY,ONE,"write denyoom module",""),
+    ("vcard",2,2,ONE,"readonly module fast",""),
+    ("vdim",2,2,ONE,"readonly module fast",""),
+    ("vemb",3,ANY,ONE,"readonly module fast",""),
+    ("vgetattr",3,3,ONE,"readonly module fast",""),
+    ("vinfo",2,2,ONE,"readonly module fast",""),
+    ("vismember",3,3,ONE,"readonly module",""),
+    ("vlinks",3,ANY,ONE,"readonly module fast",""),
+    ("vrandmember",2,ANY,ONE,"readonly module",""),
+    ("vrange",4,5,ONE,"readonly module",""),
+    ("vrem",3,3,ONE,"write module",""),
+    ("vsetattr",4,4,ONE,"write module fast",""),
+    ("vsim",4,ANY,ONE,"readonly module",""),
+    ("arget",3,3,ONE,"readonly fast",""),
+    ("argetrange",4,4,ONE,"readonly",""),
+    ("argrep",6,ANY,ONE,"readonly",""),
+    ("arinfo",2,ANY,ONE,"readonly",""),
+    ("arinsert",3,ANY,ONE,"write denyoom fast",""),
+    ("arlastitems",3,ANY,ONE,"readonly",""),
+    ("arlen",2,2,ONE,"readonly fast",""),
+    ("armget",3,ANY,ONE,"readonly fast",""),
+    ("armset",4,ANY,ONE,"write denyoom fast",""),
+    ("arnext",2,2,ONE,"readonly fast",""),
+    ("arop",5,ANY,ONE,"readonly",""),
+    ("arring",4,ANY,ONE,"write denyoom",""),
+    ("arscan",4,ANY,ONE,"readonly",""),
+    ("arseek",3,3,ONE,"write fast",""),
+    ("arset",4,ANY,ONE,"write denyoom fast",""),
+    ("pfadd",2,ANY,ONE,"write denyoom fast",""),
+    ("pfcount",2,ANY,REST,"readonly",""),
+    ("pfmerge",2,ANY,REST,"write denyoom","unlogged"),
+    ("sort",2,ANY,ONE,"write denyoom movablekeys","unlogged"),
+    ("sort_ro",2,ANY,ONE,"readonly movablekeys",""),
+    ("zunion",3,ANY,ONE,"readonly movablekeys",""),
+    ("zinter",3,ANY,ONE,"readonly movablekeys",""),
+    ("zdiff",3,ANY,ONE,"readonly movablekeys",""),
+    ("zintercard",3,ANY,ONE,"readonly movablekeys",""),
+    ("zunionstore",4,ANY,ONE,"write denyoom movablekeys","unlogged"),
+    ("zinterstore",4,ANY,ONE,"write denyoom movablekeys","unlogged"),
+    ("zdiffstore",4,ANY,ONE,"write denyoom movablekeys","unlogged"),
+    ("blpop",3,ANY,REST,"write blocking","turns gives"),
+    ("brpop",3,ANY,REST,"write blocking","turns gives"),
+    ("bzpopmin",3,ANY,REST,"write blocking fast","turns gives"),
+    ("bzpopmax",3,ANY,REST,"write blocking fast","turns gives"),
+    ("lmovem",5,ANY,PAIR,"write denyoom",""),
+    ("zmove",4,ANY,PAIR,"write denyoom",""),
+    ("zmovemember",6,ANY,PAIR,"write denyoom",""),
+    ("blmovem",6,ANY,PAIR,"write denyoom blocking","turns"),
+    ("bzmove",5,ANY,PAIR,"write denyoom blocking","turns"),
+    ("himport",2,ANY,ONE,"","writes unlogged"),
+    ("blmove",6,6,PAIR,"write denyoom blocking","turns"),
+    ("brpoplpush",4,4,PAIR,"write denyoom blocking","turns"),
+    ("lmpop",4,ANY,ONE,"write movablekeys","turns gives"),
+    ("zmpop",4,ANY,ONE,"write movablekeys","turns gives"),
+    ("blmpop",5,ANY,ONE,"write blocking movablekeys","turns gives"),
+    ("bzmpop",5,ANY,ONE,"write blocking movablekeys","turns gives"),
+    ("zpopmin",2,ANY,ONE,"write fast","gives"),
+    ("zpopmax",2,ANY,ONE,"write fast","gives"),
+    ("sinter",2,ANY,REST,"readonly",""),
+    ("sunion",2,ANY,REST,"readonly",""),
+    ("sdiff",2,ANY,REST,"readonly",""),
+    ("sinterstore",3,ANY,REST,"write denyoom",""),
+    ("sunionstore",3,ANY,REST,"write denyoom",""),
+    ("sdiffstore",3,ANY,REST,"write denyoom",""),
+    ("ping",1,ANY,NO_KEYS,"fast",""),
+    ("echo",2,2,NO_KEYS,"loading stale fast",""),
+    ("select",2,2,NO_KEYS,"loading stale fast",""),
+    ("swapdb",3,3,NO_KEYS,"write fast",""),
+    ("auth",2,ANY,NO_KEYS,"noscript loading stale fast no_auth allow_busy",""),
+    ("client",2,ANY,NO_KEYS,"","filling"),
+    ("config",2,ANY,NO_KEYS,"","filling"),
+    ("acl",2,ANY,NO_KEYS,"","filling"),
+    ("quit",1,ANY,NO_KEYS,"noscript loading stale fast no_auth allow_busy","now"),
+    ("hello",1,ANY,NO_KEYS,"noscript loading stale fast no_auth allow_busy",""),
+    ("command",1,ANY,NO_KEYS,"loading stale",""),
+    ("info",1,ANY,NO_KEYS,"loading stale",""),
+    ("flushall",1,ANY,NO_KEYS,"write",""),
+    ("trimslots",5,ANY,NO_KEYS,"write","unlogged"),
+    ("flushdb",1,ANY,NO_KEYS,"write",""),
+    ("dbsize",1,1,NO_KEYS,"readonly fast",""),
+    ("time",1,1,NO_KEYS,"loading stale fast",""),
+    ("randomkey",1,1,NO_KEYS,"readonly",""),
+    ("multi",1,1,NO_KEYS,"noscript loading stale fast allow_busy","now"),
+    ("exec",1,1,NO_KEYS,"noscript loading stale skip_slowlog","now"),
+    ("discard",1,1,NO_KEYS,"noscript loading stale fast allow_busy","now"),
+    ("unwatch",1,1,NO_KEYS,"noscript loading stale fast allow_busy",""),
+    ("bgrewriteaof",1,1,NO_KEYS,"admin noscript no_async_loading",""),
+    ("save",1,1,NO_KEYS,"admin noscript no_async_loading no_multi",""),
+    ("backup",2,ANY,NO_KEYS,"",""),
+    ("bgsave",1,ANY,NO_KEYS,"admin noscript no_async_loading",""),
+    ("lastsave",1,1,NO_KEYS,"loading stale fast",""),
+    ("role",1,1,NO_KEYS,"noscript loading stale fast",""),
+    ("keys",2,2,NO_KEYS,"readonly",""),
+    ("wait",3,3,NO_KEYS,"blocking",""),
+    ("waitaof",4,4,NO_KEYS,"blocking",""),
+    ("shutdown",1,ANY,NO_KEYS,"admin noscript loading stale no_multi allow_busy",""),
+    ("failover",1,ANY,NO_KEYS,"admin noscript stale",""),
+    ("replicaof",3,3,NO_KEYS,"admin noscript stale no_async_loading","filling"),
+    ("slaveof",3,3,NO_KEYS,"admin noscript stale no_async_loading","filling"),
+    ("cluster",2,ANY,NO_KEYS,"",""),
+    ("asking",1,1,NO_KEYS,"fast",""),
+    ("readonly",1,1,NO_KEYS,"loading stale fast",""),
+    ("readwrite",1,1,NO_KEYS,"loading stale fast",""),
+    ("migrate",6,ANY,NO_KEYS,"write movablekeys",""),
+    ("sync",1,1,NO_KEYS,"admin noscript no_async_loading no_multi","filling"),
+    ("psync",3,ANY,NO_KEYS,"admin noscript no_async_loading no_multi","filling"),
+    ("replconf",1,ANY,NO_KEYS,"admin noscript loading stale allow_busy",""),
+    ("scan",2,ANY,NO_KEYS,"readonly",""),
+    ("hscan",3,ANY,ONE,"readonly",""),
+    ("sscan",3,ANY,ONE,"readonly",""),
+    ("zscan",3,ANY,ONE,"readonly",""),
+    ("subscribe",2,ANY,NO_KEYS,"denyoom pubsub noscript loading stale",""),
+    ("unsubscribe",1,ANY,NO_KEYS,"pubsub noscript loading stale",""),
+    ("psubscribe",2,ANY,NO_KEYS,"denyoom pubsub noscript loading stale",""),
+    ("punsubscribe",1,ANY,NO_KEYS,"pubsub noscript loading stale",""),
+    ("publish",3,3,NO_KEYS,"pubsub loading stale fast",""),
+    ("pubsub",2,ANY,NO_KEYS,"","filling"),
+    ("reset",1,1,NO_KEYS,"noscript loading stale fast no_auth allow_busy","now"),
+    ("ssubscribe",2,ANY,NO_KEYS,"denyoom pubsub noscript loading stale",""),
+    ("sunsubscribe",1,ANY,NO_KEYS,"pubsub noscript loading stale",""),
+    ("spublish",3,3,NO_KEYS,"pubsub loading stale fast",""),
+    ("slowlog",2,ANY,NO_KEYS,"","filling"),
+    ("latency",2,ANY,NO_KEYS,"","filling"),
+    ("hotkeys",2,ANY,NO_KEYS,"","filling"),
+    ("eval",3,ANY,ONE,"noscript stale skip_monitor no_mandatory_keys movablekeys script_runner","scripts"),
+    ("eval_ro",3,ANY,ONE,"readonly noscript stale skip_monitor no_mandatory_keys movablekeys script_runner","scripts"),
+    ("evalsha",3,ANY,ONE,"noscript stale skip_monitor no_mandatory_keys movablekeys script_runner","scripts"),
+    ("evalsha_ro",3,ANY,ONE,"readonly noscript stale skip_monitor no_mandatory_keys movablekeys script_runner","scripts"),
+    ("fcall",3,ANY,ONE,"noscript stale skip_monitor no_mandatory_keys movablekeys script_runner","scripts"),
+    ("fcall_ro",3,ANY,ONE,"readonly noscript stale skip_monitor no_mandatory_keys movablekeys script_runner","scripts"),
+    ("script",2,ANY,NO_KEYS,"",""),
+    ("function",2,ANY,NO_KEYS,"",""),
+    ("monitor",1,1,NO_KEYS,"admin noscript loading stale",""),
+    ("debug",2,0,NO_KEYS,"admin noscript loading stale",""),
+    ("bitconvert",2,2,ONE,"write denyoom","hidden inner"),
+    ("bitroarop",4,ANY,REST,"write denyoom","hidden inner")
+]
+priv const ANY: u64 = 2147483647
+// Where keys are: none, the first word, that and every word after it, every other word, or the first two.
+priv const NO_KEYS: u64 = 98
+priv const ONE: u64 = 0
+priv const REST: u64 = 1
+priv const PAIRS: u64 = 2
+priv const PAIR: u64 = 99
+
+@derive(Copy)
+priv struct Spec {
+    priv id: u64, priv min: u64, priv max: u64, priv keys: bool, priv step: u64,
+    // writes and grows: it changes data, and may take more memory for it. loading: it is answered while data loads.
+    priv writes: bool, priv grows: bool, priv loading: bool, priv reads: bool,
+    priv turns: bool, priv filling: bool, priv now: bool, priv gives: bool, priv hands: bool, priv unlogged: bool, priv hidden: bool, priv gone: bool, priv inner: bool, priv scripts: bool,
+    // barred: scripts may not call it. passes: it is passed on to followers though it changes no data.
+    priv barred: bool, priv passes: bool,
+    // looks: INFO counts whether it finds its keys: 0 no, 1 yes, 2 as `counts_misses` says.
+    priv looks: u8,
+    // brief: it is over in an instant when it has few words, so the replies of others may wait for it.
+    priv brief: bool,
+    priv worth: Worth, // see worth.blood
+}
+// COMMANDS, read once at the start. A name's place comes from its length and four of its letters.
+// renamed: the names that `rename-command` gave, in small letters, and whose they are. touched: there was such a line.
+priv struct Commands { priv specs: std.Vec<Spec>, priv places: std.Vec<u16>, priv listed: u64, priv renamed: std.Vec<(std.Vec<u8>,u64)>, priv touched: bool }
+priv const COMMAND_PLACES: u64 = 1024
+priv fn new_commands() -> Commands {
+    let specs=std.Vec.with_capacity<Spec>(COMMANDS.len)
+    let places=std.Vec.with_capacity<u16>(COMMAND_PLACES)
+    for _ in 0..COMMAND_PLACES { places.push(0) }
+    for (name,min,max,step,flags,own) in COMMANDS {
+        let id=specs.len()
+        specs.push(Spec {
+            id, min, max, keys: step != NO_KEYS, step: if step == NO_KEYS { 0 } else { step },
+            writes: has_word(flags,"write") || has_word(own,"writes"), grows: has_word(flags,"denyoom"),
+            loading: has_word(flags,"loading"), reads: has_word(flags,"readonly") || name == "xinfo" || name == "object" || name == "memory",
+            turns: has_word(own,"turns"), filling: has_word(own,"filling"), now: has_word(own,"now"), gives: has_word(own,"gives"),
+            hands: has_word(own,"hands"), scripts: has_word(own,"scripts"), unlogged: has_word(own,"unlogged"), gone: false,
+            hidden: has_word(own,"hidden"), inner: has_word(own,"inner"),
+            barred: has_word(flags,"noscript"), passes: has_word(flags,"may_replicate"),
+            looks: looks_of(name), brief: is_brief(name), worth: worth_of(name),
+        })
+        let at=command_place(std.bytes.of_str(name))
+        while places[at] != 0 { at=(at+1)%COMMAND_PLACES }
+        places[at]=(id+1).to_u16()
+    }
+    let listed=0u64
+    for x in specs { if !x.hidden { listed += 1 } }
+    Commands { specs: move specs, places: move places, listed, renamed: std.Vec.new<(std.Vec<u8>,u64)>(), touched: false }
+}
+priv const BRIEF_WORDS: u64 = 64
+priv fn is_brief(name: str) -> bool {
+    match name {
+        "ping" | "echo" | "get" | "set" | "setnx" | "setex" | "psetex" | "getset" | "getex" | "getdel" | "mget" | "mset" | "append" | "strlen"
+        | "incr" | "decr" | "incrby" | "decrby" | "incrbyfloat" | "getbit" | "exists" | "type" | "touch" | "ttl" | "pttl" | "expire" | "pexpire" | "persist"
+        | "hget" | "hset" | "hsetnx" | "hmget" | "hmset" | "hexists" | "hlen" | "hstrlen" | "hdel" | "hincrby" | "hincrbyfloat"
+        | "lpush" | "rpush" | "lpushx" | "rpushx" | "llen" | "sadd" | "srem" | "sismember" | "smismember" | "scard"
+        | "zadd" | "zincrby" | "zscore" | "zmscore" | "zcard" | "zrem" | "zrank" | "zrevrank" | "xlen" | "pfadd" => true,
+        _ => false,
+    }
+}
+priv fn command_place(word: [u8]) -> u64 {
+    let n=word.len()
+    if n == 0 { return 0 }
+    let x=n
+    for i in [0u64,n/2,n*3/4,n-1] { x=x*31+lower(word[i]).to_u64() }
+    x%COMMAND_PLACES
+}
+/// Look up the name a client may use, including configured aliases.
+priv fn command(c: Commands, word: [u8]) -> Option<Spec> {
+    lookup_command(c, word, false)
+}
+
+priv fn by_new_name(c: Commands, word: [u8]) -> Option<Spec> {
+    if c.renamed.len() == 0 { return .None }
+    let w=small(word)
+    for (name,id) in c.renamed { if name.view_of() == w.view_of() { return .Some(c.specs[id]) } }
+    .None
+}
+// Whether a command, or the one a subcommand belongs to, was taken away.
+priv fn taken_away(c: Commands, name: str) -> bool {
+    if !c.touched { return false }
+    let top=std.bytes.of_str(name)[0..std.text.find(name,"|") ?? name.len]
+    let .Some(x) = any_command(c,top) else { return false }
+    if !x.gone { return false }
+    for (_,id) in c.renamed { if id == x.id { return false } }
+    true
+}
+// Gives a command another name, or takes it away when that is empty. Why it cannot be, or "".
+// A log and a leader may still say the old name.
+priv fn rename_command(mut c: Commands, old: [u8], new: [u8]) -> str {
+    let .Some(x) = command(c,old) else { return "No such command in rename-command" }
+    let was=small(old)
+    let kept=std.Vec.new<(std.Vec<u8>,u64)>()
+    for (name,id) in c.renamed { if name.view_of() != was.view_of() { kept.push((name.clone(),id)) } }
+    c.renamed=move kept
+    c.specs[x.id].gone=true
+    c.touched=true
+    if new.len() == 0 { if !x.hidden { c.specs[x.id].hidden=true; c.listed -= 1 }; return "" }
+    if command(c,new) is .Some(_) { return "Target command name already exists" }
+    c.renamed.push((small(new),x.id))
+    ""
+}
+/// A leader, log or internal caller may still use the original name.
+@inline
+priv fn command_in(s: State, word: [u8]) -> Option<Spec> {
+    lookup_command(s.commands, word, s.k.applying || s.fx.replaying || s.o.inside)
+}
+
+/// Include internal commands and original names, even after a rename.
+priv fn any_command(c: Commands, word: [u8]) -> Option<Spec> {
+    lookup_command(c, word, true)
+}
+
+/// Resolve visibility before copying the specification out of the table.
+@inline
+priv fn lookup_command(c: Commands, word: [u8], internal: bool) -> Option<Spec> {
+    let at = command_place(word)
+    while c.places[at] != 0 {
+        let id = c.places[at].to_u64() - 1
+        if eq(word, COMMANDS[id].0) {
+            if internal || (!c.specs[id].inner && !c.specs[id].gone) { return .Some(c.specs[id]) }
+            break
+        }
+        at = (at + 1) % COMMAND_PLACES
+    }
+    by_new_name(c, word)
+}
+
+priv fn command_name(x: Spec) -> str { COMMANDS[x.id].0 }
+// As COMMAND and errors show it. Redis has the commands on vector sets in capitals.
+priv fn shown_name(name: str) -> str { if name.len() > 0 && name.byte(0) == 118 { std.text.ascii_upper_str(name) } else { name.clone() } }
+priv fn command_flags(x: Spec) -> str { COMMANDS[x.id].4 }

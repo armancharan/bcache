@@ -1,0 +1,380 @@
+// Times 176 selected workloads on bcache and on another server, one run after the other, and writes a table and
+// JSON. Settings: BCACHE and OTHER (the servers), TOOLS (the folder with redis-benchmark), ONLY (words; a command
+// that begins with one of them runs), TRIALS (3), OUT (the JSON file). Everything stays on 127.0.0.1.
+namespace scoreboard;
+
+// The data a command needs, made first, and the command. {n} is the size and {v} a value. POP means that the
+// timed command uses the data up, so it is made again before each run.
+const CASES: [(str,str); 176] = [
+    ("100000*SET key:__rand_int__ {v}","GET key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","SET key:__rand_int__ {v}"),
+    ("100000*SET key:__rand_int__ {v}","MGET key:__rand_int__ key:__rand_int__ key:__rand_int__ key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","MSET key:__rand_int__ {v} key:__rand_int__ {v}"),
+    ("100000*SET key:__rand_int__ {v}","SETEX key:__rand_int__ 1000 {v}"),
+    ("100000*SET key:__rand_int__ {v}","PSETEX key:__rand_int__ 1000000 {v}"),
+    ("100000*SET key:__rand_int__ {v}","SETNX key:__rand_int__ {v}"),
+    ("100000*SET key:__rand_int__ {v}","GETSET key:__rand_int__ {v}"),
+    ("100000*SET key:__rand_int__ {v}","GETEX key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","EXISTS key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","TOUCH key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","TYPE key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","TTL key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","PTTL key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","EXPIRE key:__rand_int__ 1000"),
+    ("100000*SET key:__rand_int__ {v}","PEXPIRE key:__rand_int__ 1000000"),
+    ("100000*SET key:__rand_int__ {v}","EXPIREAT key:__rand_int__ 4000000000"),
+    ("100000*SET key:__rand_int__ {v}","EXPIRETIME key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","PERSIST key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","STRLEN key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","OBJECT ENCODING key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","GETRANGE key:__rand_int__ 0 1"),
+    ("100000*SET key:__rand_int__ {v}","SETRANGE key:__rand_int__ 1 x"),
+    ("100000*SET key:__rand_int__ {v}","RANDOMKEY"),
+    ("100000*SET key:__rand_int__ {v}","SCAN 0"),
+    ("100000*SET key:__rand_int__ {v}","DEL key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","UNLINK key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","GETDEL key:__rand_int__"),
+    ("100000*SET key:__rand_int__ {v}","DBSIZE"),
+    ("SET str {v}","RENAME str str"),
+    ("SET str {v}","RENAMENX str str"),
+    ("","MSETNX a 1 b 2"),
+    ("","APPEND app:__rand_int__ x"),
+    ("","INCR n"),
+    ("","DECR n"),
+    ("","INCRBY n 5"),
+    ("","DECRBY n 5"),
+    ("","INCRBYFLOAT n 1.5"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HGET hash f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HSET hash f:__rand_int__ {v}"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HMSET hash f:__rand_int__ {v}"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HMGET hash f:__rand_int__ f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HSETNX hash f:__rand_int__ {v}"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HEXISTS hash f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HSTRLEN hash f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HLEN hash"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HGETALL hash"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HKEYS hash"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HVALS hash"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HRANDFIELD hash"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HSCAN hash 0"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HDEL hash f:__rand_int__"),
+    ("{n}*HSET counts f:__rand_int__ 1","HINCRBY counts f:__rand_int__ 1"),
+    ("{n}*HSET counts f:__rand_int__ 1","HINCRBYFLOAT counts f:__rand_int__ 1.5"),
+    ("{n}*RPUSH list {v}","LPUSH list {v}"),
+    ("{n}*RPUSH list {v}","RPUSH list {v}"),
+    ("{n}*RPUSH list {v}","LPUSHX list {v}"),
+    ("{n}*RPUSH list {v}","RPUSHX list {v}"),
+    ("{n}*RPUSH list {v}","LLEN list"),
+    ("{n}*RPUSH list {v}","LINDEX list 5"),
+    ("{n}*RPUSH list {v}","LRANGE list 0 9"),
+    ("{n}*RPUSH list {v}","LRANGE list 0 -1"),
+    ("{n}*RPUSH list {v}","LSET list 0 {v}"),
+    ("{n}*RPUSH list {v}","LPOS list {v}"),
+    ("{n}*RPUSH list {v}","LMOVE list list LEFT RIGHT"),
+    ("{n}*RPUSH list {v}","RPOPLPUSH list list"),
+    ("{n}*RPUSH list {v}","LTRIM list 0 -1"),
+    ("{n}*RPUSH list {v}","LREM list 1 missing"),
+    ("{n}*RPUSH list {v}","LINSERT list BEFORE missing x"),
+    ("{n}*RPUSH list {v}","BLMOVE list list LEFT RIGHT 0"),
+    ("{n}*RPUSH list {v}","BRPOPLPUSH list list 0"),
+    ("POP|300000*RPUSH list {v}","LPOP list"),
+    ("POP|300000*RPUSH list {v}","RPOP list"),
+    ("POP|300000*RPUSH list {v}","LMPOP 1 list LEFT"),
+    ("POP|300000*RPUSH list {v}","BLPOP list 0"),
+    ("POP|300000*RPUSH list {v}","BRPOP list 0"),
+    ("POP|300000*RPUSH list {v}","BLMPOP 0 1 list LEFT"),
+    ("{n}*SADD set m:__rand_int__","SADD set m:__rand_int__"),
+    ("{n}*SADD set m:__rand_int__","SREM set m:__rand_int__"),
+    ("{n}*SADD set m:__rand_int__","SISMEMBER set m:__rand_int__"),
+    ("{n}*SADD set m:__rand_int__","SMISMEMBER set m:__rand_int__ m:__rand_int__"),
+    ("{n}*SADD set m:__rand_int__","SCARD set"),
+    ("{n}*SADD set m:__rand_int__","SRANDMEMBER set"),
+    ("{n}*SADD set m:__rand_int__","SSCAN set 0"),
+    ("{n}*SADD set m:__rand_int__","SMEMBERS set"),
+    ("{n}*SADD set m:__rand_int__","SMOVE set set m:__rand_int__"),
+    ("POP|300000*SADD set m:__rand_wide__","SPOP set"),
+    ("{n}*SADD set m:__rand_int__|{n}*SADD other m:__rand_int__","SINTER set other"),
+    ("{n}*SADD set m:__rand_int__|{n}*SADD other m:__rand_int__","SUNION set other"),
+    ("{n}*SADD set m:__rand_int__|{n}*SADD other m:__rand_int__","SDIFF set other"),
+    ("{n}*SADD set m:__rand_int__|{n}*SADD other m:__rand_int__","SINTERCARD 2 set other"),
+    ("{n}*SADD set m:__rand_int__|{n}*SADD other m:__rand_int__","SINTERSTORE to set other"),
+    ("{n}*SADD set m:__rand_int__|{n}*SADD other m:__rand_int__","SUNIONSTORE to set other"),
+    ("{n}*SADD set m:__rand_int__|{n}*SADD other m:__rand_int__","SDIFFSTORE to set other"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZADD zset __rand_int__ m:__rand_int__"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZINCRBY zset 1 m:__rand_int__"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZSCORE zset m:__rand_int__"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZMSCORE zset m:__rand_int__ m:__rand_int__"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZCARD zset"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZCOUNT zset 5 50"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZRANK zset m:__rand_int__"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZREVRANK zset m:__rand_int__"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZRANGE zset 0 9"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZRANGE zset 0 -1 WITHSCORES"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZREVRANGE zset 0 9"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZRANGEBYSCORE zset 5 50 LIMIT 0 10"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZREVRANGEBYSCORE zset 50 5 LIMIT 0 10"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZSCAN zset 0"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZREM zset m:__rand_int__"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZREMRANGEBYRANK zset 5 4"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZREMRANGEBYSCORE zset 5 4"),
+    ("POP|300000*ZADD zset __rand_wide__ m:__rand_wide__","ZPOPMIN zset"),
+    ("POP|300000*ZADD zset __rand_wide__ m:__rand_wide__","ZPOPMAX zset"),
+    ("POP|300000*ZADD zset __rand_wide__ m:__rand_wide__","ZMPOP 1 zset MIN"),
+    ("POP|300000*ZADD zset __rand_wide__ m:__rand_wide__","BZPOPMIN zset 0"),
+    ("POP|300000*ZADD zset __rand_wide__ m:__rand_wide__","BZPOPMAX zset 0"),
+    ("POP|300000*ZADD zset __rand_wide__ m:__rand_wide__","BZMPOP 0 1 zset MIN"),
+    ("{n}*XADD stream * f {v}","XADD stream * f {v}"),
+    ("{n}*XADD stream * f {v}","XADD stream MAXLEN ~ 1000 * f {v}"),
+    ("{n}*XADD stream * f {v}","XLEN stream"),
+    ("{n}*XADD stream * f {v}","XRANGE stream - + COUNT 10"),
+    ("{n}*XADD stream * f {v}","XREVRANGE stream + - COUNT 10"),
+    ("{n}*XADD stream * f {v}","XREAD COUNT 10 STREAMS stream 0"),
+    ("{n}*XADD stream * f {v}","XTRIM stream MAXLEN 1000000"),
+    ("{n}*XADD stream * f {v}","XDEL stream 1-1"),
+    ("{n}*XADD stream * f {v}","XINFO STREAM stream"),
+    ("{n}*XADD stream * f {v}|1*XGROUP CREATE stream group 0","XREADGROUP GROUP group me COUNT 1 STREAMS stream >"),
+    ("{n}*XADD stream * f {v}|1*XGROUP CREATE stream group 0","XACK stream group 1-1"),
+    ("{n}*XADD stream * f {v}|1*XGROUP CREATE stream group 0","XPENDING stream group"),
+    ("{n}*XADD stream * f {v}|1*XGROUP CREATE stream group 0","XAUTOCLAIM stream group me 0 0 COUNT 1"),
+    ("{n}*XADD stream * f {v}|1*XGROUP CREATE stream group 0","XCLAIM stream group me 0 1-1"),
+    ("","PING"),
+    ("","ECHO {v}"),
+    ("","TIME"),
+    ("","PUBLISH feed {v}"),
+    ("","SPUBLISH feed {v}"),
+    ("","PUBSUB NUMSUB feed"),
+    ("100000*SET key:__rand_int__ {v}","PEXPIREAT key:__rand_int__ 4000000000000"),
+    ("100000*SET key:__rand_int__ {v}","PEXPIRETIME key:__rand_int__"),
+    ("{n}*XADD stream * f {v}|1*XGROUP CREATE stream group 0","XACKDEL stream group IDS 1 1-1"),
+    ("{n}*XADD stream * f {v}","XDELEX stream IDS 1 1-1"),
+    ("{n}*XADD stream * f {v}","XSETID stream 9000000000000-0"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__|{n}*ZADD zother __rand_int__ m:__rand_int__","ZUNION 2 zset zother"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__|{n}*ZADD zother __rand_int__ m:__rand_int__","ZINTER 2 zset zother"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__|{n}*ZADD zother __rand_int__ m:__rand_int__","ZDIFF 2 zset zother"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__|{n}*ZADD zother __rand_int__ m:__rand_int__","ZINTERCARD 2 zset zother"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__|{n}*ZADD zother __rand_int__ m:__rand_int__","ZUNIONSTORE to 2 zset zother"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__|{n}*ZADD zother __rand_int__ m:__rand_int__","ZINTERSTORE to 2 zset zother"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__|{n}*ZADD zother __rand_int__ m:__rand_int__","ZDIFFSTORE to 2 zset zother"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZRANGESTORE to zset 0 9"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZRANDMEMBER zset"),
+    ("{n}*ZADD zset __rand_int__ m:__rand_int__","ZRANDMEMBER zset 5"),
+    ("{n}*ZADD names 0 m:__rand_int__","ZLEXCOUNT names - +"),
+    ("{n}*ZADD names 0 m:__rand_int__","ZRANGEBYLEX names - + LIMIT 0 10"),
+    ("{n}*ZADD names 0 m:__rand_int__","ZREVRANGEBYLEX names + - LIMIT 0 10"),
+    ("{n}*ZADD names 0 m:__rand_int__","ZREMRANGEBYLEX names (a [a"),
+    ("SET str {v}","COPY str copy REPLACE"),
+    ("{n}*HSET hash f:__rand_int__ {v}","COPY hash copy REPLACE"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HEXPIRE hash 1000 FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HPEXPIRE hash 1000000 FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HEXPIREAT hash 4000000000 FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HPEXPIREAT hash 4000000000000 FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HTTL hash FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HPTTL hash FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HEXPIRETIME hash FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HPEXPIRETIME hash FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HPERSIST hash FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HGETEX hash EX 1000 FIELDS 1 f:__rand_int__"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HSETEX hash EX 1000 FIELDS 1 f:__rand_int__ {v}"),
+    ("{n}*HSET hash f:__rand_int__ {v}","HGETDEL hash FIELDS 1 f:__rand_int__"),
+    ("","SETBIT flags:__rand_int__ 7 1"),
+    ("{n}*SET bits {v}|{n}*SET others {v}","GETBIT bits 7"),
+    ("{n}*SET bits {v}|{n}*SET others {v}","BITCOUNT bits"),
+    ("{n}*SET bits {v}|{n}*SET others {v}","BITPOS bits 1"),
+    ("{n}*SET bits {v}|{n}*SET others {v}","BITOP AND to bits others"),
+    ("100000*SET key:__rand_int__ {v}","MEMORY USAGE key:__rand_int__")
+]
+const SMALL: u64 = 10
+const LARGE: u64 = 1000
+const TARGET: u64 = 250 // ms that one run should take
+
+struct Run { rate: u64, p50: u64, p99: u64 }
+struct Row { command: str, size: str, batch: u64, ours: Run, other: Run, memory: u64, others: u64 }
+
+fn sh(line: str) -> str needs { std.sys.Process, std.sys.Env } {
+    try { std.sys.Process.run(std.sys.shell_command(line))?.stdout } catch { _ => "" }
+}
+fn setting(name: str, fallback: str) -> str needs { std.sys.Env } { try { std.sys.Env.var_strict(name)? ?? fallback } catch { _ => fallback } }
+fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { code: _ } => () } }
+fn complain(s: str) needs { std.os.Libc } { try { std.os.eprint(s)? } catch { std.os.Errno { code: _ } => () } }
+fn number(s: str) -> u64 { std.text.parse_u64(std.text.trim(s)) ?? 0 }
+// A decimal number in thousandths.
+fn thousandths(s: str) -> u64 {
+    let v=std.text.split(std.text.trim(s),".")
+    let part=if v.len() > 1 { v[1].clone() } else { "" }
+    while part.len() < 3 { part="${part}0" }
+    number(v[0])*1000+number(part[0..3])
+}
+fn middle(v: std.Vec<u64>) -> u64 { let w=v.clone(); w.sort(); w[w.len()/2] }
+fn median(v: std.Vec<Run>) -> Run {
+    let r=std.Vec.new<u64>(); let a=std.Vec.new<u64>(); let b=std.Vec.new<u64>()
+    for x in v { r.push(x.rate); a.push(x.p50); b.push(x.p99) }
+    Run { rate: middle(r), p50: middle(a), p99: middle(b) }
+}
+fn fill(s: str, large: bool) -> str {
+    let value=if large { std.text.repeat("x",1024) } else { "xxx" }
+    std.text.replace(std.text.replace(s,"{v}",value),"{n}",if large { "${LARGE}" } else { "${SMALL}" })
+}
+// Each word in quotes, so that the shell leaves *, > and ~ alone.
+fn words(command: str) -> str { "'${std.text.replace(command," ","' '")}'" }
+fn bench(port: u64, range: u64, requests: u64, batch: u64, command: str, seed: u64, preload: bool) -> Option<Run> needs { std.sys.Process, std.sys.Env } {
+    // redis-benchmark names a random number the same way whatever its range, so a wide one has its own word here.
+    let wide=std.text.contains(command,"__rand_wide__")
+    let line=words(std.text.replace(command,"__rand_wide__","__rand_int__"))
+    let csv=sh("\"${setting("TOOLS",".")}/redis-benchmark\" --seed ${seed} -h 127.0.0.1 -p ${port} -c 50 -r ${if wide { 100000000 } else { range }} -n ${requests} -P ${batch} --csv ${line} 2>/dev/null")
+    let lines=std.text.split(std.text.trim(csv),"\n")
+    if lines.len() == 0 { return .None }
+    let out=lines[lines.len()-1].clone()
+    // "command","rps","avg","min","p50","p95","p99","max"
+    let v=std.text.split(std.text.trim(out),"\",\"")
+    if v.len() != 8 { return .None }
+    // A tiny preload can finish inside one clock tick. Redis then reports 0.00.
+    if thousandths(v[1]) < 1000 && !(preload && v[1] == "0.00") { return .None }
+    let k=v.len()
+    Option.Some { value: Run { rate: thousandths(v[k-7])/1000, p50: thousandths(v[k-4]), p99: thousandths(v[k-2]) } }
+}
+fn make(port: u64, data: str, large: bool) -> bool needs { std.sys.Process, std.sys.Env } {
+    for d in std.text.split(data,"|") {
+        if d == "" || d == "POP" { continue }
+        let part=std.text.splitn(fill(d,large),"*",2)
+        let times=if part.len() == 2 { number(part[0]) } else { 0 }
+        let command=if times > 0 { part[1].clone() } else { fill(d,large) }
+        // A set of n random members has fewer than n, so more are sent.
+        let few=times > 0 && times <= LARGE && std.text.contains(command,"__rand_int__")
+        if times <= 1 {
+            if ask(port,words(command)) != "OK" { return false }
+            continue
+        }
+        if bench(port,if times > LARGE { 100000 } else if large { LARGE } else { SMALL },if few { times*8 } else { times },if times > LARGE { 100 } else { 1 },command,1,true) is .None { return false }
+    }
+    true
+}
+fn reset_data(port: u64, data: str, large: bool) -> bool needs { std.sys.Process, std.sys.Env } {
+    ask(port,"FLUSHALL") == "OK" && make(port,data,large)
+}
+fn stop(pid: str) needs { std.sys.Process, std.sys.Env } {
+    if number(pid) > 1 { let _ = sh("kill ${pid} 2>/dev/null; for i in $$(seq 200); do kill -0 ${pid} 2>/dev/null || break; sleep 0.01; done") }
+}
+fn memory(pid: str) -> u64 needs { std.sys.Process, std.sys.Env } { number(sh("ps -o rss= -p ${pid}")) }
+fn serve(line: str, port: u64) -> str needs { std.sys.Process, std.sys.Env } {
+    let pid=std.text.trim(sh("dir=$$(mktemp -d) && cd \"$$dir\" && { ${line} >/dev/null 2>&1 & echo $$!; }"))
+    if number(pid) <= 1 { return "" }
+    // Check the listener belongs to this child before touching its data.
+    for _ in 0..100 {
+        if sh("kill -0 ${pid} 2>/dev/null && echo alive") == "" { return "" }
+        let info=std.text.replace(ask(port,"INFO server"),"\r","")
+        if std.text.contains(info,"process_id:${pid}\n") && ask(port,"PING") == "PONG" { return pid }
+        let _ = sh("sleep 0.02")
+    }
+    stop(pid)
+    ""
+}
+fn chosen(command: str, only: str) -> bool {
+    if only == "" { return true }
+    for w in std.text.split(only," ") { if std.text.starts_with(command,w) { return true } }
+    false
+}
+fn ask(port: u64, command: str) -> str needs { std.sys.Process, std.sys.Env } {
+    std.text.trim(sh("perl -e 'alarm 2; exec @ARGV' \"${setting("TOOLS",".")}/redis-cli\" -t 0.25 -h 127.0.0.1 -p ${port} ${command} 2>&1; true"))
+}
+// Ask once outside the timed run. The CLI returns nonzero for any server error with -e.
+fn error_of(port: u64, command: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let probe=words(std.text.replace(std.text.replace(command,"__rand_wide__","1"),"__rand_int__","1"))
+    let ok=sh("perl -e 'alarm 5; exec @ARGV' \"${setting("TOOLS",".")}/redis-cli\" -e -h 127.0.0.1 -p ${port} ${probe} >/dev/null && echo ok")
+    if std.text.trim(ok) == "ok" { "" } else { "probe failed" }
+}
+fn lower(s: str) -> str {
+    let out=std.bytes.of_str(s)
+    for i in 0..out.len() { out[i]=std.text.ascii_lower(out[i]) }
+    std.text.from_utf8(out) ?? ""
+}
+fn quoted(s: str) -> str { std.text.replace(s,"\"","'") }
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let only=setting("ONLY","")
+        let trials=number(setting("TRIALS","3"))
+        if trials == 0 { complain("TRIALS must be positive\n"); return 1 }
+        let cwd=std.text.trim(sh("pwd"))
+        let ports=[number(setting("PORT","17480")),number(setting("PORT","17480"))+1]
+        let lines=["BC_BIND=127.0.0.1 BC_PORT=${ports[0]} \"${setting("BCACHE","${cwd}/bcache")}\"","\"${setting("OTHER","redis-server")}\" --bind 127.0.0.1 --port ${ports[1]} --save '' --appendonly no"]
+        for port in ports { if ask(port,"ping") == "PONG" { complain("port ${port} is taken\n"); return 1 } }
+        let load=std.text.trim(sh("uptime | sed 's/.*averages*: //'"))
+        let rows=std.Vec.new<Row>()
+        let json=std.Vec.new<str>()
+        let missed=0u64
+        for (data,command) in CASES {
+            if !chosen(command,only) { continue }
+            let pop=std.text.starts_with(data,"POP")
+            let sized=std.text.contains(data,"{") || std.text.contains(command,"{")
+            for large in [false,true] {
+                if large && !sized { continue }
+                let range=if std.text.contains(data,"100000*") { 100000 } else if large { LARGE } else { SMALL }
+                let pids=[serve(lines[0],ports[0]),serve(lines[1],ports[1])]
+                if pids[0] == "" || pids[1] == "" {
+                    for pid in pids { stop(pid) }
+                    complain("server did not become ready\n")
+                    return 1
+                }
+                let used=[0u64,0]
+                let bad=""
+                for k in 0..2 {
+                    let before=memory(pids[k])
+                    if !make(ports[k],data,large) { bad="preload failed on ${ports[k]}"; break }
+                    let after=memory(pids[k])
+                    used[k]=if after > before { after-before } else { 0 }
+                }
+                let text=fill(command,large)
+                if bad == "" { for k in 0..2 { let e=error_of(ports[k],text); if e != "" { bad="${["bcache","other"][k]}: ${e}" } } }
+                for batch in [1u64,16] {
+                    if bad != "" { missed=missed+1; complain("no figures: ${command}: ${bad}\n"); continue }
+                    // Enough requests for one run to take about TARGET ms, the same number for both.
+                    if !reset_data(ports[1],data,large) { missed+=1; complain("calibration preload failed: ${command}\n"); continue }
+                    let first=bench(ports[1],range,2000,batch,text,2,false)
+                    if first is Option.None { missed=missed+1; complain("no figures: ${command}\n"); continue }
+                    let rate=if first is Option.Some { value } { value.rate } else { 0 }
+                    let n=rate*TARGET/1000
+                    if n < 2000 { n=2000 }
+                    if pop && n > 290000 { n=290000 }
+                    let got=[std.Vec.new<Run>(),std.Vec.new<Run>()]
+                    for t in 0..trials {
+                        for turn in 0..2 {
+                            let k=(t+turn)%2
+                            // A probe, calibration, earlier batch or trial may have changed any fixture.
+                            if !reset_data(ports[k],data,large) { break }
+                            let .Some(value) = bench(ports[k],range,n,batch,text,2+t,false) else { break }
+                            got[k].push(value)
+                        }
+                        if got[0].len() != t+1 || got[1].len() != t+1 { break }
+                    }
+                    if got[0].len() != trials || got[1].len() != trials { missed+=1; complain("incomplete trials: ${command}\n"); continue }
+                    let r=Row { command: command.clone(), size: if !sized { "-" } else if large { "large" } else { "small" }, batch: batch, ours: median(got[0]), other: median(got[1]), memory: used[0], others: used[1] }
+                    let percent=r.ours.rate*100/(if r.other.rate == 0 { 1 } else { r.other.rate })
+                    say("${if percent < 95 { "SLOW" } else { "ok  " }} ${percent}% P${batch} ${r.size} ${command}  ${r.ours.rate}/${r.other.rate} per s, p50 ${r.ours.p50}/${r.other.p50} us, p99 ${r.ours.p99}/${r.other.p99} us, ${used[0]}/${used[1]} KB\n")
+                    json.push("{\"command\":\"${quoted(command)}\",\"size\":\"${r.size}\",\"batch\":${batch},\"requests\":${n},\"rate\":[${r.ours.rate},${r.other.rate}],\"p50_us\":[${r.ours.p50},${r.other.p50}],\"p99_us\":[${r.ours.p99},${r.other.p99}],\"memory_kb\":[${used[0]},${used[1]}],\"percent\":${percent}}")
+                    rows.push(r)
+                }
+                for pid in pids { stop(pid) }
+            }
+        }
+        if only == "" {
+            let pid=serve(lines[0],ports[0])
+            if pid == "" { complain("bcache did not start\n"); return 1 }
+            let untimed=std.Vec.new<str>()
+            for name in std.text.split(ask(ports[0],"--json command | grep -o '\\[\"[a-z]*\",-*[0-9]' | cut -d '\"' -f 2"),"\n") {
+                let seen=false
+                for (_,command) in CASES { if std.text.starts_with("${lower(command)} ","${std.text.trim(name)} ") { seen=true } }
+                if !seen { untimed.push(std.text.trim(name)) }
+            }
+            untimed.sort()
+            say("Not timed: ${std.text.join(untimed," ")}\n")
+            stop(pid)
+        }
+        let slow=0u64
+        for r in rows { if r.ours.rate*100 < r.other.rate*95 { slow=slow+1 } }
+        let busy=number(std.text.split(load,".")[0]) >= 2
+        say("${rows.len()} figures, ${slow} below 95%, ${missed} without figures. Load ${load}${if busy { " (provisional: the machine was busy)" } else { "" }}\n")
+        let file=setting("OUT","")
+        if file != "" { try { provide { std.sys.SystemFs } { std.sys.write_text(file,"{\"load\":\"${load}\",\"provisional\":${busy},\"trials\":${trials},\"order\":[\"bcache\",\"other\"],\"rows\":[\n${std.text.join(json,",\n")}\n]}\n")? } } catch { _ => { complain("could not write ${file}\n"); return 1 } } }
+        if missed > 0 || rows.len() == 0 { 1 } else { 0 }
+    }
+}

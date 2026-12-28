@@ -1,0 +1,857 @@
+namespace bcache;
+
+// A short list is packed into one entry on a shared page. A longer one becomes a chain of bounded packed blocks,
+// with a ring of block headers. Slot zero is inline.
+// End operations move at most one packed block; index-ring growth is amortized.
+// Short reverse lengths use one byte to avoid crossing allocator size classes.
+
+priv const NO_KEY: str = "-ERR no such key\r\n"
+priv const NO_INDEX: str = "-ERR index out of range\r\n"
+priv const ZERO_RANK: str = "-ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list\r\n"
+priv const NOT_BELOW: str = "-ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807\r\n"
+
+// With the eight bytes that the allocator puts before it, a full block is exactly one of its sizes.
+priv const LIST_PACKED_BYTES: u64 = 8184
+// The most that a list takes on a shared page.
+priv const LIST_FLAT: u64 = SHORT_MOST
+priv const LIST_BLOCK_BYTES: u64 = 40
+priv const LIST_ORIGIN: u64 = 9223372036854775808
+priv struct ListBlock { data: std.Vec<u8>, from: u64, count: u32, raw: bool }
+priv struct ListChain { first: ListBlock, ring: std.Vec<ListBlock>, head: u64, parts: u64, len: u64, bytes: u64 }
+/// len: the bytes of a packed list, and count: its items. big: the chain of a longer list plus one, or 0.
+priv struct List { priv spot: EntrySpot, priv len: u32, priv edits: u64, priv count: u32, priv big: u32 }
+priv impl Entered for List {
+    fn spot(x: List) -> EntrySpot { x.spot }
+    fn len(x: List) -> u64 { x.len.to_u64() }
+    fn stand(mut x: List, spot: EntrySpot, len: u64) { x.spot=spot; x.len=len.to_u32() }
+}
+/// Which end of a list a command works on.
+@derive(Copy, Eq)
+priv enum End { Left, Right }
+
+/// What `LEFT` or `RIGHT` says, in any case of letters.
+priv fn list_end(word: [u8]) -> Option<End> {
+    if eq(word, "left") { return .Some(.Left) }
+    if eq(word, "right") { return .Some(.Right) }
+    .None
+}
+
+@derive(Copy)
+priv struct ListSpot { block: u64, at: u64 }
+@derive(Copy)
+priv struct ListInfo { from: u64, count: u64, raw: bool }
+priv fn empty_list_block() -> ListBlock { ListBlock { data: std.Vec.new<u8>(), from: 0, count: 0, raw: false } }
+priv fn new_list() -> List { List { spot: no_spot(), len: 0, edits: 0, count: 0, big: 0 } }
+priv fn new_chain() -> ListChain { ListChain { first: empty_list_block(), ring: std.Vec.new<ListBlock>(), head: 0, parts: 0, len: 0, bytes: 0 } }
+@inline(always)
+priv fn same_bytes(a: [u8], b: [u8]) -> bool { a.len() == b.len() && a == b }
+priv fn list_at(l: ListChain, i: u64) -> u64 { (l.head+i)&l.ring.len() }
+priv fn list_info(l: ListChain, p: u64) -> ListInfo {
+    if p == 0 { ListInfo { from: l.first.from, count: l.first.count.to_u64(), raw: l.first.raw } }
+    else { ListInfo { from: l.ring[p-1].from, count: l.ring[p-1].count.to_u64(), raw: l.ring[p-1].raw } }
+}
+priv fn list_data(l: ListChain, p: u64) -> [u8] from { l } { if p == 0 { l.first.data } else { l.ring[p-1].data } }
+priv fn list_capacity(l: ListChain, p: u64) -> u64 { if p == 0 { l.first.data.cap() } else { l.ring[p-1].data.cap() } }
+priv fn list_take(mut l: ListChain, p: u64) -> ListBlock {
+    if p == 0 { std.mem.replace(mut l.first,empty_list_block()) }
+    else { l.ring.replace(p-1,empty_list_block()) ?? empty_list_block() }
+}
+priv fn list_put(mut l: ListChain, p: u64, move b: ListBlock) { if p == 0 { l.first=move b } else { l.ring[p-1]=move b } }
+// Slot zero is inline, so a small list needs no separate block-index allocation.
+priv fn list_resize(mut l: ListChain, held: u64) {
+    let before=block(l.ring.cap()*LIST_BLOCK_BYTES)
+    let first=empty_list_block()
+    let ring=std.Vec.with_capacity<ListBlock>(held-1)
+    for i in 0..l.parts {
+        let p=list_at(l,i)
+        let b=list_take(mut l,p)
+        if i == 0 { first=move b } else { ring.push(move b) }
+    }
+    let begin=if l.parts == 0 { 1 } else { l.parts }
+    for _ in begin..held { ring.push(empty_list_block()) }
+    l.first=move first
+    l.ring=move ring
+    l.head=0
+    l.bytes=l.bytes+block(l.ring.cap()*LIST_BLOCK_BYTES)-before
+}
+priv fn list_room(mut l: ListChain) { if l.parts == l.ring.len()+1 { list_resize(mut l,2*(l.ring.len()+1)) } }
+priv fn list_room_for(need: u64) -> u64 {
+    if need < 3072 { need } else if need+need/4 < LIST_PACKED_BYTES { need+need/4 } else { LIST_PACKED_BYTES }
+}
+priv fn list_reserve(mut v: std.Vec<u8>, more: u64) {
+    let need=v.len()+more
+    if need <= v.cap() { return }
+    let w=std.Vec.with_capacity<u8>(list_room_for(need))
+    w.push_bytes(v)
+    v=move w
+}
+priv fn list_block(value: [u8], from: u64) -> ListBlock {
+    let form=item_form(value)
+    if form.size > LIST_PACKED_BYTES { return ListBlock { data: owned(value), from, count: 1, raw: true } }
+    let data=std.Vec.with_capacity<u8>(form.size)
+    push_item(mut data,value,form)
+    ListBlock { data: move data, from, count: 1, raw: false }
+}
+priv fn list_add_block(mut l: ListChain, move b: ListBlock, end: End) {
+    let cost=block(b.data.cap())
+    list_room(mut l)
+    if end == .Left && l.parts > 0 { l.head=(l.head+l.ring.len())&l.ring.len() }
+    let at=list_at(l,if end == .Left { 0 } else { l.parts })
+    list_put(mut l,at,move b)
+    l.parts += 1
+    l.bytes += cost
+}
+priv fn list_insert_block(mut l: ListChain, at: u64, move b: ListBlock) {
+    let cost=block(b.data.cap())
+    list_room(mut l)
+    let i=l.parts
+    while i > at {
+        let from=list_at(l,i-1)
+        let to=list_at(l,i)
+        let moved=list_take(mut l,from)
+        list_put(mut l,to,move moved)
+        i -= 1
+    }
+    let p=list_at(l,at)
+    list_put(mut l,p,move b)
+    l.parts += 1
+    l.bytes += cost
+}
+priv fn list_remove_block(mut l: ListChain, at: u64) {
+    let p=list_at(l,at)
+    let cost=block(list_capacity(l,p))
+    let _ = list_take(mut l,p)
+    for i in at+1..l.parts {
+        let from=list_at(l,i)
+        let to=list_at(l,i-1)
+        let moved=list_take(mut l,from)
+        list_put(mut l,to,move moved)
+    }
+    l.parts -= 1
+    l.bytes -= cost
+}
+/// Where an item begins among packed ones, found from the nearer end.
+priv fn packed_item(d: [u8], i: u64, count: u64) -> u64 {
+    let at=0u64
+    if i < count/2 { for _ in 0..i { at=item_past(d,at) } }
+    else { at=d.len(); for _ in i..count { at -= item_before(d,at) } }
+    at
+}
+priv fn list_spot(l: ListChain, i: u64) -> ListSpot {
+    let origin=list_info(l,list_at(l,0)).from
+    let lo=0u64
+    let hi=l.parts
+    while lo < hi {
+        let mid=lo+(hi-lo)/2
+        if list_info(l,list_at(l,mid)).from.wrapping_sub(origin) <= i { lo=mid+1 } else { hi=mid }
+    }
+    let b=lo-1
+    let p=list_at(l,b)
+    let info=list_info(l,p)
+    let within=i-info.from.wrapping_sub(origin)
+    ListSpot { block: b, at: if info.raw { 0 } else { packed_item(list_data(l,p),within,info.count) } }
+}
+@inline(always)
+priv fn list_value(l: ListChain, p: ListSpot, mut digits: [u8; 20]) -> [u8] from { l, digits } {
+    let at=list_at(l,p.block)
+    if list_info(l,at).raw { list_data(l,at) } else { item_text(list_data(l,at),p.at,mut digits) }
+}
+@inline(always)
+priv fn list_next(l: ListChain, p: ListSpot) -> ListSpot {
+    let at=list_at(l,p.block)
+    if !list_info(l,at).raw {
+        let next=item_past(list_data(l,at),p.at)
+        if next < list_data(l,at).len() { return ListSpot { block: p.block, at: next } }
+    }
+    ListSpot { block: p.block+1, at: 0 }
+}
+@inline(always)
+priv fn list_previous(l: ListChain, p: ListSpot) -> ListSpot {
+    if p.at > 0 { return ListSpot { block: p.block, at: p.at-item_before(list_data(l,list_at(l,p.block)),p.at) } }
+    if p.block == 0 { return ListSpot { block: l.parts, at: 0 } }
+    let b=p.block-1
+    let at=list_at(l,b)
+    let end=list_data(l,at).len()
+    ListSpot { block: b, at: if list_info(l,at).raw { 0 } else { end-item_before(list_data(l,at),end) } }
+}
+/// Puts an item first in a block. A short text goes straight into its final place.
+priv fn prepend_item(mut data: std.Vec<u8>, value: [u8], form: ItemForm) {
+    let old = data.len()
+    let size = form.size
+    if old + size > data.cap() {
+        let front = std.Vec.with_capacity<u8>(list_room_for(old + size))
+        push_item(mut front, value, form)
+        front.push_bytes(data)
+        data = move front
+        return
+    }
+    data.resize_u8(old + size, 0)
+    data.copy_within(size, 0, old)
+    if form.width > 0 {
+        let room: [u8; 10] = [0u8; 10]
+        data.copy_from_slice(0, number_item(form, mut room), 0, size)
+    } else if value.len() <= ITEM_TEXT {
+        data[0] = value.len().to_u8()
+        data.copy_from_slice(1, value, 0, value.len())
+        data[size - 1] = size.to_u8()
+    } else {
+        let front = std.Vec.with_capacity<u8>(size)
+        push_item(mut front, value, form)
+        data.copy_from_slice(0, front, 0, size)
+    }
+}
+
+priv fn list_append(mut l: ListChain, value: [u8], end: End) {
+    let form=item_form(value)
+    let left=end == .Left
+    if l.parts > 0 {
+        let p=list_at(l,if left { 0 } else { l.parts-1 })
+        let info=list_info(l,p)
+        if !info.raw && form.size+list_data(l,p).len() <= LIST_PACKED_BYTES {
+            let b=list_take(mut l,p)
+            let before=block(b.data.cap())
+            if left {
+                prepend_item(mut b.data,value,form)
+                b.from=b.from.wrapping_sub(1)
+            } else { list_reserve(mut b.data,form.size); push_item(mut b.data,value,form) }
+            b.count += 1
+            l.bytes=l.bytes+block(b.data.cap())-before
+            list_put(mut l,p,move b)
+            l.len += 1
+            return
+        }
+    }
+    let from=if l.parts == 0 { LIST_ORIGIN } else if left { list_info(l,list_at(l,0)).from.wrapping_sub(1) }
+        else { let info=list_info(l,list_at(l,l.parts-1)); info.from.wrapping_add(info.count) }
+    list_add_block(mut l,list_block(value,from),end)
+    l.len += 1
+}
+priv fn list_shift_starts(mut l: ListChain, from: u64) {
+    for i in from..l.parts {
+        let p=list_at(l,i)
+        let b=list_take(mut l,p)
+        b.from=b.from.wrapping_add(1)
+        list_put(mut l,p,move b)
+    }
+}
+/// Puts `value` in place of item `i`. A middle edit copies at most one packed
+/// block; oversized values keep their own block.
+priv fn list_replace(mut l: ListChain, i: u64, value: [u8]) {
+    let spot = list_spot(l, i)
+    let p = list_at(l, spot.block)
+    let info = list_info(l, p)
+    if info.raw {
+        let before = block(list_capacity(l, p))
+        let b = list_block(value, info.from)
+        l.bytes = l.bytes + block(b.data.cap()) - before
+        list_put(mut l, p, move b)
+        return
+    }
+    let end = item_past(list_data(l, p), spot.at)
+    if !repack(mut l, spot.block, spot.at, end, value) {
+        let _ = split_block(mut l, spot.block, spot.at, end, value, i)
+    }
+}
+
+/// Puts `value` before item `i`, or after the last item when `i` is the length.
+priv fn list_insert(mut l: ListChain, i: u64, value: [u8]) {
+    if i == 0 || i == l.len {
+        list_append(mut l, value, if i == 0 { .Left } else { .Right })
+        return
+    }
+    let spot = list_spot(l, i)
+    let info = list_info(l, list_at(l, spot.block))
+    let next = spot.block + 1
+    if info.raw {
+        list_insert_block(mut l, spot.block, list_block(value, info.from))
+    } else if !repack(mut l, spot.block, spot.at, spot.at, value) {
+        next = split_block(mut l, spot.block, spot.at, spot.at, value, i)
+    }
+    list_shift_starts(mut l, next)
+    l.len += 1
+}
+
+/// Rebuilds a packed block with `value` in place of its bytes from `from` to
+/// `to`, which hold one item or none. False when the result would be too large,
+/// and the block is then as it was.
+priv fn repack(mut l: ListChain, at: u64, from: u64, to: u64, value: [u8]) -> bool {
+    let p = list_at(l, at)
+    let info = list_info(l, p)
+    let d = list_data(l, p)
+    let form = item_form(value)
+    let need = d.len() - (to - from) + form.size
+    if need > LIST_PACKED_BYTES { return false }
+    let data = std.Vec.with_capacity<u8>(need)
+    data.push_bytes(d[0..from])
+    push_item(mut data, value, form)
+    data.push_bytes(d[to..d.len()])
+    let before = block(list_capacity(l, p))
+    let cost = block(data.cap())
+    let count = info.count + if to > from { 0 } else { 1 }
+    list_put(mut l, p, ListBlock { data: move data, from: info.from, count: count.to_u32(), raw: false })
+    l.bytes = l.bytes + cost - before
+    true
+}
+
+/// Cuts a packed block around `value`, which takes the place of the bytes from
+/// `from` to `to` at item `i` of the list. Gives the number of the block after
+/// the new ones.
+priv fn split_block(mut l: ListChain, at: u64, from: u64, to: u64, value: [u8], i: u64) -> u64 {
+    let p = list_at(l, at)
+    let info = list_info(l, p)
+    let within = i - info.from.wrapping_sub(list_info(l, list_at(l, 0)).from)
+    let d = list_data(l, p)
+    let prefix = owned(d[0..from])
+    let suffix = owned(d[to..d.len()])
+    let after = info.count - within - if to > from { 1 } else { 0 }
+    list_remove_block(mut l, at)
+    let next = at
+    if within > 0 {
+        list_insert_block(mut l, next, ListBlock { data: move prefix, from: info.from, count: within.to_u32(), raw: false })
+        next += 1
+    }
+    let middle = info.from.wrapping_add(within)
+    list_insert_block(mut l, next, list_block(value, middle))
+    next += 1
+    if after > 0 {
+        list_insert_block(mut l, next, ListBlock { data: move suffix, from: middle.wrapping_add(1), count: after.to_u32(), raw: false })
+        next += 1
+    }
+    next
+}
+priv fn list_pop(mut l: ListChain, end: End) {
+    let left=end == .Left
+    let p=list_at(l,if left { 0 } else { l.parts-1 })
+    let b=list_take(mut l,p)
+    let before=block(b.data.cap())
+    if b.count == 1 {
+        l.bytes -= before
+        l.parts -= 1
+        if left { l.head=(l.head+1)&l.ring.len() }
+        if l.parts == 0 { l.head=0 }
+    } else {
+        if left { let past=item_past(b.data,0); pack_cut(mut b.data,0,past); b.from=b.from.wrapping_add(1) }
+        else { let past=b.data.len(); let size=item_before(b.data,past); pack_cut(mut b.data,past-size,past) }
+        b.count -= 1
+        l.bytes=l.bytes+block(b.data.cap())-before
+        list_put(mut l,p,move b)
+    }
+    l.len -= 1
+}
+
+// What commands use. A packed list is read as one block.
+
+priv fn list_chain(s: Keyspace, h: At<Lists>) -> u64 { s.lists[h.at].big.to_u64()-1 }
+@inline(always)
+priv fn list_flat(s: Keyspace, h: At<Lists>) -> [u8] from { s } { entry_view(s.list_pages,s.lists[h.at]) }
+priv fn length(s: Keyspace, h: At<Lists>) -> u64 {
+    if lacks(h) { 0 } else if s.lists[h.at].big == 0 { s.lists[h.at].count.to_u64() } else { s.chains[list_chain(s,h)].len }
+}
+priv fn list_bytes(s: Keyspace, h: At<Lists>) -> u64 {
+    if s.lists[h.at].big == 0 { spot_bytes(s.lists[h.at].spot) } else { HOLD+s.chains[list_chain(s,h)].bytes }
+}
+/// Whether all items are in one packed block.
+priv fn list_packed(s: Keyspace, h: At<Lists>) -> bool {
+    if s.lists[h.at].big == 0 { return true }
+    let c=list_chain(s,h)
+    s.chains[c].parts == 1 && !list_info(s.chains[c],s.chains[c].head).raw
+}
+priv fn item_spot(s: Keyspace, h: At<Lists>, i: u64) -> ListSpot {
+    if s.lists[h.at].big != 0 { return list_spot(s.chains[list_chain(s,h)],i) }
+    ListSpot { block: 0, at: packed_item(list_flat(s,h),i,s.lists[h.at].count.to_u64()) }
+}
+/// The place after the last item.
+priv fn item_end(s: Keyspace, h: At<Lists>) -> ListSpot {
+    ListSpot { block: if s.lists[h.at].big == 0 { 1 } else { s.chains[list_chain(s,h)].parts }, at: 0 }
+}
+@inline(always)
+priv fn item_value(s: Keyspace, h: At<Lists>, p: ListSpot, mut digits: [u8; 20]) -> [u8] from { s, digits } {
+    if s.lists[h.at].big == 0 { item_text(list_flat(s,h),p.at,mut digits) } else { list_value(s.chains[list_chain(s,h)],p,mut digits) }
+}
+/// Whether an item is `value`, of which `stored` is what a packed list would hold.
+priv fn item_is(s: Keyspace, h: At<Lists>, p: ListSpot, value: [u8], stored: [u8]) -> bool {
+    if s.lists[h.at].big == 0 { return is_item(list_flat(s,h),p.at,stored) }
+    let c=list_chain(s,h)
+    let at=list_at(s.chains[c],p.block)
+    if list_info(s.chains[c],at).raw { same_bytes(list_data(s.chains[c],at),value) } else { is_item(list_data(s.chains[c],at),p.at,stored) }
+}
+/// An item by itself, as a packed list would hold it.
+priv fn stored_item(value: [u8]) -> std.Vec<u8> {
+    let form=item_form(value)
+    let v=std.Vec.with_capacity<u8>(form.size)
+    push_item(mut v,value,form)
+    v
+}
+@inline(always)
+priv fn item_next(s: Keyspace, h: At<Lists>, p: ListSpot) -> ListSpot {
+    if s.lists[h.at].big != 0 { return list_next(s.chains[list_chain(s,h)],p) }
+    let next=item_past(list_flat(s,h),p.at)
+    if next < s.lists[h.at].len.to_u64() { ListSpot { block: 0, at: next } } else { ListSpot { block: 1, at: 0 } }
+}
+@inline(always)
+priv fn item_previous(s: Keyspace, h: At<Lists>, p: ListSpot) -> ListSpot {
+    if s.lists[h.at].big != 0 { return list_previous(s.chains[list_chain(s,h)],p) }
+    if p.block == 0 && p.at == 0 { return ListSpot { block: 1, at: 0 } }
+    let end=if p.block == 0 { p.at } else { s.lists[h.at].len.to_u64() }
+    ListSpot { block: 0, at: end-item_before(list_flat(s,h),end) }
+}
+priv fn nth(s: Keyspace, h: At<Lists>, i: u64, mut digits: [u8; 20]) -> [u8] from { s, digits } { item_value(s,h,item_spot(s,h,i),mut digits) }
+
+priv fn hold_chain(mut s: Keyspace, move c: ListChain) -> u64 {
+    match s.loose.try_pop() {
+        .Some(x) => { s.chains[x]=move c; x }
+        .None => { s.chains.push(move c); s.chains.len()-1 }
+    }
+}
+priv fn list_free(mut s: Keyspace, h: At<Lists>) {
+    if s.lists[h.at].big != 0 {
+        let c=list_chain(s,h)
+        s.chains[c]=new_chain()
+        s.loose.push(c)
+    }
+    list_cut(mut s,h,0,s.lists[h.at].len.to_u64())
+    s.lists[h.at]=new_list()
+}
+priv fn list_cut(mut s: Keyspace, h: At<Lists>, from: u64, to: u64) { open_gap(mut s.list_pages,mut s.lists,h.at,from,to,0) }
+/// Puts an item in place of the bytes between two places of a packed list. False, with nothing changed, when it does not fit.
+priv fn put_item(mut s: Keyspace, h: At<Lists>, from: u64, to: u64, value: [u8]) -> bool {
+    let form=item_form(value)
+    let size=form.size
+    if s.lists[h.at].len.to_u64()-(to-from)+size > LIST_FLAT { return false }
+    open_gap(mut s.list_pages,mut s.lists,h.at,from,to,size)
+    let spot=s.lists[h.at].spot
+    if form.width > 0 {
+        let room: [u8; 10]=[0u8; 10]
+        write_entry(mut s.list_pages,spot,from,number_item(form,mut room))
+        return true
+    }
+    let n=value.len()
+    if n <= ITEM_TEXT { write_entry(mut s.list_pages,spot,from,[n.to_u8()]) }
+    else { write_entry(mut s.list_pages,spot,from,[ITEM_LONG,(n%256).to_u8(),(n/256).to_u8()]) }
+    let end=from+size-item_tail(if n <= ITEM_TEXT { n+1 } else { n+3 })
+    write_entry(mut s.list_pages,spot,end-n,value)
+    if size < 254 { write_entry(mut s.list_pages,spot,end,[size.to_u8()]) }
+    else { write_entry(mut s.list_pages,spot,end,[(size%256).to_u8(),(size/256).to_u8(),ITEM_LONG]) }
+    true
+}
+/// Turns a packed list into a chain.
+priv fn unpack_list(mut s: Keyspace, h: At<Lists>) {
+    let c=new_chain()
+    let count=s.lists[h.at].count
+    if count > 0 {
+        c.first=ListBlock { data: owned(list_flat(s,h)), from: LIST_ORIGIN, count, raw: false }
+        c.bytes=block(c.first.data.cap())
+        c.parts=1
+        c.len=count.to_u64()
+    }
+    list_cut(mut s,h,0,s.lists[h.at].len.to_u64())
+    s.lists[h.at].count=0
+    s.lists[h.at].big=(hold_chain(mut s,move c)+1).to_u32()
+}
+priv fn list_changed(mut s: Keyspace, h: At<Lists>, before: u64) {
+    s.edits += 1
+    s.lists[h.at].edits=s.edits
+    reweigh(mut s,before,list_bytes(s,h))
+}
+priv fn fill(mut s: Keyspace, h: At<Lists>, i: u64, value: [u8]) {
+    let before=list_bytes(s,h)
+    if s.lists[h.at].big == 0 {
+        let from=item_spot(s,h,i).at
+        let to=item_past(list_flat(s,h),from)
+        if put_item(mut s,h,from,to,value) { list_changed(mut s,h,before); return }
+        unpack_list(mut s,h)
+    }
+    let c=list_chain(s,h)
+    list_replace(mut s.chains[c],i,value)
+    list_changed(mut s,h,before)
+}
+/// Puts a value before item `i`, or after the last item when `i` is the length.
+priv fn insert_item(mut s: Keyspace, h: At<Lists>, i: u64, value: [u8]) {
+    let before=list_bytes(s,h)
+    if s.lists[h.at].big == 0 {
+        let at=if i == s.lists[h.at].count.to_u64() { s.lists[h.at].len.to_u64() } else { item_spot(s,h,i).at }
+        if put_item(mut s,h,at,at,value) { s.lists[h.at].count += 1; list_changed(mut s,h,before); return }
+        unpack_list(mut s,h)
+    }
+    let c=list_chain(s,h)
+    list_insert(mut s.chains[c],i,value)
+    list_changed(mut s,h,before)
+}
+priv fn append_item(mut s: Keyspace, h: At<Lists>, value: [u8], end: End) {
+    let before=list_bytes(s,h)
+    if s.lists[h.at].big == 0 {
+        let at=if end == .Left { 0 } else { s.lists[h.at].len.to_u64() }
+        if put_item(mut s,h,at,at,value) { s.lists[h.at].count += 1; list_changed(mut s,h,before); return }
+        unpack_list(mut s,h)
+    }
+    let c=list_chain(s,h)
+    list_append(mut s.chains[c],value,end)
+    list_changed(mut s,h,before)
+}
+priv fn shed(mut s: Keyspace, h: At<Lists>, end: End) {
+    if s.lists[h.at].big == 0 { drop_packed(mut s,h,end,1); return }
+    let before=list_bytes(s,h)
+    let c=list_chain(s,h)
+    list_pop(mut s.chains[c],end)
+    list_changed(mut s,h,before)
+}
+priv fn drop_packed(mut s: Keyspace, h: At<Lists>, side: End, many: u64) {
+    let before=list_bytes(s,h)
+    let all=s.lists[h.at].len.to_u64()
+    let count=s.lists[h.at].count.to_u64()
+    if many == count { list_cut(mut s,h,0,all) }
+    else if side == .Left { let to=item_spot(s,h,many).at; list_cut(mut s,h,0,to) }
+    else { let from=item_spot(s,h,count-many).at; list_cut(mut s,h,from,all) }
+    s.lists[h.at].count -= many.to_u32()
+    s.edits += many-1
+    list_changed(mut s,h,before)
+}
+/// Discard whole blocks without moving their payloads. At the cut, use
+/// ordinary pops so a partial block shrinks at the same capacity thresholds.
+priv fn drop_items(mut s: Keyspace, h: At<Lists>, side: End, count: u64) {
+    if count == 0 { return }
+    if s.lists[h.at].big == 0 { drop_packed(mut s, h, side, count); return }
+    let left = side == .Left
+    let remaining = count
+    while remaining > 1 {
+        let l = list_chain(s, h)
+        let edge = if left { 0 } else { s.chains[l].parts - 1 }
+        let p = list_at(s.chains[l], edge)
+        let many = list_info(s.chains[l], p).count
+        if many > remaining { break }
+        let removed = list_take(mut s.chains[l], p)
+        let cost = block(removed.data.cap())
+        s.chains[l].bytes -= cost
+        s.chains[l].len -= many
+        s.chains[l].parts -= 1
+        if s.chains[l].parts == 0 { s.chains[l].head = 0 }
+        else if left { s.chains[l].head = list_at(s.chains[l], 1) }
+        // Dirty counts record items, not blocks.
+        s.edits += many
+        s.lists[h.at].edits = s.edits
+        reweigh(mut s, cost, 0)
+        remaining -= many
+    }
+    for _ in 0..remaining { shed(mut s, h, side) }
+}
+
+priv fn settle(mut s: Keyspace, key: [u8], h: At<Lists>) {
+    if length(s,h) == 0 { drop(mut s,key); return }
+    if s.lists[h.at].big == 0 { return }
+    let c=list_chain(s,h)
+    let held=s.chains[c].ring.len()+1
+    if held <= 4 || s.chains[c].parts >= held/4 { return }
+    while held > 4 && s.chains[c].parts < held/4 { held=held/2 }
+    let before=list_bytes(s,h)
+    list_resize(mut s.chains[c],held)
+    list_changed(mut s,h,before)
+}
+
+// An index counted from either end. NONE when it is outside the list.
+priv fn inside(x: i64, len: u64) -> u64 {
+    let i=if x < 0 { x+len.to_i64() } else { x }
+    if i < 0 || i >= len.to_i64() { NONE } else { i.to_u64() }
+}
+// The part of a list between two indexes: where it starts, and how many items it has.
+@derive(Copy)
+priv struct Span { from: u64, len: u64 }
+priv fn span(x: i64, y: i64, n: u64) -> Span {
+    let len=n.to_i64()
+    let from=if x < 0 { x+len } else { x }
+    let to=if y < 0 { y+len } else { y }
+    if from < 0 { from=0 }
+    if to >= len { to=len-1 }
+    if from > to { Span { from: 0, len: 0 } } else { Span { from: from.to_u64(), len: (to-from+1).to_u64() } }
+}
+
+priv fn lpush(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let k=key(d,a,1)
+    let .Some(h) = open<Lists>(mut s,k,now,mut out) else { return }
+    if lacks(h) {
+        if name == "lpushx" || name == "rpushx" { count(mut out,0); return }
+        h=make<Lists>(mut s,k,now)
+    }
+    let end: End=if name == "lpush" || name == "lpushx" { .Left } else { .Right }
+    for j in 2..n { append_item(mut s,h,arg(d,a,j),end) }
+    count(mut out,length(s,h))
+}
+priv fn lpop(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if n > 3 { wrong_count(mut out,name); return }
+    let .Some(most) = pop_count(d,a,n,mut out) else { return }
+    let k=key(d,a,1)
+    let .Some(h) = open<Lists>(mut s.k,k,now,mut out) else { return }
+    if lacks(h) {
+        if n == 3 && s.client.proto == 2 { out.push_str("*-1\r\n") } else { nil(mut out,s.client.proto) }
+        return
+    }
+    let end: End=if name == "lpop" { .Left } else { .Right }
+    let left=end == .Left
+    let len=length(s.k,h)
+    if most > len { most=len }
+    let mark=out.len()
+    if n == 3 { array(mut out,most) }
+    // Written out in full before anything is removed: a reply that is too long must change nothing.
+    let cursor = ListSpot { block: 0, at: 0 }
+    if !left { cursor = item_previous(s.k,h,item_end(s.k,h)) }
+    for i in 0..most {
+        let digits=no_digits()
+        bulk(mut out,item_value(s.k,h,cursor,mut digits))
+        if beyond(mut out,mark,s) { return }
+        if i+1 < most { cursor=if left { item_next(s.k,h,cursor) } else { item_previous(s.k,h,cursor) } }
+    }
+    drop_items(mut s.k,h,end,most)
+    settle(mut s.k,k,h)
+}
+priv fn llen(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    if open<Lists>(mut s,key(d,a,1),now,mut out) is .Some(h) { count(mut out,length(s,h)) }
+}
+priv fn lrange(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(x) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+    let .Some(y) = int(arg(d,a,3)) else { out.push_str(NOT_INT); return }
+    let .Some(h) = open<Lists>(mut s,key(d,a,1),now,mut out) else { return }
+    let part=span(x,y,length(s,h))
+    let mark=out.len()
+    array(mut out,part.len)
+    let cursor=ListSpot { block: 0, at: 0 }
+    if part.len > 0 { cursor=item_spot(s,h,part.from) }
+    for _ in 0..part.len {
+        let digits=no_digits()
+        bulk(mut out,item_value(s,h,cursor,mut digits))
+        if huge(mut out,mark) { return }
+        cursor=item_next(s,h,cursor)
+    }
+}
+priv fn ltrim(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(x) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+    let .Some(y) = int(arg(d,a,3)) else { out.push_str(NOT_INT); return }
+    let k=key(d,a,1)
+    let .Some(h) = open<Lists>(mut s.k,k,now,mut out) else { return }
+    if !lacks(h) {
+        let len=length(s.k,h)
+        let part=span(x,y,len)
+        if part.len == 0 { drop(mut s.k,k); s.k.skew=s.k.skew-len.to_i64()+1 } else {
+            s.k.edits += 1
+            s.k.lists[h.at].edits=s.k.edits
+            if part.len == len { s.fx.edits=s.k.edits } // watchers are told, but there is nothing to save
+            drop_items(mut s.k,h,.Right,len-part.from-part.len)
+            drop_items(mut s.k,h,.Left,part.from)
+            settle(mut s.k,k,h)
+        }
+    }
+    out.push_str("+OK\r\n")
+}
+priv fn lindex(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(h) = open<Lists>(mut s.k,key(d,a,1),now,mut out) else { return }
+    if lacks(h) { nil(mut out,s.client.proto); return }
+    let .Some(x) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+    let i=inside(x,length(s.k,h))
+    if i == NONE { nil(mut out,s.client.proto) } else { let digits=no_digits(); bulk(mut out,nth(s.k,h,i,mut digits)) }
+}
+priv fn lset(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(h) = open<Lists>(mut s,key(d,a,1),now,mut out) else { return }
+    if lacks(h) { out.push_str(NO_KEY); return }
+    let .Some(x) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+    let i=inside(x,length(s,h))
+    if i == NONE { out.push_str(NO_INDEX); return }
+    fill(mut s,h,i,arg(d,a,3))
+    out.push_str("+OK\r\n")
+}
+priv fn linsert(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let after=eq(arg(d,a,2),"after")
+    if !after && !eq(arg(d,a,2),"before") { out.push_str(SYNTAX); return }
+    let .Some(h) = open<Lists>(mut s,key(d,a,1),now,mut out) else { return }
+    if lacks(h) { count(mut out,0); return }
+    let len=length(s,h)
+    let at=0u64
+    let cursor=item_spot(s,h,0)
+    let pivot=stored_item(arg(d,a,3))
+    while at < len {
+        if item_is(s,h,cursor,arg(d,a,3),pivot) { break }
+        cursor=item_next(s,h,cursor)
+        at += 1
+    }
+    if at == len { integer(mut out,-1); return }
+    if after { at += 1 }
+    insert_item(mut s,h,at,arg(d,a,4))
+    count(mut out,len+1)
+}
+/// How many items of a list equal `wanted`.
+priv fn count_equal(s: Keyspace, h: At<Lists>, wanted: [u8]) -> u64 {
+    let total = 0u64
+    let cursor = item_spot(s, h, 0)
+    let stored = stored_item(wanted)
+    for _ in 0..length(s, h) {
+        if item_is(s, h, cursor, wanted, stored) { total += 1 }
+        cursor = item_next(s, h, cursor)
+    }
+    total
+}
+
+/// Which of the equal items `LREM` removes: the `most` that follow the first `skip`.
+priv struct Doomed { skip: u64, most: u64, seen: u64 }
+
+/// Takes the next item in list order, and says whether it goes. `hit`: it equals the value.
+priv fn Doomed.takes(mut d: Doomed, hit: bool) -> bool {
+    if hit { d.seen += 1 }
+    hit && d.seen > d.skip && d.seen <= d.skip + d.most
+}
+
+/// Takes the items that go out of a packed list.
+priv fn thin_packed(mut s: Keyspace, h: At<Lists>, wanted: [u8], move doomed: Doomed) {
+    let kept = std.Vec.with_capacity<u8>(s.lists[h.at].len.to_u64())
+    let count = 0u32
+    let stored = stored_item(wanted)
+    {
+        let d = list_flat(s, h)
+        let at = 0u64
+        while at < d.len() {
+            let next = item_past(d, at)
+            if !doomed.takes(is_item(d, at, stored)) { kept.push_bytes(d[at..next]); count += 1 }
+            at = next
+        }
+    }
+    fill_entry(mut s.list_pages, mut s.lists, h.at, kept)
+    s.lists[h.at].count = count
+}
+
+/// The chain built again without the items that go.
+priv fn without(move old: ListChain, wanted: [u8], move doomed: Doomed) -> ListChain {
+    let fresh = new_chain()
+    let stored = stored_item(wanted)
+    for j in 0..old.parts {
+        let p = list_at(old, j)
+        let node = list_take(mut old, p)
+        if node.raw {
+            if doomed.takes(same_bytes(node.data, wanted)) { continue }
+            node.from = if fresh.parts == 0 {
+                LIST_ORIGIN
+            } else {
+                let tail = list_info(fresh, list_at(fresh, fresh.parts - 1))
+                tail.from.wrapping_add(tail.count)
+            }
+            list_add_block(mut fresh, move node, .Right)
+            fresh.len += 1
+        } else {
+            let at = 0u64
+            for _ in 0..node.count.to_u64() {
+                if !doomed.takes(is_item(node.data, at, stored)) {
+                    let digits = no_digits()
+                    list_append(mut fresh, item_text(node.data, at, mut digits), .Right)
+                }
+                at = item_past(node.data, at)
+            }
+        }
+    }
+    move fresh
+}
+
+priv fn lrem(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(c) = int(arg(d, a, 2)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    if c < -9223372036854775807 {
+        out.push_str(NOT_BELOW)
+        return
+    }
+    let k = key(d, a, 1)
+    let .Some(h) = open<Lists>(mut s, k, now, mut out) else { return }
+    if lacks(h) {
+        count(mut out, 0)
+        return
+    }
+    let wanted = arg(d, a, 3)
+    let total = count_equal(s, h, wanted)
+    let most = if c == 0 { total } else if c < 0 { (0 - c).to_u64() } else { c.to_u64() }
+    if most > total { most = total }
+    if most > 0 {
+        let skip = if c < 0 { total - most } else { 0 }
+        let before = list_bytes(s, h)
+        let doomed = Doomed { skip, most, seen: 0 }
+        if s.lists[h.at].big == 0 { thin_packed(mut s, h, wanted, move doomed) } else {
+            let c = list_chain(s, h)
+            let old = std.mem.replace(mut s.chains[c], new_chain())
+            s.chains[c] = without(move old, wanted, move doomed)
+        }
+        list_changed(mut s, h, before)
+        settle(mut s, k, h)
+    }
+    count(mut out, most)
+}
+priv fn lpos(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let rank: i64 = 1
+    let most=NONE
+    let limit: u64 = 0
+    let j: u64 = 3
+    while j < n {
+        if j+1 >= n { out.push_str(SYNTAX); return }
+        let word=arg(d,a,j)
+        let v=int(arg(d,a,j+1))
+        if eq(word,"rank") {
+            let .Some(x) = v else { out.push_str(NOT_INT); return }
+            if x < -9223372036854775807 { out.push_str(NOT_BELOW); return }
+            if x == 0 { out.push_str(ZERO_RANK); return }
+            rank=x
+        } else if eq(word,"count") {
+            let x=v ?? -1
+            if x < 0 { out.push_str("-ERR COUNT can't be negative\r\n"); return }
+            most=x.to_u64()
+        } else if eq(word,"maxlen") {
+            let x=v ?? -1
+            if x < 0 { out.push_str("-ERR MAXLEN can't be negative\r\n"); return }
+            limit=x.to_u64()
+        } else { out.push_str(SYNTAX); return }
+        j += 2
+    }
+    let .Some(h) = open<Lists>(mut s.k,key(d,a,1),now,mut out) else { return }
+    let len=length(s.k,h)
+    if limit == 0 || limit > len { limit=len }
+    let back=rank < 0
+    let skip=(if back { 0-rank } else { rank }).to_u64()-1
+    let found: std.Vec<u64> = std.Vec.new()
+    let cursor=ListSpot { block: 0, at: 0 }
+    if limit > 0 { cursor=item_spot(s.k,h,if back { len-1 } else { 0 }) }
+    let wanted=stored_item(arg(d,a,2))
+    for i in 0..limit {
+        let at=if back { len-1-i } else { i }
+        let here=cursor
+        cursor=if back { item_previous(s.k,h,cursor) } else { item_next(s.k,h,cursor) }
+        if !item_is(s.k,h,here,arg(d,a,2),wanted) { continue }
+        if skip > 0 { skip -= 1; continue }
+        found.push(at)
+        if most == NONE || found.len() == most { break }
+    }
+    if most == NONE {
+        if found.len() == 0 { nil(mut out,s.client.proto) } else { count(mut out,found[0]) }
+        return
+    }
+    let mark=out.len()
+    array(mut out,found.len())
+    for i in found { count(mut out,i); if huge(mut out,mark) { return } }
+}
+priv fn lmove(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let source: End=.Right
+    let target: End=.Left
+    if n == 5 {
+        let .Some(first) = list_end(arg(d,a,3)) else { out.push_str(SYNTAX); return }
+        let .Some(second) = list_end(arg(d,a,4)) else { out.push_str(SYNTAX); return }
+        source=first
+        target=second
+    }
+    let from=key(d,a,1)
+    let to=key(d,a,2)
+    let .Some(h) = open<Lists>(mut s.k,from,now,mut out) else { return }
+    if lacks(h) { nil(mut out,s.client.proto); return }
+    let .Some(t) = open<Lists>(mut s.k,to,now,mut out) else { return }
+    if lacks(t) {
+        t=make<Lists>(mut s.k,to,now)
+        // The second lookup counts as a hit and updates the source's usage.
+        let _ = live(mut s.k,from,now)
+    }
+    let digits=no_digits()
+    let v=owned(nth(s.k,h,if source == .Left { 0 } else { length(s.k,h)-1 },mut digits))
+    shed(mut s.k,h,source)
+    append_item(mut s.k,t,v,target)
+    settle(mut s.k,from,h)
+    bulk(mut out,v)
+}

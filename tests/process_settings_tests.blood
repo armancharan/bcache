@@ -1,0 +1,295 @@
+// The settings that end clients or the server, say less or more, and choose the order of texts, each beside a real Redis.
+namespace bcache.process_settings;
+
+// The start of an ECHO of so many bytes, with the first of them.
+fn begun(size: u64, sent: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("*2\r\n$$4\r\necho\r\n$$${size}\r\n")
+    let some = std.text.repeat("x",1000)
+    for _ in 0..sent/1000 { b.push_str(some) }
+    b
+}
+
+test "maxmemory-clients disconnects the largest clients, and neither small ones nor those with NO-EVICT" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0,p.ports.1] {
+                let c = bcache.client.connect(port)?
+                bcache.client.expect(mut c,[("CONFIG SET maxmemory-clients 8mb","+OK\r\n"),("CLIENT NO-EVICT ON","+OK\r\n")])?
+                // Each sends the start of a long command, and the rest never comes.
+                let few = bcache.client.connect(port)?
+                bcache.client.send(few,begun(2000,1000).view_of())?
+                // This one is larger, but it asked to stay.
+                let stays = bcache.client.connect(port)?
+                bcache.client.expect(mut stays,[("CLIENT NO-EVICT ON","+OK\r\n")])?
+                bcache.client.say(stays,begun(1600000,1500000).view_of())
+                let large = bcache.client.connect(port)?
+                bcache.client.say(large,begun(9000000,8900000).view_of())
+                p.compared += 1
+                bcache.follower_settings.until(mut c,"evicted_clients","1")?
+                let left = bcache.client.ask(mut c,"CLIENT LIST")?
+                p.compared += 1
+                if std.text.count(left," fd=") != 4 { p.differ.push("${port}: left ${left}") }
+                assert bcache.client.quiet_end(mut large,2000)?
+                // A client that queues much in a transaction counts with that.
+                let queues = bcache.client.connect(port)?
+                bcache.client.expect(mut queues,[("MULTI","+OK\r\n")])?
+                let long = std.text.repeat("y",100000)
+                let lost = false
+                for _ in 0..120 {
+                    if lost { break }
+                    lost = try { let _ = bcache.client.ask(mut queues,"SET k ${long}")?; false } catch {
+                        bcache.client.Lost.Closed => true, bcache.client.Lost.Reset => true, other => { fail other }
+                    }
+                }
+                p.compared += 1
+                if !lost { p.differ.push("${port}: the transaction was not ended") }
+                bcache.client.expect(mut c,[("CONFIG SET maxmemory-clients 0","+OK\r\n"),("CONFIG RESETSTAT","+OK\r\n")])?
+                p.compared += 1
+                if bcache.client.counter(mut c,"evicted_clients")? != 0 { p.differ.push("${port}: counted") }
+                for x in [c,few,stays,large,queues] { bcache.client.close(x) }
+            }
+        })?
+    }
+}
+test "maxmemory-clients in percent goes by maxmemory, and does nothing without it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            bcache.compat.compare(mut p,"percent",["CONFIG SET maxmemory 0","CONFIG SET maxmemory-clients 5%","CONFIG GET maxmemory-clients","CONFIG SET maxmemory-clients 101%","CONFIG SET maxmemory-clients -1%","CONFIG SET maxmemory-clients %","CONFIG GET maxmemory-clients"])?
+            for port in [p.ports.0,p.ports.1] {
+                let c = bcache.client.connect(port)?
+                let part = std.bytes.Bytes.new()
+                part.push_str("*2\r\n$$4\r\necho\r\n$$9000000\r\n")
+                let some = std.text.repeat("x",1000)
+                for _ in 0..4000 { part.push_str(some) }
+                let large = bcache.client.connect(port)?
+                bcache.client.say(large,part.view_of())
+                std.sys.Clock.sleep(std.time.millis(300))
+                p.compared += 1
+                if bcache.client.counter(mut c,"evicted_clients")? != 0 { p.differ.push("${port}: evicted without maxmemory") }
+                // Five percent of this is 2.5 MB.
+                bcache.client.expect(mut c,[("CONFIG SET maxmemory 50mb","+OK\r\n")])?
+                bcache.follower_settings.until(mut c,"evicted_clients","1")?
+                bcache.client.close(large)
+                bcache.client.close(c)
+            }
+        })?
+    }
+}
+test "a client that sends more than client-query-buffer-limit without a command is disconnected" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            bcache.compat.compare(mut p,"limit",["CONFIG SET client-query-buffer-limit 1mb","CONFIG GET client-query-buffer-limit"])?
+            for port in [p.ports.0,p.ports.1] {
+                let c = bcache.client.connect(port)?
+                let part = std.bytes.Bytes.new()
+                part.push_str("*2\r\n$$4\r\necho\r\n$$9000000\r\n")
+                let some = std.text.repeat("x",1000)
+                for _ in 0..900 { part.push_str(some) }
+                let large = bcache.client.connect(port)?
+                bcache.client.send(large,part.view_of())?
+                std.sys.Clock.sleep(std.time.millis(100))
+                p.compared += 1
+                if bcache.client.counter(mut c,"client_query_buffer_limit_disconnections")? != 0 { p.differ.push("${port}: too early") }
+                bcache.client.say(large,part.view_of())
+                bcache.follower_settings.until(mut c,"client_query_buffer_limit_disconnections","1")?
+                bcache.client.close(large)
+                bcache.client.close(c)
+            }
+        })?
+    }
+}
+// Whether a server that gets a signal ends within two seconds, and whether it left a file.
+fn ends_by(line: str, set: str, sig: i32, file: str) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let s = bcache.client.launch(line)?
+    defer bcache.client.stop(move s)
+    bcache.client.ready(s.port)?
+    let c = bcache.client.connect(s.port)?
+    // A follower that never tells how far it is, which holds up a server that ends.
+    let f = bcache.client.connect(s.port)?
+    let _ = bcache.client.ask(mut f,"REPLCONF listening-port 9")?
+    bcache.client.send(f,bcache.client.frame("PSYNC ? -1"))?
+    bcache.client.until(mut c,"INFO replication","state=online")?
+    let said = ""
+    for t in ["CONFIG SET shutdown-timeout 2",set.clone(),"SET a 1"] { said=std.text.trim(bcache.client.ask(mut c,t)?) }
+    // Redis kept the file that it sent to the follower.
+    let _ = bcache.client.run("rm -f '${file}'")
+    let from = std.perf.now_ns()
+    let _ = bcache.client.Sys.kill(s.pid,sig)
+    let quiet = bcache.client.quiet_end(mut c,8000)?
+    bcache.client.close(c)
+    let took = (std.perf.now_ns()-from)/1000000
+    bcache.client.close(f)
+    std.sys.Clock.sleep(std.time.millis(100))
+    let there = std.text.trim(bcache.client.run("test -s '${file}' && echo file || echo none"))
+    "${said} ${quiet} ${if took < 1200 { "at once" } else { "waits" }} ${there}"
+}
+test "shutdown-on-sigint and shutdown-on-sigterm say how the server ends" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let wrong = ""
+        for (words,sig,name) in [("default",2i32,"sigint"),("now",2,"sigint"),("save now",15,"sigterm"),("nosave now",15,"sigterm"),("now force",2,"sigint")] {
+            for saves in [false,true] {
+                let dir = bcache.save.folder()
+                let set = "CONFIG SET shutdown-on-${name} '${words}'"
+                let ours = ends_by("BC_SNAPSHOT='${dir}/b' BC_SNAPSHOT_TIMES='${if saves { "3600 1" } else { "" }}' ${bcache.client.BCACHE}",set,sig,"${dir}/b")?
+                let theirs = ends_by("${bcache.client.REDIS} '${dir}' --dbfilename r --repl-diskless-sync-delay 0 ${if saves { "--save 3600 1" } else { "" }}",set,sig,"${dir}/r")?
+                if ours != theirs { wrong = "${wrong}${words} ${saves}: ${ours}, in Redis ${theirs}\n" }
+            }
+        }
+        bcache.client.same("endings",wrong,"")
+    }
+}
+// What a server says of redis.log at each level, with the words that both use.
+fn heard(line: str, file: str) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let s = bcache.client.launch(line)?
+    defer bcache.client.stop(move s)
+    bcache.client.ready(s.port)?
+    let c = bcache.client.connect(s.port)?
+    for level in ["debug","verbose","notice","warning","nothing"] {
+        bcache.client.expect(mut c,[("CONFIG SET loglevel ${level}","+OK\r\n"),("CONFIG GET loglevel","*2\r\n$$8\r\nloglevel\r\n$$${level.len}\r\n${level}\r\n")])?
+        for said in ["DEBUG","VERBOSE","NOTICE","WARNING"] { let _ = bcache.client.ask(mut c,"EVAL 'redis.log(redis.LOG_${said},\\x27heard ${said} at ${level}\\x27)' 0")? }
+    }
+    bcache.client.expect(mut c,[("CONFIG SET loglevel notice","+OK\r\n"),("CONFIG SET maxmemory-clients 1kb","+OK\r\n"),("CLIENT NO-EVICT ON","+OK\r\n"),("CONFIG SET loglevel warning","+OK\r\n")])?
+    bcache.client.close(c)
+    std.sys.Clock.sleep(std.time.millis(100))
+    bcache.client.run("grep -o 'heard .*' '${file}'")
+}
+test "loglevel chooses what is said, by the server and by scripts" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let ours = heard("${bcache.client.BCACHE} 2>${dir}/b","${dir}/b")?
+        let theirs = heard("${bcache.client.REDIS} '${dir}' --logfile '${dir}/r'","${dir}/r")?
+        assert std.text.contains(theirs,"heard DEBUG at debug") && !std.text.contains(theirs,"at nothing")
+        bcache.client.same("said",ours,theirs)
+    }
+}
+test "a client that is evicted is named at the level notice, and not above it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        for (level,count) in [("notice","1"),("warning","0")] {
+            let s = bcache.client.launch("${bcache.client.BCACHE} 2>${dir}/${level}")?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            bcache.client.expect(mut c,[("CLIENT NO-EVICT ON","+OK\r\n"),("CONFIG SET loglevel ${level} maxmemory-clients 1mb","+OK\r\n")])?
+            let part = std.bytes.Bytes.new()
+            part.push_str("*2\r\n$$4\r\necho\r\n$$9000000\r\n")
+            part.push_str(std.text.repeat("x",3000000))
+            let large = bcache.client.connect(s.port)?
+            bcache.client.say(large,part.view_of())
+            bcache.follower_settings.until(mut c,"evicted_clients","1")?
+            assert std.text.trim(bcache.client.run("grep -c 'Evicting client: id=' '${dir}/${level}'")) == count
+            bcache.client.close(large)
+            bcache.client.close(c)
+        }
+    }
+}
+test "locale-collate puts texts in the order of a language, in SORT ALPHA and in scripts" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let all = ["CONFIG GET locale-collate","CONFIG SET locale-collate zz_ZZ","CONFIG GET locale-collate","RPUSH l banana Apple cherry apple Banana Cherry \\xc3\\xa9clair eclair zebra \\xc3\\x89t","MSET w_apple Zz w_banana aa w_Apple AB w_cherry ab w_zebra \\xc3\\xa9 w_eclair Eb w_Banana b w_Cherry ca \\x77_\\xc3\\xa9clair q \\x77_\\xc3\\x89t R","SADD s b A c B a"]
+            bcache.compat.compare(mut p,"words",all)?
+            for locale in ["C","en_US.UTF-8","sv_SE.ISO8859-1","de_DE.UTF-8","POSIX",""] {
+                bcache.compat.compare(mut p,locale,["CONFIG SET locale-collate '${locale}'","CONFIG GET locale-collate","SORT l ALPHA","SORT l ALPHA DESC LIMIT 1 4","SORT l BY w_* ALPHA GET # GET w_*","SORT l ALPHA STORE kept","LRANGE kept 0 -1","SORT_RO s ALPHA","EVAL 'return redis.call(\\x27sort\\x27,\\x27s\\x27,\\x27by\\x27,\\x27x\\x27)' 0","EVAL 'return {tostring(\\x27B\\x27<\\x27a\\x27),tostring(\\x27a\\x27<\\x27B\\x27)}' 0"])?
+            }
+        })?
+    }
+}
+test "a follower goes out from anywhere when bind-source-addr cannot be had, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            for line in [bcache.client.BCACHE.clone(),"${bcache.client.REDIS} \"$$(mktemp -d)\""] {
+                let s = bcache.client.launch(line)?
+                defer bcache.client.stop(move s)
+                bcache.client.ready(s.port)?
+                let c = bcache.client.connect(s.port)?
+                // An address of the network that is set aside for examples, which no machine has, and then one that every machine has.
+                for from in ["192.0.2.1","127.0.0.1"] {
+                    bcache.client.expect(mut c,[("CONFIG SET bind-source-addr ${from}","+OK\r\n"),("REPLICAOF 127.0.0.1 ${port}","+OK\r\n")])?
+                    bcache.follower_settings.until(mut c,"master_link_status","up")?
+                    bcache.client.expect(mut c,[("REPLICAOF NO ONE","+OK\r\n")])?
+                }
+                bcache.client.close(c)
+            }
+        })?
+    }
+}
+test "maxmemory-eviction-tenacity says how long eviction may keep commands waiting, and the rest goes on by itself" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let told = std.Vec.new<str>()
+        for line in [bcache.client.BCACHE.clone(),"${bcache.client.REDIS} \"$$(mktemp -d)\""] {
+            let s = bcache.client.launch(line)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            let said = ""
+            for tenacity in ["0","100"] {
+                let _ = bcache.client.ask(mut c,"EVAL 'for i=1,150000 do redis.call(\"set\",\"k\"..i,\"0123456789012345678901234567890123456789\") end' 0")?
+                let used = bcache.client.counter(mut c,"used_memory")?
+                let limit = used*2/3
+                bcache.client.expect(mut c,[("CONFIG SET maxmemory-policy allkeys-random maxmemory-eviction-tenacity ${tenacity}","+OK\r\n"),("CONFIG RESETSTAT","+OK\r\n")])?
+                // Both answer at once, one long before the memory is under the limit.
+                let _ = bcache.client.ask(mut c,"CONFIG SET maxmemory ${limit}")?
+                let first = bcache.client.counter(mut c,"evicted_keys")?
+                std.sys.Clock.sleep(std.time.millis(1500))
+                let last = bcache.client.counter(mut c,"evicted_keys")?
+                let now = bcache.client.counter(mut c,"used_memory")?
+                let over = bcache.follower_settings.field(mut c,"current_eviction_exceeded_time")?
+                let whole = bcache.client.counter(mut c,"total_eviction_exceeded_time")?
+                std.text.push(mut said,"${tenacity}: at once ${first > 20000}, in the end ${last > 20000}, under the limit ${now <= limit+100000}, still over ${over}, was over ${whole > 0}\n")
+                bcache.client.expect(mut c,[("CONFIG SET maxmemory 0","+OK\r\n"),("FLUSHALL","+OK\r\n")])?
+            }
+            // Without anything that may go, the time over the limit goes on.
+            bcache.client.expect(mut c,[("CONFIG RESETSTAT","+OK\r\n"),("CONFIG SET maxmemory-policy noeviction maxmemory 1","+OK\r\n"),("SET a b","-OOM")])?
+            std.sys.Clock.sleep(std.time.millis(120))
+            let over = bcache.client.counter(mut c,"current_eviction_exceeded_time")?
+            std.text.push(mut said,"over ${over >= 100 && over < 5000}\n")
+            told.push(said)
+            bcache.client.close(c)
+        }
+        bcache.client.same("eviction",told[0],told[1])
+        assert std.text.starts_with(told[0],"0: at once false, in the end true, under the limit true, still over 0, was over true\n100: at once true, in the end true")
+    }
+}
+test "a client that waits counts with the command that it waits in" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0,p.ports.1] {
+                let c = bcache.client.connect(port)?
+                bcache.client.expect(mut c,[("CLIENT NO-EVICT ON","+OK\r\n")])?
+                let waits = bcache.client.connect(port)?
+                bcache.client.say(waits,bcache.client.frame("BLPOP ${std.text.repeat("k",4000000)} 0").view_of())
+                bcache.follower_settings.until(mut c,"blocked_clients","1")?
+                bcache.client.expect(mut c,[("CONFIG SET maxmemory-clients 1mb","+OK\r\n")])?
+                std.sys.Clock.sleep(std.time.millis(300))
+                p.compared += 1
+                if bcache.client.counter(mut c,"evicted_clients")? != 1 || bcache.client.counter(mut c,"blocked_clients")? != 0 { p.differ.push("${port}: the client that waits was not ended") }
+                bcache.client.close(waits)
+                bcache.client.close(c)
+            }
+        })?
+    }
+}
+test "INFO says how long a server that ends still waits for its followers" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for line in [bcache.client.BCACHE.clone(),"${bcache.client.REDIS} \"$$(mktemp -d)\""] {
+            let s = bcache.client.launch(line)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            let f = bcache.client.connect(s.port)?
+            let _ = bcache.client.ask(mut f,"REPLCONF listening-port 9")?
+            bcache.client.send(f,bcache.client.frame("PSYNC ? -1"))?
+            bcache.client.expect(mut c,[("CONFIG SET repl-diskless-sync-delay 0","+OK\r\n")])?
+            bcache.client.until(mut c,"INFO replication","state=online")?
+            bcache.client.expect(mut c,[("SET a 1","+OK\r\n")])?
+            assert bcache.client.figure(bcache.client.ask(mut c,"INFO everything")?, "shutdown_in_milliseconds") is .None
+            let _ = bcache.client.Sys.kill(s.pid,15)
+            std.sys.Clock.sleep(std.time.millis(200))
+            let left = bcache.client.counter(mut c,"shutdown_in_milliseconds")?
+            assert "${line} ${left > 5000 && left < 10000} ${left}" == "${line} true ${left}"
+            bcache.client.close(f)
+            bcache.client.close(c)
+        }
+    }
+}

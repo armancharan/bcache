@@ -1,0 +1,524 @@
+namespace bcache;
+
+// Places on a map: GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, GEOSEARCHSTORE, and the GEORADIUS forms.
+// They live in ordinary sorted sets. A score is 52 bits: 26 of the latitude and 26 of the longitude in turn, so that places
+// close to each other mostly have scores close to each other. A search reads up to nine squares around its middle, each
+// one stretch of scores, and measures every place in them.
+
+priv const LAT_MOST: f64 = 85.05112878
+priv const LONG_MOST: f64 = 180.0
+priv const EARTH: f64 = 6372797.560856
+priv const MERCATOR: f64 = 20037726.37
+priv const DEGREE: f64 = 0.017453292519943295
+priv const FINEST: u64 = 26
+
+// a*b+c, rounded once. Positions keep every digit that Redis gives on this processor.
+priv fn halves(a: f64) -> (f64,f64) { let t=134217729.0*a; let high=t-(t-a); (high,a-high) }
+priv fn fused(a: f64, b: f64, c: f64) -> f64 {
+    let p=a*b
+    let (a1,a2)=halves(a)
+    let (b1,b2)=halves(b)
+    let low=((a1*b1-p)+a1*b2+a2*b1)+a2*b2
+    let sum=p+c
+    let v=sum-p
+    sum+(((p-(sum-v))+(c-v))+low)
+}
+// A square of the map: the first `step` bits of latitude and of longitude.
+@derive(Copy)
+priv struct Square { bits: u64, step: u64, none: bool }
+priv fn apart(x: u64) -> u64 {
+    let v=(x|(x<<16))&0x0000FFFF0000FFFF
+    v=(v|(v<<8))&0x00FF00FF00FF00FF
+    v=(v|(v<<4))&0x0F0F0F0F0F0F0F0F
+    v=(v|(v<<2))&0x3333333333333333
+    (v|(v<<1))&0x5555555555555555
+}
+priv fn together_again(x: u64) -> u64 {
+    let v=x&0x5555555555555555
+    v=(v|(v>>1))&0x3333333333333333
+    v=(v|(v>>2))&0x0F0F0F0F0F0F0F0F
+    v=(v|(v>>4))&0x00FF00FF00FF00FF
+    v=(v|(v>>8))&0x0000FFFF0000FFFF
+    (v|(v>>16))&0x00000000FFFFFFFF
+}
+priv fn square_at(long: f64, lat: f64, step: u64, most: f64) -> Square {
+    let size=(1u64<<step).to_f64()
+    let y=((lat+most)/(most+most)*size).to_u64()
+    let x=((long+LONG_MOST)/(LONG_MOST+LONG_MOST)*size).to_u64()
+    Square { bits: apart(y)|(apart(x)<<1), step, none: false }
+}
+priv struct Area { priv west: f64, priv east: f64, priv south: f64, priv north: f64 }
+priv fn area_of(q: Square) -> Area {
+    let y=together_again(q.bits)
+    let x=together_again(q.bits>>1)
+    let size=(1u64<<q.step).to_f64()
+    let after_y=((y+1)&4294967295).to_f64()
+    let after_x=((x+1)&4294967295).to_f64()
+    Area {
+        west: fused(x.to_f64()/size,360.0,0.0-LONG_MOST), east: fused(after_x/size,360.0,0.0-LONG_MOST),
+        south: fused(y.to_f64()/size,LAT_MOST+LAT_MOST,0.0-LAT_MOST), north: fused(after_y/size,LAT_MOST+LAT_MOST,0.0-LAT_MOST),
+    }
+}
+@derive(Copy)
+priv struct Place { long: f64, lat: f64 }
+priv fn held(x: f64, most: f64) -> f64 { if x > most { most } else if x < 0.0-most { 0.0-most } else { x } }
+// A score of an ordinary sorted set may be anything.
+priv fn as_bits(x: f64) -> u64 { if !(x > 0.0) { 0 } else if x >= 18446744073709551616.0 { NONE } else { x.to_u64() } }
+priv fn spot_of(score: f64) -> Place {
+    let a=area_of(Square { bits: as_bits(score), step: FINEST, none: false })
+    Place { long: held((a.west+a.east)/2.0,LONG_MOST), lat: held((a.south+a.north)/2.0,LAT_MOST) }
+}
+@overflow(wrap) priv fn moved(q: Square, east: i64, north: i64) -> Square {
+    let all=NONE>>(64-q.step*2)
+    let x=q.bits&0xAAAAAAAAAAAAAAAA
+    let y=q.bits&0x5555555555555555
+    let odd=0x5555555555555555&all
+    let even=0xAAAAAAAAAAAAAAAA&all
+    if east > 0 { x=x+(odd+1) } else if east < 0 { x=(x|odd)-(odd+1) }
+    if east != 0 { x=x&even }
+    if north > 0 { y=y+(even+1) } else if north < 0 { y=(y|even)-(even+1) }
+    if north != 0 { y=y&odd }
+    Square { bits: x|y, step: q.step, none: false }
+}
+
+priv fn north_south(from: f64, to: f64) -> f64 { EARTH*(to*DEGREE-from*DEGREE).abs() }
+priv fn distance(a: Place, b: Place) -> f64 {
+    let v=((b.long*DEGREE-a.long*DEGREE)/2.0).sin()
+    if v == 0.0 { return north_south(a.lat,b.lat) }
+    let from=a.lat*DEGREE
+    let to=b.lat*DEGREE
+    let u=((to-from)/2.0).sin()
+    2.0*EARTH*fused(u,u,from.cos()*to.cos()*v*v).sqrt().asin()
+}
+/// How far a search reaches from its middle, in the unit of the request.
+@derive(Copy)
+priv enum Reach { Circle { radius: f64 }, Box { width: f64, height: f64 } }
+
+/// What is searched: a circle, or a box with sides along the map's.
+/// unit is how many metres the numbers of the reach count in.
+@derive(Copy)
+priv struct Shape { middle: Place, reach: Reach, unit: f64 }
+
+/// How far in metres a place lies from the middle, when it is inside.
+@inline(always)
+priv fn in_shape(g: Shape, p: Place) -> Option<f64> {
+    match g.reach {
+        .Circle { radius } => {
+            let far = distance(g.middle, p)
+            if far > radius * g.unit { .None } else { .Some(far) }
+        }
+        .Box { width, height } => {
+            if north_south(p.lat, g.middle.lat) > height * g.unit / 2.0 { return .None }
+            if distance(p, Place { long: g.middle.long, lat: p.lat }) > width * g.unit / 2.0 { return .None }
+            .Some(distance(g.middle, p))
+        }
+    }
+}
+// The squares that can hold what is searched: its own and its eight neighbours, without those that lie outside.
+priv fn squares(g: Shape) -> [Square; 9] {
+    let long=g.middle.long
+    let lat=g.middle.lat
+    // Half the height and half the width of what must be covered, and the farthest that any of it lies.
+    let (tall,broad,corner)=match g.reach {
+        .Circle { radius } => (radius,radius,radius),
+        .Box { width, height } => (height/2.0,width/2.0,(width/2.0*(width/2.0)+height/2.0*(height/2.0)).sqrt()),
+    }
+    let high=g.unit*tall
+    let wide=g.unit*broad
+    let up=high/EARTH/DEGREE
+    let across=wide/EARTH/(((if lat < 0.0 { lat-up } else { lat+up })*DEGREE).cos())/DEGREE
+    let far=corner*g.unit
+    let step=FINEST.to_i64()
+    if far != 0.0 {
+        step=1
+        while far < MERCATOR { far *= 2.0; step += 1 }
+        step -= 2
+        if lat > 66.0 || lat < -66.0 { step -= 1; if lat > 80.0 || lat < -80.0 { step -= 1 } }
+        if step < 1 { step=1 }
+        if step > 26 { step=26 }
+    }
+    let own=square_at(long,lat,step.to_u64(),LAT_MOST)
+    let short=area_of(moved(own,0,1)).north < lat+up || area_of(moved(own,0,-1)).south > lat-up || area_of(moved(own,1,0)).east < long+across || area_of(moved(own,-1,0)).west > long-across
+    if step > 1 && short { step -= 1; own=square_at(long,lat,step.to_u64(),LAT_MOST) }
+    let v=[own,moved(own,0,1),moved(own,0,-1),moved(own,1,0),moved(own,-1,0),moved(own,1,1),moved(own,-1,1),moved(own,1,-1),moved(own,-1,-1)]
+    if step >= 2 {
+        let a=area_of(own)
+        if a.south < lat-up { for i in [2u64,7,8] { v[i].none=true } }
+        if a.north > lat+up { for i in [1u64,5,6] { v[i].none=true } }
+        if a.west < long-across { for i in [4u64,6,8] { v[i].none=true } }
+        if a.east > long+across { for i in [3u64,5,7] { v[i].none=true } }
+    }
+    v
+}
+/// A member that a search found: its place in the set as part_name takes
+/// it, its score, where that is and how many metres it is from the middle.
+@derive(Copy)
+priv struct Hit { place: u64, score: f64, spot: Place, far: f64 }
+
+/// Where a walk through a sorted set stands, in whichever form the set takes.
+@derive(Copy)
+priv enum Perch { Packed(u64), Ranked(Rung) }
+
+/// Rung at the member of a rank.
+priv fn perch_at(s: Keyspace, h: At<Zsets>, rank: u64) -> Perch {
+    let b = s.zsets[h.at].big.to_u64()
+    if b != 0 { return .Ranked(ranked(s.rankings[b-1], rank)) }
+    let at = 0u64
+    let d = zset_flat(s, h)
+    let width=zset_width(s,h)
+    for _ in 0..rank { at = next_member(d,width,at) }
+    .Packed(at)
+}
+
+/// The place of the member stood at, as part_name takes it, and its score.
+@inline(always)
+priv fn member_at(s: Keyspace, h: At<Zsets>, perch: Perch) -> (u64, f64) {
+    match perch {
+        .Packed(at) => (at, packed_score(zset_flat(s,h),zset_width(s,h),at)),
+        .Ranked(seat) => {
+            let b = s.zsets[h.at].big.to_u64()
+            let place = stand_place(s.rankings[b-1], seat)
+            (place, place_score(s.rankings[b-1], place))
+        }
+    }
+}
+
+@inline(always)
+priv fn next_perch(s: Keyspace, h: At<Zsets>, perch: Perch) -> Perch {
+    match perch {
+        .Packed(at) => .Packed(next_member(zset_flat(s,h),zset_width(s,h),at)),
+        .Ranked(seat) => .Ranked(onward(s.rankings[s.zsets[h.at].big.to_u64()-1], seat, false)),
+    }
+}
+
+/// The members inside a shape, square by square. A limit stops the search
+/// as soon as so many are found.
+priv fn search(s: Keyspace, h: At<Zsets>, g: Shape, limit: Option<u64>) -> std.Vec<Hit> {
+    let enough = limit ?? NONE
+    let found = std.Vec.new<Hit>()
+    let all = squares(g)
+    let last = 0u64
+    for i in 0..9 {
+        let q = all[i]
+        if q.none || (last > 0 && q.bits == all[last].bits) { continue }
+        if found.len() >= enough { break }
+        let part = (FINEST - q.step) * 2
+        let r = score_ranks(s, h, Edge { x: (q.bits << part).to_f64(), open: false }, Edge { x: ((q.bits + 1) << part).to_f64(), open: true })
+        last = i
+        if r.high == r.low { continue }
+        let perch = perch_at(s, h, r.low)
+        for rank in r.low..r.high {
+            let (place, x) = member_at(s, h, perch)
+            let spot = spot_of(x)
+            if in_shape(g, spot) is .Some(far) { found.push(Hit { place, score: x, spot, far }) }
+            if found.len() >= enough { break }
+            if rank + 1 < r.high { perch = next_perch(s, h, perch) }
+        }
+    }
+    found
+}
+
+// ---- reading and writing
+
+priv fn unit_of(w: [u8], mut out: std.bytes.Bytes) -> Option<f64> {
+    if eq(w,"m") { return .Some(1.0) }
+    if eq(w,"km") { return .Some(1000.0) }
+    if eq(w,"ft") { return .Some(0.3048) }
+    if eq(w,"mi") { return .Some(1609.34) }
+    out.push_str("-ERR unsupported unit provided. please use M, KM, FT, MI\r\n")
+    .None
+}
+// A whole part and so many digits after the point, the nearest there is.
+priv fn fixed_text(x: f64, places: u64) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.new()
+    let scale=1u64
+    for _ in 0..places { scale *= 10 }
+    let size=x.abs()
+    if size > 1.7976931348623157e308 { return score_text(x) }
+    if x < 0.0 || (x == 0.0 && 1.0/x < 0.0) { out.push_str("-") }
+    if size*scale.to_f64() >= 9007199254740992.0 { let t: str = ""; std.text.push_f64_ties_even(mut t,size,places.to_u8()); out.push_str(t); return out }
+    let y=size*scale.to_f64()
+    let whole=y.floor()
+    let n=whole.to_u64()
+    if y-whole > 0.5 || (y-whole == 0.5 && n%2 == 1) { n += 1 }
+    out.push_u64(n/scale)
+    out.push_str(".")
+    let rest=n%scale
+    let digit=scale/10
+    while digit > 0 { out.push_u64(rest/digit%10); digit=digit/10 }
+    out
+}
+priv fn spot_in(d: [u8], a: std.Vec<u64>, i: u64, mut out: std.bytes.Bytes) -> Option<Place> {
+    let .Some(long) = sorted_number(arg(d,a,i)) else { out.push_str(NOT_FLOAT); return .None }
+    let .Some(lat) = sorted_number(arg(d,a,i+1)) else { out.push_str(NOT_FLOAT); return .None }
+    if long.abs() <= LONG_MOST && lat.abs() <= LAT_MOST { return .Some(Place { long, lat }) }
+    out.push_str("-ERR invalid longitude,latitude pair ")
+    out.push_bytes(fixed_text(long,6)); out.push_str(","); out.push_bytes(fixed_text(lat,6)); out.push_str("\r\n")
+    .None
+}
+priv fn metres(mut out: std.bytes.Bytes, x: f64) { bulk(mut out,fixed_text(x,4).view_of()) }
+priv fn show_spot(mut out: std.bytes.Bytes, proto: u64, p: Place) { array(mut out,2); score(mut out,proto,p.long); score(mut out,proto,p.lat) }
+
+priv fn geoadd(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let how=ZaddWays { incr: false, nx: false, xx: false, gt: false, lt: false, ch: false }
+    let at: u64=2
+    while at < n {
+        let w=arg(d,a,at)
+        if eq(w,"nx") { how.nx=true } else if eq(w,"xx") { how.xx=true } else if eq(w,"ch") { how.ch=true } else { break }
+        at += 1
+    }
+    if at == n || (n-at)%3 != 0 || (how.nx && how.xx) { out.push_str(SYNTAX); return }
+    let scores=std.Vec.new<f64>()
+    let i=at
+    while i < n {
+        let .Some(p) = spot_in(d,a,i,mut out) else { return }
+        scores.push(square_at(p.long,p.lat,FINEST,LAT_MOST).bits.to_f64())
+        i += 3
+    }
+    zadd_all(d,a,at+2,3,scores,how,mut s,mut out,now)
+}
+
+// GEOPOS, GEOHASH and GEODIST.
+priv fn georead(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let unit=1.0
+    if name == "geodist" {
+        if n > 5 { out.push_str(SYNTAX); return }
+        if n == 5 { let .Some(u) = unit_of(arg(d,a,4),mut out) else { return }; unit=u }
+    }
+    let .Some(h) = open<Zsets>(mut s.k,key(d,a,1),now,mut out) else { return }
+    if name == "geodist" {
+        if !lacks(h) { if score_of(s.k,h,arg(d,a,2)) is .Some(x) { if score_of(s.k,h,arg(d,a,3)) is .Some(y) { metres(mut out,distance(spot_of(x),spot_of(y))/unit); return } } }
+        nil(mut out,s.client.proto)
+        return
+    }
+    let mark=out.len()
+    array(mut out,n-2)
+    for i in 2..n {
+        let x: Option<f64>=if lacks(h) { .None } else { score_of(s.k,h,arg(d,a,i)) }
+        match x {
+            .None => { if name == "geohash" || s.client.proto == 3 { nil(mut out,s.client.proto) } else { out.push_str("*-1\r\n") } }
+            .Some(v) if name == "geohash" => {
+                // The usual names of places take latitudes from -90 to 90.
+                let p=spot_of(v)
+                let bits=square_at(p.long,p.lat,FINEST,90.0).bits
+                let t=std.bytes.Bytes.with_capacity(11)
+                for j in 0u64..10 { t.push_byte("0123456789bcdefghjkmnpqrstuvwxyz".byte(bits>>(47-j*5)&31)) }
+                t.push_str("0")
+                bulk(mut out,t.view_of())
+            }
+            .Some(v) => show_spot(mut out,s.client.proto,spot_of(v)),
+        }
+        if huge(mut out,mark) { return }
+    }
+}
+
+// Where a member of the key is, or NONE scores with the reply written.
+priv fn member_spot(s: Keyspace, h: At<Zsets>, name: [u8], mut out: std.bytes.Bytes) -> Option<Place> {
+    if score_of(s,h,name) is .Some(x) { return .Some(spot_of(x)) }
+    out.push_str("-ERR could not decode requested zset member\r\n")
+    .None
+}
+/// A radius and its unit. Nothing once the error is written.
+priv fn radius_in(d: [u8], a: std.Vec<u64>, i: u64, mut out: std.bytes.Bytes) -> Option<(Reach, f64)> {
+    let .Some(radius) = sorted_number(arg(d,a,i)) else { out.push_str("-ERR need numeric radius\r\n"); return .None }
+    if radius < 0.0 { out.push_str("-ERR radius cannot be negative\r\n"); return .None }
+    let .Some(unit) = unit_of(arg(d,a,i+1),mut out) else { return .None }
+    .Some((Reach.Circle { radius }, unit))
+}
+
+/// A width, a height and their unit. Nothing once the error is written.
+priv fn box_in(d: [u8], a: std.Vec<u64>, i: u64, mut out: std.bytes.Bytes) -> Option<(Reach, f64)> {
+    let .Some(width) = sorted_number(arg(d,a,i)) else { out.push_str("-ERR need numeric width\r\n"); return .None }
+    let .Some(height) = sorted_number(arg(d,a,i+1)) else { out.push_str("-ERR need numeric height\r\n"); return .None }
+    if width < 0.0 || height < 0.0 { out.push_str("-ERR height or width cannot be negative\r\n"); return .None }
+    let .Some(unit) = unit_of(arg(d,a,i+2),mut out) else { return .None }
+    .Some((Reach.Box { width, height }, unit))
+}
+
+/// The middle of a search, by the option that gave it. That of a member of
+/// a missing key is 0,0, and nothing is searched from it.
+@derive(Copy)
+priv enum Centre { Member(Place), Spot(Place) }
+
+@derive(Copy, Eq)
+priv enum Sorting { Nearest, Farthest }
+
+/// The key that results are stored in, by its argument, and whether their
+/// scores are distances.
+@derive(Copy)
+priv struct Target { key: u64, distances: bool }
+
+/// What a reply says about each member besides its name.
+@derive(Copy)
+priv struct Shows { distances: bool, hashes: bool, spots: bool }
+
+/// What GEOSEARCH, GEOSEARCHSTORE or a GEORADIUS form asks for.
+priv struct GeoAsk {
+    priv middle: Option<Centre>,
+    priv reach: Option<Reach>,
+    priv unit: f64,
+    priv sorting: Option<Sorting>,
+    priv most: Option<u64>,
+    priv any: bool,
+    priv shows: Shows,
+    priv into: Option<Target>,
+}
+
+/// Read the arguments of a search of the set h. Nothing once the error is written.
+priv fn parse_geo(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace, h: At<Zsets>, mut out: std.bytes.Bytes) -> Option<GeoAsk> {
+    let keep = name == "geosearchstore"
+    let modern = keep || name == "geosearch"
+    let by_member = name == "georadiusbymember" || name == "georadiusbymember_ro"
+    let may_store = name == "georadius" || name == "georadiusbymember"
+    let ask = GeoAsk {
+        middle: .None, reach: .None, unit: 1.0, sorting: .None, most: .None, any: false,
+        shows: Shows { distances: false, hashes: false, spots: false },
+        into: if keep { .Some(Target { key: 1, distances: false }) } else { .None },
+    }
+    let i: u64 = if keep { 3 } else if modern { 2 } else if by_member { 5 } else { 6 }
+    if !modern && !by_member {
+        let .Some(p) = spot_in(d,a,2,mut out) else { return .None }
+        ask.middle = .Some(Centre.Spot(p))
+        let .Some((reach, unit)) = radius_in(d,a,4,mut out) else { return .None }
+        ask.reach = .Some(reach)
+        ask.unit = unit
+    } else if by_member && !lacks(h) {
+        let .Some(p) = member_spot(s,h,arg(d,a,2),mut out) else { return .None }
+        ask.middle = .Some(Centre.Member(p))
+        let .Some((reach, unit)) = radius_in(d,a,3,mut out) else { return .None }
+        ask.reach = .Some(reach)
+        ask.unit = unit
+    }
+    while i < n {
+        let w = arg(d,a,i)
+        let left = n - i - 1
+        if eq(w,"withdist") {
+            ask.shows.distances = true
+        } else if eq(w,"withhash") {
+            ask.shows.hashes = true
+        } else if eq(w,"withcoord") {
+            ask.shows.spots = true
+        } else if eq(w,"any") {
+            ask.any = true
+        } else if eq(w,"asc") {
+            ask.sorting = .Some(.Nearest)
+        } else if eq(w,"desc") {
+            ask.sorting = .Some(.Farthest)
+        } else if eq(w,"count") && left > 0 {
+            let .Some(v) = int(arg(d,a,i+1)) else { out.push_str(NOT_INT); return .None }
+            if v <= 0 { out.push_str("-ERR COUNT must be > 0\r\n"); return .None }
+            ask.most = .Some(v.to_u64())
+            i += 1
+        } else if may_store && left > 0 && (eq(w,"store") || eq(w,"storedist")) {
+            ask.into = .Some(Target { key: i + 1, distances: eq(w,"storedist") })
+            i += 1
+        } else if keep && eq(w,"storedist") {
+            ask.into = .Some(Target { key: 1, distances: true })
+        } else if modern && left > 0 && !(ask.middle is .Some(.Spot(_))) && eq(w,"frommember") {
+            let p = if lacks(h) {
+                Place { long: 0.0, lat: 0.0 }
+            } else {
+                let .Some(found) = member_spot(s,h,arg(d,a,i+1),mut out) else { return .None }
+                found
+            }
+            ask.middle = .Some(Centre.Member(p))
+            i += 1
+        } else if modern && left > 1 && !(ask.middle is .Some(.Member(_))) && eq(w,"fromlonlat") {
+            let .Some(p) = spot_in(d,a,i+1,mut out) else { return .None }
+            ask.middle = .Some(Centre.Spot(p))
+            i += 2
+        } else if modern && left > 1 && !(ask.reach is .Some(.Box { .. })) && eq(w,"byradius") {
+            let .Some((reach, unit)) = radius_in(d,a,i+1,mut out) else { return .None }
+            ask.reach = .Some(reach)
+            ask.unit = unit
+            i += 2
+        } else if modern && left > 2 && !(ask.reach is .Some(.Circle { .. })) && eq(w,"bybox") {
+            let .Some((reach, unit)) = box_in(d,a,i+1,mut out) else { return .None }
+            ask.reach = .Some(reach)
+            ask.unit = unit
+            i += 3
+        } else {
+            out.push_str(SYNTAX)
+            return .None
+        }
+        i += 1
+    }
+    if ask.into is .Some(_) && (ask.shows.distances || ask.shows.hashes || ask.shows.spots) {
+        out.push_str("-ERR ")
+        out.push_str(if keep { "GEOSEARCHSTORE" } else { "STORE option in GEORADIUS" })
+        out.push_str(" is not compatible with WITHDIST, WITHHASH and WITHCOORD options\r\n")
+        return .None
+    }
+    if modern && ask.middle is .None {
+        out.push_str("-ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for ")
+        quote(mut out,arg(d,a,0),NONE)
+        out.push_str("\r\n")
+        return .None
+    }
+    if modern && ask.reach is .None {
+        out.push_str("-ERR exactly one of BYRADIUS and BYBOX can be specified for ")
+        quote(mut out,arg(d,a,0),NONE)
+        out.push_str("\r\n")
+        return .None
+    }
+    if ask.any && ask.most is .None { out.push_str("-ERR the ANY argument requires COUNT argument\r\n"); return .None }
+    .Some(move ask)
+}
+
+/// Search, then order and count as asked. A count without ANY takes the nearest.
+priv fn hits_of(s: Keyspace, h: At<Zsets>, ask: GeoAsk) -> std.Vec<Hit> {
+    if lacks(h) { return std.Vec.new<Hit>() }
+    let .Some(centre) = ask.middle else { return std.Vec.new<Hit>() }
+    let .Some(reach) = ask.reach else { return std.Vec.new<Hit>() }
+    let middle = match centre {
+        .Member(p) => p,
+        .Spot(p) => p,
+    }
+    let found = search(s, h, Shape { middle, reach, unit: ask.unit }, if ask.any { ask.most } else { .None })
+    let sorting: Option<Sorting> = if ask.sorting is .None && ask.most is .Some(_) && !ask.any { .Some(Sorting.Nearest) } else { ask.sorting }
+    if sorting is .Some(way) {
+        let nearest = way == .Nearest
+        found.sort_by(|x: Hit, y: Hit| -> std.Ordering {
+            if x.far == y.far { .Equal } else if (x.far < y.far) == nearest { .Less } else { .Greater }
+        })
+    }
+    if ask.most is .Some(most) && found.len() > most { found.truncate(most) }
+    found
+}
+
+/// Make a sorted set of what was found, scored by place or by distance.
+priv fn store_hits(mut s: State, mut out: std.bytes.Bytes, members: Input, found: std.Vec<Hit>, unit: f64, distances: bool, to: [u8], now: u64) {
+    let r = new_members(s.k.seed, 0)
+    for x in found { let digits=no_digits(); add_scored(mut r, part_name(s.k,members,x.place,mut digits), if distances { x.far / unit } else { x.score }) }
+    put_scores(mut s.k, to, move r, .Some(found.len()), mut out, now)
+}
+
+priv fn show_hits(s: State, mut out: std.bytes.Bytes, members: Input, found: std.Vec<Hit>, unit: f64, shows: Shows) {
+    let extra = (if shows.distances { 1u64 } else { 0 }) + (if shows.hashes { 1u64 } else { 0 }) + (if shows.spots { 1u64 } else { 0 })
+    let mark = out.len()
+    array(mut out, found.len())
+    for x in found {
+        if extra > 0 { array(mut out, extra + 1) }
+        let digits=no_digits()
+        bulk(mut out, part_name(s.k,members,x.place,mut digits))
+        if shows.distances { metres(mut out, x.far / unit) }
+        if shows.hashes {
+            let v = as_bits(x.score)
+            count(mut out, if v > 9223372036854775807 { 9223372036854775807 } else { v })
+        }
+        if shows.spots { show_spot(mut out, s.client.proto, x.spot) }
+        if huge(mut out, mark) { return }
+    }
+}
+
+priv fn geosearch(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let source: u64 = if name == "geosearchstore" { 2 } else { 1 }
+    let .Some(h) = open<Zsets>(mut s.k,key(d,a,source),now,mut out) else { return }
+    let .Some(ask) = parse_geo(name,d,a,n,s.k,h,mut out) else { return }
+    let found = hits_of(s.k, h, ask)
+    let members = Input { from: Source.Scores { h }, weight: 1.0 }
+    match ask.into {
+        .Some(target) => store_hits(mut s, mut out, members, found, ask.unit, target.distances, key(d,a,target.key), now),
+        .None => show_hits(s, mut out, members, found, ask.unit, ask.shows),
+    }
+}

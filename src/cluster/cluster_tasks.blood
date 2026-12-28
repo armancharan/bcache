@@ -1,0 +1,356 @@
+namespace bcache;
+
+// CLUSTER MIGRATION: slots go to another leader as a whole, with their keys, while clients go on using them. The words between
+// the two servers are those of Redis, so either of them may be one.
+//
+// The new owner connects to the old one twice, as a client that knows the secret of the cluster. Over the side connection come
+// the keys as they are. Over the main one come the changes made meanwhile, which wait here until all keys have arrived. When little is
+// left, the old owner lets its clients wait, sends the rest and STREAM-EOF. Then the new owner takes the slots with a higher epoch, and
+// the old one hears of it like of any other change.
+//
+// A change is sent as the whole key, once however often it changed, and only after the snapshot. So nothing has to be the state of one moment,
+// and the process need not be copied.
+//
+// Until the slots are taken, their keys lie here unseen: `veil` says which slots are not served. Keys that are left over, when a move
+// fails or its slots went away, are trimmed a little at a time.
+
+/// The names of the stages a task or one of its connections can be in, as Redis counts them. `DEBUG` can name any of them.
+priv const STAGE_NAMES: [str; 26] = ["none","connecting","auth-reply","canceled","failed","completed","send-handshake","handshake-reply","send-syncslots","syncslots-reply","init-rdbchannel","accumulate-buffer","ready-to-stream","streaming-buffer",
+    "wait-stream-eof","takeover","wait-rdbchannel","wait-bgsave-start","send-bulk-and-stream","send-stream","handoff-prep","handoff","stream-eof","rdbchannel-request","rdbchannel-reply","rdbchannel-transfer"]
+/// How far a task got. Imports run from `Connecting` to `Take`, exports from `AwaitSide` to `AllSent`.
+@derive(Copy, Eq)
+enum TaskStage {
+    Idle,
+    Connecting,
+    /// Waits for the answer to `AUTH`.
+    Auth,
+    Canceled,
+    Failed,
+    Completed,
+    /// Waits for the answer to the node's own name.
+    Named,
+    /// The source was not ready, so the slots are asked for again later.
+    Ask,
+    /// Waits for the answer to `SYNC`.
+    Asked,
+    /// The side connection is being opened.
+    Side,
+    /// Keys arrive over the side connection, and changes wait.
+    Gather,
+    Ready,
+    CatchUp,
+    Almost,
+    /// The stream ended, and the slots are about to be taken.
+    Take,
+    AwaitSide,
+    Begin,
+    /// The snapshot is being sent.
+    Keys,
+    /// Changed keys are being sent.
+    Changes,
+    Prepare,
+    /// Clients wait while the rest is sent.
+    Pause,
+    /// `STREAM-EOF` was sent.
+    AllSent,
+    SideReply,
+    SideOpen,
+}
+/// The place of a stage in `STAGE_NAMES`, which is also the order stages are compared in.
+fn TaskStage.number(stage: TaskStage) -> u64 {
+    match stage {
+        .Idle => 0,
+        .Connecting => 1,
+        .Auth => 2,
+        .Canceled => 3,
+        .Failed => 4,
+        .Completed => 5,
+        .Named => 7,
+        .Ask => 8,
+        .Asked => 9,
+        .Side => 10,
+        .Gather => 11,
+        .Ready => 12,
+        .CatchUp => 13,
+        .Almost => 14,
+        .Take => 15,
+        .AwaitSide => 16,
+        .Begin => 17,
+        .Keys => 18,
+        .Changes => 19,
+        .Prepare => 20,
+        .Pause => 21,
+        .AllSent => 22,
+        .SideReply => 24,
+        .SideOpen => 25,
+    }
+}
+fn TaskStage.name(stage: TaskStage) -> str { STAGE_NAMES[stage.number()].clone() }
+fn TaskStage.at_least(stage: TaskStage, other: TaskStage) -> bool { stage.number() >= other.number() }
+/// Whether an export in this stage still has to hear of changed keys.
+fn TaskStage.notes_changes(stage: TaskStage) -> bool { stage is .Keys | .Changes | .Prepare | .Pause }
+priv const PIECE_KEPT: u64 = 16384
+/// One move of slots, seen from one of its two servers. Times named `created`, `started` and `ended` are wall time in ms, and
+/// `rests`, `next` and `heard` follow the clock of the rounds or, for `rests`, the one in nanoseconds.
+priv struct Task {
+    priv id: str,
+    priv ranges: std.Vec<Range>,
+    /// The node that had the slots.
+    priv from: str,
+    /// The node that gets them, or "" when it gave no name.
+    priv to: str,
+    /// This server is the new owner.
+    priv takes: bool,
+    /// How far the main connection is.
+    priv stage: TaskStage,
+    /// How far the side connection is.
+    priv beside: TaskStage,
+    priv error: str,
+    priv retries: u64,
+    priv created: u64,
+    priv started: i64,
+    priv ended: i64,
+    /// Keys at the start.
+    priv total: u64,
+    /// Keys sent or arrived.
+    priv done: u64,
+    /// The snapshot is through.
+    priv late: bool,
+    /// Bytes of changes.
+    priv sent: u64,
+    /// How many of those bytes the new owner has applied.
+    priv got: u64,
+    priv main: bcache.net.Call,
+    priv side: bcache.net.Call,
+    /// Until when no further key is sent, or applied, when `DEBUG` asks for rests.
+    priv rests: u64,
+    /// When to try, or to say something, again.
+    priv next: u64,
+    /// When the other server last said something.
+    priv heard: u64,
+    /// When clients began to wait, by the clock of the rounds, or when the end of the stream arrived.
+    priv stopped: u64,
+    priv inbox: Inbox,
+    priv outbox: Outbox,
+}
+/// What only the new owner keeps: the changes that came over the main connection.
+priv struct Inbox {
+    priv buf: std.bytes.Bytes,
+    /// How much of `buf` is applied.
+    priv at: u64,
+    /// The stream ends with `STREAM-EOF`.
+    priv over: bool,
+    /// The most bytes that waited.
+    priv peak: u64,
+    /// The keys are in the log.
+    priv armed: bool,
+}
+/// What only the old owner keeps.
+priv struct Outbox {
+    /// When clients began to wait, by the wall.
+    priv paused: u64,
+    /// What `frozen` was set to for that wait.
+    priv until: u64,
+    /// How far the new owner says it is.
+    priv there: TaskStage,
+    /// When the snapshot began.
+    priv snapped: u64,
+    /// When the new owner had caught up.
+    priv applied: u64,
+    /// How many slots of the ranges were read.
+    priv place: u64,
+    /// Names to send.
+    priv todo: std.Vec<std.Vec<u8>>,
+    /// Keys that changed since they were listed.
+    priv dirty: std.SecureMap<std.Vec<u8>,bool>,
+}
+priv const FEW: u64 = 1000 // changed keys that are left for the pause
+priv const STINT: u64 = 4000000 // ns that a move may take in one round
+priv const ASIDE: u64 = 1048576 // bytes that may wait for the new owner before more is read
+priv const INNER: str = "internal connection" // the name that servers use for each other
+
+priv fn new_task(id: str, move ranges: std.Vec<Range>, from: str, to: str, takes: bool, s: Keyspace) -> Task {
+    Task {
+        id: id.clone(),
+        ranges: move ranges,
+        from: from.clone(),
+        to: to.clone(),
+        takes,
+        stage: .Idle,
+        beside: .Idle,
+        error: "",
+        retries: 0,
+        created: s.wall/1000,
+        started: -1,
+        ended: -1,
+        total: 0,
+        done: 0,
+        late: false,
+        sent: 0,
+        got: 0,
+        main: no_call(),
+        side: no_call(),
+        rests: 0,
+        next: 0,
+        heard: 0,
+        stopped: 0,
+        inbox: Inbox { buf: std.bytes.Bytes.new(), at: 0, over: false, peak: 0, armed: false },
+        outbox: Outbox {
+            paused: 0,
+            until: 0,
+            there: .Idle,
+            snapped: 0,
+            applied: 0,
+            place: 0,
+            todo: std.Vec.new<std.Vec<u8>>(),
+            dirty: std.SecureMap.with_key<std.Vec<u8>,bool>(s.seed),
+        },
+    }
+}
+
+// ---- where DEBUG makes a move break off
+
+priv const CHANNELS: [str; 4] = ["import-main-channel","import-rdb-channel","migrate-main-channel","migrate-rdb-channel"]
+priv const IN_MAIN: u64 = 0
+priv const IN_SIDE: u64 = 1
+priv const OUT_MAIN: u64 = 2
+priv const OUT_SIDE: u64 = 3
+priv fn breaks(s: State, channel: u64, stage: TaskStage) -> bool { s.dbg.channel == channel && s.dbg.point == stage.number() }
+// The connection goes away as if the other end had closed it.
+priv fn snap(mut s: State, c: bcache.net.Call) { cut_call(mut s,c); task_lost(mut s,c.id) }
+priv fn set_break(channel: [u8], stage: [u8], mut s: State) -> bool {
+    if !s.c.on { return false }
+    s.dbg.channel=NONE
+    s.dbg.point=NONE
+    if channel.len() == 0 && stage.len() == 0 { return true }
+    for i in 0u64..4 { if eq(channel,CHANNELS[i]) { s.dbg.channel=i } }
+    if s.dbg.channel == NONE { return false }
+    for i in 0..STAGE_NAMES.len() { if eq(stage,STAGE_NAMES[i]) { s.dbg.point=i } }
+    s.dbg.point != NONE
+}
+priv fn set_trims(how: [u8], wait: i64, mut s: State) -> bool {
+    if !s.c.on { return false }
+    for x in ["default","none","bg","active"] {
+        if !eq(how,x) { continue }
+        // What stayed because nothing was removed goes now.
+        if s.dbg.trims == "none" && x != "none" { for j in 0..SLOTS { if s.k.cache.chain.counts[j] != 0 && owner(s,j) != 0 { clear_slot(mut s,j) } } }
+        s.dbg.trims=x.clone()
+        s.dbg.trim_wait=if x == "active" { wait } else { 0 }
+        return true
+    }
+    false
+}
+
+// ---- ends
+
+// The task in one line, for the followers.
+priv fn task_line(t: Task) -> str { "${t.id}:${t.from}:${t.to}:${if t.takes { "import" } else { "migrate" }}:${t.stage.name()}:${show_spans(t.ranges)}" }
+priv fn tell_task(mut s: State) { let t=task_line(s.c.tasks[0]); s.c.tells.push(t) }
+// A planned change of leader lets clients wait as well, and ends that by itself.
+priv fn thaw(mut s: State) { if s.c.tasks[0].outbox.until != 0 && s.c.frozen == s.c.tasks[0].outbox.until { freeze_writes(mut s,0) }; s.c.tasks[0].outbox.until=0 }
+priv fn fail_task(mut s: State, why: str) {
+    if s.c.tasks.len() == 0 { return }
+    let stage=s.c.tasks[0].stage
+    let beside=s.c.tasks[0].beside
+    s.c.tasks[0].error="${why} (state: ${stage.name()}, rdb_channel_state: ${beside.name()})"
+    if stage == .Failed { return }
+    s.c.notes.push("cluster: moving slots ${show_spans(s.c.tasks[0].ranges)} failed: ${why}\n")
+    let takes=s.c.tasks[0].takes
+    if takes && stage == .Gather { s.c.tasks[0].done=keys_within(s,s.c.tasks[0].ranges) }
+    cut_call(mut s,s.c.tasks[0].main); cut_call(mut s,s.c.tasks[0].side)
+    s.c.tasks[0].main=no_call(); s.c.tasks[0].side=no_call()
+    if !takes { thaw(mut s) }
+    empty_task(mut s)
+    s.c.tasks[0].stage=.Failed
+    // Two servers that ask each other at the same time must not do so again and again.
+    s.c.tasks[0].next=s.c.clock+1000+s.k.wall%1000
+    tell_task(mut s)
+    if takes && leading(s) { let v=same_ranges(s.c.tasks[0].ranges); trim_later(mut s,v) }
+    s.c.veiled=true
+    retrace(mut s)
+}
+priv fn empty_task(mut s: State) {
+    if s.c.tasks[0].inbox.peak > s.c.peak { s.c.peak=s.c.tasks[0].inbox.peak }
+    s.c.tasks[0].inbox.buf=std.bytes.Bytes.new()
+    s.c.tasks[0].inbox.at=0
+    s.c.tasks[0].outbox.todo=std.Vec.new<std.Vec<u8>>()
+    s.c.tasks[0].outbox.dirty=std.SecureMap.with_key<std.Vec<u8>,bool>(s.k.seed)
+}
+priv fn put_away(mut s: State) {
+    empty_task(mut s)
+    s.c.tasks[0].ended=(s.k.wall/1000).to_i64()
+    let .Some(t)=s.c.tasks.try_pop() else { return }
+    try { s.c.past.insert(0,move t)? } catch { _ => () }
+    while s.c.past.len() > s.c.most_past { let _ = s.c.past.try_pop() }
+    s.c.veiled=true
+    retrace(mut s)
+}
+priv fn cancel_task(mut s: State, why: str) -> bool {
+    if s.c.tasks.len() == 0 { return false }
+    fail_task(mut s,"Cancelled due to ${why}")
+    s.c.tasks[0].stage=.Canceled
+    put_away(mut s)
+    true
+}
+priv fn cancel_with(mut s: State, slot: u64) { if s.c.tasks.len() > 0 && holds_slot(s.c.tasks[0].ranges,slot) { let _ = cancel_task(mut s,"slots configuration updated") } }
+priv fn finish_task(mut s: State) {
+    let takes=s.c.tasks[0].takes
+    s.c.tasks[0].error=""
+    s.c.tasks[0].stage=.Completed
+    tell_task(mut s)
+    if !takes { thaw(mut s); let v=same_ranges(s.c.tasks[0].ranges); trim_later(mut s,v) }
+    put_away(mut s)
+}
+// Slots that this leader had went to another. True when a move meant that, and its keys are being removed.
+priv fn slots_left(mut s: State, v: std.Vec<Range>) -> bool {
+    if s.c.tasks.len() == 0 || v.len() == 0 { return false }
+    if same_spans(v,s.c.tasks[0].ranges) && !s.c.tasks[0].takes && s.c.tasks[0].stage == .AllSent { finish_task(mut s); return true }
+    if overlap(v,s.c.tasks[0].ranges) { let _ = cancel_task(mut s,"slots configuration updated") }
+    false
+}
+// The database was emptied by a command.
+priv fn flushed(mut s: State) { if s.c.on { let _ = cancel_task(mut s,"flush"); drop_trims(mut s) } }
+priv fn unname(mut s: State, id: u64) {
+    let left=std.Vec.new<(u64,str)>()
+    for (x,name) in s.c.known_as { if x != id { left.push((x,name.clone())) } }
+    s.c.known_as=move left
+}
+priv fn task_lost(mut s: State, id: u64) {
+    unname(mut s,id)
+    if s.c.tasks.len() == 0 { return }
+    let stage=s.c.tasks[0].stage
+    if s.c.tasks[0].side.id == id {
+        s.c.tasks[0].side=no_call()
+        if s.c.tasks[0].takes { fail_task(mut s,if stage.at_least(.Gather) { "RDB channel - Connection is closed" } else { "RDB channel - Failed to sync with the source node: the connection was closed" }) }
+        else if stage == .Keys { fail_task(mut s,"RDB channel - Failed to send slots snapshot") } else { s.c.tasks[0].beside=.Completed }
+    } else if s.c.tasks[0].main.id == id {
+        s.c.tasks[0].main=no_call()
+        if !s.c.tasks[0].takes { fail_task(mut s,"Main and RDB channel clients are disconnected.") }
+        else { fail_task(mut s,if !stage.at_least(.Gather) { "Main channel - Failed to sync with source node: the connection was closed" } else if stage == .Gather { "Main channel - Connection closed by source node" } else { "Main channel - Connection is closed" }) }
+    }
+}
+
+// ---- every round
+
+priv fn step_tasks(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.sys.Dns, Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    s.c.eager=false
+    for t in std.mem.replace(mut s.c.notes,std.Vec.new<str>()) { tell_log(s,NOTICE,t) }
+    let still_for=s.z.paused || s.l.busy
+    if s.c.trims.len() > 0 && !still_for && s.c.frozen == 0 && !trim_on(mut s,std.perf.now_ns()+STINT/2) { s.c.eager=true }
+    if s.c.tasks.len() > 0 {
+        let from=node_at(s,s.c.tasks[0].from)
+        if !leading(s) { let _ = cancel_task(mut s,"switching to replica") }
+        else if from == NONE || (s.c.tasks[0].to != "" && node_at(s,s.c.tasks[0].to) == NONE) { let _ = cancel_task(mut s,"node deleted") }
+        else if s.c.tasks[0].takes { if !s.l.busy { step_taking(mut s,mut net,now) } } else { step_sending(mut s,mut net,now) }
+    }
+    // A follower that takes over must know of a move that was half done.
+    if importing(s) && s.c.tasks[0].stage != .Idle && s.c.tasks[0].stage != .Failed && now >= s.c.told+1000 { s.c.told=now; tell_task(mut s) }
+    for t in std.mem.replace(mut s.c.tells,std.Vec.new<str>()) { if s.r.feeding && leading(s) { feed(mut s,mut net,words(["CLUSTER","SYNCSLOTS","CONF","ASM-TASK",t.clone()]).view_of()) } }
+    if s.c.veiled { draw_veil(mut s) }
+}
+// A leader that starts: slots that nobody has are its own when it holds keys of them, and keys of slots that others have go.
+priv fn sort_out(mut s: State) {
+    if !leading(s) { return }
+    for j in 0..SLOTS { if s.k.cache.chain.counts[j] != 0 && owner(s,j) == NONE && s.c.coming[j] == NOBODY { give_slot(mut s,j,0) } }
+    for j in 0..SLOTS { if s.k.cache.chain.counts[j] != 0 && owner(s,j) != 0 && s.c.coming[j] == NOBODY { clear_slot(mut s,j) } }
+}

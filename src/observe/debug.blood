@@ -1,0 +1,769 @@
+namespace bcache;
+
+// DEBUG: what tests and tools ask of a server that nobody else should ask. It is refused unless the start allows it.
+// What needs files, processes or connections is done by the event loop, right after the command: see `do_chore`.
+
+// allowed: 0 nobody, 1 everyone, 2 clients on this machine. lets_scripts: scripts may run what they otherwise may not.
+// trusts: checksums of snapshots and of RESTORE are not looked at. merges: a snapshot that loads replaces keys that are there.
+// paused: work that is not asked for rests. doze: how long the log waits before it is written, in microseconds. broken, stalled:
+// writing it fails, or is put off. halts: stop the process when a copy of it was made for a follower. drops: DROP-CLUSTER-PACKET-FILTER.
+// texts: the scripts by their names, kept only while DEBUG may ask for them. leaked: what LEAK never gives back.
+// watched: the clients that debug scripts, and whether in the server itself. debuggers: the copies of this process that do.
+// left: one of them has taken the connection over that is being served.
+priv struct Debugging {
+    priv allowed: u64, priv spec: u64, priv lets_scripts: bool, priv trusts: bool, priv merges: bool, priv paused: bool, priv naps: bool,
+    priv channel: u64, priv point: u64, priv trims: str, priv trim_wait: i64, // where a move of slots breaks off, and how keys that went are removed
+    priv doze: u64, priv broken: bool, priv stalled: bool, priv halts: bool, priv drops: i64, priv rests: i64, priv loads: i64,
+    priv texts: std.SecureMap<std.Vec<u8>, std.Vec<u8>>, priv leaked: std.Vec<std.Vec<u8>>,
+    priv watched: std.Vec<(u64,bool)>, priv session: Debugger, priv debuggers: std.Vec<i32>, priv left: bool,
+}
+priv fn new_debugging(seed: std.crypto.SipKey) -> Debugging {
+    Debugging {
+        allowed: 0, rests: 0, loads: 0, spec: NONE, lets_scripts: false, trusts: false, merges: false, paused: false, naps: false, channel: NONE, point: NONE, trims: "default", trim_wait: 0, doze: 0, broken: false, stalled: false, halts: false, drops: -1,
+        texts: std.SecureMap.with_key<std.Vec<u8>, std.Vec<u8>>(seed), leaked: std.Vec.new<std.Vec<u8>>(),
+        watched: std.Vec.new<(u64,bool)>(), session: no_session(), debuggers: std.Vec.new<i32>(), left: false,
+    }
+}
+priv const NO_DEBUG: str = "-ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.\r\n"
+priv const DEBUG_CHOICES: [str; 3] = ["no","yes","local"]
+// Until it is allowed no number of words fits the command, so other commands are not asked whether they are this one.
+priv fn allow_debug(mut s: State, choice: str) -> bool {
+    for i in 0..DEBUG_CHOICES.len() {
+        if DEBUG_CHOICES[i] != choice { continue }
+        s.dbg.allowed=i
+        // A configuration file may have given it another name since.
+        if s.dbg.spec == NONE { let .Some(x)=command_in(s,b"debug") else { return false }; s.dbg.spec=x.id }
+        s.commands.specs[s.dbg.spec].max=if i == 1 { ANY } else { 0 }
+        return true
+    }
+    false
+}
+priv fn may_debug(s: State) -> bool { s.dbg.allowed == 1 || (s.dbg.allowed == 2 && bcache.net.near(s.o.from)) }
+// The start of a number, as C's atoi has it.
+priv fn number_at_start(d: [u8]) -> i64 {
+    let at=0u64
+    while at < d.len() && blank_typed(d[at]) { at += 1 }
+    let negative=at < d.len() && d[at] == 45
+    if negative || (at < d.len() && d[at] == 43) { at += 1 }
+    while at < d.len() && d[at] == 48 { at += 1 }
+    let end=at
+    while end < d.len() && end-at < 11 && d[end] >= 48 && d[end] <= 57 { end += 1 }
+    let value=int(d[at..end]) ?? 0
+    if negative { -value } else { value }
+}
+
+// ---- digests: the same as those of Redis for the same data
+
+priv fn xor_digest(mut to: [u8; 20], d: [u8]) { let h=std.crypto.sha1(d); for i in 0u64..20 { to[i]=to[i]^h[i] } }
+priv fn mix_digest(mut to: [u8; 20], d: [u8]) { xor_digest(mut to,d); to=std.crypto.sha1(to) }
+priv fn mix_number(mut to: [u8; 20], x: u64) { let b=std.bytes.Bytes.with_capacity(20); b.push_u64(x); mix_digest(mut to,b.view_of()) }
+// A number of four bytes, the highest first.
+priv fn mix_word(mut to: [u8; 20], x: u64) { let b=std.bytes.Bytes.with_capacity(4); put_big_end(mut b,x,4); mix_digest(mut to,b.view_of()) }
+priv fn blank_digest() -> [u8; 20] { [0u8; 20] }
+priv fn say_digest(mut out: std.bytes.Bytes, d: [u8; 20]) {
+    out.push_str("+")
+    for x in d { for half in [x>>4,x&15] { out.push_byte(if half < 10 { 48+half } else { 87+half }) } }
+    out.push_str("\r\n")
+}
+// Mixes the value in a row, and whether it has a date, into `to`.
+priv fn digest_value(s: Keyspace, i: u64, mut to: [u8; 20]) {
+    let k=kind(s,i)
+    let at=if k == TEXT { 0 } else { seat_at(s,i) }
+    mix_word(mut to,match k { TEXT => 0, LIST => 1, SET => 2, ZSET => 3, HASH => 4, VECTORS => 5, STREAM => 6, ARRAY => 7, _ => 8 })
+    match k {
+        TEXT => mix_digest(mut to,value_of(s.cache,i)),
+        LIST => digest_list(mut to, s, At<Lists> { at }),
+        ZSET => digest_zset(mut to, s, At<Zsets> { at }),
+        HASH | SET => digest_hash(mut to, s, At<Hashes> { at }, k),
+        STREAM => digest_stream(mut to,s.streams[at]),
+        ARRAY => digest_array(mut to, s.arrays[at]),
+        VECTORS => digest_vectors(mut to, s.vectors[at]),
+        _ => digest_bits(mut to,s.bitmaps[at]),
+    }
+    if expiry(s,i) != 0 && !(k == ZSET && ranked_count(s,At<Zsets> { at: at }) == 0) { xor_digest(mut to,b"!!expire!!") }
+}
+priv fn digest_list(mut to: [u8; 20], s: Keyspace, h: At<Lists>) {
+    let total=length(s,h)
+    if total > 0 {
+        let p=item_spot(s,h,0)
+        for j in 0..total { let digits=no_digits(); mix_digest(mut to,item_value(s,h,p,mut digits)); if j+1 < total { p=item_next(s,h,p) } }
+    }
+}
+
+priv fn digest_zset(mut to: [u8; 20], s: Keyspace, h: At<Zsets>) {
+    if s.zsets[h.at].big == 0 {
+        let d=zset_flat(s,h)
+        let width=zset_width(s,h)
+        for from in ranks(s,h) { digest_pair(mut to,packed_name(d,width,from),score_text(packed_score(d,width,from)).view_of(),"") }
+    } else {
+        let b=s.zsets[h.at].big.to_u64()-1
+        for i in all_places(s.rankings[b]) { digest_pair(mut to,place_name(s.rankings[b],i),score_text(place_score(s.rankings[b],i)).view_of(),"") }
+    }
+}
+
+priv fn digest_hash(mut to: [u8; 20], s: Keyspace, h: At<Hashes>, k: u8) {
+    let dated=is_dated(s,h)
+    let spots=places(s,h)
+    for j in 0..members(s,h) {
+        let digits=no_digits()
+        let name=member_in(s,h,spot(spots,j),mut digits)
+        let due=dated && date_at(s,h,j) != 0
+        if k == HASH { digest_pair(mut to,name,value_in(s,h,spot(spots,j)),if due { "!!hexpire!!" } else { "" }) }
+        else if due { let e=blank_digest(); mix_digest(mut e,name); xor_digest(mut e,b"!!sexpire!!"); xor_digest(mut to,e) }
+        else { xor_digest(mut to,name) }
+    }
+}
+
+priv fn digest_array(mut to: [u8; 20], array: Array) {
+    let next=0u64
+    array_walk(array,0,NONE-1,|place, value| -> bool {
+        while next < place { mix_digest(mut to,b"(null)"); next += 1 }
+        mix_digest(mut to,value)
+        next=place+1
+        true
+    })
+}
+
+priv fn digest_vectors(mut to: [u8; 20], vectors: VectorSet) {
+    // As modules do it: each group of values makes one digest, and their order does not matter.
+    let whole=blank_digest()
+    let e=blank_digest()
+    mix_number(mut e,vectors.nodes.len()); mix_number(mut e,vectors.dim)
+    xor_digest(mut whole,e)
+    for j in 0..vectors.nodes.len() {
+        e=blank_digest()
+        mix_digest(mut e,stored(vectors,j)); mix_digest(mut e,vectors.nodes[j].name)
+        if vectors.nodes[j].noted { mix_digest(mut e,vectors.nodes[j].note) }
+        xor_digest(mut whole,e)
+    }
+    xor_digest(mut to,whole)
+}
+
+priv fn digest_pair(mut to: [u8; 20], name: [u8], value: [u8], last: str) {
+    let e=blank_digest()
+    mix_digest(mut e,name); mix_digest(mut e,value)
+    if last != "" { xor_digest(mut e,std.bytes.of_str(last)) }
+    xor_digest(mut to,e)
+}
+priv fn digest_stream(mut to: [u8; 20], t: Stream) {
+    for b in t.head..t.blocks.len() {
+        let c=t.blocks[b]
+        // Entries that name the same fields as the first of their block leave the names out.
+        let names=std.Vec.new<u64>()
+        let at=0u64
+        for _ in 0..c.names { let l=x_read(c.data,at); names.push(l.at); names.push(l.at+l.v); at=l.at+l.v }
+        at=c.begin
+        while at < c.data.len() {
+            let e=x_entry(c,at)
+            at=e.next
+            if e.dead { continue }
+            let id=std.bytes.Bytes.with_capacity(48)
+            id.push_u64(e.id.ms); id.push_str("."); id.push_u64(e.id.seq)
+            mix_digest(mut to,id.view_of())
+            let p=e.body
+            for f in 0..e.fields {
+                if e.same { mix_digest(mut to,c.data[names[2*f]..names[2*f+1]]) } else { let l=x_read(c.data,p); mix_digest(mut to,c.data[l.at..l.at+l.v]); p=l.at+l.v }
+                let l=x_read(c.data,p)
+                mix_digest(mut to,c.data[l.at..l.at+l.v])
+                p=l.at+l.v
+            }
+        }
+    }
+}
+// The length, and where each run of set bits starts and ends. They are read off part by part, for a few bits may stand for a long text.
+priv fn digest_bits(mut to: [u8; 20], b: Bitmap) {
+    let h=std.crypto.Sha1.new()
+    let two=std.bytes.Bytes.with_capacity(16)
+    two.push_u64_le(b.len)
+    h.update(two.view_of())
+    let (from,end)=(NONE,NONE) // the run that may go on
+    for p in b.parts {
+        let base=p.high*B_BITS
+        let n=match p.form { B_RUNS => p.data.len()/4, B_LIST => p.data.len()/2, _ => B_BITS }
+        let j=0u64
+        while j < n {
+            let (x,y)=match p.form {
+                B_RUNS => { let x=pair_at(p.data,2*j); (x,x+pair_at(p.data,2*j+1)+1) }
+                B_LIST => { let x=pair_at(p.data,j); (x,x+1) }
+                _ => {
+                    let x=next_bit(p.data,j,true)
+                    let y=next_bit(p.data,x,false)
+                    j=y
+                    (x,y)
+                }
+            }
+            j += 1
+            if x == y { break }
+            if base+x == end { end=base+y; continue }
+            if from != NONE { two.clear(); two.push_u64_le(from); two.push_u64_le(end); h.update(two.view_of()) }
+            from=base+x
+            end=base+y
+        }
+    }
+    if from != NONE { two.clear(); two.push_u64_le(from); two.push_u64_le(end); h.update(two.view_of()) }
+    mix_digest(mut to,h.finish())
+}
+// The first bit from `at` on that is set, or is not, in a table of all bits of a part. B_BITS when there is none.
+priv fn next_bit(d: [u8], at: u64, set: bool) -> u64 {
+    let x=at
+    while x < B_BITS {
+        let w=std.bytes.load_u64_le(d,x/64*8)>>(x%64)
+        if set { if w != 0 { return x+w.trailing_zeros() } } else { let left=64-x%64; let n=(NONE^w).trailing_zeros(); if w != NONE && n < left { return x+n } }
+        x=(x/64+1)*64
+    }
+    B_BITS
+}
+// All bytes that a bitmap stands for.
+priv fn whole_bits(b: Bitmap) -> std.bytes.Bytes {
+    let v=std.bytes.Bytes.zeroed(b.len)
+    let part=std.Vec.new<u8>()
+    for p in b.parts {
+        spread_part(p,mut part)
+        let from=p.high*B_TEXT
+        for i in 0..B_TEXT { if from+i < b.len { v.set(from+i,part[i]) } }
+    }
+    v
+}
+// All keys of all databases.
+priv fn digest_all(mut s: Keyspace) -> [u8; 20] {
+    let whole=blank_digest()
+    let home=s.db
+    for db in 0..shelves(s) {
+        if rows_in(s,db) == 0 { continue }
+        turn_to(mut s,db)
+        mix_word(mut whole,db)
+        for i in 0..s.cache.rows.len() {
+            let one=blank_digest()
+            mix_digest(mut one,name_of(s.cache,i))
+            digest_value(s,i,mut one)
+            xor_digest(mut whole,one)
+        }
+    }
+    turn_to(mut s,home)
+    whole
+}
+
+// ---- the command
+
+/// What DEBUG RELOAD was told: which of MERGE, NOFLUSH and NOSAVE.
+@derive(Copy, Eq)
+priv struct Reloading {
+    priv merge: bool,
+    priv keep: bool,
+    priv skip: bool,
+}
+
+/// Work that only the event loop can do, with what it needs for it.
+priv enum Chore {
+    /// Lines for the server log.
+    Say { lines: std.Vec<std.Vec<u8>> },
+    Reload { how: Reloading },
+    Replay,
+    /// wait: how long to stay down, in milliseconds.
+    Restart { wait: u64 },
+    Crash { wait: u64 },
+    /// why: what the log says first, or nothing.
+    End { signal: i32, why: str },
+    Feed { words: std.Vec<std.Vec<u8>> },
+    /// node: its place among the nodes. to and from: which of the two connections.
+    Cut { node: u64, to: bool, from: bool },
+    Rewrite,
+    /// words: the EVAL that the debugger is to run.
+    Debug { words: std.Vec<std.Vec<u8>> },
+}
+
+// Leaves a piece of work to the event loop, which writes the reply. A script gets its reply at once.
+priv fn leave_chore(move what: Chore, mut s: State, mut out: std.bytes.Bytes) {
+    let at: Option<u64> = if s.l.inside { .None } else { .Some(out.len()) }
+    s.asks.push(new_query(.Chore { what: move what }, at))
+    if s.l.inside { out.push_str("+OK\r\n") }
+}
+priv fn no_words_at_all() -> std.Vec<std.Vec<u8>> { std.Vec.new<std.Vec<u8>>() }
+
+/// Whether a word of DEBUG turns something on: it starts with a number that is not 0.
+priv fn is_on(word: [u8]) -> bool { number_at_start(word) != 0 }
+
+// The number at the front of a word, as strtod reads it: blanks before it and anything after it are let be.
+priv fn leading_number(v: [u8]) -> f64 {
+    let from: u64=0
+    while from < v.len() && (v[from] == ' ' || (v[from] >= 9 && v[from] <= 13)) { from+=1 }
+    let to=if v.len()-from > 400 { from+400 } else { v.len() }
+    while to > from { if number(v[from..to]) is .Some(x) { return x }; to-=1 }
+    0.0
+}
+
+priv fn debug(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    let sub=setting_name(arg(d,a,1))
+    let proto=s.client.proto
+    match sub {
+        "help" if n == 2 => say_help(mut out,called(d,a),DEBUG_HELP),
+        "digest" if n == 2 => { let x=digest_all(mut s.k); say_digest(mut out,x) },
+        "digest-value" => digest_values(s.k, d, a, n, mut out),
+        "sleep" if n == 3 => sleep_for(arg(d, a, 2), mut s, mut out),
+        "reload" => ask_reload(d, a, n, mut s, mut out),
+        "loadaof" => leave_chore(.Replay,mut s,mut out),
+        "populate" if n >= 3 && n <= 5 => populate(d,a,n,mut s,mut out,now),
+        "set-active-expire" if n == 3 => { s.dbg.naps=!is_on(arg(d,a,2)); s.k.naps=s.dbg.naps || s.dbg.paused; out.push_str("+OK\r\n") }
+        "pause-cron" if n == 3 => { s.dbg.paused=is_on(arg(d,a,2)); s.k.naps=s.dbg.naps || s.dbg.paused; out.push_str("+OK\r\n") }
+        "set-allow-access-expired" if n == 3 => { s.k.shows=is_on(arg(d,a,2)); out.push_str("+OK\r\n") }
+        "set-disable-deny-scripts" if n == 3 => { s.dbg.lets_scripts=is_on(arg(d,a,2)); out.push_str("+OK\r\n") }
+        "set-skip-checksum-validation" if n == 3 => { s.dbg.trusts=is_on(arg(d,a,2)); out.push_str("+OK\r\n") }
+        "protocol" if n == 3 => protocol(arg(d,a,2),proto,mut out),
+        "error" if n == 3 => {
+            out.push_str("-")
+            for c in arg(d,a,2) { out.push_byte(if c == 10 || c == 13 { 32 } else { c }) }
+            out.push_str("\r\n")
+        }
+        "log" if n == 3 => { let v=letters("DEBUG LOG: "); v.push_bytes(arg(d,a,2)); leave_chore(.Say { lines: [owned(v.view_of())] },mut s,mut out) }
+        "leak" if n == 3 => { s.dbg.leaked.push(owned(arg(d,a,2))); out.push_str("+OK\r\n") }
+        "object" if n == 3 => debug_object(key(d,a,2),mut s,mut out,now),
+        "sdslen" if n == 3 => sds_lengths(s.k, key(d, a, 2), mut out),
+        // No value is kept in these two forms.
+        "listpack" if n == 3 => say_fault(mut out,if live(mut s.k,key(d,a,2),now) == NONE { "no such key" } else { "Not a listpack encoded object." }),
+        "quicklist" if n == 3 || n == 4 => say_fault(mut out,if live(mut s.k,key(d,a,2),now) == NONE { "no such key" } else { "Not a quicklist encoded object." }),
+        "bitmap-raw" if n == 3 => raw_bitmap(mut s.k, key(d, a, 2), now, mut out),
+        "keymeta-aof-dump" if n == 3 => dump_key(key(d,a,2),true,mut s,mut out,now),
+        "change-repl-id" if n == 2 => {
+            s.r.stream=new_stream_name(mut s.k)
+            s.r.before=""
+            leave_chore(.Say { lines: [owned(b"Changing replication IDs after receiving DEBUG change-repl-id")] },mut s,mut out)
+        }
+        "replicate" if n >= 3 => {
+            let words=no_words_at_all()
+            for j in 2..n { words.push(owned(arg(d,a,j))) }
+            leave_chore(.Feed { words: move words },mut s,mut out)
+        }
+        "restart" | "crash-and-recover" => {
+            let ms=0i64
+            if n >= 3 { let .Some(v)=int(arg(d,a,2)) else { out.push_str(NOT_INT); return }; if v > 0 { ms=v } }
+            let wait=ms.to_u64()
+            leave_chore(if sub == "restart" { Chore.Restart { wait } } else { Chore.Crash { wait } },mut s,mut out)
+        }
+        "segfault" => leave_chore(.End { signal: 11, why: "" },mut s,mut out),
+        "panic" => leave_chore(.End { signal: 6, why: "DEBUG PANIC was asked for" },mut s,mut out),
+        "assert" => leave_chore(.End { signal: 6, why: "DEBUG ASSERT was asked for: 1 is not 2" },mut s,mut out),
+        "oom" => leave_chore(.End { signal: 6, why: "DEBUG OOM was asked for: Out Of Memory allocating 9223372036854775807 bytes!" },mut s,mut out),
+        "script" if n == 3 => debug_script(arg(d,a,1),arg(d,a,2),mut s,mut out),
+        "stringmatch-test" if n == 2 => { fuzz_matches(mut s.k); out.push_str("+Apparently Redis did not crash: test passed\r\n") }
+        "hotkeys-shift-start" if n == 3 => shift_hotkeys(arg(d, a, 2), mut s, mut out),
+        // The memory of clients has no limit here, and so there is nothing to show.
+        "client-eviction" if n == 2 => say_fault(mut out,"maxmemory-clients is disabled."),
+        "internal_secret" if n == 2 => if s.c.on { count(mut out,short_sum(s.k.cache.chain,letters(s.c.secret).view_of())) } else { say_fault(mut out,"Internal secret is missing") },
+        "htstats" if n >= 3 => database_table(arg(d, a, 2), proto, mut s.k, mut out),
+        "htstats-key" if n >= 3 => key_table(key(d, a, 2), proto, mut s.k, now, mut out),
+        "structsize" if n == 2 => text(mut out,"bits:64 "),
+        "defrag-frag-cache-stats" => verbatim(mut out,proto,letters("defrag_frag_cache_hits:0\r\n")),
+        "drop-cluster-packet-filter" if n == 3 => { let .Some(v)=int(arg(d,a,2)) else { out.push_str(NOT_INT); return }; s.dbg.drops=v; out.push_str("+OK\r\n") }
+        "clusterlink" if n == 5 && eq(arg(d,a,2),"kill") => cut_links(arg(d,a,3),arg(d,a,4),mut s,mut out),
+        "aof-flush-sleep" if n == 3 => { let v=number_at_start(arg(d,a,2)); s.dbg.doze=if v > 0 { v.to_u64() } else { 0 }; out.push_str("+OK\r\n") }
+        "aof-flush-force" if n == 4 => fail_log(d,a,mut s,mut out),
+        "repl-pause" if n == 3 => pause_copying(d,a,mut s,mut out),
+        "config-rewrite-force-all" if n == 2 => leave_chore(.Rewrite,mut s,mut out),
+        // What these change, or check, bcache does not have. Tests set them on their way to something else.
+        "keysizes-hist-assert" | "stream-stats-assert" | "allocsize-slots-assert" if n == 3 => out.push_str(if int(arg(d,a,2)) == .None { NOT_INT } else { "+OK\r\n" }),
+        "enable-keymeta-runtime-registration" | "reply-copy-avoidance" | "dict-resizing" if n == 3 => out.push_str("+OK\r\n"),
+        "set-crash-watchdog-timeout" if n == 3 => {
+            let .Some(v)=int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+            if v < 1 || v > 2147483647 { say_fault(mut out,"value is out of range, value must between 1 and 2147483647") } else { out.push_str("+OK\r\n") }
+        }
+        "quicklist-packed-threshold" if n == 3 => { let v=size(arg(d,a,2)); if v == NONE || v > 4293918720 { say_fault(mut out,"argument must be a memory value bigger than 1 and smaller than 4gb") } else { out.push_str("+OK\r\n") } }
+        "replybuffer" if n == 4 => {
+            if eq(arg(d,a,2),"peak-reset-time") { if !eq(arg(d,a,3),"never") && !eq(arg(d,a,3),"reset") && int(arg(d,a,3)) == .None { out.push_str(NOT_INT); return } }
+            else if !eq(arg(d,a,2),"resizing") { unknown_subcommand(mut out,arg(d,a,1),true,"DEBUG"); return }
+            out.push_str("+OK\r\n")
+        }
+        "mark-internal-client" if n < 4 => if n == 2 || eq(arg(d,a,2),"unmark") { out.push_str("+OK\r\n") } else { unknown_subcommand(mut out,arg(d,a,1),true,"DEBUG") },
+        "asm-failpoint" if n == 4 => if set_break(arg(d,a,2),arg(d,a,3),mut s) { out.push_str("+OK\r\n") } else { say_fault(mut out,"Failed to set ASM fail point") },
+        "asm-trim-method" if n >= 3 => if set_trims(arg(d,a,2),if n == 4 { number_at_start(arg(d,a,3)) } else { 0 },mut s) { out.push_str("+OK\r\n") } else { say_fault(mut out,"Failed to set ASM trim method") },
+        _ => unknown_subcommand(mut out,arg(d,a,1),true,"DEBUG"),
+    }
+}
+priv fn cut_links(way: [u8], id: [u8], mut s: State, mut out: std.bytes.Bytes) {
+    if !s.c.on { say_fault(mut out,"Debug option only available for cluster mode enabled setup!"); return }
+    for node in 0..s.c.nodes.len() {
+        if !eq(id,s.c.nodes[node].id) { continue }
+        let all=eq(way,"all")
+        let to=all || eq(way,"to")
+        let from=all || eq(way,"from")
+        if !to && !from { out.push_str("-ERR Unknown direction "); quote(mut out,way,NONE); out.push_str("\r\n"); return }
+        leave_chore(.Cut { node, to, from },mut s,mut out)
+        return
+    }
+    out.push_str("-ERR Unknown node "); quote(mut out,id,NONE); out.push_str("\r\n")
+}
+
+// DEBUG AOF-FLUSH-FORCE <error|stall> <0|1>
+priv fn fail_log(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes) {
+    let on=is_on(arg(d,a,3))
+    if eq(arg(d,a,2),"error") { s.dbg.broken=on }
+    else if eq(arg(d,a,2),"stall") { s.dbg.stalled=on }
+    else { unknown_subcommand(mut out,arg(d,a,1),true,"DEBUG"); return }
+    out.push_str("+OK\r\n")
+}
+
+priv fn pause_copying(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes) {
+    match setting_name(arg(d,a,2)) {
+        "clear" => { s.dbg.halts=false }
+        "after-fork" => { s.dbg.halts=true }
+        "before-rdb-channel" | "on-streaming-repl-buf" => {} // steps that copying does not have here
+        _ => { unknown_subcommand(mut out,arg(d,a,1),true,"DEBUG"); return }
+    }
+    out.push_str("+OK\r\n")
+}
+
+priv fn digest_values(k: Keyspace, d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) {
+    array(mut out,n-2)
+    // Keys that lapsed and are still there count, as they do in DEBUG DIGEST.
+    for j in 2..n { let x=blank_digest(); let i=seek(k.cache,key(d,a,j)); if i != NONE { digest_value(k,i,mut x) }; say_digest(mut out,x) }
+}
+
+priv fn sleep_for(time: [u8], mut s: State, mut out: std.bytes.Bytes) needs { Lua } {
+    let asked=leading_number(time)
+    let left=(asked*1000000.0)
+    while left >= 1.0 { let some=if left > 500000.0 { 500000.0 } else { left }; Lua.nap(some.to_u32()); left -= some }
+    let ms=(asked*1000.0)
+    if ms >= 1.0 { took_long(mut s,ms.to_u64()) }
+    out.push_str("+OK\r\n")
+}
+
+priv fn ask_reload(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let how=Reloading { merge: false, keep: false, skip: false }
+    for j in 2..n {
+        if eq(arg(d,a,j),"merge") { how.merge=true }
+        else if eq(arg(d,a,j),"noflush") { how.keep=true }
+        else if eq(arg(d,a,j),"nosave") { how.skip=true }
+        else { say_fault(mut out,"DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options."); return }
+    }
+    if !how.skip && s.snap.child != 0 { say_fault(mut out,SAVING); return }
+    leave_chore(.Reload { how },mut s,mut out)
+}
+
+priv fn sds_lengths(k: Keyspace, name: [u8], mut out: std.bytes.Bytes) {
+    let i=seek(k.cache,name)
+    if i == NONE { say_fault(mut out,"no such key"); return }
+    if kind(k,i) != TEXT || encoding_of(k,i) == "int" { say_fault(mut out,"Not an sds encoded string."); return }
+    // Name and value are in one piece of memory, which has no room to spare that belongs to either.
+    let (key_len,v)=(name_of(k.cache,i).len(),value_of(k.cache,i).len())
+    out.push_str("+key_sds_len:${key_len}, key_sds_avail:0, key_zmalloc: ${entry_bytes(k.cache,i)}, val_sds_len:${v}, val_sds_avail:0, val_zmalloc: 0\r\n")
+}
+
+priv fn raw_bitmap(mut k: Keyspace, name: [u8], now: u64, mut out: std.bytes.Bytes) {
+    let i=live(mut k,name,now)
+    if i == NONE { say_fault(mut out,"no such key"); return }
+    if kind(k,i) != BITMAP { out.push_str(WRONGTYPE); return }
+    let at=seat_at(k,i)
+    if k.bitmaps[at].len > longest(k) { say_fault(mut out,"bitmap length exceeds proto-max-bulk-len, cannot materialize"); return }
+    bulk(mut out,whole_bits(k.bitmaps[at]).view_of())
+}
+
+priv fn shift_hotkeys(time: [u8], mut s: State, mut out: std.bytes.Bytes) {
+    let .Some(ms)=int(time) else { out.push_str(NOT_INT); return }
+    if !s.o.hot.kept { say_fault(mut out,"HOTKEYS tracking was not started"); return }
+    // How long a session took that is over does not change.
+    if s.o.hot.on { s.o.hot.shift=s.o.hot.shift.saturating_add(ms) }
+    s.o.hot.began=moved_back(s.o.hot.began,ms)
+    out.push_str("+OK\r\n")
+}
+
+priv fn database_table(db: [u8], proto: u64, mut k: Keyspace, mut out: std.bytes.Bytes) {
+    let .Some(v)=int(db) else { out.push_str(NOT_INT); return }
+    if v < 0 || v.to_u64() >= k.databases { say_fault(mut out,"Out of range database"); return }
+    let home=k.db
+    turn_to(mut k,v.to_u64())
+    let t=std.bytes.Bytes.new()
+    t.push_str("[Dictionary HT]\n"); table_text(mut t,k.cache.slots.len(),k.cache.rows.len())
+    t.push_str("[Expires HT]\n dates are kept with the keys\n number of elements: "); t.push_u64(k.cache.dated); t.push_str("\n")
+    turn_to(mut k,home)
+    verbatim(mut out,proto,t)
+}
+
+priv fn key_table(name: [u8], proto: u64, mut k: Keyspace, now: u64, mut out: std.bytes.Bytes) {
+    let i=live(mut k,name,now)
+    if i == NONE { say_fault(mut out,"no such key"); return }
+    let big=if kind(k,i) == HASH || kind(k,i) == SET { k.hashes[seat_at(k,i)].big.to_u64() } else { 0 }
+    if big == 0 { say_fault(mut out,"The value stored at the specified key is not represented using an hash table"); return }
+    let t=std.bytes.Bytes.new()
+    table_text(mut t,k.bigs[big-1].table.slots.count,k.bigs[big-1].table.rows.count)
+    verbatim(mut out,proto,t)
+}
+
+// The wait after each key that is saved or loaded, which a setting asks for in microseconds. Below 0 it says that one in so many
+// keys waits for one, which nobody notices.
+priv fn rest(us: i64) needs { bcache.net.Mac } {
+    if us >= 1000 { let _ = bcache.net.ready(-1,(us/1000).to_i32()) }
+    else if us > 0 { let till=std.perf.now_ns()+us.to_u64()*1000; while std.perf.now_ns() < till {} }
+}
+/// Moves a time back by `ms`, or forward when that is negative, and stays where i64 can still count it.
+priv fn moved_back(at: u64, ms: i64) -> u64 {
+    let moved = at.to_i64().saturating_sub(ms)
+    if moved < 0 { 0 } else { moved.to_u64() }
+}
+priv fn table_text(mut t: std.bytes.Bytes, slots: u64, rows: u64) {
+    t.push_str(" table size: "); t.push_u64(slots); t.push_str("\n number of elements: "); t.push_u64(rows); t.push_str("\n")
+}
+// Keys named by number. Neither followers nor the log hear of them, and INFO does not count them as changes.
+priv fn populate(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let sizes=[0u64,0]
+    for (j,at) in [(0u64,2u64),(1,4)] {
+        if at >= n { continue }
+        let v=int(arg(d,a,at)) ?? -1
+        if v < 0 { say_fault(mut out,"value is out of range, must be positive"); return }
+        sizes[j]=v.to_u64()
+    }
+    let limit=s.k.limit
+    let dirty=s.k.dirty
+    s.k.limit=NONE
+    let prefix=arg(d,a,if n == 3 { 0 } else { 3 })
+    let end=prefix.find_byte(0,if prefix.len() < 127 { prefix.len() } else { 127 },0)
+    let name=std.bytes.Bytes.with_capacity(128)
+    let value=std.bytes.Bytes.with_capacity(32)
+    for j in 0..sizes[0] {
+        name.clear()
+        if n == 3 { name.push_str("key") } else { name.push_bytes(prefix[0..end]) }
+        name.push_str(":"); name.push_u64(j)
+        // Redis makes the names in a buffer of this size.
+        if name.len() > 127 { name.truncate(127) }
+        if quietly(mut s.k,name.view_of(),now) != NONE { continue }
+        value.clear()
+        value.push_str("value:"); value.push_u64(j)
+        if sizes[1] > 0 { if value.len() > sizes[1] { value.truncate(sizes[1]) } else { for _ in value.len()..sizes[1] { value.push_byte(0) } } }
+        store(mut s.k,name.view_of(),value.view_of(),0,now)
+    }
+    s.k.limit=limit
+    s.k.dirty=dirty
+    out.push_str("+OK\r\n")
+}
+priv fn protocol(what: [u8], proto: u64, mut out: std.bytes.Bytes) {
+    match setting_name(what) {
+        "string" => text(mut out,"Hello World"),
+        "integer" => count(mut out,12345),
+        "double" => score(mut out,proto,3.141),
+        "bignum" => if proto == 3 { out.push_str("(1234567999999999999999999999999999999\r\n") } else { text(mut out,"1234567999999999999999999999999999999") },
+        "null" => nil(mut out,proto),
+        "array" => { array(mut out,3); for j in 0u64..3 { count(mut out,j) } }
+        "set" => { unordered(mut out,proto,3); for j in 0u64..3 { count(mut out,j) } }
+        "map" => { pairs(mut out,proto,3); for j in 0u64..3 { count(mut out,j); yes_no(mut out,proto,j == 1) } }
+        "attrib" => {
+            if proto == 3 { out.push_str("|1\r\n"); text(mut out,"key-popularity"); array(mut out,2); text(mut out,"key:123"); count(mut out,90) }
+            text(mut out,"Some real reply following the attribute")
+        }
+        "push" => {
+            if proto != 3 { say_fault(mut out,"RESP2 is not supported by this command"); return }
+            // Redis sends what is pushed while a command runs after its reply.
+            text(mut out,"Some real reply following the push reply")
+            out.push_str(">2\r\n"); text(mut out,"server-cpu-usage"); count(mut out,42)
+        }
+        "true" => yes_no(mut out,proto,true),
+        "false" => yes_no(mut out,proto,false),
+        "verbatim" => verbatim(mut out,proto,letters("This is a verbatim\nstring")),
+        _ => say_fault(mut out,"Wrong protocol type name. Please use one of the following: string|integer|double|bignum|null|array|set|map|attrib|push|verbatim|true|false"),
+    }
+}
+// In place of an address there is the number of the key's row.
+priv fn debug_object(k: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let i=seek(s.k.cache,k)
+    if i == NONE { say_fault(mut out,"no such key"); return }
+    let v=std.bytes.Bytes.new()
+    put_value_of(mut v,s.k,i,false)
+    out.push_str("+Value at:0x"); out.push_hex(i,1,std.enc.Case.Lower)
+    out.push_str(" refcount:1 encoding:"); out.push_str(encoding_of(s.k,i))
+    out.push_str(" serializedlength:"); out.push_u64(v.len()-1)
+    out.push_str(" lru:"); out.push_u64(s.k.cache.rows[i].seen.to_u64()); out.push_str(" lru_seconds_idle:"); out.push_u64(age(s.k,i,now)*16/1000)
+    out.push_str("\r\n")
+}
+priv fn debug_script(sub: [u8], what: [u8], mut s: State, mut out: std.bytes.Bytes) {
+    let lines=no_words_at_all()
+    let name=small(what)
+    let one=what.len() == 40
+    if !one && !eq(what,"list") { unknown_subcommand(mut out,sub,true,"DEBUG"); return }
+    for sha in s.dbg.texts.keys() {
+        let body=s.dbg.texts.get_cloned(sha) ?? std.Vec.new<u8>()
+        if (one && sha.view_of() != name.view_of()) || !s.l.known.contains(sha) { continue }
+        let v=letters("SCRIPT SHA: ")
+        v.push_bytes(sha.view_of()); v.push_str("\n"); v.push_bytes(body.view_of())
+        lines.push(owned(v.view_of()))
+    }
+    if one && lines.len() == 0 { out.push_str(NO_SCRIPT); return }
+    leave_chore(.Say { lines: move lines },mut s,mut out)
+}
+// Names against patterns, both made of a few letters so that they often fit.
+priv fn fuzz_matches(mut s: Keyspace) {
+    let r=std.rand.seeded(std.crypto.SipKey.hash13(s.seed,b"patterns")+s.rolls)
+    s.rolls += 1
+    let few: [u8]="ab*?[]^-\\c"
+    for _ in 0u64..100000 {
+        let (p,t)=(std.Vec.new<u8>(),std.Vec.new<u8>())
+        for _ in 0..r.below(24) { p.push(few[r.below(few.len())]) }
+        for _ in 0..r.below(48) { t.push(few[r.below(few.len())]) }
+        let _ = matches(p,t)
+    }
+}
+
+// ---- what the event loop does
+
+// Does one piece of work and writes its reply. now: the clock of the round.
+priv fn do_chore(what: Chore, mut s: State, mut net: bcache.net.Net, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Fs, Lua, Outside, std.os.Libc, Disk, Drive, Begin, bcache.net.Mac, Twin, std.sys.Env, std.sys.ProcSys } {
+    match what {
+        .Say { lines } => { log_lines(lines); out.push_str("+OK\r\n") }
+        .Reload { how } => reload(how,mut s,mut out,now),
+        .Replay => replay_log(mut s,mut out,now),
+        .Restart { wait } => {
+            if !keep_everything(mut s,now) || !start_over(mut s,wait) { say_fault(mut out,"failed to restart the server. Check server logs.") }
+        }
+        .Crash { wait } => if !start_over(mut s,wait) { say_fault(mut out,"failed to restart the server. Check server logs.") },
+        .End { signal, why } => {
+            if why != "" { bcache.net.say("${why}\n") }
+            Twin.raise(signal)
+            out.push_str("+OK\r\n")
+        }
+        .Feed { words } => {
+            if s.r.feeding && !follows(s) {
+                let v=std.bytes.Bytes.new()
+                array(mut v,words.len())
+                for w in words { bulk(mut v,w) }
+                feed(mut s,mut net,v.view_of())
+            }
+            out.push_str("+OK\r\n")
+        }
+        .Rewrite => { let wrong=if s.g.file == "" { "Bad address" } else { rewrite_settings(s,true) }; if wrong == "" { out.push_str("+OK\r\n") } else { say_fault(mut out,"CONFIG-REWRITE-FORCE-ALL failed: ${wrong}") } }
+        .Debug { words: _ } => (), // see `answer_asks`
+        .Cut { node, to, from } => {
+            for (asked,id) in [(to,s.c.nodes[node].call.id),(from,s.c.nodes[node].back.id)] {
+                if !asked || id == 0 { continue }
+                for i in 1..bcache.net.places(net) { if bcache.net.id_of(net,i) == id { bcache.net.dismiss(mut net,i,id); break } }
+            }
+            out.push_str("+OK\r\n")
+        }
+    }
+}
+priv fn log_lines(lines: std.Vec<std.Vec<u8>>) needs { std.os.Libc } {
+    for w in lines { bcache.net.say("${std.text.from_utf8_lossy(w)}\n") }
+}
+// Saves everything, empties the databases, and reads it back. Without BC_SNAPSHOT it goes through a file that is gone afterwards.
+// The log and followers are told of it as of any other change: the end is the same, whatever lapsed meanwhile.
+priv fn reload(how: Reloading, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside, std.os.Libc, Disk, bcache.net.Mac } {
+    if !s.r.filled { out.push_str(LOADING); return }
+    let Reloading { merge, keep, skip } = how
+    if skip && !s.snap.on { bcache.net.say("DEBUG RELOAD NOSAVE: ${NO_SNAPSHOTS}\n"); say_fault(mut out,"Error trying to load the RDB dump, check server logs."); return }
+    let file=s.snap.path.clone()
+    if !s.snap.on { s.snap.path="bcache-reload-${s.f.process}.tmp" }
+    let path=s.snap.path.clone()
+    let good=skip || write_snapshot(mut s,now) == 0
+    if good && !skip && s.snap.on { let done=work_done(s.k); saved(mut s,true,done) }
+    let before=changes(s)
+    if !good { s.snap.path=file; out.push_str("-ERR\r\n"); return }
+    let fd=try { std.os.Libc.open(path,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)? } catch { std.os.Errno { code } => { bcache.net.say("DEBUG RELOAD: cannot open ${path}: ${reason(code)}\n"); -1 } }
+    if fd >= 0 {
+        pass_on(mut s)
+        if !keep {
+            let had=all_rows(s.k) > 0
+            clear_all(mut s.k)
+            if had && s.fx.on { emptied(mut s) }
+            flush_libraries(mut s)
+        }
+        s.dbg.merges=merge
+        good=load_snapshot(mut s,fd,path,now,|mut _s: State, _done: u64| -> bool { true })
+        s.dbg.merges=false
+        let _ = bcache.net.Mac.close(fd)
+        let home=s.client.db
+        turn_to(mut s.k,home)
+    } else { good=false }
+    if !s.snap.on { try { std.os.Libc.unlink(path)?; () } catch { std.os.Errno { code: _ } => () }; s.snap.path=file }
+    let done=work_done(s.k)
+    s.snap.mark=if done > before { done-before } else { 0 }
+    if !good { say_fault(mut out,"Error trying to load the RDB dump, check server logs."); return }
+    bcache.net.say("DB reloaded by DEBUG RELOAD\n")
+    out.push_str("+OK\r\n")
+}
+// Empties the databases and runs the log again.
+priv fn replay_log(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    let wrong="Error trying to load the AOF files, check server logs."
+    if !s.save.on { bcache.net.say("DEBUG LOADAOF: there is no log. Start the server with BC_SAVE set to a file name\n"); say_fault(mut out,wrong); return }
+    if settle_file(mut s,now) != 0 { say_fault(mut out,wrong); return }
+    // The rewrite goes by rows, which will be others. A walk that fills followers cannot go on either: they ask again.
+    if s.copy.busy && s.copy.away { drop_filling(mut s) }
+    while s.copy.busy { rewriting(mut s,now) }
+    clear_all(mut s.k)
+    drop_libraries(mut s)
+    let (home,said)=(s.client.db,s.save.synced)
+    // A log that starts in the first database does not say so.
+    s.client.db=0
+    turn_to(mut s.k,0)
+    let (entered,offset)=(s.client.entered,s.r.offset)
+    let good=if s.save.plain { load_files(mut s,now,|mut _s: State, _done: u64| -> bool { true }) } else { run_log(mut s,now,|mut _s: State, _done: u64| -> bool { true }) }
+    s.fx.replaying=false
+    s.client.entered=entered
+    s.r.offset=offset
+    s.save.synced=said
+    s.client.db=home
+    turn_to(mut s.k,home)
+    s.fx.out.clear()
+    s.save.told=0
+    retune(mut s)
+    if !good { say_fault(mut out,wrong); return }
+    bcache.net.say("Append Only File loaded by DEBUG LOADAOF\n")
+    out.push_str("+OK\r\n")
+}
+// The same program again in this process. It returns only when that is not possible.
+priv fn start_over(mut s: State, wait: u64) -> bool needs { std.os.Libc, Disk, bcache.net.Mac, Twin, std.sys.Env, std.sys.ProcSys } {
+    let env=std.sys.Env.snapshot()
+    let there=try { std.os.Libc.open(s.f.path,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)? } catch { std.os.Errno { code } => { bcache.net.say("DEBUG RESTART: cannot open ${s.f.path}: ${reason(code)}\n"); return false } }
+    let _ = bcache.net.Mac.close(there)
+    let left=wait
+    while left > 0 { let some=if left > 500 { 500 } else { left }; Disk.nap((some*1000).to_u32()); left -= some }
+    // Children would be nobody's, and what is open would stay open.
+    if s.snap.child != 0 { let _ = Twin.kill(s.snap.child,9) }
+    if s.aof.child != 0 { let _ = Twin.kill(s.aof.child,9) }
+    for (child,_) in s.r.twins { let _ = Twin.kill(child,9) }
+    for fd in 3..s.most+1024 { let _ = bcache.net.Mac.close(fd.to_i32()) }
+    try { std.sys.exec_replace(s.f.path,[s.f.path.clone()],env)? } catch { std.os.Errno { code: _ } => () }
+    Twin.leave(1)
+    false
+}
+
+// In Redis's words, so that tools which read them find what they know.
+priv const DEBUG_HELP: [str; 145] = [
+    " <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","AOF-FLUSH-SLEEP <microsec>","    Server will sleep before flushing the AOF, this is used for testing.",
+        "AOF-FLUSH-FORCE <ERROR|STALL> <0|1>","    ERROR: force the AOF flush to fail (set the AOF write error status).","    STALL: skip the AOF flush so the durable offset stalls (no error).","ASSERT",
+        "    Crash by assertion failed.","BITMAP-RAW <key>","    Return the raw byte materialization of a Roaring bitmap key.","CHANGE-REPL-ID","    Change the replication IDs of the instance.",
+        "    Dangerous: should be used only for testing the replication subsystem.","CONFIG-REWRITE-FORCE-ALL","    Like CONFIG REWRITE but writes all configuration options, including",
+        "    keywords not listed in original configuration file or default values.","CRASH-AND-RECOVER [<milliseconds>]","    Hard crash and restart after a <milliseconds> delay (default 0).","DIGEST",
+        "    Output a hex signature representing the current DB content.","INTERNAL_SECRET","    Return the cluster internal secret (hashed with crc16) or error if not in cluster mode.",
+        "DIGEST-VALUE <key> [<key> ...]","    Output a hex signature of the values of all the specified keys.","ERROR <string>",
+        "    Return a Redis protocol error with <string> as message. Useful for clients","    unit tests to simulate Redis errors.","LEAK <string>","    Create a memory leak of the input string.",
+        "LOG <message>","    Write <message> to the server log.","DEFRAG-FRAG-CACHE-STATS","    Return hits counters for the defrag-side fragmentation cache.","HTSTATS <dbid> [full]",
+        "    Return hash table statistics of the specified Redis database.","HTSTATS-KEY <key> [full]","    Like HTSTATS but for the hash table stored at <key>'s value.","KEYSIZES-HIST-ASSERT <0|1>",
+        "    Enable/disable keysizes histogram assertion after each command.","STREAM-STATS-ASSERT <0|1>","    Enable/disable INFO streams histogram assertion after each command.",
+        "    Arm on an exact state: tracking enabled at startup, an empty keyspace,","    or right after DEBUG RELOAD; a runtime enable fills in lazily.","KEYMETA-AOF-DUMP <key>",
+        "    Return a DUMP payload without KeyMeta for an AOF rewrite.","LOADAOF","    Flush the AOF buffers on disk and reload the AOF in memory.","REPLICATE <string>",
+        "    Replicates the provided string to replicas, allowing data divergence.","OBJECT <key>","    Show low level info about `key` and associated value.","DROP-CLUSTER-PACKET-FILTER <packet-type>",
+        "    Drop all packets that match the filtered type. Set to -1 allow all packets.","ENABLE-KEYMETA-RUNTIME-REGISTRATION <0|1>",
+        "    Allow keymeta class registration outside server startup (for testing).","OOM","    Crash the server simulating an out-of-memory error.","PANIC","    Crash the server simulating a panic.",
+        "POPULATE <count> [<prefix>] [<size>]","    Create <count> string keys named key:<num>. If <prefix> is specified then","    it is used instead of the 'key' prefix. These are not propagated to",
+        "    replicas. Cluster slots are not respected so keys not belonging to the","    current node can be created in cluster mode.","PROTOCOL <type>",
+        "    Reply with a test value of the specified type. <type> can be: string,","    integer, double, bignum, null, array, set, map, attrib, push, verbatim,","    true, false.","RELOAD [option ...]",
+        "    Save the RDB on disk and reload it back to memory. Valid <option> values:","    * MERGE: conflicting keys will be loaded from RDB.",
+        "    * NOFLUSH: the existing database will not be removed before load, but","      conflicting keys will generate an exception and kill the server.",
+        "    * NOSAVE: the database will be loaded from an existing RDB file.","    Examples:","    * DEBUG RELOAD: verify that the server is able to persist, flush and reload","      the database.",
+        "    * DEBUG RELOAD NOSAVE: replace the current database with the contents of an","      existing RDB file.","    * DEBUG RELOAD NOSAVE NOFLUSH MERGE: add the contents of an existing RDB",
+        "      file to the database.","RESTART [<milliseconds>]","    Graceful restart: save config, db, restart after a <milliseconds> delay (default 0).","SDSLEN <key>",
+        "    Show low level SDS string info representing `key` and value.","SEGFAULT","    Crash the server with sigsegv.","SET-ACTIVE-EXPIRE <0|1>",
+        "    Setting it to 0 disables expiring keys (and hash-fields) in background ","    when they are not accessed (otherwise the Redis behavior). Setting it","    to 1 reenables back the default.",
+        "SET-ALLOW-ACCESS-EXPIRED <0|1>","    Setting it to 0 prevents access to expired keys (and hash-fields),","    simulating the standard Redis behavior. Setting it to 1 allows",
+        "    access to expired keys (and hash-fields) without triggering deletion.","SET-CRASH-WATCHDOG-TIMEOUT <seconds>","    Seconds a crash report may run before the process is aborted (default 30).",
+        "QUICKLIST-PACKED-THRESHOLD <size>","    Sets the threshold for elements to be inserted as plain vs packed nodes",
+        "    Default value is 1GB, allows values up to 4GB. Setting to 0 restores to default.","SET-SKIP-CHECKSUM-VALIDATION <0|1>",
+        "    Enables or disables checksum checks for RDB files and RESTORE's payload.","SLEEP <seconds>","    Stop the server for <seconds>. Decimals allowed.","STRINGMATCH-TEST",
+        "    Run a fuzz tester against the stringmatchlen() function.","STRUCTSIZE","    Return the size of different Redis core C structures.","LISTPACK <key>",
+        "    Show low level info about the listpack encoding of <key>.","QUICKLIST <key> [<0|1>]","    Show low level info about the quicklist encoding of <key>.",
+        "    The optional argument (0 by default) sets the level of detail","CLIENT-EVICTION","    Show low level client eviction pools info (maxmemory-clients).","PAUSE-CRON <0|1>",
+        "    Stop periodic cron job processing.","REPLYBUFFER PEAK-RESET-TIME <NEVER||RESET|time>","    Sets the time (in milliseconds) to wait between client reply buffer peak resets.",
+        "    In case NEVER is provided the last observed peak will never be reset","    In case RESET is provided the peak reset time will be restored to the default value","REPLYBUFFER RESIZING <0|1>",
+        "    Enable or disable the reply buffer resize cron job","REPLY-COPY-AVOIDANCE <0|1>","    Enable/disable reply copy avoidance optimization.",
+        "REPL-PAUSE <clear|after-fork|before-rdb-channel|on-streaming-repl-buf>","    Pause the server's main process during various replication steps.","DICT-RESIZING <0|1>",
+        "    Enable or disable the main dict and expire dict resizing.","HOTKEYS-SHIFT-START <milliseconds>","    Move the start of the current HOTKEYS tracking <milliseconds> into the past.",
+        "SCRIPT <LIST|<sha>>","    Output SHA and content of all scripts or of a specific script with its SHA.","MARK-INTERNAL-CLIENT [UNMARK]",
+        "    Promote the current connection to an internal connection.","ASM-FAILPOINT <channel> <state>","    Set a fail point for the specified channel and state for cluster atomic slot migration.",
+        "ASM-TRIM-METHOD <default|none|active|bg> <active-trim-delay> ","    Disable trimming or force active/background trimming for cluster atomic slot migration.",
+        "    Active trim delay is used only when method is 'active'. If it is negative,","    active trim is disabled.","CLUSTERLINK KILL <to|from|all> <node-id>",
+        "    Kills the link based on the direction to/from (both) with the provided node.","HELP","    Print this help."]

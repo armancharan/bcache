@@ -1,0 +1,374 @@
+/// TLS 1.2: both sides of this package against each other, with every byte on the way open to change. tests/tls_tests.blood runs
+/// OpenSSL against them.
+namespace tls
+
+priv enum OltClient { New { hs: TlsHandshake }, Old { hs: OlderClient }, Done { s: OlderSession }, Newest { s: Session }, Gone }
+priv enum OltServer { New { hs: ServerHandshake }, Old { hs: OlderServer }, Done { s: OlderSession }, Newest { s: Session }, Gone }
+priv fn olt_end_client(move c: OltClient) {
+    match c { OltClient.New { hs } => { let _ = hs.abort() }, OltClient.Old { hs } => hs.abort(), OltClient.Done { s } => s.abort(), OltClient.Newest { s } => s.abort(), OltClient.Gone => () }
+}
+priv fn olt_end_server(move c: OltServer) {
+    match c { OltServer.New { hs } => { let _ = hs.abort() }, OltServer.Old { hs } => hs.abort(), OltServer.Done { s } => s.abort(), OltServer.Newest { s } => s.abort(), OltServer.Gone => () }
+}
+
+@derive(Copy)
+priv enum OltAct { Flip { at: u64, by: u8 }, Drop { from: u64, to: u64 }, Insert { record: [u8; 6] } }
+/// What is done to one flight on its way: 0 is the client's first, 1 the server's answer, 2 the client's second, 3 the server's last.
+priv struct OltHarm { priv flight: u64, priv act: OltAct }
+priv struct OltCase {
+    priv rsa: bool = false
+    priv suites: Vec<OlderSuite> = []
+    priv offer: Vec<OlderSuite> = []
+    priv client_order: bool = false
+    priv groups: Vec<Group> = []
+    /// Whether each side also has 1.3.
+    priv newest: bool = false
+    priv client_newest: bool = false
+    /// Sends the client to TLS 1.2 whatever it offered, as a server does that was shown another hello.
+    priv talked_down: bool = false
+    priv auth: ClientAuth = ClientAuth.Required
+    priv own: Vec<Vec<u8>> = []
+    priv names: Vec<str> = []
+    /// The client trusts nobody that the server could show.
+    priv strange: bool = false
+    priv chunk: u64 = 100000
+    priv harm: Option<OltHarm> = .None
+}
+priv struct OltEnd { priv client: str, priv server: str, priv peer: Option<ClientPeer>, priv sent: Vec<u64>, priv words: bool }
+
+priv fn olt_step_client(move c: OltClient, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> OltClient fails { Error } {
+    match c {
+        OltClient.New { hs } => match hs.step_any(mut rx, mut tx)? {
+            AnyProgress.NeedMore { hs: on } => OltClient.New { hs: move on }
+            AnyProgress.Older { hs: on } => olt_step_client(OltClient.Old { hs: move on }, mut rx, mut tx)?
+            AnyProgress.Established { session, .. } => OltClient.Newest { s: move session }
+        }
+        OltClient.Old { hs } => match hs.step(mut rx, mut tx)? {
+            OlderClientProgress.NeedMore { hs: on } => OltClient.Old { hs: move on }
+            OlderClientProgress.Established { session } => OltClient.Done { s: move session }
+        }
+        other => other
+    }
+}
+priv fn olt_step_server(move c: OltServer, mut peer: Option<ClientPeer>, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> OltServer fails { Error } {
+    match c {
+        OltServer.New { hs } => match hs.step(mut rx, mut tx)? {
+            ServerProgress.NeedMore { hs: on } => OltServer.New { hs: move on }
+            ServerProgress.Established { session, peer: p } => { peer = p.client; OltServer.Newest { s: move session } }
+        }
+        OltServer.Old { hs } => match hs.step(mut rx, mut tx)? {
+            OlderServerProgress.NeedMore { hs: on } => OltServer.Old { hs: move on }
+            OlderServerProgress.Established { session, client } => { peer = client; OltServer.Done { s: move session } }
+        }
+        other => other
+    }
+}
+priv fn olt_harm(harm: Option<OltHarm>, flight: u64, wire: std.bytes.Bytes) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let .Some(h) = harm else { b.push_bytes(wire.view_of()); return b }
+    if h.flight != flight { b.push_bytes(wire.view_of()); return b }
+    match h.act {
+        OltAct.Flip { at, by } => { for i in 0..wire.len() { b.push_byte(if i == at { wire.byte(i) ^ by } else { wire.byte(i) }) } }
+        OltAct.Drop { from, to } => { for i in 0..wire.len() { if i < from || i >= to { b.push_byte(wire.byte(i)) } } }
+        OltAct.Insert { record } => { b.push_bytes(record); b.push_bytes(wire.view_of()) }
+    }
+    b
+}
+
+priv fn olt_run(c: OltCase) -> OltEnd fails { Error, ServerConfigError, CertWriteError, CertRejected } {
+    let trust: TrustStore = if c.strange { TrustStore.new() } else { cat_roots()? }
+    trust.join(TrustStore.from_pem(RSRP_RSA2048_ROOT)?)
+    let ec = cat_leaf(CatLeaf { usage: 1, name: "server", hosts: ["one.example.test"] })?
+    let id = if c.rsa { ServerIdentity.any_from_pem(RSRP_RSA2048_CHAIN, RSRP_RSA2048_KEY, [])? } else { ServerIdentity { chain: [ec], key: ServerKey.p256(XWT_LEAF_KEY)? } }
+    let listener = TlsServer.from_config(ServerConfig { identities: [move id], groups: c.groups.clone(), ignore_sni: true, any_leaf: true, client_roots: .Some(cat_roots()?) })?
+    let rules = OlderRules { suites: c.suites.clone(), client_order: c.client_order, newest: c.newest }
+    let cfg = ClientConfig {
+        server_name: ServerName.Ip4 { addr: 0x7f000001 }, roots: trust, check_name: false, names: c.names.clone(), newest: c.client_newest,
+        older: if c.offer.len() == 0 { std.slice.to_vec(OLDER_SUITES) } else { c.offer.clone() },
+    }
+    let key = try { ServerKey.p256(XWT_LEAF_KEY)? } catch { err => { listener.close(); fail err } }
+    let own: Option<ServerIdentity> = if c.own.len() == 0 { key.wipe(); .None } else { .Some(ServerIdentity { chain: c.own.clone(), key: move key }) }
+    let client: OltClient = OltClient.New { hs: cat_client(move cfg, move own) }
+    let server: OltServer = OltServer.Gone
+    let chosen = false
+    let end = OltEnd { client: "", server: "", peer: .None, sent: [], words: false }
+    let (rx_c, rx_s) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let wire = std.bytes.Bytes.new()
+    for flight in 0..5u64 {
+        let out = std.bytes.Bytes.new()
+        let from: u64 = 0
+        let once = false
+        // Whoever is next gets what came in pieces, and once more nothing.
+        while from < wire.len() || !once {
+            once = true
+            let to: u64 = if wire.len() - from > c.chunk { from + c.chunk } else { wire.len() }
+            let part: [u8] = wire.view_of()[from..to]
+            from = to
+            if flight % 2 == 0 {
+                rx_c.push_bytes(part)
+                let now = std.mem.replace<OltClient>(mut client, OltClient.Gone)
+                let next: OltClient = try { olt_step_client(move now, mut rx_c, mut out)? } catch { err => { end.client = std.text.show(err); OltClient.Gone } }
+                olt_end_client(std.mem.replace<OltClient>(mut client, move next))
+            } else {
+                rx_s.push_bytes(part)
+                if !chosen {
+                    let asked: Option<bool> = if c.talked_down { Option.Some(true) } else { older_wanted(rx_s.view_of(), c.newest) }
+                    let .Some(older) = asked else { continue }
+                    chosen = true
+                    let first: OltServer = if older { OltServer.Old { hs: listener.older(rules, hex32(SHT_SERVER_SEED), c.auth, hs_at(1800000000)) } } else { OltServer.New { hs: listener.handshake_with(hex32(SHT_SERVER_SEED), c.auth, hs_at(1800000000)) } }
+                    olt_end_server(std.mem.replace<OltServer>(mut server, move first))
+                }
+                let now = std.mem.replace<OltServer>(mut server, OltServer.Gone)
+                let next: OltServer = try { olt_step_server(move now, mut end.peer, mut rx_s, mut out)? } catch { err => { end.server = std.text.show(err); OltServer.Gone } }
+                olt_end_server(std.mem.replace<OltServer>(mut server, move next))
+            }
+        }
+        wire = olt_harm(c.harm, flight, out)
+        end.sent.push(out.len())
+    }
+    if client is OltClient.Done { .. } { end.client = "1.2" }
+    if client is OltClient.Newest { .. } { end.client = "1.3" }
+    if server is OltServer.Done { .. } { end.server = "1.2" }
+    if server is OltServer.Newest { .. } { end.server = "1.3" }
+    let clients: Vec<OlderSession> = Vec.new_linear<OlderSession>()
+    let servers: Vec<OlderSession> = Vec.new_linear<OlderSession>()
+    match move client { OltClient.Done { s } => clients.push_linear(move s), other => olt_end_client(move other) }
+    match move server { OltServer.Done { s } => servers.push_linear(move s), other => olt_end_server(move other) }
+    if clients.len_linear() == 1 && servers.len_linear() == 1 { end.words = olt_talk(mut clients[0], mut servers[0]) && olt_talk(mut servers[0], mut clients[0]) }
+    clients.drain_with(|move s: OlderSession| { s.abort() })
+    servers.drain_with(|move s: OlderSession| { s.abort() })
+    listener.close()
+    end
+}
+/// Whether words that `a` seals, more than two records of them, come out of `b`.
+priv fn olt_talk(mut a: OlderSession, mut b: OlderSession) -> bool {
+    let said = std.bytes.Bytes.new()
+    for i in 0..40000u64 { said.push_byte((i % 251).to_u8()) }
+    let (wire, back, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    if a.seal(said.view_of(), mut wire) is .Err(_) { return false }
+    if wire.len() > older_sealed_len(said.len()) { return false }
+    let at: u64 = 0
+    while at < wire.len() {
+        let (n, what) = try { b.open_from(wire.view_of()[at..wire.len()], mut plain, mut back)? } catch { _ => { return false } }
+        if what != Opened.Data { return false }
+        at += n
+    }
+    plain.view_of().eq(said.view_of()) && back.len() == 0
+}
+priv fn olt_alice() -> Vec<Vec<u8>> fails { CertWriteError } { [cat_leaf(CatLeaf { hosts: ["b.example.test"] })?] }
+priv fn olt_rule(rule: Rule, at: Phase) -> str { std.text.show(Error.Protocol { rule, at }) }
+priv fn olt_alert(code: u8, at: Phase) -> str { std.text.show(Error.Alert { code, at }) }
+
+test "the PRF gives the published bytes" {
+    let out: [u8; 100] = [0; 100]
+    old_prf(HashAlg.Sha256, hex("9bbe436ba940f017b17652849a71db35").view_of(), "test label", hex("a0ba9f936cda3118").view_of(), hex("27a6f796ffd5198c").view_of(), mut out)
+    assert out.eq(hex("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66").view_of())
+    old_prf(HashAlg.Sha384, hex("b80b733d6ceefcdc71566ea48e5567df").view_of(), "test label", hex("cd665cf6a8447dd6ff8b27555edb7465").view_of(), "", mut out)
+    assert out.eq(hex("7b0c18e9ced410ed1804f2cfa34a336a1c14dffb4900bb5fd7942107e81c83cde9ca0faa60be9fe34f82b1233c9146a0e534cb400fed2700884f9dc236f80edd8bfa961144c9e8d792eca722a7b32fc3d416d473ebc2c5fd4abfdad05d9184259b5bf8cd").view_of())
+}
+
+test "every suite and group of TLS 1.2 carries words both ways, in one piece and byte by byte" {
+    for s in OLDER_SUITES {
+        for g in [Group.X25519, Group.Secp256r1] {
+            for auth in [ClientAuth.Required, ClientAuth.None] {
+                let end = olt_run(OltCase { rsa: s.is_rsa(), suites: [s], groups: [g], auth, own: olt_alice()? })?
+                assert end.client == "1.2" && end.server == "1.2" && end.words
+                assert (end.peer is .Some(p) && p.common_name is .Some(n) && n == "alice") == (auth == ClientAuth.Required)
+            }
+        }
+    }
+    for chunk in [1u64, 5, 333] {
+        let end = olt_run(OltCase { chunk, own: olt_alice()?, client_newest: true })?
+        assert end.client == "1.2" && end.server == "1.2" && end.words
+    }
+}
+
+test "1.3 is taken when both have it, and each side falls back to what the other has" {
+    let own = olt_alice()?
+    for (server, client, want) in [(true, true, "1.3"), (true, false, "1.2"), (false, true, "1.2"), (false, false, "1.2")] {
+        let end = olt_run(OltCase { newest: server, client_newest: client, own: own.clone() })?
+        assert end.client == want && end.server == want
+        assert end.peer is .Some(_)
+    }
+}
+
+test "a client that was talked down to 1.2 sees it and leaves" {
+    let end = olt_run(OltCase { newest: true, client_newest: true, talked_down: true, own: olt_alice()? })?
+    assert end.client == olt_rule(Rule.IllegalParameter, Phase.ServerHello)
+    assert end.server == olt_alert(47, Phase.Certificate)
+}
+
+priv fn olt_choice(order: bool, suites: Vec<OlderSuite>) -> u16 fails { RuleBroken } {
+    let plan = HelloPlan { cfg: ClientConfig { server_name: ServerName.Ip4 { addr: 1 }, roots: TrustStore.new(), newest: false, older: [OlderSuite.RsaAes128, OlderSuite.EcdsaAes128, OlderSuite.EcdsaChaCha20, OlderSuite.EcdsaAes256] }, seed: hex32(SHT_CLIENT_SEED), now: hs_at(1800000000) }
+    let msg = std.bytes.Bytes.new()
+    client_hello(plan, Group.X25519, "", mut msg)
+    let cfg = SharedServerConfig { identities: [SharedServerIdentity { chain: [], key: SharedServerKey { kind: ServerKeyKind.P256, secret: std.bytes.Bytes.new() }, names: [] }], fallback: .None, alpn: [], suites: [], groups: [], client_order: false, ignore_sni: true, client_roots: .None }
+    old_choose(cfg, OlderRules { suites: suites.clone(), client_order: order, newest: false }, msg.view_of())?.suite.code()
+}
+
+test "the order of suites is the server's, or the client's when it says so" {
+    let own = olt_alice()?
+    assert olt_choice(false, [])? == 0xc02c
+    assert olt_choice(true, [])? == 0xc02b
+    assert olt_choice(false, [OlderSuite.EcdsaChaCha20, OlderSuite.EcdsaAes128])? == 0xcca9
+    assert olt_choice(true, [OlderSuite.EcdsaChaCha20, OlderSuite.EcdsaAes256])? == 0xcca9
+    // What only the other kind of key could do is not chosen.
+    let none = olt_run(OltCase { offer: [OlderSuite.RsaAes128], own })?
+    assert none.server == olt_rule(Rule.NoCommonSuite, Phase.ClientHello) && none.client == olt_alert(40, Phase.ServerHello)
+}
+
+test "certificates are judged in 1.2 as in 1.3" {
+    let cases: Vec<(Vec<u8>, CertError)> = [
+        (cat_leaf(CatLeaf { usage: 1 })?, CertError.ExtendedKeyUsage),
+        (cat_leaf(CatLeaf { to: 1799999999 })?, CertError.Expired),
+        (cat_leaf(CatLeaf { from: 1800000001 })?, CertError.NotYetValid),
+        (cat_leaf(CatLeaf { issuer: XWT_LEAF_KEY })?, CertError.BadSignature),
+        (cat_leaf(CatLeaf { issuer_name: "another root" })?, CertError.UnknownIssuer),
+    ]
+    for (cert, fault) in cases {
+        for auth in [ClientAuth.Required, ClientAuth.Optional] {
+            let end = olt_run(OltCase { auth, own: [cert.clone()] })?
+            assert end.server == std.text.show(Error.Cert { fault, depth: 0 })
+            assert end.client == olt_alert(fault.alert().code(), Phase.Finished)
+        }
+    }
+    let free = olt_run(OltCase { auth: ClientAuth.Optional })?
+    assert free.server == "1.2" && free.client == "1.2" && free.peer is .None
+    let bound = olt_run(OltCase {})?
+    assert bound.server == olt_rule(Rule.CertificateRequired, Phase.Certificate) && bound.client == olt_alert(40, Phase.Finished)
+    // The client's side: another authority, and names.
+    let own = olt_alice()?
+    let stranger = olt_run(OltCase { own: own.clone(), strange: true })?
+    assert stranger.client == std.text.show(Error.Cert { fault: CertError.UnknownIssuer, depth: 0 }) && stranger.server == olt_alert(48, Phase.Certificate)
+    let named = olt_run(OltCase { own: own.clone(), names: ["one.example.test"] })?
+    assert named.client == "1.2" && named.server == "1.2"
+    let misnamed = olt_run(OltCase { own, names: ["two.example.test"] })?
+    assert misnamed.client == std.text.show(Error.Cert { fault: CertError.NameMismatch, depth: 0 }) && misnamed.server == olt_alert(42, Phase.Certificate)
+}
+
+test "a certificate with another's key gets nobody in" {
+    // The right certificate, but the key that signs is not its own.
+    let trust = cat_roots()?
+    let cfg = ClientConfig { server_name: ServerName.Ip4 { addr: 0x7f000001 }, roots: trust, check_name: false, newest: false, older: std.slice.to_vec(OLDER_SUITES) }
+    let chain = olt_alice()?
+    let key = ServerKey.p256(XWT_CA_KEY)?
+    let listener = try { cat_server(false, [])? } catch { err => { key.wipe(); fail err } }
+    let client = cat_client(move cfg, .Some(ServerIdentity { chain, key: move key }))
+    let server = listener.older(OlderRules { newest: false }, hex32(SHT_SERVER_SEED), ClientAuth.Optional, hs_at(1800000000))
+    listener.close()
+    let (up, down, rx_c, rx_s) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let c: OltClient = olt_step_client(OltClient.New { hs: move client }, mut rx_c, mut up) ?? OltClient.Gone
+    let peer: Option<ClientPeer> = .None
+    let s: OltServer = olt_step_server(OltServer.Old { hs: move server }, mut peer, mut up, mut down) ?? OltServer.Gone
+    olt_end_client(olt_step_client(move c, mut down, mut up) ?? OltClient.Gone)
+    let said = try { olt_end_server(olt_step_server(move s, mut peer, mut up, mut down)?); "in" } catch { err => std.text.show(err) }
+    assert said == olt_rule(Rule.BadCertificateVerify, Phase.CertificateVerify)
+}
+
+test "no byte of a handshake in 1.2 can be changed" {
+    let own = olt_alice()?
+    let whole = olt_run(OltCase { own: own.clone() })?
+    assert whole.client == "1.2" && whole.server == "1.2"
+    for flight in 0..4u64 {
+        let at: u64 = 0
+        while at < whole.sent[flight] {
+            // The version in the header of a record says nothing before the hellos (RFC 5246 §E.1).
+            if flight < 2 && (at == 1 || at == 2) { at += 1; continue }
+            let end = olt_run(OltCase { own: own.clone(), harm: .Some(OltHarm { flight, act: OltAct.Flip { at, by: (1u32 << (at % 8).to_u32()).to_u8() } }) })?
+            assert end.client != "1.2" || end.server != "1.2"
+            at += if flight == 1 { 7 } else { 3 }
+        }
+    }
+}
+
+test "messages that are left out or come too soon end the handshake" {
+    let own = olt_alice()?
+    // The keys change before there are any, on either side.
+    for flight in [0u64, 1, 2, 3] {
+        let end = olt_run(OltCase { own: own.clone(), harm: .Some(OltHarm { flight, act: OltAct.Insert { record: DUMMY_CCS } }) })?
+        assert end.client != "1.2" || (flight == 3 && end.client != "1.2") || end.server != "1.2"
+        if flight == 1 { assert end.client == olt_rule(Rule.BadChangeCipherSpec, Phase.ServerHello) }
+        if flight == 2 { assert end.server == olt_rule(Rule.BadChangeCipherSpec, Phase.Certificate) }
+    }
+    // The client's change of keys and Finished without what comes before, and without the change.
+    let sent = olt_run(OltCase { own: own.clone() })?.sent
+    let last: u64 = sent[2] - (5 + 8 + 16 + 16)
+    let bare = olt_run(OltCase { own: own.clone(), harm: .Some(OltHarm { flight: 2, act: OltAct.Drop { from: 0, to: last - 6 } }) })?
+    assert bare.server == olt_rule(Rule.BadChangeCipherSpec, Phase.Certificate)
+    let clear = olt_run(OltCase { own: own.clone(), harm: .Some(OltHarm { flight: 2, act: OltAct.Drop { from: last - 6, to: last } }) })?
+    assert clear.server != "1.2" && clear.client != "1.2"
+    let cut = olt_run(OltCase { own, harm: .Some(OltHarm { flight: 2, act: OltAct.Drop { from: sent[2] - 1, to: sent[2] } }) })?
+    assert cut.server == "" && cut.client == ""
+}
+
+priv fn olt_half(client: bool) -> OldHalf { old_half(OlderSuite.EcdsaAes256, [7; 48], [1; 32], [2; 32], client) }
+priv fn olt_line(client: bool) -> OlderSession { OlderSession { guard: SessionGuard { live: 1 }, read: olt_half(!client), write: olt_half(client), peer_closed: false, dead: false, idle: 0, role: if client { ConnectionRole.Client } else { ConnectionRole.Server } } }
+priv fn olt_read(all: Vec<std.bytes.Bytes>, list: [u64]) -> str {
+    let b = olt_line(false)
+    let (plain, back) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let said = ""
+    for r in list { said = try { let (_, what) = b.open_from(all[r].view_of(), mut plain, mut back)?; std.text.show(what) } catch { err => std.text.show(err) } }
+    b.abort()
+    said
+}
+
+test "an established line in 1.2 refuses records that are changed, repeated, left out or that begin again" {
+    let records = std.Vec.new<std.bytes.Bytes>()
+    let a = olt_line(true)
+    for i in 0..3u64 { let b = std.bytes.Bytes.new(); let _ = a.seal("word ${i}", mut b); records.push(b) }
+    let hello = std.bytes.Bytes.new()
+    a.write.seq = 3
+    old_say(mut a, [HS_CLIENT_HELLO, 0, 0, 0], mut hello)
+    let bye = std.bytes.Bytes.new()
+    a.write.seq = 1
+    a.close_notify_in_place(mut bye)
+    assert a.seal("more", mut bye) is .Err(_)
+    a.abort()
+    records.push(hello)
+    records.push(bye)
+    let mac = olt_rule(Rule.BadRecordMac, Phase.Connected)
+    assert olt_read(records, [0, 1, 2]) == std.text.show(Opened.Data)
+    assert olt_read(records, [1]) == mac
+    assert olt_read(records, [0, 0]) == mac
+    assert olt_read(records, [0, 2]) == mac
+    for at in 0..records[0].len() {
+        let bad = std.bytes.Bytes.new()
+        for i in 0..records[0].len() { bad.push_byte(if i == at { records[0].byte(i) ^ 4 } else { records[0].byte(i) }) }
+        records.push(bad)
+        assert olt_read(records, [5]) != std.text.show(Opened.Data)
+        let _ = records.try_pop()
+    }
+    assert olt_read(records, [0, 1, 2, 3]) == olt_rule(Rule.Renegotiation, Phase.Connected)
+    assert olt_read(records, [0, 4]) == std.text.show(Opened.PeerClosed)
+    assert olt_read(records, [4]) == mac
+    // After a fault nothing is read or sealed any more.
+    assert olt_read(records, [1, 0]) == olt_rule(Rule.SeqOverflow, Phase.Connected)
+}
+
+priv fn olt_hello(newest: bool, older: bool) -> std.bytes.Bytes {
+    let plan = HelloPlan { cfg: ClientConfig { server_name: ServerName.Ip4 { addr: 1 }, roots: TrustStore.new(), newest, older: if older { std.slice.to_vec(OLDER_SUITES) } else { [] } }, seed: hex32(SHT_CLIENT_SEED), now: hs_at(1800000000) }
+    let (msg, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    client_hello(plan, Group.X25519, "", mut msg)
+    push_plain_record(RecordKind.Handshake, 0x0301, msg.view_of(), mut out)
+    out
+}
+
+test "a hello decides the version when all of it is there" {
+    assert older_wanted(olt_hello(true, true).view_of(), true) == .Some(false)
+    assert older_wanted(olt_hello(true, false).view_of(), true) == .Some(false)
+    assert older_wanted(olt_hello(false, true).view_of(), true) == .Some(true)
+    assert older_wanted(olt_hello(true, true).view_of(), false) == .Some(true)
+    let whole = olt_hello(false, true)
+    for n in 0..whole.len() { assert older_wanted(whole.view_of()[0..n], true) is .None }
+    // What is no hello goes to a machine that says so.
+    assert older_wanted("GET / HTTP/1.0", true) == .Some(false)
+    assert older_wanted("GET / HTTP/1.0", false) == .Some(true)
+    // A hello may come in crumbs, but not in any number of them.
+    let crumbs = std.bytes.Bytes.new()
+    for i in 5..whole.len() { push_plain_record(RecordKind.Handshake, 0x0301, whole.view_of()[i..i + 1], mut crumbs) }
+    assert older_wanted(crumbs.view_of(), true) == .Some(true)
+    let endless = std.bytes.Bytes.new()
+    for i in 0..OLD_PIECES { push_plain_record(RecordKind.Handshake, 0x0301, if i == 0 { [HS_CLIENT_HELLO] } else if i == 2 { [0x20u8] } else { [0u8] }, mut endless) }
+    assert older_wanted(endless.view_of()[0..endless.len() - 1], true) is .None
+    assert older_wanted(endless.view_of(), true) == .Some(false)
+}

@@ -1,0 +1,356 @@
+namespace bcache;
+// Turns each executed command into commands that have the same effect whenever they are run again:
+// times become dates, random choices become the removals made, lapsed and evicted keys become
+// deletions. What happens to the result is not decided here.
+// out: the effects so far, as commands in the client protocol. was, edits: s.k.dirty and s.k.edits before the command
+// being run. extra: what a command that chose at random reports itself. lost: keys that lapsed or
+// were evicted during the command. wrote: the current input changed something. replaying: the log is being read.
+priv struct Effects {
+    priv messages: bool, priv on: bool, priv out: std.bytes.Bytes, priv was: u64, priv edits: u64,
+    priv extra: std.bytes.Bytes, priv lost: std.Vec<std.Vec<u8>>, priv wrote: bool, priv replaying: bool,
+    priv db: u64, // the database that the last one was for
+}
+
+priv const GROUP: u64 = 512 // the most members in one command
+priv const PIECE: u64 = 262144 // and about the most bytes
+
+priv fn new_effects() -> Effects {
+    Effects { messages: false, on: false, out: std.bytes.Bytes.new(), was: 0, edits: 0, extra: std.bytes.Bytes.new(), lost: std.Vec.new<std.Vec<u8>>(), wrote: false, replaying: false, db: 0 }
+}
+
+priv fn word(mut out: std.bytes.Bytes, w: str) { out.push_str("$$"); out.push_u64(w.len()); out.push_str("\r\n"); out.push_str(w); out.push_str("\r\n") }
+priv fn deletion(mut out: std.bytes.Bytes, key: [u8]) { array(mut out,2); word(mut out,"DEL"); bulk(mut out,key) }
+// The removal of a key that its command did not ask for by name. Followers of Redis's stream see which word the setting picks.
+priv fn removal(mut out: std.bytes.Bytes, s: State, key: [u8]) {
+    if knob_text(s,row_of("lazyfree-lazy-server-del")) != "yes" { deletion(mut out,key); return }
+    array(mut out,2); word(mut out,"UNLINK"); bulk(mut out,key)
+}
+priv fn dated(mut out: std.bytes.Bytes, s: Keyspace, key: [u8], expiry: u64) {
+    dated_prefix(mut out,s,key,expiry,3)
+}
+priv fn dated_prefix(mut out: std.bytes.Bytes, s: Keyspace, key: [u8], expiry: u64, words: u64) {
+    array(mut out,words)
+    word(mut out,"PEXPIREAT"); bulk(mut out,key); bulk(mut out,day_of(s,expiry).view_of())
+}
+// A deadline as a time of day in ms.
+priv fn day_of(s: Keyspace, expiry: u64) -> std.bytes.Bytes {
+    let last: u64 = 9223372036854775807
+    let t=std.bytes.Bytes.with_capacity(20)
+    t.push_u64(if expiry > last-s.base { last } else { expiry+s.base })
+    t
+}
+
+// Where each member of a packed sorted set starts. A large one is read by rank instead.
+priv fn ranks(s: Keyspace, h: At<Zsets>) -> std.Vec<u64> {
+    if s.zsets[h.at].big != 0 { return std.Vec.new<u64>() }
+    let v=std.Vec.with_capacity<u64>(ranked_count(s,h))
+    let d=zset_flat(s,h)
+    let width=zset_width(s,h)
+    let i=0u64
+    while i < d.len() { v.push(i); i=next_member(d,width,i) }
+    v
+}
+
+/// Writes what the entry holds from item `from` on, in one command, and says where to go on: NONE
+/// after the last item, which is followed by the date.
+priv fn portion(s: Keyspace, i: u64, from: u64, mut out: std.bytes.Bytes) -> u64 {
+    let key = name_of(s.cache, i)
+    let sort = kind(s, i)
+    let next = match sort {
+        TEXT => text_portion(s, i, key, mut out),
+        BITMAP => bitmap_portion(s, i, key, mut out),
+        STREAM => x_portion(mut out, key, s.streams[slot<Streams>(s, i).at], from),
+        ARRAY => array_portion(mut out, key, s.arrays[slot<Arrays>(s, i).at], from),
+        VECTORS => vectors_portion(mut out, key, s.vectors[slot<VectorSets>(s, i).at], from, V_WHOLE),
+        LIST => list_portion(s, At<Lists> { at: seat_at(s, i) }, key, from, mut out),
+        ZSET => ranking_portion(s, At<Zsets> { at: seat_at(s, i) }, key, from, mut out),
+        _ => members_portion(s, At<Hashes> { at: seat_at(s, i) }, sort == HASH, key, from, mut out),
+    }
+    if next != NONE { return next }
+    let due = expiry(s, i)
+    // SET has its date with it.
+    if due != 0 && sort != TEXT { dated(mut out, s, key, due) }
+    NONE
+}
+priv fn text_portion(s: Keyspace, i: u64, key: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let due = expiry(s, i)
+    array(mut out, if due == 0 { 3 } else { 5 })
+    word(mut out, "SET")
+    bulk(mut out, key)
+    bulk(mut out, value_of(s.cache, i))
+    if due != 0 {
+        word(mut out, "PXAT")
+        bulk(mut out, day_of(s, due).view_of())
+    }
+    NONE
+}
+priv fn bitmap_portion(s: Keyspace, i: u64, key: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let v = std.bytes.Bytes.new()
+    put_value_of(mut v, s, i, false)
+    restoring(mut out, key, mut v, ARRAY_VERSION)
+    NONE
+}
+/// Whether one more item goes into the command that has those from `from` to `to`.
+priv fn item_fits(total: u64, from: u64, to: u64, bytes: u64) -> bool {
+    to < total && to-from < GROUP && bytes < PIECE
+}
+/// The command that adds `items` items of `width` arguments each.
+priv fn adding(mut out: std.bytes.Bytes, name: str, key: [u8], items: u64, width: u64, args: std.bytes.Bytes) {
+    array(mut out, 2+items*width)
+    word(mut out, name)
+    bulk(mut out, key)
+    out.push_bytes(args.view_of())
+}
+priv fn list_portion(s: Keyspace, list: At<Lists>, key: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
+    let total = length(s, list)
+    let inner = std.bytes.Bytes.new()
+    let spot_at = ListSpot { block: 0, at: 0 }
+    if from < total { spot_at = item_spot(s,list,from) }
+    let to = from
+    while item_fits(total, from, to, inner.len()) {
+        let digits=no_digits()
+        bulk(mut inner, item_value(s,list,spot_at,mut digits))
+        spot_at = item_next(s,list,spot_at)
+        to += 1
+    }
+    adding(mut out, "RPUSH", key, to-from, 1, inner)
+    if to < total { to } else { NONE }
+}
+priv fn ranking_portion(s: Keyspace, ranking: At<Zsets>, key: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
+    let total = ranked_count(s, ranking)
+    let spots = ranks(s, ranking)
+    let inner = std.bytes.Bytes.new()
+    let to = from
+    let big = s.zsets[ranking.at].big.to_u64()
+    let p = if big != 0 && from < total { ranked(s.rankings[big-1],from) } else { Rung { group: 0, leaf: 0, at: 0, index: 0 } }
+    while item_fits(total, from, to, inner.len()) {
+        if big == 0 {
+            let d = zset_flat(s,ranking)
+            let width=zset_width(s,ranking)
+            bulk(mut inner, score_text(packed_score(d,width,spots[to])).view_of())
+            bulk(mut inner, packed_name(d,width,spots[to]))
+        } else {
+            let i = stand_place(s.rankings[big-1],p)
+            bulk(mut inner, score_text(place_score(s.rankings[big-1],i)).view_of())
+            bulk(mut inner, place_name(s.rankings[big-1],i))
+            p = onward(s.rankings[big-1],p,false)
+        }
+        to += 1
+    }
+    adding(mut out, "ZADD", key, to-from, 2, inner)
+    if to < total { to } else { NONE }
+}
+/// The fields of a hash or the members of a set, followed by the dates of those that have one.
+priv fn members_portion(s: Keyspace, held: At<Hashes>, hash: bool, key: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
+    let total = members(s, held)
+    let spots = places(s, held)
+    let inner = std.bytes.Bytes.new()
+    let to = from
+    while item_fits(total, from, to, inner.len()) {
+        let digits = no_digits()
+        bulk(mut inner, member_in(s, held, spot(spots, to), mut digits))
+        if hash { bulk(mut inner, value_in(s, held, spot(spots, to))) }
+        to += 1
+    }
+    adding(mut out, if hash { "HSET" } else { "SADD" }, key, to-from, if hash { 2 } else { 1 }, inner)
+    if is_dated(s, held) {
+        for j in from..to {
+            let digits = no_digits()
+            let name = member_in(s, held, spot(spots, j), mut digits)
+            if date_at(s, held, j) != 0 { field_dated(mut out, !hash, s, key, held, [name]) }
+        }
+    }
+    if to < total { to } else { NONE }
+}
+
+// Everything at one key, replacing whatever was there.
+priv fn entire(s: Keyspace, key: [u8], mut out: std.bytes.Bytes) {
+    deletion(mut out,key)
+    let i=seek(s.cache,key)
+    if i == NONE { return }
+    let at: u64 = 0
+    while at != NONE { at=portion(s,i,at,mut out) }
+    blessing(s,key,mut out)
+}
+
+// The same for a value that came from elsewhere. A stream that remembers names goes in one piece, as DUMP has it: Redis takes no name
+// by a command when its entry is gone, and commands do not tell how many names there were.
+priv fn exactly(s: Keyspace, key: [u8], mut out: std.bytes.Bytes) {
+    let i=seek(s.cache,key)
+    if i == NONE || kind(s,i) != STREAM || plain_stream(s.streams[slot<Streams>(s,i).at]) || s.streams[slot<Streams>(s,i).at].bytes > V_WHOLE { entire(s,key,mut out); return }
+    deletion(mut out,key)
+    let v=std.bytes.Bytes.new()
+    put_value_of(mut v,s,i,false)
+    restoring(mut out,key,mut v,version_of(s,i))
+    if expiry(s,i) != 0 { dated(mut out,s,key,expiry(s,i)) }
+    blessing(s,key,mut out)
+}
+
+priv fn restoring(mut out: std.bytes.Bytes, key: [u8], mut v: std.bytes.Bytes, version: u64) {
+    v.push_byte(version.to_u8())
+    for _ in 0u64..9 { v.push_byte(0) } // no checksum
+    array(mut out,4); word(mut out,"RESTORE"); bulk(mut out,key); word(mut out,"0"); bulk(mut out,v.view_of())
+}
+
+/// Propagate expired fields before lost keys. Most commands have neither.
+@inline
+priv fn pass_on(mut s: State) {
+    if s.k.faded.len() > 0 { pass_fields(mut s) }
+    if s.k.lapsed.len() > 0 { pass_losses(mut s) }
+}
+
+priv fn pass_fields(mut s: State) {
+    let fields = std.mem.replace(mut s.k.faded, std.Vec.new<(u64, std.Vec<u8>, std.Vec<u8>, bool)>())
+    let home = s.k.db
+    for (db, key, name, set) in fields {
+        if !s.fx.on { continue }
+        turn_to(mut s.k, db)
+        aim(mut s)
+        field_gone(mut s.fx.out, set, key, name)
+        follow_fade(mut s, set, key, name)
+    }
+    turn_to(mut s.k, home)
+}
+
+/// Wake waiters even when neither the log nor a follower needs the deletion.
+priv fn pass_losses(mut s: State) {
+    let names = std.mem.replace(mut s.k.lapsed, std.Vec.new<(u64, std.Vec<u8>)>())
+    let home = s.k.db
+    for (db, name) in names {
+        turn_to(mut s.k, db)
+        touch(mut s, name)
+        if !s.fx.on { continue }
+        aim(mut s)
+        deletion(mut s.fx.out, name)
+        follow_loss(mut s, name)
+        if db == home { s.fx.lost.push(name.clone()) }
+    }
+    turn_to(mut s.k, home)
+}
+
+// Members removed by a random choice.
+priv fn picked(mut s: State, key: [u8], names: std.Vec<std.Vec<u8>>, all: bool) {
+    if !s.fx.on { return }
+    if all { let e=std.bytes.Bytes.new(); removal(mut e,s,key); s.fx.extra.push_bytes(e.view_of()); return }
+    let at: u64 = 0
+    while at < names.len() {
+        let end=if names.len()-at > GROUP { at+GROUP } else { names.len() }
+        array(mut s.fx.extra,2+end-at)
+        word(mut s.fx.extra,"SREM"); bulk(mut s.fx.extra,key)
+        for j in at..end { bulk(mut s.fx.extra,names[j]) }
+        at=end
+    }
+}
+
+priv fn expect_effects(name: str, d: [u8], a: std.Vec<u64>, n: u64, step: u64, mut s: State) {
+    pass_on(mut s)
+    s.fx.lost.clear()
+    s.fx.extra.clear()
+    s.fx.was=s.k.dirty
+    s.fx.edits=s.k.edits
+    let home=s.k.db
+    let there=database_of(name,d,a,n,s.k)
+    turn_to(mut s.k,there)
+    prepare_copy(name,d,a,n,step,mut s)
+    turn_to(mut s.k,home)
+}
+
+// at: where the command's reply starts.
+priv fn note_effects(name: str, d: [u8], a: std.Vec<u64>, n: u64, step: u64, mut s: State, out: std.bytes.Bytes, at: u64) {
+    pass_on(mut s)
+    if s.k.dirty == s.fx.was && s.k.edits == s.fx.edits { return }
+    let home=s.k.db
+    let there=database_of(name,d,a,n,s.k)
+    turn_to(mut s.k,there)
+    // A command that failed part way, or whose own key was lost under it, cannot simply be run again.
+    let odd=out.len() > at && out.view_of()[at] == 45
+    let w=keys_in(name,d,a,n,step)
+    let i=w.first
+    while i != 0 && !odd {
+        // One that lapsed first and that the command made again is right after the same two steps elsewhere.
+        for x in s.fx.lost { if x.view_of() == key(d,a,i) && seek(s.k.cache,x) == NONE { odd=true } }
+        i=next_key(w.end,w.step,i)
+    }
+    let e=std.bytes.Bytes.new()
+    if odd {
+        i=w.first
+        while i != 0 { entire(s.k,key(d,a,i),mut e); i=next_key(w.end,w.step,i) }
+    } else { effect(name,d,a,n,s,mut e) }
+    aim(mut s)
+    s.fx.out.push_bytes(e.view_of())
+    if !s.tx.whole && marks_groups(s) { together(mut e,0) }
+    s.fx.wrote=true
+    if w.first != 0 { follow(key(d,a,w.first),mut s,e) }
+    // What the new log lacked where it was, it gets where the key is now.
+    if name == "move" && s.copy.busy && !s.copy.ready {
+        let to=(int(arg(d,a,2)) ?? 0).to_u64()
+        turn_to(mut s.k,to)
+        let whole=std.bytes.Bytes.new()
+        entire(s.k,key(d,a,1),mut whole)
+        aim_twin(mut s,to)
+        s.copy.twin.push_bytes(whole.view_of())
+    }
+    turn_to(mut s.k,home)
+}
+
+priv fn effect(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    let k=key(d,a,1)
+    let i=seek(s.k.cache,k)
+    match name {
+        "spop" | "xadd" | "xtrim" | "xreadgroup" | "xclaim" | "xautoclaim" | "xnack" => out.push_bytes(s.fx.extra.view_of()),
+        "getdel" | "delex" => deletion(mut out,k),
+        // Only the eight cached bytes changed. Preserve the key's expiry and protection.
+        "pfcount" => { array(mut out,4); word(mut out,"SETRANGE"); bulk(mut out,k); word(mut out,"8"); bulk(mut out,value_of(s.k.cache,i)[8..16]) }
+        "msetex" => { for j in 0..pair_count(d,a,n) { let q=key(d,a,2+2*j); let r=seek(s.k.cache,q); if r == NONE { deletion(mut out,q) } else { let _ = portion(s.k,r,0,mut out) } } }
+        "restore" | "restore-asking" => exactly(s.k,k,mut out),
+        "himport" => entire(s.k,key(d,a,2),mut out),
+        "hexpire" | "hpexpire" | "hexpireat" | "hpexpireat" | "hpersist" | "hgetex" | "hsetex" | "hgetdel" | "sexpire" | "spexpire" | "sexpireat" | "spexpireat" | "spersist" | "saddex" => fields_effect(name,d,a,n,s.k,mut out),
+        "copy" => exactly(s.k,key(d,a,2),mut out),
+        _ if stores(name) => entire(s.k,k,mut out),
+        _ if may_store_last(name) => entire(s.k,key(d,a,store_word(name,d,a,n)),mut out),
+        "xgroup" if s.fx.extra.len() > 0 => out.push_bytes(s.fx.extra.view_of()),
+        "set" | "setex" | "psetex" if i == NONE => removal(mut out,s,k),
+        "set" | "setex" | "psetex" | "getset" | "setnx" | "incrbyfloat" | "increx" => { if i == NONE { deletion(mut out,k) } else { let _ = portion(s.k,i,0,mut out) } }
+        "expire" | "pexpire" | "expireat" | "pexpireat" | "getex" | "persist" => {
+            if i == NONE { deletion(mut out,k) }
+            else if expiry(s.k,i) == 0 { array(mut out,2); word(mut out,"PERSIST"); bulk(mut out,k) }
+            else if name == "getex" || name == "persist" { dated(mut out,s.k,k,expiry(s.k,i)) }
+            else {
+                dated_prefix(mut out,s.k,k,expiry(s.k,i),n)
+                for j in 3..n { bulk(mut out,arg(d,a,j)) }
+            }
+        }
+        "hincrbyfloat" => {
+            let h=slot(s.k,i)
+            array(mut out,7)
+            word(mut out,"HSETEX"); bulk(mut out,k); word(mut out,"KEEPTTL"); word(mut out,"FIELDS"); word(mut out,"1"); bulk(mut out,key(d,a,2))
+            field(mut out,s,h,find(s.k,h,key(d,a,2)))
+        }
+        "bitop" if s.fx.extra.len() > 0 => { array(mut out,n); word(mut out,"BITROAROP"); for j in 1..n { bulk(mut out,arg(d,a,j)) } }
+        _ => {
+            if name == "setbit" || name == "bitfield" { out.push_bytes(s.fx.extra.view_of()) }
+            array(mut out, n)
+            // Replay resolves built-in names first. Keep the original spelling only when unambiguous.
+            if s.commands.touched { word(mut out, name) } else { bulk(mut out, arg(d, a, 0)) }
+            for j in 1..n { bulk(mut out, arg(d, a, j)) }
+        }
+    }
+}
+
+priv fn emptied(mut s: State) {
+    aim(mut s)
+    array(mut s.fx.out,1); word(mut s.fx.out,"FLUSHALL")
+    s.fx.wrote=true
+    follow_flush(mut s)
+}
+priv fn emptied_one(mut s: State) {
+    aim(mut s)
+    array(mut s.fx.out,1); word(mut s.fx.out,"FLUSHDB")
+    s.fx.wrote=true
+    if !s.copy.busy { return }
+    let db=s.k.db
+    aim_twin(mut s,db)
+    array(mut s.copy.twin,1); word(mut s.copy.twin,"FLUSHDB")
+    s.k.walk.cursor=0
+    s.k.walk.at=0
+}

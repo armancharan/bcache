@@ -1,0 +1,800 @@
+namespace bcache;
+
+// Snapshots: DUMP and RESTORE for one key, SAVE, BGSAVE and timed saves for all of them, in the format of Redis. The
+// reading and writing of values is in snapshot_read.blood and snapshot_write.blood.
+// A save in the background is made by a copy of the process, which the system gives memory of its own only where one of
+// the two changes something, so what is saved is one moment and clients do not wait.
+// on: there is a file, at `path`. wanted: BGSAVE asked for one. asked: clients whose SAVE waits. child: the process that
+// saves, or 0. times: save when this many seconds went by with this many changes. mark: the count of changes at the last
+// save, next: the same at the start of the one being made. look: when to see to all this again. failed: the last save did.
+// wanted: BGSAVE was sent; later: but something else goes first. stops: writes are refused then. crc: the table for checksums.
+priv struct Snapshots {
+    priv on: bool, priv path: str, priv wanted: bool, priv later: bool, priv asked: std.Vec<u64>, priv child: i32,
+    priv times: std.Vec<(u64,u64)>, priv mark: u64, priv next: u64, priv look: u64,
+    priv failed: bool, priv stops: bool, priv tried: u64, priv began: u64, priv took: u64, priv count: u64, priv most: u64,
+    priv loaded: u64, priv late: u64, priv crc: std.Vec<u64>,
+    priv pace: i32, priv done: u64, priv all: u64, priv misses: u64, priv checked: u64, // how far the copy is, see open_pace, failures since the last success, and packed values that were checked
+}
+priv const SNAP_RETRY: u64 = 5000
+priv const SNAP_TIMES: str = "3600 1 300 100 60 10000"
+priv const SNAP_PIECE: u64 = 1048576
+priv const BAD_DUMP: str = "-ERR DUMP payload version or checksum are wrong\r\n"
+priv const NO_SNAPSHOTS: str = "Snapshots are off. Start the server with BC_SNAPSHOT set to a file name"
+priv const REWRITING: str = "Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible."
+priv const SAVING: str = "Background save already in progress"
+
+priv fn new_snapshots() -> Snapshots {
+    Snapshots { on: false, path: "", wanted: false, later: false, asked: std.Vec.new<u64>(), child: 0, times: std.Vec.new<(u64,u64)>(), mark: 0, next: 0, look: 0, failed: false, stops: true, tried: 0, began: 0, took: NONE, count: 0, most: 0, loaded: 0, late: 0, crc: crc_table(), pace: -1, done: 0, all: 0, misses: 0, checked: 0 }
+}
+@derive(Copy)
+@repr(C)
+priv struct Status { v: i32 }
+extern service Twin {
+    fn fork() -> i32 = "fork";
+    fn waitpid(pid: i32, mut status: Status, options: i32) -> i32 = "waitpid";
+    fn leave(code: i32) = "_exit";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn raise(sig: i32) -> i32 = "raise";
+}
+
+// ---- one key
+
+/// RESTORE checks the checksum over both the value and the version.
+priv fn finish_payload(mut out: std.bytes.Bytes, s: State, version: u64) {
+    out.push_u16_le(version.to_u16())
+    let sum = crc64(s.snap.crc, 0, out.view_of())
+    out.push_u64_le(sum)
+}
+
+/// Internal transfers retain the oldest format that supports this value.
+priv fn put_payload(mut v: std.bytes.Bytes, s: State, i: u64) {
+    put_value_of(mut v, s.k, i, false)
+    finish_payload(mut v, s, version_of(s.k, i))
+}
+
+/// Use Redis integer encoding for canonical strings in the signed 32-bit range.
+/// Preserve the spelling of every other string, including leading zeroes.
+priv fn dump_string(mut out: std.bytes.Bytes, value: [u8]) {
+    out.push_byte(T_STRING.to_u8())
+    if value.len() <= 11 && int(value) is .Some(x) && x >= -2147483648 && x <= 2147483647 {
+        let bits = to_bits(x)
+        if x >= -128 && x <= 127 {
+            out.push_byte(192)
+            out.push_byte((bits & 255).to_u8())
+        } else if x >= -32768 && x <= 32767 {
+            out.push_byte(193)
+            out.push_u16_le((bits & 65535).to_u16())
+        } else {
+            out.push_byte(194)
+            out.push_u32_le((bits & 4294967295).to_u32())
+        }
+    } else {
+        put_text(mut out, value)
+    }
+}
+
+/// DUMP advertises the current Redis format. Internal transfers and files
+/// still use the oldest version that supports the particular value.
+priv fn dump_payload(mut out: std.bytes.Bytes, s: State, i: u64) {
+    if kind(s.k, i) == TEXT {
+        dump_string(mut out, value_of(s.k.cache, i))
+    } else {
+        put_value_of(mut out, s.k, i, false)
+    }
+    finish_payload(mut out, s, SNAP_VERSION)
+}
+
+/// Return the live value of one key in RESTORE format.
+priv fn dump(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    dump_key(key(d, a, 1), false, mut s, mut out, now)
+}
+
+/// DEBUG KEYMETA-AOF-DUMP also sees expired keys and uses the internal format.
+priv fn dump_key(k: [u8], internal: bool, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let i = if internal { seek(s.k.cache, k) } else { live(mut s.k, k, now) }
+    if i == NONE { nil(mut out, s.client.proto); return }
+    let v = std.bytes.Bytes.new()
+    if internal { put_payload(mut v, s, i) } else { dump_payload(mut v, s, i) }
+    if v.len() > MAX_REPLY { say_fault(mut out, "the value is too large for one reply"); return }
+    bulk(mut out, v.view_of())
+}
+
+priv fn restore(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua } {
+    let replace=false
+    let absolute=false
+    let idle: i64 = -1
+    let uses: i64 = -1
+    let j=4u64
+    while j < n {
+        let o=arg(d,a,j)
+        if eq(o,"replace") { replace=true }
+        else if eq(o,"absttl") { absolute=true }
+        else if eq(o,"idletime") && j+1 < n && uses == -1 {
+            j += 1
+            let .Some(v) = int(arg(d,a,j)) else { out.push_str(NOT_INT); return }
+            if v < 0 { say_fault(mut out,"Invalid IDLETIME value, must be >= 0"); return }
+            idle=v
+        } else if eq(o,"freq") && j+1 < n && idle == -1 {
+            j += 1
+            let .Some(v) = int(arg(d,a,j)) else { out.push_str(NOT_INT); return }
+            if v < 0 || v > 255 { say_fault(mut out,"Invalid FREQ value, must be >= 0 and <= 255"); return }
+            uses=v
+        } else { out.push_str(SYNTAX); return }
+        j += 1
+    }
+    let k=key(d,a,1)
+    let had=live(mut s.k,k,now)
+    if had != NONE && !replace { out.push_str("-BUSYKEY Target key name already exists.\r\n"); return }
+    let .Some(ttl) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+    if ttl < 0 { say_fault(mut out,"Invalid TTL value, must be >= 0"); return }
+    let v=arg(d,a,3)
+    if v.len() < 10 { out.push_str(BAD_DUMP); return }
+    let end=v.len()-10
+    let ver=little(v,end,2)
+    let sum=little(v,end+2,8)
+    if ver > SNAP_VERSION || (sum != 0 && !s.dbg.trusts && sum != crc64(s.snap.crc,0,v[0..end+2])) { out.push_str(BAD_DUMP); return }
+    let today=now+s.k.base
+    if ttl != 0 && !absolute && ttl > LONGEST-today.to_i64() { bad_expire(mut out,"restore"); return }
+    let c=new_cur(ver)
+    let m=new_made()
+    let sort=one(v[0..end],mut c)
+    if sort == 243 { lacking(mut c,"data of a module") } else { read_value(v[0..end],mut c,sort,k,no_shapes(s.k.seed),mut m) }
+    if c.lacks != "" { say_fault(mut out,"Bad data format: the value holds ${c.lacks}, which bcache does not have"); return }
+    if stopped(c) { say_fault(mut out,"Bad data format"); return }
+    let more=m.out.len()+if m.vectors.len() > 0 { m.vectors[0].bytes } else if m.bitmaps.len() > 0 { m.bitmaps[0].bytes } else { 0 }
+    if s.k.limit != NONE && s.k.used+more > s.k.limit && !s.k.evicts { out.push_str(FULL); return }
+    // Validate collections before replacing a live key. Duplicate members and other
+    // inconsistencies may only become apparent while building the value.
+    if had != NONE && !valid_replacement(mut s, k, m, now) {
+        say_fault(mut out, "Bad data format")
+        return
+    }
+    // The place keeps its blessing. The value brings none.
+    let kept=blessed(s.k,k)
+    if had != NONE { drop(mut s.k,k) }
+    let date=if ttl == 0 { 0 } else if absolute { ttl.to_u64() } else { today+ttl.to_u64() }
+    if ttl != 0 && date <= today { s.k.tallies.lapsed += 1; out.push_str("+OK\r\n"); return }
+    if !put_value(mut s,k,m,now) {
+        drop(mut s.k,k)
+        say_fault(mut out,"Bad data format")
+        return
+    }
+    if kept { bless_key(mut s.k,k) }
+    let i=seek(s.k.cache,k)
+    if date != 0 { expire_at(mut s.k,i,date-s.k.base) }
+    used_since(mut s.k,i,if idle < 0 { NONE } else { idle.to_u64() },if uses < 0 { NONE } else { uses.to_u64() },now)
+    out.push_str("+OK\r\n")
+}
+/// Exercise the same decoder without touching the old key, its TTL or its watchers.
+priv fn valid_replacement(mut s: State, key: [u8], m: Made, now: u64) -> bool needs { Lua } {
+    if m.vectors.len() > 0 || m.bitmaps.len() > 0 { return key.len() < V_NAME }
+    let scratch = new_keyspace(s.k.seed, NONE, false)
+    scratch.base = s.k.base
+    scratch.wall = s.k.wall
+    scratch.pack = s.k.pack
+    scratch.wide = s.k.wide
+    let checked = s.snap.checked
+    std.mem.swap(mut scratch, mut s.k)
+    let valid = put_value(mut s, key, m, now)
+    std.mem.swap(mut scratch, mut s.k)
+    s.snap.checked = checked
+    valid
+}
+
+priv fn no_shapes(seed: std.crypto.SipKey) -> Shapes { Shapes { places: std.SecureMap.with_key<u64, u64>(seed), names: std.Vec.new<Words>() } }
+// What a snapshot says about how a key was used, so far as the policy in force counts that.
+priv fn used_since(mut s: Keyspace, i: u64, idle: u64, uses: u64, now: u64) {
+    if counts_uses(s.policy) { if uses != NONE { s.cache.rows[i].seen=(minute(now)*256+uses).to_u32() } }
+    else if idle != NONE { let steps=if idle > 60000000 { 3750000000 } else { idle*1000/16 }; s.cache.rows[i].seen=((tick(now)+4294967296-steps)%4294967296).to_u32() }
+}
+
+// ---- asking for a save
+
+/// A diskless copy stays in progress until its EOF marker. A slow reader
+/// of a length-prefixed file may still be receiving bytes when a new save starts.
+priv fn streams_snapshot(r: Replication) -> bool {
+    if r.twins.len() == 0 { return false }
+    for peer in r.peers {
+        if peer.step is .Sending { .. } && peer.asks.eof { return true }
+    }
+    false
+}
+
+priv fn snapshot_command(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if name == "bgsave" && n > 1 && (n > 2 || !eq(arg(d,a,1),"schedule")) { out.push_str(SYNTAX); return }
+    if !s.snap.on { say_fault(mut out,NO_SNAPSHOTS); return }
+    if s.snap.child != 0 || (name == "bgsave" && streams_snapshot(s.r)) || (s.snap.wanted && !s.snap.later && !s.tx.whole) { say_fault(mut out,SAVING); return }
+    if !s.r.filled { out.push_str(LOADING); return }
+    let waits=s.aof.child != 0
+    if name == "bgsave" && waits && n == 1 && !s.tx.whole { say_fault(mut out,REWRITING); return }
+    s.snap.look=now
+    if name == "bgsave" {
+        s.snap.wanted=true
+        s.snap.later=s.tx.whole || waits
+        out.push_str(if s.tx.whole || waits { "+Background saving scheduled\r\n" } else { "+Background saving started\r\n" })
+        return
+    }
+    if wait_for(mut s,.Server,false,1,0,0,now) { let id=s.client.id; s.snap.asked.push(id) }
+}
+// Pairs of seconds and changes. None when they are not.
+priv fn snapshot_times(v: [u8]) -> Option<std.Vec<(u64,u64)>> {
+    let t=std.Vec.new<(u64,u64)>()
+    let seconds=NONE
+    let i=0u64
+    while i < v.len() {
+        if v[i] == 32 { i += 1; continue }
+        let e=i
+        while e < v.len() && v[e] != 32 { e += 1 }
+        let .Some(x) = interval_number(v[i..e]) else { return .None }
+        if x < 0 || (seconds == NONE && x == 0) { return .None }
+        if seconds == NONE { seconds=x.to_u64() } else { t.push((seconds,x.to_u64())); seconds=NONE }
+        i=e
+    }
+    if seconds != NONE || (v.len() > 0 && t.len() == 0) { return .None }
+    .Some(move t)
+}
+priv fn times_text(s: State) -> str {
+    let t=""
+    for (seconds,changes) in s.snap.times { if t != "" { t.push(" ") }; t.push("${seconds} ${changes}") }
+    t
+}
+priv fn changes(s: State) -> u64 { let n=work_done(s.k); if n > s.snap.mark { n-s.snap.mark } else { 0 } }
+// Whether writes are refused because what is there cannot be saved.
+priv fn unsafe_now(s: State) -> bool { s.snap.failed && s.snap.stops && s.snap.times.len() > 0 }
+priv const UNSNAPPED: str = "-MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. Commands that may modify the data set are disabled, because this instance is configured to report errors during writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). Please check the Redis logs for details about the RDB error.\r\n"
+// When to look again, or 0.
+priv fn snapshot_alarm(s: State) -> u64 {
+    if !s.snap.on || !(s.snap.child != 0 || s.snap.wanted || s.snap.asked.len() > 0 || (s.snap.times.len() > 0 && changes(s) > 0)) { return 0 }
+    if s.snap.look == 0 { 1 } else { s.snap.look }
+}
+// How long ago `then` was. 0 when the clock says that it is still to come.
+priv fn gone_by(now: u64, then: u64) -> u64 { if now > then { now-then } else { 0 } }
+priv fn snapshot_due(s: State, now: u64) -> bool {
+    if s.dbg.paused || s.dbg.debuggers.len() > 0 { return false }
+    if s.snap.failed && now < s.snap.tried+SNAP_RETRY { return false }
+    let since=changes(s)
+    // The save that just ended read the clock later than this round did, and the clock can be set back.
+    let gone=gone_by(s.k.wall/1000000,s.copy.stored)
+    for (seconds,least) in s.snap.times { if since > 0 && since >= least && s.k.wall/1000000 > s.copy.stored && gone > seconds { return true } }
+    false
+}
+
+// ---- saving
+
+/// Reap the writer before removing its temporary file. Once this returns
+/// the child can no longer publish an older snapshot over the next one.
+priv fn stop_snapshot(mut s: State) needs { std.os.Libc, bcache.net.Mac, Twin } {
+    let pid = s.snap.child
+    if pid == 0 { return }
+    let _ = Twin.kill(pid, 9)
+    let status = Status { v: 0 }
+    let _ = Twin.waitpid(pid, mut status, 0)
+    s.snap.child = 0
+    s.snap.began = 0
+    if s.aof.child == 0 { close_pace(mut s) }
+    away(unfinished(s, pid))
+}
+
+// After FLUSHALL, before its answer goes out: what it removed must not come back from the last snapshot, as in Redis. A save that began
+// before is given up. Without times for snapshots the file stays.
+priv fn keep_nothing(mut s: State, now: u64) needs { std.os.Libc, Disk, bcache.net.Mac, Twin } {
+    // A forked debugger must leave the parent’s files and children alone.
+    if Disk.own_number().to_u64() != s.f.process { return }
+    stop_snapshot(mut s)
+    if !s.snap.on || s.snap.times.len() == 0 || !s.r.filled || s.z.filling.on || write_snapshot(mut s,now) != 0 { return }
+    s.snap.failed=false
+    s.snap.misses=0
+    s.snap.mark=work_done(s.k)
+    s.copy.stored=s.k.wall/1000000
+}
+
+priv fn snapshotting(mut s: State, now: u64) needs { std.os.Libc, Disk, bcache.net.Mac, Twin } {
+    if s.r.part {
+        s.r.part = false
+        tell_log(s, WARNING, "replication: the leader was lost half way, so this server leads with only a part of the data\n")
+    }
+    if snapshot_alarm(s) == 0 || now < s.snap.look { return }
+    if s.snap.child != 0 && !reap_save(mut s, now) { return }
+    s.snap.look = now + 500
+    if s.snap.asked.len() > 0 { answer_saves(mut s, now) }
+    // Half of what a leader sends must not take the place of a whole snapshot.
+    if !s.r.filled || (!s.snap.wanted && !snapshot_due(s, now)) { return }
+    // One copy of the process is enough at a time.
+    if s.aof.child != 0 {
+        s.snap.look = now + 20
+        return
+    }
+    begin_background_save(mut s, now)
+}
+/// Hears from the copy of the process that saves. False while it still works.
+priv fn reap_save(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, bcache.net.Mac, Twin } {
+    let status = Status { v: 0 }
+    let pid = Twin.waitpid(s.snap.child, mut status, 1)
+    if pid == 0 {
+        s.snap.look = now + 20
+        hear_pace(mut s, s.k.wall / 1000000)
+        return false
+    }
+    s.snap.child = 0
+    let good = pid > 0 && status.v == 0
+    hear_pace(mut s, s.k.wall / 1000000)
+    if good { s.own.snapshot = s.own.now }
+    // One that was ended leaves its half of a file.
+    if status.v & 127 != 0 {
+        let start = std.perf.now_ns()
+        away(unfinished(s, pid))
+        spike_since(mut s, "rdb-unlink-temp-file", start)
+    }
+    if !good { tell_log(s, WARNING, "Snapshot: a save in the background failed\n") }
+    saved(mut s, good, s.snap.next)
+    true
+}
+/// Answers the clients whose SAVE waits, with one save for all of them.
+priv fn answer_saves(mut s: State, now: u64) needs { std.os.Libc, Disk, bcache.net.Mac } {
+    let ids = std.mem.replace(mut s.snap.asked, std.Vec.new<u64>())
+    let made: Option<bool> = .None // whether the save worked, once it was made
+    for id in ids {
+        let at = NONE
+        for w in 0..s.b.waits.len() {
+            if s.b.waits[w].id == id && waits_without_keys(s.b.waits[w].reason) { at = w }
+        }
+        if at == NONE { continue } // the client went
+        let out = std.bytes.Bytes.new()
+        if !s.r.filled {
+            out.push_str(LOADING)
+            answer_wait(mut s, at, false, move out)
+            continue
+        }
+        let good = match made {
+            .Some(g) => g,
+            .None => save_in_place(mut s, now),
+        }
+        made = .Some(good)
+        out.push_str(if good { "+OK\r\n" } else { "-ERR\r\n" })
+        answer_wait(mut s, at, false, move out)
+    }
+}
+/// A save that this process makes itself while clients wait. True when it worked.
+priv fn save_in_place(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
+    s.snap.tried = now
+    s.snap.count += 1
+    if write_snapshot(mut s, now) != 0 { return false }
+    // Only a background failure blocks writes. A successful SAVE clears it.
+    let mark = work_done(s.k)
+    saved(mut s, true, mark)
+    true
+}
+/// Makes a copy of the process, which writes the snapshot while this one goes on serving.
+priv fn begin_background_save(mut s: State, now: u64) needs { std.os.Libc, Disk, bcache.net.Mac, Twin } {
+    s.snap.wanted = false
+    s.snap.tried = now
+    s.snap.count += 1 // those that fail count too, as in Redis
+    s.snap.began = s.k.wall
+    s.snap.next = work_done(s.k)
+    s.snap.look = now + 20
+    let beside = s.snap.path.clone()
+    open_pace(mut s, beside)
+    let start = std.perf.now_ns()
+    let pid = Twin.fork()
+    if pid == 0 {
+        // The copy. It gives up the connections and the log, so that a new server can have them should this one stop.
+        close_all_but(s, s.snap.pace, s.own.fd)
+        s.own.copy = true
+        let code = write_snapshot(mut s, now)
+        tell_pace(mut s, 0, true)
+        Twin.leave(if code == 0 { 0 } else { 1 })
+    }
+    if pid > 0 {
+        s.f.twins += 1
+        s.f.twin_took = (std.perf.now_ns() - start) / 1000
+    }
+    spike_since(mut s, "fork", start)
+    if pid < 0 {
+        tell_log(s, WARNING, "Snapshot: the system could not make a copy of the process\n")
+        saved(mut s, false, 0)
+        return
+    }
+    s.snap.child = pid
+}
+/// In a copy of the process: gives up every file and connection but two.
+priv fn close_all_but(s: State, one: i32, other: i32) needs { bcache.net.Mac } {
+    for x in 3u64..s.snap.most {
+        let fd = x.to_i32()
+        if fd != one && fd != other { let _ = bcache.net.Mac.close(fd) }
+    }
+}
+priv fn saved(mut s: State, good: bool, mark: u64) needs { bcache.net.Mac } {
+    let wall=bcache.net.wall()
+    s.snap.failed=!good
+    if s.snap.began != 0 { s.snap.took=gone_by(wall,s.snap.began)/1000000; s.snap.began=0 }
+    if s.aof.child == 0 { close_pace(mut s) }
+    if !good { s.snap.misses += 1; return }
+    s.snap.misses=0
+    s.snap.mark=mark
+    s.copy.stored=wall/1000000
+}
+// The file that a process writes before it takes the place of the snapshot. Servers that share a folder do not meet in it.
+priv fn unfinished(s: State, process: i32) -> str { "${s.snap.path}.${process}.new" }
+// Writes the file beside the old one, which it then replaces. The answer is the error that stopped it, or 0.
+priv fn write_snapshot(mut s: State, now: u64) -> i32 needs { std.os.Libc, Disk, bcache.net.Mac } {
+    let name=unfinished(s,Disk.own_number())
+    let fd: i32 = -1
+    let step="open"
+    let code=try {
+        try { std.os.Libc.unlink(name)?; () } catch { std.os.Errno { code: _ } => () }
+        fd=open_file(name,std.os.O_EXCL)?
+        step="write"
+        let w=Sink { fd, socket: false, sent: 0, data: true, code: true, at: NONE, base: false, steps: false, kept: 0 }
+        let e=pour_snapshot(mut s,mut w,now)
+        if e != 0 { fail std.os.Errno { code: e } }
+        let old=try { std.os.Libc.open(s.snap.path,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)? } catch { std.os.Errno { code: _ } => -1 }
+        if old >= 0 { let given=mode(old)?; let _ = bcache.net.Mac.close(old); if mode(fd)? != given { Disk.fchmod(fd,given)?; () } }
+        to_disk(fd)?
+        step="rename"
+        std.os.Libc.rename(name,s.snap.path)?
+        step = "directory sync"
+        folder_to_disk(s.snap.path)?
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+    if fd >= 0 { let _ = bcache.net.Mac.close(fd) }
+    if code != 0 && step == "directory sync" {
+        bcache.net.say("Snapshot: replaced ${s.snap.path} but could not sync its directory: ${reason(code)}. Durability is uncertain.\n")
+    } else if code != 0 {
+        bcache.net.say("Snapshot: cannot ${step} ${name}: ${reason(code)}. The last snapshot is unchanged.\n")
+        if fd >= 0 { try { std.os.Libc.unlink(name)?; () } catch { std.os.Errno { code: _ } => () } }
+    }
+    code
+}
+priv fn put_note(mut out: std.bytes.Bytes, name: str, v: str) { out.push_byte(250); put_text(mut out,letters(name).view_of()); put_text(mut out,letters(v).view_of()) }
+// Where a snapshot goes: a file, a connection that may not take everything at once, or nowhere when fd is -1. sent: how
+// much went there. data, code: whether keys and libraries are in it. at: the database that the stream is at, or NONE. base: it is the
+// base file of append-only files. steps: it is synced now and then, so that no sync has much to do. kept: how much is on the disk.
+priv struct Sink { fd: i32, socket: bool, sent: u64, data: bool, code: bool, at: u64, base: bool, steps: bool, kept: u64 }
+priv const PATIENCE: i32 = 60000 // ms that a connection may take nothing
+priv fn drain(mut w: Sink, d: [u8]) -> i32 needs { std.os.Libc, bcache.net.Mac } {
+    w.sent += d.len()
+    let at=0u64
+    while w.fd >= 0 && at < d.len() {
+        let (n,e)=pour(w.fd,d[at..d.len()])
+        at += n
+        if e == 0 { continue }
+        if !w.socket || e != std.os.EAGAIN || !bcache.net.ready(w.fd,PATIENCE) { return e }
+    }
+    if w.steps && w.sent-w.kept >= OFTEN { w.kept=w.sent; try { std.os.Libc.fsync(w.fd)?; () } catch { std.os.Errno { code } => return code } }
+    0
+}
+/// A database that holds keys: how many, and how many of those have a date.
+@derive(Copy)
+priv struct Tally { priv db: u64, priv keys: u64, priv dated: u64 }
+/// What is made of a snapshot and not yet drained, the checksum of what was, and how many keys went in.
+priv struct Pouring { priv out: std.bytes.Bytes, priv sum: u64, priv keys: u64 }
+priv fn pour_snapshot(mut s: State, mut w: Sink, now: u64) -> i32 needs { Disk, std.os.Libc, bcache.net.Mac } {
+    let p = Pouring { out: std.bytes.Bytes.with_capacity(2*SNAP_PIECE), sum: 0, keys: 0 }
+    let home = s.k.db
+    let (tallies, version) = take_census(mut s, w.data, now)
+    put_header(mut p.out, s, w, version)
+    for t in tallies {
+        let e = pour_shelf(mut s, mut w, mut p, t.db, t.keys, t.dated, now)
+        if e != 0 {
+            turn_to(mut s.k, home)
+            return e
+        }
+    }
+    turn_to(mut s.k, home)
+    p.out.push_byte(255)
+    p.sum = crc64(s.snap.crc, p.sum, p.out.view_of())
+    p.out.push_u64_le(p.sum)
+    drain(mut w, p.out.view_of())
+}
+/// The databases to write and the version that the file needs, both of which come before the first key.
+priv fn take_census(mut s: State, data: bool, now: u64) -> (std.Vec<Tally>, u64) {
+    let tallies = std.Vec.new<Tally>()
+    let version = OLDEST_VERSION
+    for db in 0..shelves(s.k) {
+        turn_to(mut s.k, db)
+        if (s.c.on && db > 0) || !data { continue } // keys on their way here are not data yet
+        let keys = 0u64
+        let dated = 0u64
+        for i in 0..s.k.cache.rows.len() {
+            let due = expiry(s.k, i)
+            if due != 0 && due < now { continue }
+            keys += 1
+            if due != 0 { dated += 1 }
+            if version_of(s.k, i) > version { version = version_of(s.k, i) }
+            if blessed(s.k, name_of(s.k.cache, i)) { version = ARRAY_VERSION }
+        }
+        if keys > 0 { tallies.push(Tally { db, keys, dated }) }
+    }
+    (tallies, version)
+}
+/// The magic, the notes about the file and the libraries.
+priv fn put_header(mut out: std.bytes.Bytes, s: State, w: Sink, version: u64) {
+    out.push_str("REDIS00${version}")
+    put_note(mut out, "bcache-ver", VERSION)
+    put_note(mut out, "ctime", "${s.k.wall/1000000}")
+    put_note(mut out, "used-mem", "${s.k.used}")
+    if w.base { put_note(mut out, "aof-base", "1") }
+    if w.at != NONE { put_note(mut out, "repl-stream-db", "${w.at}") }
+    for x in s.l.libs {
+        if !w.code { break }
+        out.push_byte(245)
+        put_text(mut out, x.code)
+    }
+}
+/// The keys of one database, drained a piece at a time. The answer is the error that stopped it, or 0.
+priv fn pour_shelf(mut s: State, mut w: Sink, mut p: Pouring, db: u64, keys: u64, dated: u64, now: u64) -> i32 needs { Disk, std.os.Libc, bcache.net.Mac } {
+    turn_to(mut s.k, db)
+    p.out.push_byte(254)
+    put_len(mut p.out, db)
+    p.out.push_byte(251)
+    put_len(mut p.out, keys)
+    put_len(mut p.out, dated)
+    for i in 0..s.k.cache.rows.len() {
+        let due = expiry(s.k, i)
+        if due != 0 && due < now { continue }
+        if due != 0 {
+            p.out.push_byte(252)
+            p.out.push_u64_le(day_number(s.k, due))
+        }
+        if blessed(s.k, name_of(s.k.cache, i)) { p.out.push_byte(241) }
+        put_value_of(mut p.out, s.k, i, true)
+        p.keys += 1
+        if s.dbg.rests != 0 && w.fd >= 0 { rest(s.dbg.rests) }
+        if p.out.len() < SNAP_PIECE { continue }
+        p.sum = crc64(s.snap.crc, p.sum, p.out.view_of())
+        let e = drain(mut w, p.out.view_of())
+        if e != 0 { return e }
+        tell_pace(mut s, p.keys, false)
+        if p.out.cap() > 8*SNAP_PIECE { p.out = std.bytes.Bytes.with_capacity(2*SNAP_PIECE) } else { p.out.clear() }
+    }
+    0
+}
+
+// ---- start
+
+// Takes the settings and loads the file, unless `skip`. False, with the reason printed, when the server must not start.
+priv fn begin_snapshots(mut s: State, name: str, times: str, skip: bool, now: u64, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, bcache.net.Mac } {
+    let .Some(t) = snapshot_times(letters(times).view_of()) else {
+        bcache.net.say("BC_SNAPSHOT_TIMES must be pairs of seconds and changes such as \"${SNAP_TIMES}\", or empty to save only when asked\n")
+        return false
+    }
+    s.snap.times=move t
+    s.snap.path=name.clone()
+    // An empty `dbfilename` names no file.
+    let fd=if last_slash(name) == name.len { -1 } else { try { std.os.Libc.open(name,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { bcache.net.say("Snapshot: cannot open ${name}: ${reason(code)}\n"); return false }
+            -1
+        }
+    } }
+    if fd >= 0 {
+        // Redis leaves a link as it is, and so the name stays what the settings say.
+        if !s.g.on { s.snap.path=try { real(name)? } catch { std.os.Errno { code } => { bcache.net.say("Snapshot: cannot find ${name}: ${reason(code)}\n"); return false } } }
+        if s.snap.path == s.save.path { bcache.net.say("BC_SNAPSHOT and BC_SAVE must be two files\n"); return false }
+        let good=skip || load_snapshot(mut s,fd,name,now,look)
+        let _ = bcache.net.Mac.close(fd)
+        if !good { return false }
+    }
+    s.snap.on=true
+    s.snap.mark=work_done(s.k)
+    true
+}
+// The unread part of the file. at: where the next record starts in `buf`. place: how far the file was read. sum: the
+// checksum of all before `at`.
+priv struct Reader { priv fd: i32, priv size: u64, priv place: u64, priv buf: std.bytes.Bytes, priv at: u64, priv code: i32 }
+// Reads on, at least as much again as waits. False at the end of the file or after an error.
+priv fn read_more(mut r: Reader) -> bool needs { std.os.Libc } {
+    if r.place == r.size { return false }
+    let left=r.buf.len()-r.at
+    let more=if left > SNAP_PIECE { left } else { SNAP_PIECE }
+    if more > r.size-r.place { more=r.size-r.place }
+    let part=std.bytes.Bytes.zeroed(more)
+    r.code=fetch(r.fd,mut part,r.place,more)
+    if r.code != 0 { return false }
+    let next=std.bytes.Bytes.with_capacity(left+more)
+    next.push_bytes(r.buf.view_range(r.at,r.buf.len()))
+    next.push_bytes(part.view_of())
+    r.place += more
+    r.buf=move next
+    r.at=0
+    true
+}
+// What a record in the file said.
+priv enum Told { Nothing, Blessed, Due { at: u64 }, Idle { seconds: u64 }, Uses { n: u64 }, Database { n: u64 }, Stream { n: u64 }, Memory { n: u64 }, Shape { id: u64, names: Words }, Key { name: std.Vec<u8>, made: Made }, Library { code: std.Vec<u8> }, Over }
+priv fn read_record(v: [u8], mut c: Cur, shapes: Shapes) -> Told {
+    let what=one(v,mut c)
+    if stopped(c) { return Told.Nothing }
+    match what {
+        255 => return Told.Over,
+        254 => { let n=len_of(v,mut c); return Told.Database { n } }
+        253 => { let at=skip_bytes(v,mut c,4); return Told.Due { at: if at == NONE { 0 } else { little(v,at,4)*1000 } } }
+        252 => { let at=eight_bytes(v,mut c); return Told.Due { at } }
+        251 => { let _ = len_of(v,mut c); let _ = len_of(v,mut c); return Told.Nothing }
+        250 => { let what=text_of(v,mut c); let said=text_of(v,mut c); return if same(what,"repl-stream-db") { Told.Stream { n: num(said) } } else if same(what,"used-mem") { Told.Memory { n: num(said) } } else { Told.Nothing } }
+        249 => { let n=one(v,mut c); return Told.Uses { n } }
+        248 => { let seconds=len_of(v,mut c); return Told.Idle { seconds } }
+        247 | 243 => { lacking(mut c,"data of a module"); return Told.Nothing }
+        246 => { lacking(mut c,"functions as Redis had them before 7.0"); return Told.Nothing }
+        245 => { let code=text_of(v,mut c); return Told.Library { code: move code } }
+        244 => { for _ in 0..3 { let _ = len_of(v,mut c) }; return Told.Nothing }
+        242 => {
+            let id=len_of(v,mut c)
+            let n=len_of(v,mut c)
+            let names=no_words()
+            while n > 0 && !stopped(c) { let t=text_of(v,mut c); add_word(mut names,t); n -= 1 }
+            return Told.Shape { id, names: move names }
+        }
+        241 => return Told.Blessed,
+        _ => {}
+    }
+    let name=text_of(v,mut c)
+    let made=new_made()
+    if !stopped(c) { read_value(v,mut c,what,name,shapes,mut made) }
+    if c.lacks != "" { let t=std.bytes.Bytes.new(); quote(mut t,name,128); c.lacks="${c.lacks} at key '${t.to_str() ?? ""}'" }
+    Told.Key { name: move name, made: move made }
+}
+priv fn spoilt(tag: str, path: str, place: u64, what: str) -> bool needs { std.os.Libc } {
+    bcache.net.say("${tag}: ${path} cannot be loaded, at byte ${place}: ${what}. Not starting, and the file is unchanged.\n")
+    false
+}
+priv fn load_snapshot(mut s: State, fd: i32, path: str, now: u64, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, bcache.net.Mac } {
+    let size=try { Disk.lseek(fd,0,2)?.to_u64() } catch { std.os.Errno { code } => { bcache.net.say("Snapshot: cannot read ${path}: ${reason(code)}\n"); return false } }
+    if size == 0 { return spoilt("Snapshot",path,0,"it is empty") }
+    let r=Reader { fd, size, place: 0, buf: std.bytes.Bytes.new(), at: 0, code: 0 }
+    begin_loading(mut s,size)
+    let good=read_snapshot(mut s,mut r,path,now,"Snapshot",look)
+    end_loading(mut s)
+    good
+}
+// Takes in the snapshot that starts where the reader is. Commands may come after it.
+priv fn read_snapshot(mut s: State, mut r: Reader, path: str, now: u64, tag: str, look: |mut State, u64| -> bool) -> bool needs { bcache.net.Mac, Lua, Outside, std.os.Libc } {
+    let g=new_taking(s)
+    loop {
+        g.at=r.at
+        let said=take_records(r.buf.view_of(),mut g,mut s,now)
+        r.at=g.at
+        if said == "" && g.over { break }
+        if !look(mut s,r.place-(r.buf.len()-r.at)) { return false }
+        if said == "" && read_more(mut r) { continue }
+        if r.code != 0 { bcache.net.say("${tag}: cannot read ${path}: ${reason(r.code)}\n"); return false }
+        let place=r.place-(r.buf.len()-r.at)
+        return spoilt(tag,path,place,if said != "" { said } else if g.ver == 0 { "it is not a Redis snapshot" } else { "it ends too early" })
+    }
+    if g.empty > 0 { bcache.net.say("${tag}: ${g.empty} keys in ${path} hold nothing, and were left out\n") }
+    turn_to(mut s.k,0)
+    true
+}
+// How far the reading of a snapshot got. at: in the bytes at hand. ver: its format, or 0 before that is known. date, idle,
+// uses: what was said about the next key. stream: the database that the stream after it is at. tail: only its checksum is
+// left. empty: collections without members, which some versions of Redis left behind.
+priv struct Taking {
+    at: u64, ver: u64, sum: u64, shapes: Shapes, date: u64, idle: u64, uses: u64, database: u64, stream: u64, empty: u64, tail: bool, over: bool, blessed: bool,
+}
+priv fn new_taking(s: State) -> Taking {
+    Taking { at: 0, ver: 0, sum: 0, shapes: no_shapes(s.k.seed), date: 0, idle: NONE, uses: NONE, database: 0, stream: 0, empty: 0, tail: false, over: false, blessed: false }
+}
+// Takes in all whole records from `g.at` on, whatever the memory limit. The answer is what is wrong, or "".
+priv fn take_records(v: [u8], mut g: Taking, mut s: State, now: u64) -> str needs { Lua, Outside, bcache.net.Mac } {
+    let limit=s.k.limit
+    let evicts=s.k.evicts
+    s.k.limit=NONE
+    s.k.evicts=false
+    // Clients that ran something since the last part may have left another database open.
+    if g.database < s.k.databases { let to=g.database; turn_to(mut s.k,to) }
+    let said=""
+    while said == "" && !g.over { let from=g.at; said=take_record(v,mut g,mut s,now); if g.at == from { break } }
+    s.k.limit=limit
+    s.k.evicts=evicts
+    said
+}
+priv fn take_record(v: [u8], mut g: Taking, mut s: State, now: u64) -> str needs { Lua, Outside, bcache.net.Mac } {
+    if g.ver == 0 {
+        if v.len() < g.at+9 { return "" }
+        let head=v[g.at..g.at+9]
+        let ver=0u64
+        if same(head[0..5],"REDIS") { for c in head[5..9] { ver=if c >= 48 && c <= 57 && ver < 10000 { ver*10+(c-48).to_u64() } else { 10000 } } }
+        if ver == 0 || ver >= 10000 { return "it is not a Redis snapshot" }
+        if ver > SNAP_VERSION { return "it has format version ${ver}, and the newest known is ${SNAP_VERSION}" }
+        g.ver=ver
+        g.sum=crc64(s.snap.crc,0,head)
+        g.at += 9
+        return ""
+    }
+    if g.tail {
+        if v.len() < g.at+8 { return "" }
+        let sum=little(v,g.at,8)
+        g.at += 8
+        if sum != 0 && !s.dbg.trusts && sum != g.sum { return "its checksum does not match" }
+        g.over=true
+        return ""
+    }
+    let c=new_cur(g.ver)
+    c.at=g.at
+    let told=read_record(v,mut c,g.shapes)
+    if c.short { return "" }
+    if c.lacks != "" { return "it holds ${c.lacks}, and bcache has none" }
+    if c.bad { return "it is damaged" }
+    match told {
+        Told.Nothing => {}
+        Told.Blessed => { g.blessed=true }
+        Told.Due { at } => { g.date=at }
+        Told.Idle { seconds } => { g.idle=seconds }
+        Told.Uses { n } => { g.uses=n }
+        Told.Stream { n } => { g.stream=n }
+        Told.Memory { n } => { s.z.filling.used=n }
+        Told.Database { n } => { g.database=n; if n < s.k.databases { turn_to(mut s.k,n) } }
+        Told.Shape { id, names } => {
+            if count_words(names) == 0 || g.shapes.places.get_cloned(id) is .Some(_) { return "it is damaged" }
+            let _ = g.shapes.places.put(id,g.shapes.names.len())
+            g.shapes.names.push(move names)
+        }
+        Told.Key { name, made } => {
+            if g.database >= s.k.databases { return "it holds keys in database ${g.database}, and BC_DATABASES allows ${s.k.databases}, counted from 0" }
+            if s.dbg.loads > 0 { rest(s.dbg.loads) }
+            if made.count == 0 { g.empty += 1 }
+            // A replica must apply later updates to the original value, even
+            // when its own clock already hides the key from readers.
+            else if g.date != 0 && g.date < now+s.k.base && !follows(s) { s.snap.late += 1 }
+            else {
+                if seek(s.k.cache,name) != NONE { if !s.dbg.merges { return "a key is in it twice" }; drop(mut s.k,name) }
+                if !put_value(mut s,name,made,now) { return "it is damaged" }
+                let i=seek(s.k.cache,name)
+                if g.date != 0 {
+                    let deadline = if g.date <= s.k.base { 1 } else { g.date - s.k.base }
+                    expire_at(mut s.k, i, deadline)
+                }
+                used_since(mut s.k,i,g.idle,g.uses,now)
+                if g.blessed { bless_key(mut s.k,name) }
+                s.snap.loaded += 1
+                if s.fx.on { aim(mut s); exactly(s.k,name,mut s.fx.out) }
+            }
+            g.date=0
+            g.idle=NONE
+            g.uses=NONE
+            g.blessed=false
+        }
+        Told.Library { code } => {
+            let fresh=std.Vec.new<Loaded>()
+            try {
+                let x=library_from(code,fresh,mut s)?
+                fresh.push(move x)
+                join_libraries(move fresh,s.dbg.merges,mut s)?
+            } catch { Rejected { why } => return "a library of functions does not load: ${why.to_str() ?? ""}" }
+        }
+        Told.Over => { if g.ver >= 5 { g.tail=true } else { g.over=true } }
+    }
+    g.sum=crc64(s.snap.crc,g.sum,v[g.at..c.at])
+    g.at=c.at
+    ""
+}
+// Puts what a snapshot held into a log that is new, before anyone is served.
+priv fn log_snapshot(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if s.snap.loaded == 0 && s.l.libs.len() == 0 { return true }
+    let count=s.copy.count
+    s.fx.out.clear()
+    s.copy.wanted=true
+    rewriting(mut s,now)
+    while s.copy.busy { rewriting(mut s,now) }
+    s.copy.count > count && s.save.error == 0
+}
+
+// The part of INFO persistence about snapshots.
+priv fn snapshot_info(s: State, mut t: std.bytes.Bytes) {
+    unshared_info(s,mut t)
+    if s.snap.all == 0 { t.push_str("current_fork_perc:0.00\r\n") } else { fraction(mut t,"current_fork_perc",s.snap.done*100,s.snap.all,"") }
+    line_of(mut t,"current_save_keys_processed",s.snap.done)
+    line_of(mut t,"current_save_keys_total",s.snap.all)
+    line_of(mut t,"rdb_changes_since_last_save",changes(s))
+    line_of(mut t,"rdb_bgsave_in_progress",if s.snap.child != 0 || streams_snapshot(s.r) || (s.snap.wanted && !s.snap.later) { 1 } else { 0 })
+    line_of(mut t,"rdb_last_save_time",s.copy.stored)
+    t.push_str("rdb_last_bgsave_status:"); t.push_str(if s.snap.failed { "err" } else { "ok" }); t.push_str("\r\nrdb_last_bgsave_time_sec:")
+    if s.snap.took == NONE { t.push_str("-1") } else { t.push_u64(s.snap.took) }
+    t.push_str("\r\nrdb_current_bgsave_time_sec:")
+    if s.snap.child != 0 { t.push_u64(gone_by(s.k.wall,s.snap.began)/1000000) } else { t.push_str("-1") }
+    t.push_str("\r\n")
+    line_of(mut t,"rdb_last_cow_size",s.own.snapshot)
+    line_of(mut t,"rdb_saves",s.snap.count)
+    line_of(mut t,"rdb_saves_consecutive_failures",s.snap.misses)
+    line_of(mut t,"rdb_last_load_keys_expired",s.snap.late)
+    line_of(mut t,"rdb_last_load_keys_loaded",s.snap.loaded)
+}

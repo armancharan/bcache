@@ -1,0 +1,311 @@
+namespace bcache;
+
+// Moving several items or members to another key at once (LMOVEM, ZMOVE, ZMOVEMEMBER and the two that wait), and hashes
+// made from fields that a connection named before (HIMPORT).
+
+priv const NOT_COUNT: str = "count should be greater than 0"
+// How many to move. exact: these or none. turned: one at a time, so that each lands before or after the last.
+priv struct Portion { priv most: u64, priv exact: bool, priv turned: bool }
+priv fn how_many(d: [u8], a: std.Vec<u64>, n: u64, at: u64, mut out: std.bytes.Bytes) -> Option<Portion> {
+    if at == n { return .Some(Portion { most: 1, exact: false, turned: false }) }
+    let exact=eq(arg(d,a,at),"exactly")
+    if n-at != 3 || (!exact && !eq(arg(d,a,at),"count")) { out.push_str(SYNTAX); return .None }
+    let c: i64 = int(arg(d,a,at+1)) ?? 0
+    if c < 1 { say_fault(mut out,NOT_COUNT); return .None }
+    let turned=eq(arg(d,a,at+2),"obo")
+    if !turned && !eq(arg(d,a,at+2),"bulk") { out.push_str(SYNTAX); return .None }
+    .Some(Portion { most: c.to_u64(), exact, turned })
+}
+priv fn not_ends(d: [u8], a: std.Vec<u64>, mut out: std.bytes.Bytes) -> bool {
+    for j in 3..5 { if !eq(arg(d,a,j),"left") && !eq(arg(d,a,j),"right") { out.push_str(SYNTAX); return true } }
+    false
+}
+
+priv fn lmovem(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if not_ends(d,a,mut out) { return }
+    let .Some(p) = how_many(d,a,n,5,mut out) else { return }
+    let from_left=eq(arg(d,a,3),"left")
+    let to_left=eq(arg(d,a,4),"left")
+    let from=key(d,a,1)
+    let to=key(d,a,2)
+    let .Some(h) = open<Lists>(mut s.k,from,now,mut out) else { return }
+    let len=length(s.k,h)
+    if len == 0 || (p.exact && len < p.most) { null_list(mut out,s.client.proto); return }
+    let .Some(t) = open<Lists>(mut s.k,to,now,mut out) else { return }
+    let most=if p.most < len { p.most } else { len }
+    // The items in the order that they will have in the target.
+    let back=if p.turned { from_left == to_left } else { false }
+    let low=if from_left { 0 } else { len-most }
+    let items=std.Vec.with_capacity<std.Vec<u8>>(most)
+    let mark=out.len()
+    array(mut out,most)
+    let cursor = ListSpot { block: 0, at: 0 }
+    if most > 0 { cursor=item_spot(s.k,h,if back { low+most-1 } else { low }) }
+    for j in 0..most {
+        let digits=no_digits()
+        let v=owned(item_value(s.k,h,cursor,mut digits))
+        if j+1 < most { cursor=if back { item_previous(s.k,h,cursor) } else { item_next(s.k,h,cursor) } }
+        bulk(mut out,v)
+        if beyond(mut out,mark,s) { return }
+        items.push(move v)
+    }
+    if lacks(t) { t=make<Lists>(mut s.k,to,now) }
+    drop_items(mut s.k,h,if from_left { .Left } else { .Right },most)
+    for j in 0..most { append_item(mut s.k,t,items[if to_left { most-1-j } else { j }],if to_left { .Left } else { .Right }) }
+    settle(mut s.k,from,h)
+}
+
+// ---- sorted sets
+
+// Puts a member into the target of a move, made when it is not there yet, and gives the target back. many: how many may come.
+priv fn land(mut s: Keyspace, to: [u8], t: At<Zsets>, name: [u8], x: f64, many: u64, now: u64) -> At<Zsets> {
+    let at=if lacks(t) { let new=make<Zsets>(mut s,to,now); widen(mut s,new,many,name.len()); new } else { t }
+    // One that has the same score already is left alone, so that a WATCH on the target goes on.
+    if !(score_of(s,at,name) is .Some(old) && old == x) { put_score(mut s,at,name,x) }
+    at
+}
+priv fn zmove(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let ranged=eq(arg(d,a,3),"byscore")
+    let top=eq(arg(d,a,3),"max")
+    let after: u64 = if ranged { 6 } else { 4 }
+    let x=Edge { x: 0.0, open: false }
+    let y=x
+    if ranged {
+        if n < 6 { wrong_count(mut out,"zmove"); return }
+        let .Some(low) = edge(arg(d,a,4)) else { out.push_str(NOT_RANGE); return }
+        let .Some(high) = edge(arg(d,a,5)) else { out.push_str(NOT_RANGE); return }
+        x=low
+        y=high
+    } else if !top && !eq(arg(d,a,3),"min") { out.push_str(SYNTAX); return }
+    let .Some(most) = up_to(d,a,n,after,if ranged { NONE } else { 1 },mut out) else { return }
+    let from=key(d,a,1)
+    let to=key(d,a,2)
+    let .Some(h) = open<Zsets>(mut s.k,from,now,mut out) else { return }
+    if lacks(h) { null_list(mut out,s.client.proto); return }
+    let .Some(t) = open<Zsets>(mut s.k,to,now,mut out) else { return }
+    let r=if ranged { score_ranks(s.k,h,x,y) } else { Ranks { low: 0, high: ranked_count(s.k,h) } }
+    if h == t || r.low == r.high { null_list(mut out,s.client.proto); return }
+    if r.high-r.low > most { if top { r=Ranks { low: r.high-most, high: r.high } } else { r=Ranks { low: r.low, high: r.low+most } } }
+    // Written out in full before anything moves: a reply that is too long must change nothing.
+    if !write_ranks(s,h,if top { r.high } else { r.low },r.high-r.low,top,true,true,mut out) { return }
+    // From that end on, since the first name decides on the form of a new set.
+    let v=ranks_of(s.k,h,r)
+    let was=s.k.dirty+s.k.edits
+    let before_landing=s.k.edits
+    for i in 0..v.len() { let j=if top { v.len()-1-i } else { i }; t=land(mut s.k,to,t,v[j].0,v[j].1,v.len(),now) }
+    // Each changed destination score counts once. Creating its key counts no extra.
+    let landed=s.k.edits-before_landing
+    take_ranks(mut s.k,from,h,r.low,r.high)
+    correct_worth(mut s.k,s.k.dirty+s.k.edits-was,v.len()+landed)
+}
+// The count at the end of ZMOVE and BZMOVE.
+priv fn up_to(d: [u8], a: std.Vec<u64>, n: u64, at: u64, otherwise: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    if n == at { return .Some(otherwise) }
+    if n != at+2 || !eq(arg(d,a,at),"count") { out.push_str(SYNTAX); return .None }
+    let c: i64 = int(arg(d,a,at+1)) ?? 0
+    if c < 1 { say_fault(mut out,NOT_COUNT); return .None }
+    .Some(c.to_u64())
+}
+priv fn ranks_of(s: Keyspace, h: At<Zsets>, r: Ranks) -> std.Vec<(std.Vec<u8>,f64)> {
+    let v=std.Vec.with_capacity<(std.Vec<u8>,f64)>(r.high-r.low)
+    let b=s.zsets[h.at].big.to_u64()
+    if b == 0 {
+        let d=zset_flat(s,h)
+        let width=zset_width(s,h)
+        let i: u64 = 0
+        for k in 0..r.high { if k >= r.low { v.push((owned(packed_name(d,width,i)),packed_score(d,width,i))) }; i=next_member(d,width,i) }
+        return move v
+    }
+    let p=ranked(s.rankings[b-1],r.low)
+    for k in r.low..r.high {
+        let i=stand_place(s.rankings[b-1],p)
+        v.push((owned(place_name(s.rankings[b-1],i)),place_score(s.rankings[b-1],i)))
+        if k+1 < r.high { p=onward(s.rankings[b-1],p,false) }
+    }
+    move v
+}
+priv fn zmovemember(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let nx=false
+    let xx=false
+    let first: u64 = 0
+    let many: u64 = 0
+    let j: u64 = 3
+    while j < n {
+        let o=arg(d,a,j)
+        if eq(o,"nx") && !nx { nx=true }
+        else if eq(o,"xx") && !xx { xx=true }
+        else if eq(o,"members") && first == 0 && j+1 < n {
+            let c: i64 = int(arg(d,a,j+1)) ?? 0
+            if c < 1 { say_fault(mut out,"Number of members must be a positive integer"); return }
+            first=j+2
+            many=c.to_u64()
+            if many > n-first { say_fault(mut out,"The `num-members` parameter must match the number of arguments"); return }
+            j=j+many+1
+        } else { out.push_str(SYNTAX); return }
+        j += 1
+    }
+    if first == 0 { say_fault(mut out,"Mandatory argument MEMBERS is missing"); return }
+    if nx && xx { say_fault(mut out,"XX and NX options at the same time are not compatible"); return }
+    let from=key(d,a,1)
+    let to=key(d,a,2)
+    let .Some(h) = open<Zsets>(mut s.k,from,now,mut out) else { return }
+    if lacks(h) { null_list(mut out,s.client.proto); return }
+    let .Some(t) = open<Zsets>(mut s.k,to,now,mut out) else { return }
+    if h == t { null_list(mut out,s.client.proto); return }
+    // No name is longer in the reply than here, but for its frame. What could be too long is refused before anything moves.
+    let bound=64*many
+    for j in first..first+many { bound += arg(d,a,j).len() }
+    if bound > s.tx.room { out.push_str(HUGE); return }
+    let body=std.bytes.Bytes.new()
+    let moved: u64 = 0
+    let had=ranked_count(s.k,h)
+    let hint=if many < had { many } else { had }
+    let edits = s.k.edits
+    let was = s.k.dirty + edits
+    for j in first..first+many {
+        let name=arg(d,a,j)
+        let .Some(x) = score_of(s.k,h,name) else { continue }
+        if nx || xx { let there=!lacks(t) && score_of(s.k,t,name) is .Some(_); if there == nx { continue } }
+        t=land(mut s.k,to,t,name,x,hint,now)
+        let _ = strike(mut s.k,h,name)
+        array(mut body,2)
+        bulk(mut body,name)
+        score(mut body,s.client.proto,x)
+        moved += 1
+    }
+    if moved == 0 { null_list(mut out,s.client.proto); return }
+    array(mut out,moved)
+    out.push_bytes(body.view_of())
+    // Each strike and each changed destination score records one edit.
+    // Exclude key creation, deletion and any rebuild when the source shrinks.
+    let changed = s.k.edits - edits
+    shrink(mut s.k, from, h)
+    correct_worth(mut s.k, s.k.dirty + s.k.edits - was, changed)
+}
+
+// ---- waiting
+
+// BLMOVEM and BZMOVE: the plain command, once the source has enough for it.
+priv fn move_later(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    let lists=name == "blmovem"
+    let words=std.bytes.Bytes.new()
+    let spans=std.Vec.new<u64>()
+    put_word(mut words,mut spans,if lists { "lmovem" } else { "zmove" })
+    let need: u64 = 1
+    let wait: u64 = 0
+    let have: u64 = 0
+    if lists {
+        if not_ends(d,a,mut out) { return }
+        let .Some(t) = patience(arg(d,a,5),now,mut out) else { return }
+        let .Some(p) = how_many(d,a,n,6,mut out) else { return }
+        let .Some(h) = open<Lists>(mut s.k,key(d,a,1),now,mut out) else { return }
+        wait=t
+        have=length(s.k,h)
+        if p.exact { need=p.most }
+        for j in 1u64..5 { put_word(mut words,mut spans,arg(d,a,j)) }
+        // Said with the number that is moved, so that a copy of the data moves as many.
+        let c=std.bytes.Bytes.new()
+        c.push_u64(if p.most < have { p.most } else { have })
+        put_word(mut words,mut spans,"exactly"); put_word(mut words,mut spans,c.view_of()); put_word(mut words,mut spans,if p.turned { "obo" } else { "bulk" })
+    } else {
+        if !eq(arg(d,a,3),"min") && !eq(arg(d,a,3),"max") { out.push_str(SYNTAX); return }
+        let .Some(t) = patience(arg(d,a,4),now,mut out) else { return }
+        let .Some(_) = up_to(d,a,n,5,1,mut out) else { return }
+        let .Some(h) = open<Zsets>(mut s.k,key(d,a,1),now,mut out) else { return }
+        wait=t
+        have=if lacks(h) { 0 } else { ranked_count(s.k,h) }
+        for j in 1..n { if j != 4 { put_word(mut words,mut spans,arg(d,a,j)) } }
+    }
+    if have >= need { run_inside(words.view_of(),spans,spans.len()/2,mut s,mut out,now); return }
+    if (lists || key(d,a,1) != key(d,a,2)) && wait_for(mut s,.Keys(if lists { LIST } else { ZSET }),false,1,1,wait,now) { return }
+    null_list(mut out,s.client.proto)
+}
+
+// ---- hashes from fields named before
+
+// The fields that a connection prepared under a name, one after another in `words`, in the order that hashes get them.
+// places: which value of HIMPORT SET each one takes. held: what this counts for in the memory limit.
+priv struct Form { priv name: std.Vec<u8>, priv words: std.bytes.Bytes, priv ends: std.Vec<u64>, priv places: std.Vec<u64>, priv held: u64 }
+// What one connection prepared, so that a connection that ends takes no longer when others have many. lines: where the form of a name is.
+priv struct Desk { priv id: u64, priv all: std.Vec<Form>, priv lines: std.SecureMap<std.Vec<u8>, u64>, priv held: u64 }
+// places: where the desk of a connection is.
+priv struct Forms { priv desks: std.Vec<Desk>, priv places: std.SecureMap<u64, u64> }
+priv const DESK_COST: u64 = 300
+priv fn no_forms(seed: std.crypto.SipKey) -> Forms { Forms { desks: std.Vec.new<Desk>(), places: std.SecureMap.with_key<u64, u64>(seed) } }
+priv fn desk_of(s: State) -> u64 { s.tx.forms.places.get_cloned(s.client.id) ?? NONE }
+// Shorter ones first, and those of one length by their bytes.
+priv fn sooner(a: [u8], b: [u8]) -> bool { if a.len() != b.len() { a.len() < b.len() } else { earlier(a,b) } }
+
+priv fn himport(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if handler_arity(s, "himport", d, a, n, "", mut out) { return }
+    match lowered(arg(d,a,1)) {
+        "prepare" => prepare_form(d,a,n,mut s,mut out),
+        "set" => fill_form(d,a,n,mut s,mut out,now),
+        "discard" => count(mut out,if forget_form(mut s,owned(arg(d,a,2))) { 1 } else { 0 }),
+        _ => { let id=s.client.id; count(mut out,forget_forms(mut s,id)) }
+    }
+}
+priv fn prepare_form(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let places=std.Vec.with_capacity<u64>(n-3)
+    for j in 3..n { places.push(j-3) }
+    places.sort_by(|x: u64, y: u64| -> std.Ordering { if sooner(arg(d,a,x+3),arg(d,a,y+3)) { .Less } else if sooner(arg(d,a,y+3),arg(d,a,x+3)) { .Greater } else { .Equal } })
+    for j in 1..places.len() { if arg(d,a,places[j]+3) == arg(d,a,places[j-1]+3) { say_fault(mut out,"duplicate field name in fieldset"); return } }
+    let name=owned(arg(d,a,2))
+    let _ = forget_form(mut s,name)
+    let at=desk_of(s)
+    if at == NONE {
+        at=s.tx.forms.desks.len()
+        s.tx.forms.desks.push(Desk { id: s.client.id, all: std.Vec.new<Form>(), lines: std.SecureMap.with_key<std.Vec<u8>, u64>(s.k.seed), held: DESK_COST })
+        let _ = s.tx.forms.places.put(s.client.id,at)
+        charge_aside(mut s.k,DESK_COST)
+    }
+    let words=std.bytes.Bytes.new()
+    let ends=std.Vec.with_capacity<u64>(places.len())
+    for j in places { words.push_bytes(arg(d,a,j+3)); ends.push(words.len()) }
+    let held=HOLD+2*name.len()+words.len()+16*ends.len()
+    charge_aside(mut s.k,held)
+    s.tx.forms.desks[at].held += held
+    s.tx.forms.desks[at].all.push(Form { name: name.clone(), words: move words, ends: move ends, places: move places, held })
+    let last=s.tx.forms.desks[at].all.len()-1
+    let _ = s.tx.forms.desks[at].lines.put(move name,last)
+    out.push_str("+OK\r\n")
+}
+priv fn forget_form(mut s: State, name: std.Vec<u8>) -> bool {
+    let desk=desk_of(s)
+    if desk == NONE { return false }
+    let .Some(at) = s.tx.forms.desks[desk].lines.get_cloned(name) else { return false }
+    if s.tx.forms.desks[desk].all.len() == 1 { let id=s.client.id; let _ = forget_forms(mut s,id); return true }
+    let _ = s.tx.forms.desks[desk].lines.remove(name)
+    let old=try { s.tx.forms.desks[desk].all.swap_remove(at)? } catch { _ => return false }
+    refund_aside(mut s.k,old.held)
+    s.tx.forms.desks[desk].held -= old.held
+    if at < s.tx.forms.desks[desk].all.len() { let moved=s.tx.forms.desks[desk].all[at].name.clone(); let _ = s.tx.forms.desks[desk].lines.put(move moved,at) }
+    true
+}
+// Forgets all that a connection prepared, and says how many that were.
+priv fn forget_forms(mut s: State, id: u64) -> u64 {
+    let .Some(at) = s.tx.forms.places.get_cloned(id) else { return 0 }
+    let _ = s.tx.forms.places.remove(id)
+    let old=try { s.tx.forms.desks.swap_remove(at)? } catch { _ => return 0 }
+    refund_aside(mut s.k,old.held)
+    if at < s.tx.forms.desks.len() { let moved=s.tx.forms.desks[at].id; let _ = s.tx.forms.places.put(moved,at) }
+    old.all.len()
+}
+priv fn fill_form(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k=key(d,a,2)
+    let i=live(mut s.k,k,now)
+    if i != NONE && kind(s.k,i) != HASH { out.push_str(WRONGTYPE); return }
+    let desk=desk_of(s)
+    let at=if desk == NONE { NONE } else { s.tx.forms.desks[desk].lines.get_cloned(owned(arg(d,a,3))) ?? NONE }
+    if at == NONE { say_fault(mut out,"no such fieldset"); return }
+    let many=s.tx.forms.desks[desk].all[at].ends.len()
+    if n-4 != many { say_fault(mut out,"value count does not match fieldset field count"); return }
+    let h=if i == NONE { make_as(mut s.k,k,HASH,now) } else { remake_as(mut s.k,i,HASH,now) }
+    let from: u64 = 0
+    for j in 0..many {
+        let end=s.tx.forms.desks[desk].all[at].ends[j]
+        let _ = put_hash(mut s.k,h,s.tx.forms.desks[desk].all[at].words.view_of()[from..end],arg(d,a,4+s.tx.forms.desks[desk].all[at].places[j]))
+        from=end
+    }
+    out.push_str("+OK\r\n")
+}

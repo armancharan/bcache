@@ -1,0 +1,88 @@
+namespace bcache;
+
+// How items lie in a packed list: a head, the bytes of the item, and at the end the size of all of it, so that a list is read from
+// either end. A whole number is stored as one, lowest byte first, in as few bytes as hold it, where that is shorter than its digits.
+// An item is stored in one way only, so that items are equal when their bytes are.
+
+// A head up to here is the length of a text. One of the next eight says how many bytes a number has.
+priv const ITEM_TEXT: u64 = 240
+priv const ITEM_LONG: u8 = 254 // two bytes with the length of a text follow, or stand before it at the end
+
+/// How an item is stored. width: the bytes of a number, or 0 for a text. size: of all of it.
+@derive(Copy)
+priv struct ItemForm { number: i64, width: u64, size: u64 }
+
+priv fn item_form(value: [u8]) -> ItemForm {
+    let n=value.len()
+    // A digit or a minus sign comes first in a number.
+    if n > 1 && n <= 20 && value[0] <= 57 && int(value) is .Some(x) {
+        let width=least_width(x)
+        if width < n { return ItemForm { number: x, width, size: width+2 } }
+    }
+    let size=(if n <= ITEM_TEXT { 1 } else { 3 })+n
+    ItemForm { number: 0, width: 0, size: size+item_tail(size) }
+}
+/// The fewest bytes that hold a number and its sign.
+priv fn least_width(x: i64) -> u64 {
+    let rest=if x < 0 { (-1-x).to_u64() } else { x.to_u64() }
+    let width=1u64
+    while width < 8 && rest >= 128 { rest=rest>>8; width += 1 }
+    width
+}
+// What the size at the end takes, after so many bytes.
+@inline(always)
+priv fn item_tail(size: u64) -> u64 { if size+1 < 254 { 1 } else { 3 } }
+@inline(always)
+priv fn item_past(d: [u8], at: u64) -> u64 {
+    let head=d[at].to_u64()
+    if head < 254 { return at+2+(if head <= ITEM_TEXT { head } else { head-ITEM_TEXT }) }
+    long_item_past(d,at)
+}
+priv fn long_item_past(d: [u8], at: u64) -> u64 {
+    let size=3+d[at+1].to_u64()+256*d[at+2].to_u64()
+    at+size+item_tail(size)
+}
+/// The size of the item that ends at a place.
+priv fn item_before(d: [u8], end: u64) -> u64 {
+    if d[end-1] < ITEM_LONG { d[end-1].to_u64() } else { d[end-3].to_u64()+256*d[end-2].to_u64() }
+}
+/// An item as it was given. The digits of a number are written to `digits`.
+@inline(always)
+priv fn item_text(d: [u8], at: u64, mut digits: [u8; 20]) -> [u8] from { d, digits } {
+    let head=d[at].to_u64()
+    if head <= ITEM_TEXT { return d[at+1..at+1+head] }
+    if head < 254 { return number_text(stored_number(d,at+1,head-ITEM_TEXT),mut digits) }
+    d[at+3..at+3+d[at+1].to_u64()+256*d[at+2].to_u64()]
+}
+@inline(always)
+priv fn stored_number(d: [u8], at: u64, width: u64) -> i64 {
+    let x=0u64
+    // What lies behind the number is shifted out below.
+    if at+8 <= d.len() { x=std.bytes.load_u64_le(d,at) }
+    else { for i in 0..width { x=x|(d[at+i].to_u64()<<(8*i)) } }
+    let unused=64-8*width
+    (x<<unused).to_i64()>>unused.to_i64()
+}
+/// The bytes of a number that is stored as one.
+priv fn number_item(form: ItemForm, mut room: [u8; 10]) -> [u8] from { room } {
+    room[0]=(ITEM_TEXT+form.width).to_u8()
+    let left=form.number.to_u64()
+    for i in 1..form.width+1 { room[i]=(left&255).to_u8(); left=left>>8 }
+    room[form.width+1]=form.size.to_u8()
+    room[0..form.size]
+}
+priv fn push_item(mut v: std.Vec<u8>, value: [u8], form: ItemForm) {
+    if form.width > 0 {
+        let room: [u8; 10]=[0u8; 10]
+        v.push_bytes(number_item(form,mut room))
+        return
+    }
+    let n=value.len()
+    if n <= ITEM_TEXT { v.push(n.to_u8()) } else { v.push(ITEM_LONG); v.push((n%256).to_u8()); v.push((n/256).to_u8()) }
+    v.push_bytes(value)
+    if form.size < 254 { v.push(form.size.to_u8()) }
+    else { v.push((form.size%256).to_u8()); v.push((form.size/256).to_u8()); v.push(ITEM_LONG) }
+}
+/// Whether the item at a place is this one, given as `push_item` writes it.
+@inline(always)
+priv fn is_item(d: [u8], at: u64, stored: [u8]) -> bool { d[at] == stored[0] && same_bytes(d[at..item_past(d,at)],stored) }

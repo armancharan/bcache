@@ -1,0 +1,1058 @@
+// Starting with a file of settings, with settings on the command line, or both; and writing that file again. Beside Redis.
+namespace bcache.starting;
+
+const OURS: str = "\"$${BCACHE:-./bcache}\""
+const THEIRS: str = "\"$${REDIS_SERVER:-redis-server}\""
+
+fn scratch() -> str needs { std.sys.Process } { std.text.trim(bcache.client.run("mktemp -d")) }
+fn wait(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+fn put(path: str, text: str) needs { std.sys.Process } { let _ = bcache.client.run("printf '%s' ${word(text)} > ${path}") }
+// A text as one word for the shell.
+fn word(v: str) -> str { "'${std.text.replace(v,"'","'\\''")}'" }
+fn read(path: str) -> str needs { std.sys.Process } { bcache.client.run("cat ${path}") }
+
+/// One of two servers that are compared: where it listens, the folder it runs in, and a client of it.
+struct Side { port: u64, folder: str, client: bcache.client.Client }
+// Two servers started with the same words, each in its own folder with the same files, and what differed in their replies.
+struct Two { ours: Side, theirs: Side, wrong: std.Vec<str> }
+fn two(files: [(str,str)], line: str, body: |mut Two| -> () fails E) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost, E } {
+    let a = scratch()
+    let b = scratch()
+    two_in((a.clone(),b.clone()),files,line,body)?
+    // Only now, since a server that cannot save does not end.
+    let _ = bcache.client.run("rm -r ${a} ${b}")
+}
+fn two_in(where: (str,str), files: [(str,str)], line: str, body: |mut Two| -> () fails E) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost, E } {
+    let (a,b) = where
+    for (name,text) in files { put("${a}/${name}",text); put("${b}/${name}",text) }
+    let x = bcache.client.launch("cd ${a}; exec ${OURS} ${line} 2>err")?
+    defer bcache.client.stop(move x)
+    let y = bcache.client.launch("cd ${b}; exec ${THEIRS} ${line} 2>err")?
+    defer bcache.client.stop(move y)
+    try { bcache.client.ready(x.port)? } catch { e => { assert read("${a}/err") == ""; fail e } }
+    bcache.client.ready(y.port)?
+    let ours = Side { port: x.port, folder: a.clone(), client: bcache.client.connect(x.port)? }
+    let theirs = Side { port: y.port, folder: b.clone(), client: bcache.client.connect(y.port)? }
+    let t = Two { ours, theirs, wrong: std.Vec.new() }
+    body(mut t)?
+    bcache.client.close(t.ours.client)
+    bcache.client.close(t.theirs.client)
+    bcache.client.same("replies",std.text.join(t.wrong,"\n"),"")
+}
+// Writes PORT for a number, but not for the same digits inside a longer one: a port may be 24288, and a setting 524288.
+fn hide_number(text: str, number: u64) -> str {
+    let digits = "${number}"
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < text.len {
+        let end = at+digits.len
+        let whole = end <= text.len && same_from(text,at,digits) && (at == 0 || !is_digit(std.text.byte(text,at-1))) && (end == text.len || !is_digit(std.text.byte(text,end)))
+        if whole { out.push_str("PORT"); at = end } else { out.push_byte(std.text.byte(text,at)); at += 1 }
+    }
+    out.into_str_lossy()
+}
+fn same_from(text: str, at: u64, part: str) -> bool {
+    for i in 0..part.len { if std.text.byte(text,at+i) != std.text.byte(part,i) { return false } }
+    true
+}
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+// What is each server's own goes by the same name.
+fn plain(s: Side, v: str) -> str {
+    let placed = std.text.replace(std.text.replace(v,"/private/var/","/var/"),s.folder,"HERE")
+    hide_number(placed,s.port)
+}
+fn both(mut t: Two, commands: [str]) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    for c in commands {
+        let a = bcache.client.ask(mut t.ours.client,c)?
+        let b = bcache.client.ask(mut t.theirs.client,c)?
+        if plain(t.ours,sizeless(a)) != plain(t.theirs,sizeless(b)) { t.wrong.push("${bcache.client.short(c)}\n bcache ${bcache.client.short(a)}\n redis  ${bcache.client.short(b)}") }
+    }
+}
+// A reply without the lines that say how long the next one is: the folders differ in length.
+fn sizeless(v: str) -> str { let out = ""; for l in std.text.split(v,"\r\n") { if !std.text.starts_with(l,"$$") { out.push(l); out.push("\n") } }; out }
+fn all_settings(mut c: bcache.client.Client) -> std.Vec<(str,str)> needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let l = std.text.split(sizeless(bcache.client.ask(mut c,"CONFIG GET *")?),"\n")
+    let v: std.Vec<(str,str)> = std.Vec.new()
+    let i: u64 = 1
+    while i+1 < l.len() { v.push((l[i].clone(),l[i+1].clone())); i += 2 }
+    v
+}
+/// The value that a list of settings has for a name.
+fn setting(all: std.Vec<(str,str)>, name: str) -> Option<str> {
+    for (n,v) in all { if n == name { return .Some(v.clone()) } }
+    .None
+}
+/// The settings that differ between two lists or that only one of them has, found by name, but for those named in `but`.
+fn changed(before: std.Vec<(str,str)>, after: std.Vec<(str,str)>, but: [str]) -> std.Vec<str> {
+    let skipped: std.Vec<str> = std.Vec.new()
+    for name in but { skipped.push(name.clone()) }
+    let out: std.Vec<str> = std.Vec.new()
+    for (name,was) in before {
+        let value = setting(after,name) ?? "missing"
+        if !skipped.contains(name) && was != value { out.push("${name} was ${was} and is ${value}") }
+    }
+    for (name,value) in after {
+        let new = match setting(before,name) { .Some(_) => false, .None => true }
+        if !skipped.contains(name) && new { out.push("${name} was missing and is ${value}") }
+    }
+    out
+}
+fn same_settings(mut t: Two, least: u64) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let a = all_settings(mut t.ours.client)?
+    let b = all_settings(mut t.theirs.client)?
+    assert b.len() >= least
+    for (name,v) in b {
+        let there = setting(a,name) ?? "missing"
+        if plain(t.ours,there) != plain(t.theirs,v) { t.wrong.push("${name}: ${there}, in Redis ${v}") }
+    }
+}
+/// What the settings file of a server says.
+fn config(s: Side) -> str needs { std.sys.Process } { read("${s.folder}/r.conf") }
+fn same_files(mut t: Two, what: str) needs { std.sys.Process } {
+    let a = file_parts(plain(t.ours,config(t.ours)))
+    let b = file_parts(plain(t.theirs,config(t.theirs)))
+    // The first line that differs.
+    let x = std.text.split("${a.0}|\n${a.1}","\n")
+    let y = std.text.split("${b.0}|\n${b.1}","\n")
+    for k in 0..if x.len() > y.len() { x.len() } else { y.len() } {
+        let one = if k < x.len() { x[k].clone() } else { "no more" }
+        let other = if k < y.len() { y[k].clone() } else { "no more" }
+        if one != other { t.wrong.push("${what}, line ${k+1}: ${one}\nin Redis: ${other}"); return }
+    }
+}
+// The file up to the added lines, and those in order: Redis adds them in an order that changes with each start.
+fn file_parts(v: str) -> (str,str) {
+    let at = std.text.find(v,"# Generated by CONFIG REWRITE\n") ?? v.len
+    let l = std.text.split(v[at..v.len].clone(),"\n")
+    let added: std.Vec<str> = std.Vec.new()
+    // How many empty lines stay where lines went depends on that order too.
+    for x in l { if x != "" { added.push(x.clone()) } }
+    added.sort()
+    (v[0..at].clone(),std.text.join(added,"\n"))
+}
+
+// ---- refused
+
+// What one of them says about a file and words that it must refuse, and how it ends.
+fn refusal(server: str, files: [(str,str)], line: str) -> str needs { std.sys.Process } {
+    let dir = scratch()
+    for (name,text) in files { put("${dir}/${name}",text) }
+    let said = bcache.client.run("cd ${dir}; perl -e 'alarm 10; exec @ARGV' ${server} ${line} 2>err >out; echo \"exit $$?\" >end; cat err; test -s err || sed -n 's/^.* # //p' out | grep -v '^WARNING'; cat end; cd /; rm -r ${dir}")
+    let real = std.text.replace(std.text.replace(said,"/private${dir}","HERE"),dir,"HERE")
+    std.text.replace(std.text.replace(real,"(Redis 8.12.2)","(it)"),"(bcache 0.1.0)","(it)")
+}
+const REFUSED: [str; 75] = [
+    "port x","port 70000","port","port 1 2","port ''","bind 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17","nosuch","maxmemory 1x","save 1","save a b","save 1 2 3","\"save 1 x\"","user bob on (abc","user bob (abc","user bob on +nosuch","user bob on (+nosuch)",
+    "user a on\nuser a off","user bob on #zz","user bob on ~* %x~a","user \"a b\" on","user","aclfile f.acl\nuser a on","rename-command nosuch x","rename-command get set","rename-command get","rename-command get b\nrename-command get c","logfile /nodir/x","dir /nodir",
+    "dbfilename a/b","appendfilename a/b","appendfilename \"\"","appenddirname a/b","appenddirname ''","backupdirname a/b","backupdirname ''","unixsocketperm 9","unixsocketperm 1000","unixsocketperm \"\"","unixsocketperm 7x","proc-title-template \"{x}\"","proc-title-template \"\"","proc-title-template \"{title\"","proc-title-template \"{title} \"",
+    "\"abc","'abc","\"a\"b","cluster-enabled yes","cluster-enabled yes\ncluster-bus-port-protected-mode no\nreplicaof 127.0.0.1 21999","replicaof 127.0.0.1","replicaof 127.0.0.1 x","replicaof a 70000","slaveof no","databases 0","databases x","daemonize maybe","tcp-backlog -1","supervised x","sentinel monitor a",
+    "include nofile","include a b","include","preload-file x","preload-file aof:/a/../b.x","preload-file rdb:/a/b","maxclients 0","client-output-buffer-limit normal 1","client-output-buffer-limit x 0 0 0","latency-tracking-info-percentiles 101","io-threads 0","aclfile nofile","requirepass a b","notify-keyspace-events Q",
+    "unixsocket /nodir/s","include b.conf","protected-mode x"]
+test "a file that Redis refuses is refused, with the same words" {
+    provide { std.sys.SystemProcess } {
+        for l in REFUSED {
+            // An address nobody has, in case one of the two would start after all.
+            let files = [("r.conf","# first\n\nbind 127.0.0.1\nport 0\n${l}\n"),("b.conf","\n# x\nhz q\n")]
+            let a = refusal(OURS,files,"r.conf")
+            let b = refusal(THEIRS,files,"r.conf")
+            assert std.text.ends_with(b,"exit 1\n")
+            bcache.client.same(l,a,if l == "aclfile nofile" { std.text.replace(b,"Aborting Redis startup","Aborting startup") } else { b })
+        }
+        for line in ["none.conf","--port x","'--port 1' --foo","--maxmemory zz -","- --hz q","r.conf --port","--port 0 --sav 1","--bind 127.0.0.1 --port 21999 --hz","x* --port 0"] {
+            let files = [("r.conf","bind 127.0.0.1\n"),("zz","")]
+            bcache.client.same(line,refusal(OURS,files,line),refusal(THEIRS,files,line))
+        }
+        // What only bcache refuses.
+        assert std.text.contains(refusal(OURS,[("r.conf","loadmodule /x.so\n")],"r.conf"),"bcache cannot load modules")
+        assert std.text.contains(refusal(OURS,[("r.conf","include r.conf\n")],"r.conf"),"include each other without an end")
+        assert std.text.contains(refusal(OURS,[("r.conf","tls-port 21999\n")],"r.conf"),"No tls-cert-file configured!\nFailed to configure TLS. Check logs for more info.\nexit 1")
+    }
+}
+test "words that only ask are answered without a server" {
+    provide { std.sys.SystemProcess } {
+        bcache.client.same("version",bcache.client.run("${OURS} --version; echo $$?"),"bcache server v=0.1.0 redis=8.12.2 bits=64\n0\n")
+        assert bcache.client.run("${OURS} -v") == bcache.client.run("${OURS} --version")
+        assert std.text.starts_with(bcache.client.run("${OURS} -h"),"Usage: ")
+        assert bcache.client.run("${OURS} --help; echo $$?") == "${bcache.client.run("${OURS} -h")}0\n"
+        assert bcache.client.run("${OURS} --check-system; echo $$?") == bcache.client.run("${THEIRS} --check-system; echo $$?")
+    }
+}
+
+// ---- taken
+
+const FILE: str = "# head\n\n   bind 127.0.0.1 ::1\n\tport 1\n\n\nSAVE 10 1 20 2\nsave 30 3\n# mid\ninclude x?.inc\ninclude none*.inc\nLua-Time-Limit 44\nrename-command flushall \"\"\nrename-command GET fetch\nslave-read-only yes\nrepl-ping-slave-period 5\nunixsocket s.sock\nunixsocketperm 700\nmaxmemory 1gb\nmaxmemory 2gb\nclient-output-buffer-limit normal 0 0 0\nclient-output-buffer-limit slave 1mb 1mb 1\nclient-output-buffer-limit slave 2mb 1mb 1\n\"requirepass\" 'a\\'b'\nuser bob on >x ~a:* (+get ~b)\nuser al off \"~xy\\x41\"\nlist-max-ziplist-entries 5\nlogfile \"\"\npidfile pid\ndatabases 7\ntcp-backlog 99\nio-threads 2\nhz 9999\nset-proc-title no\nappendfilename a.aof\nenable-protected-configs yes\ndbfilename d.rdb\nreplicaof no one\nlatency-tracking-info-percentiles 1 2\nsyslog-ident x\ntls-port 0\ncluster-enabled no\nlist-max-listpack-size -1\nzset-max-ziplist-entries 5\nnotify-keyspace-events KEA\nproc-title-template \"{title} {port}{{\"\nbind-source-addr 127.0.0.1\nlocale-collate \"\"\n"
+fn files() -> [(str,str); 4] { [("r.conf",FILE),("x1.inc","hz 20\ninclude sub.inc\n"),("x2.inc","maxmemory-samples 9\n"),("sub.inc","timeout 1000\n")] }
+
+/// The line of `INFO server` that starts so, with the server's own folder and port under their common names.
+fn line_of(mut s: Side, start: str) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out = ""
+    for l in std.text.split(bcache.client.ask(mut s.client,"INFO server")?,"\r\n") { if std.text.starts_with(l,start) { out = l.clone() } }
+    plain(s,out)
+}
+
+test "a file, the standard input and the command line set what they set in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two(files(),"r.conf --port $$BC_PORT --requirepass 'p \"w' '--maxclients 77' --slowlog-max-len 5",|mut t: Two| -> () {
+            both(mut t,["PING","AUTH 'p \"w'","CONFIG GET maxclients"])?
+            same_settings(mut t,200)?
+            both(mut t,["SET a 1","FETCH a","fetch","FLUSHALL","COMMAND INFO fetch get","COMMAND INFO GET FETCH","COMMAND GETKEYS fetch a","COMMAND DOCS flushall","COMMAND LIST FILTERBY PATTERN flusha*","EVAL 'return redis.call(\"fetch\",\"a\")' 0",
+                "MULTI","FETCH a","EXEC","ACL LIST","ACL SETUSER z +fetch","ACL SETUSER z +get","ACL GETUSER z","CONFIG SET databases 3","CONFIG SET unixsocket x","CONFIG SET port 1","CONFIG SET bind 1.2.3.4","CONFIG GET bind","INFO nothing"])?
+            for f in ["config_file:","listener0:","listener1:","tcp_port:","process_supervised:"] {
+                let a = line_of(mut t.ours,f)?
+                let b = line_of(mut t.theirs,f)?
+                assert b != ""
+                bcache.client.same(f,a,b)
+            }
+            assert std.text.contains(bcache.client.ask(mut t.ours.client,"INFO server")?,"\r\nexecutable:/")
+            bcache.client.same("rights",bcache.client.run("cd ${t.ours.folder}; stat -f %Sp s.sock"),bcache.client.run("cd ${t.theirs.folder}; stat -f %Sp s.sock"))
+            assert std.text.trim(read("${t.ours.folder}/pid")) != ""
+        })?
+        // The command line wins over the standard input, and that over the file.
+        two([("r.conf","hz 1\ntimeout 1\nmaxmemory 1mb\n")],"r.conf --port $$BC_PORT --bind 127.0.0.1 --hz 3 --save - < /dev/null",|mut t: Two| -> () { same_settings(mut t,200)? })?
+        two([("r.conf","hz 1\ntimeout 1\nmaxmemory 1mb\n"),("in","hz 2\ntimeout 2\n")],"r.conf --hz 3 --port $$BC_PORT --bind 127.0.0.1 - < in",|mut t: Two| -> () {
+            same_settings(mut t,200)?
+            both(mut t,["CONFIG GET hz","CONFIG GET timeout","CONFIG GET maxmemory","CONFIG GET save"])?
+        })?
+    }
+}
+
+fn is(name: str, v: str) -> (str,str) { ("CONFIG GET ${name}","*2\r\n${bcache.client.bulk(name)}${bcache.client.bulk(v)}") }
+test "the environment counts where a file and the command line say nothing" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        let s = bcache.client.launch("cd ${dir}; BC_MEMORY=9mb BC_EVICTION=allkeys-lru BC_CLIENTS=50 BC_DATABASES=3 BC_NOTIFY=KEA BC_BIND=127.0.0.1 BC_PASSWORD=env exec ${OURS} --maxmemory 5mb --requirepass line --databases 4")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("AUTH env","-WRONGPASS invalid username-password pair or user is disabled.\r\n"),("AUTH line","+OK\r\n"),is("maxmemory","5242880"),is("databases","4"),is("maxmemory-policy","allkeys-lru"),is("maxclients","50"),is("notify-keyspace-events","AKE"),
+            is("bind","127.0.0.1"),is("save","3600 1 300 100 60 10000"),is("port","${s.port}"),is("timeout","0")])?
+        bcache.client.close(c)
+    }
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_BIND='127.0.0.1 ::1'",|port: u64| -> () {
+            let c = bcache.client.connect_six(port)?
+            bcache.client.expect(mut c,[("CONFIG GET save","*2\r\n$$4\r\nsave\r\n$$0\r\n\r\n"),("CONFIG GET maxmemory","*2\r\n$$9\r\nmaxmemory\r\n$$10\r\n2147483648\r\n"),("CONFIG REWRITE","-ERR The server is running without a config file\r\n")])?
+            bcache.client.close(c)
+        })?
+    }
+}
+
+// ---- written again
+
+const CHANGES: [str; 34] = ["maxmemory 100mb","maxmemory 1000","maxmemory 0","save '100 1 200 2'","save ''","save '3600 1 300 100 60 10000'","hz 50","hz 10","slave-priority 5","client-output-buffer-limit 'pubsub 1mb 2kb 3'","client-output-buffer-limit 'normal 0 0 0 slave 3gb 1 1'","lua-time-limit 77",
+    "requirepass 'a \"b\\x01'","requirepass ''","notify-keyspace-events KEA","notify-keyspace-events ''","latency-tracking-info-percentiles '50 99.123'","latency-tracking-info-percentiles ''","appendfsync no","timeout 0","timeout 900","masteruser x","masterauth 'y z'","maxmemory-policy allkeys-lru","repl-backlog-size 2mb",
+    "proto-max-bulk-len 1mb","slowlog-max-len 9","replica-announce-ip 1.2.3.4","replica-announce-ip ''","bind-source-addr ::1","proc-title-template '{port}'","protected-mode no","zset-max-ziplist-entries 128","maxclients 60"]
+const ROWS: [str; 28] = ["# a","# b","","","   ","\t# c","hz 10","HZ 20","maxmemory 1mb","maxmemory 1025","save 5 5","save 6 6 7 7","save ''","slave-priority 100","replica-priority 7","client-output-buffer-limit replica 1mb 1mb 5","timeout 0","list-max-ziplist-value 4",
+    "notify-keyspace-events Ex","slowlog-max-len 128","maxmemory-policy \"volatile-lfu\"","include nothing*.here","requirepass \"\"","tcp-backlog 511","# Generated by CONFIG REWRITE","dir .","masterauth x","latency-tracking-info-percentiles 50 99 99.9"]
+fn some_file(mut r: std.rand.Rng) -> str {
+    let out = ""
+    for _ in 0..r.below(30) { out.push(ROWS[r.below(ROWS.len)]); out.push(["\n","\n","\r\n"][r.below(3)]) }
+    for j in 0..r.below(3) { out.push("user u${j} on nopass +@read ~k*\n") }
+    if r.below(2) == 0 { out.push("rename-command LCS \"longest\"\n") }
+    if r.below(4) == 0 { out.push("hz 11") }
+    out
+}
+test "CONFIG REWRITE leaves the file that Redis leaves" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let r = std.rand.seeded(seed)
+        for round in 0u64..3 {
+            let first = if round == 0 { files() } else { [("r.conf",some_file(mut r)),("a","") ,("b",""),("c","")] }
+            two(first,"r.conf --port $$BC_PORT --bind 127.0.0.1 --requirepass p",|mut t: Two| -> () {
+                both(mut t,["AUTH p","CONFIG REWRITE"])?
+                same_files(mut t,"at first")
+                for _ in 0..3 {
+                    for _ in 0..4 { both(mut t,["CONFIG SET ${CHANGES[r.below(CHANGES.len)]}"])? }
+                    both(mut t,["ACL SETUSER new on >x '~a b*' (+get ~b)","CONFIG REWRITE"])?
+                    same_files(mut t,"later")
+                }
+                both(mut t,["CONFIG REWRITE"])?
+                same_files(mut t,"once more")
+                assert bcache.client.run("ls ${t.ours.folder} | grep new") == ""
+                // One that starts with the file is what this one was.
+                let next = bcache.client.launch("cd ${t.ours.folder}; exec ${OURS} r.conf --port $$BC_PORT --unixsocket ''")?
+                defer bcache.client.stop(move next)
+                bcache.client.ready(next.port)?
+                let c = bcache.client.connect(next.port)?
+                let kept = all_settings(mut t.ours.client)?
+                let secret = setting(kept,"requirepass") ?? ""
+                if secret != "" { bcache.client.expect(mut c,[("AUTH '${secret}'","+OK\r\n")])? }
+                let now = all_settings(mut c)?
+                assert now.len() == kept.len()
+                // An `include` makes each `save` after it take the place of the others, in Redis too.
+                let mixed = std.text.contains(config(t.ours),"\ninclude ")
+                for x in changed(kept,now,["port","unixsocket"]) { if !(mixed && std.text.starts_with(x,"save was ")) { t.wrong.push(x.clone()) } }
+                bcache.client.close(c)
+            })?
+        }
+    }
+}
+// Lines for an included file, with users of its own.
+fn included(mut r: std.rand.Rng, user: str) -> str {
+    let out = ""
+    for _ in 0..r.below(9) { let row = ROWS[r.below(ROWS.len)]; if !std.text.starts_with(row,"include") { out.push("${row}\n") } }
+    if r.below(2) == 0 { out.push("user ${user} on nopass +@read ~k*\n") }
+    out
+}
+const GIVEN: [str; 9] = ["--hz 33","--maxmemory 5mb","--save 9 9","--timeout 7","--slave-priority 3","--include cli.inc","--maxmemory-policy allkeys-lfu","--client-output-buffer-limit 'pubsub 9mb 9mb 9'","--notify-keyspace-events Kx"]
+test "with config-rewrite-source-aware CONFIG REWRITE leaves out what the command line gave and what did not change, as Redis does" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let r = std.rand.seeded(seed)
+        for _ in 0u64..6 {
+            let main = some_file(mut r)
+            for (name,odds) in [("a.inc",2u64),("[bc].inc",2)] { if r.below(odds) == 0 { main = if r.below(2) == 0 { "include ${name}\n${main}" } else { "${main}\ninclude ${name}\n${some_file(mut r)}" } } }
+            // A user can be there only once.
+            let once = ""
+            let seen: std.Vec<str> = std.Vec.new()
+            for l in std.text.split(main,"\n") {
+                if std.text.starts_with(l,"user ") || std.text.starts_with(l,"rename-command") { let known = false; for x in seen { if x == l { known = true } }; if known { continue }; seen.push(l.clone()) }
+                once.push(l); once.push("\n")
+            }
+            let given = ""
+            for _ in 0..r.below(4) { given.push(" "); given.push(GIVEN[r.below(GIVEN.len)]) }
+            let aware = if r.below(2) == 0 { "" } else { " --config-rewrite-source-aware yes" }
+            if aware == "" { once = "config-rewrite-source-aware yes\n${once}" }
+            let all = [("r.conf",once),("a.inc","${included(mut r,"ua")}include sub.inc\n"),("sub.inc",included(mut r,"us")),("b.inc",included(mut r,"ub")),("c.inc",included(mut r,"uc")),("cli.inc","${included(mut r,"ul")}tcp-keepalive 9\n")]
+            // That file has a user, so it can be named only once.
+            if std.text.contains(given,"cli.inc") { given=" --include cli.inc${std.text.replace(given,"--include cli.inc","")}" }
+            two(all,"r.conf --port $$BC_PORT --bind 127.0.0.1 --requirepass p --enable-debug-command yes${aware}${given}",|mut t: Two| -> () {
+                both(mut t,["AUTH p","CONFIG GET config-rewrite-source-aware","CONFIG REWRITE"])?
+                same_files(mut t,"at first")
+                for _ in 0..3 {
+                    for _ in 0..4 { both(mut t,["CONFIG SET ${CHANGES[r.below(CHANGES.len)]}"])? }
+                    let person = ["ACL SETUSER new on >x '~a b*' (+get ~b)","ACL SETUSER ua +set","ACL DELUSER ub","ACL SETUSER ub on","ACL SETUSER ul off","REPLICAOF NO ONE"][r.below(6)].clone()
+                    both(mut t,[person,"CONFIG REWRITE"])?
+                    same_files(mut t,"later")
+                }
+                both(mut t,["DEBUG CONFIG-REWRITE-FORCE-ALL"])?
+                same_files(mut t,"all")
+            })?
+        }
+    }
+}
+test "a value that takes the place of one in an included file holds at the next start" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let main = "config-rewrite-source-aware yes\nhz 20\ninclude a.inc\nmaxmemory-samples 7\ntimeout 5\n"
+        let inside = "hz 30\nsave 100 1\nsave 200 2\nmasteruser x\nreplicaof 127.0.0.1 1\nmaxmemory-samples 9\nnotify-keyspace-events KEA\nmaxmemory 5mb\n"
+        two([("r.conf",main.clone()),("a.inc",inside)],"r.conf --port $$BC_PORT --bind 127.0.0.1 --timeout 8",|mut t: Two| -> () {
+            both(mut t,["CONFIG REWRITE"])?
+            bcache.client.same("nothing changed",config(t.ours),"${main}\n# Generated by CONFIG REWRITE\nuser default on nopass sanitize-payload ~* &* +@all\n")
+            both(mut t,["CONFIG SET hz 10 masteruser '' save '300 3 400 4' maxmemory-samples 5 notify-keyspace-events '' timeout 9","REPLICAOF NO ONE","CONFIG REWRITE"])?
+            same_files(mut t,"changed")
+            let text = config(t.ours)
+            for x in ["\nhz 10\n","\nmasteruser \"\"\n","\nsave \"\"\nsave 300 3\nsave 400 4\n","\nmaxmemory-samples 5\n","\nnotify-keyspace-events \"\"\n","\nreplicaof no one\n","\ntimeout 5\n"] { if !std.text.contains(text,x) { t.wrong.push("${x} is not in ${text}") } }
+            if std.text.contains(text,"maxmemory 5") { t.wrong.push("the included value was copied") }
+            let next = bcache.client.launch("cd ${t.ours.folder}; exec ${OURS} r.conf --port $$BC_PORT --bind 127.0.0.1 --timeout 9")?
+            defer bcache.client.stop(move next)
+            bcache.client.ready(next.port)?
+            let c = bcache.client.connect(next.port)?
+            let (kept,now) = (all_settings(mut t.ours.client)?,all_settings(mut c)?)
+            // An `include` makes each `save` after it take the place of the others, in Redis too.
+            for x in changed(kept,now,["port","save"]) { t.wrong.push(x.clone()) }
+            bcache.client.close(c)
+            // A file that is not there any more is an error, and nothing is written.
+            let _ = bcache.client.run("rm ${t.ours.folder}/a.inc ${t.theirs.folder}/a.inc")
+            both(mut t,["CONFIG SET hz 11","CONFIG REWRITE"])?
+            bcache.client.same("not written",config(t.ours),text)
+        })?
+    }
+}
+test "CONFIG-REWRITE-FORCE-ALL writes every setting as Redis does" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let r = std.rand.seeded(seed)
+        for round in 0u64..3 {
+            let first = if round == 0 { [("r.conf","hz 20\n"),("a",""),("b",""),("c","")] } else { [("r.conf",some_file(mut r)),("a",""),("b",""),("c","")] }
+            two(first,"r.conf --port $$BC_PORT --bind 127.0.0.1 --requirepass p --enable-debug-command yes",|mut t: Two| -> () {
+                both(mut t,["AUTH p","DEBUG CONFIG-REWRITE-FORCE-ALL x","CONFIG SET ${CHANGES[r.below(CHANGES.len)]}","DEBUG CONFIG-REWRITE-FORCE-ALL"])?
+                same_files(mut t,"all")
+                both(mut t,["CONFIG REWRITE"])?
+                same_files(mut t,"all")
+                let _ = bcache.client.run("chmod 500 ${t.ours.folder} ${t.theirs.folder}")
+                both(mut t,["DEBUG CONFIG-REWRITE-FORCE-ALL"])?
+                let _ = bcache.client.run("chmod 700 ${t.ours.folder} ${t.theirs.folder}")
+            })?
+        }
+        two([("a","")],"--port $$BC_PORT --bind 127.0.0.1 --enable-debug-command yes",|mut t: Two| -> () { both(mut t,["DEBUG CONFIG-REWRITE-FORCE-ALL","CONFIG REWRITE"])? })?
+    }
+}
+test "CONFIG REWRITE that cannot write says why, and leaves the file" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two([("r.conf","hz 20\n")],"r.conf --port $$BC_PORT --bind 127.0.0.1",|mut t: Two| -> () {
+            let _ = bcache.client.run("chmod 500 ${t.ours.folder} ${t.theirs.folder}")
+            both(mut t,["CONFIG REWRITE x","CONFIG REWRITE"])?
+            let _ = bcache.client.run("chmod 700 ${t.ours.folder} ${t.theirs.folder}")
+            bcache.client.same("the file",config(t.ours),"hz 20\n")
+            // A file that is gone is made again. One that others may not read stays so.
+            let _ = bcache.client.run("rm ${t.ours.folder}/r.conf ${t.theirs.folder}/r.conf")
+            both(mut t,["MULTI","CONFIG REWRITE","PING","EXEC"])?
+            same_files(mut t,"made again")
+            let _ = bcache.client.run("chmod 600 ${t.ours.folder}/r.conf")
+            both(mut t,["CONFIG REWRITE"])?
+            bcache.client.same("rights",bcache.client.run("stat -f %Lp ${t.ours.folder}/r.conf"),"600\n")
+        })?
+    }
+}
+
+// ---- while it runs
+
+fn listens_six(port: u64) -> bool needs { std.os.Libc, bcache.client.Sys } { try { bcache.client.close(bcache.client.connect_six(port)?); true } catch { _ => false } }
+test "port, bind, dir and dbfilename change while it runs, or stay when they cannot" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two([],"--port $$BC_PORT --bind 127.0.0.1 --enable-protected-configs yes",|mut t: Two| -> () {
+            let (p,q) = (t.ours.port,t.theirs.port)
+            let _ = bcache.client.run("mkdir ${t.ours.folder}/sub ${t.theirs.folder}/sub")
+            for c in ["CONFIG SET bind ::1","CONFIG SET bind '127.0.0.1 ::1'","CONFIG SET bind '127.0.0.1 -1.2.3.4'","CONFIG SET bind 1.2.3.4","CONFIG SET hz 77 bind 1.2.3.4","CONFIG SET bind '1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17'","CONFIG SET bind ''","CONFIG SET bind ::1 maxmemory zz","CONFIG SET bind 127.0.0.1",
+                "CONFIG SET port x","CONFIG SET port 65536","CONFIG SET port -1","CONFIG SET dir /nodir","CONFIG SET hz 78 dir /nodir","CONFIG SET dbfilename x/y","CONFIG SET dir sub dbfilename q.rdb","CONFIG SET dir . bind 1.2.3.4","SET k v","SAVE","CONFIG SET dir .. dir ..","CONFIG SET dir ''"] {
+                    both(mut t,[c.clone()])?
+                    both(mut t,["CONFIG GET bind","CONFIG GET hz","CONFIG GET dir","CONFIG GET dbfilename"])?
+                    let six = listens_six(p)
+                    let theirs = listens_six(q)
+                    if six != theirs { t.wrong.push("${c}: listens on ::1 ${six}, Redis ${theirs}") }
+                    let four = bcache.client.listens(p)
+                    let its = bcache.client.listens(q)
+                    if four != its { t.wrong.push("${c}: listens on 127.0.0.1 ${four}, Redis ${its}") }
+                }
+            assert bcache.client.run("ls ${t.ours.folder}/sub") == "q.rdb\n"
+            // To a port of its own, and back. The connection that asked goes on.
+            let (far, reservation) = bcache.client.spare_port()?
+            defer { let _ = bcache.client.Sys.close(reservation) }
+            bcache.client.expect(mut t.ours.client,[("CONFIG SET port ${far}","+OK\r\n"),("CONFIG GET port","*2\r\n$$4\r\nport\r\n$$${"${far}".len}\r\n${far}\r\n")])?
+            assert !bcache.client.listens(p)
+            let c = bcache.client.connect(far)?
+            // Redis cannot take a port that is in use either.
+            let taken = bcache.client.ask(mut t.theirs.client,"CONFIG SET maxmemory 5mb port ${far}")?
+            // Neither changes when one of them cannot, nor what else the command said.
+            assert std.text.contains(taken,"Unable to listen on this port")
+            bcache.client.same("a port in use",bcache.client.ask(mut c,"CONFIG SET maxmemory 5mb port ${q}")?,taken)
+            bcache.client.expect(mut c,[("CONFIG GET maxmemory","*2\r\n$$9\r\nmaxmemory\r\n$$1\r\n0\r\n"),("CONFIG SET port 0","+OK\r\n"),("PING","+PONG\r\n"),("CONFIG SET port ${p}","+OK\r\n")])?
+            assert !bcache.client.listens(far)
+            bcache.client.ready(p)?
+            bcache.client.close(c)
+            both(mut t,["PING"])?
+        })?
+        // Without leave, the files of a server do not move.
+        two([],"--port $$BC_PORT --bind 127.0.0.1",|mut t: Two| -> () { both(mut t,["CONFIG SET dir .","CONFIG SET dbfilename x","CONFIG SET hz 9 dir .","CONFIG GET hz"])? })?
+        two([],"--port $$BC_PORT --bind 127.0.0.1 --enable-protected-configs local",|mut t: Two| -> () { both(mut t,["CONFIG SET dir .","CONFIG SET dbfilename x"])? })?
+    }
+}
+
+// ---- addresses
+
+fn bare(v: str) -> str {
+    let out = ""
+    for w in std.text.split(std.text.replace(v,"\r\n"," ")," ") {
+        if std.text.starts_with(w,"addr=") || std.text.starts_with(w,"laddr=") || std.text.starts_with(w,"flags=") {
+            // The port that the system gave.
+            let end = w.len
+            while end > 0 && w.byte(end-1) >= 48 && w.byte(end-1) <= 57 { end -= 1 }
+            out.push(w[0..end].clone()); out.push(" ")
+        }
+    }
+    out
+}
+/// A client that has given the password of these servers.
+fn signed(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    let _ = bcache.client.ask(mut c,"AUTH p")?
+    c
+}
+fn signed_six(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect_six(port)?
+    let _ = bcache.client.ask(mut c,"AUTH p")?
+    c
+}
+/// What a client that comes by the server's file is told about itself.
+fn over_file(s: Side) -> str needs { std.sys.Process } { bare(bcache.client.run("printf 'AUTH p\\r\\nCLIENT INFO\\r\\n' | nc -w 1 -U ${s.folder}/s.sock")) }
+/// A MONITOR of the server sees what `pinger` sends, with its address.
+fn watched_ping(port: u64, mut pinger: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let m = signed(port)?
+    let _ = bcache.client.ask(mut m,"MONITOR")?
+    let _ = bcache.client.ask(mut pinger,"PING")?
+    let line = bcache.client.show(bcache.client.read(mut m)?)
+    assert std.text.contains(line," [0 [::1]:")
+    bcache.client.close(m)
+}
+test "clients of every kind of address are shown, found and closed as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two([],"--port $$BC_PORT --bind 127.0.0.1 ::1 --unixsocket s.sock --requirepass p",|mut t: Two| -> () {
+            both(mut t,["AUTH p"])?
+            let (p,q) = (t.ours.port,t.theirs.port)
+            let a = signed_six(p)?
+            let b = signed_six(q)?
+            let x = bare(bcache.client.ask(mut a,"CLIENT INFO")?)
+            bcache.client.same("CLIENT INFO",x,bare(bcache.client.ask(mut b,"CLIENT INFO")?))
+            assert std.text.starts_with(x,"addr=[::1]:")
+            bcache.client.same("over a file",over_file(t.ours),over_file(t.theirs))
+            let _ = bcache.client.ask(mut a,"AUTH wrong")?
+            let _ = bcache.client.ask(mut b,"AUTH wrong")?
+            let y = bare(bcache.client.ask(mut t.ours.client,"ACL LOG")?)
+            bcache.client.same("ACL LOG",y,bare(bcache.client.ask(mut t.theirs.client,"ACL LOG")?))
+            assert std.text.starts_with(y,"addr=[::1]:")
+            // MONITOR
+            watched_ping(p,mut a)?
+            watched_ping(q,mut b)?
+            // By their own address, and then by this server's.
+            for (port,name) in [(p,"bcache"),(q,"redis")] {
+                let c = signed(port)?
+                let one = signed_six(port)?
+                let info = bcache.client.ask(mut one,"CLIENT INFO")?
+                let from = std.text.find(info,"addr=") ?? 0
+                let at = info[from+5..from+(std.text.find(info[from..info.len].clone()," ") ?? 0)].clone()
+                bcache.client.same(name,bcache.client.ask(mut c,"CLIENT KILL ADDR ${at}")?,":1\r\n")
+                bcache.client.same(name,bcache.client.ask(mut c,"CLIENT KILL LADDR [::1]:${port}")?,":1\r\n")
+                bcache.client.close(one)
+                bcache.client.close(c)
+            }
+            bcache.client.close(a)
+            bcache.client.close(b)
+        })?
+    }
+}
+fn soon(mut c: bcache.client.Client, ask: str, part: str) -> bool needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    for _ in 0..500 { if std.text.contains(bcache.client.ask(mut c,ask)?,part) { return true }; wait(20) }
+    false
+}
+test "servers follow and hand keys over by IPv6 addresses" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        // Redis keeps what it gets from its leader in a file.
+        let dir = scratch()
+        let here = "--port $$BC_PORT --bind ::1 127.0.0.1 --save '' --dir ${dir}"
+        let one = bcache.client.launch("exec ${OURS} ${here}")?
+        defer bcache.client.stop(move one)
+        bcache.client.ready(one.port)?
+        let ours = bcache.client.launch("exec ${OURS} ${here} --replicaof ::1 ${one.port} --bind-source-addr ::1")?
+        defer bcache.client.stop(move ours)
+        let theirs = bcache.client.launch("exec ${THEIRS} ${here} --replicaof ::1 ${one.port}")?
+        defer bcache.client.stop(move theirs)
+        bcache.client.ready(ours.port)?
+        bcache.client.ready(theirs.port)?
+        let a = bcache.client.connect(one.port)?
+        let b = bcache.client.connect(ours.port)?
+        let c = bcache.client.connect(theirs.port)?
+        assert soon(mut a,"INFO replication","connected_slaves:2")?
+        bcache.client.expect(mut a,[("SET k v","+OK\r\n")])?
+        assert soon(mut b,"GET k","v")?
+        assert soon(mut c,"GET k","v")?
+        let role = bcache.client.ask(mut a,"INFO replication")?
+        for p in [ours.port,theirs.port] { assert std.text.contains(role,"ip=::1,port=${p},state=online") }
+        assert std.text.contains(bcache.client.ask(mut b,"ROLE")?,"::1")
+        bcache.client.same("whom",bcache.client.ask(mut b,"CONFIG GET replicaof")?,bcache.client.ask(mut c,"CONFIG GET replicaof")?)
+        // Another way, and by a source address that nothing can leave from.
+        bcache.client.expect(mut b,[("REPLICAOF no one","+OK\r\n"),("CONFIG SET bind-source-addr 1.2.3.4","+OK\r\n"),("DEL k",":1\r\n")])?
+        bcache.client.expect(mut a,[("MIGRATE ::1 ${ours.port} k 0 1000","+OK\r\n"),("EXISTS k",":0\r\n")])?
+        bcache.client.expect(mut b,[("GET k",bcache.client.bulk("v")),("REPLICAOF ::1 ${theirs.port}","+OK\r\n")])?
+        assert soon(mut b,"INFO replication","master_link_status:up")?
+        bcache.client.close(a); bcache.client.close(b); bcache.client.close(c)
+        let _ = bcache.client.run("rm -r ${dir}")
+    }
+}
+// A client over IPv6, once the server listens.
+fn up_six(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    for _ in 0..300 { if try { bcache.client.close(bcache.client.connect_six(port)?); true } catch { _ => false } { break }; wait(20) }
+    bcache.client.connect_six(port)?
+}
+// The second server of the cluster, for its first life. Gives its port.
+fn joined(line: str, first: u64, mut a: bcache.client.Client) -> u64 needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let y = bcache.client.launch_on(.ClusterSix,line)?
+    defer bcache.client.stop(move y)
+    let q = y.port
+    let b = up_six(q)?
+    bcache.client.expect(mut a,[("CLUSTER ADDSLOTSRANGE 0 8000","+OK\r\n"),("CLUSTER MEET ::zz 5","-ERR Invalid node address specified: ::zz:5\r\n"),("CLUSTER MEET ::1 ${q}","+OK\r\n")])?
+    bcache.client.expect(mut b,[("CLUSTER ADDSLOTSRANGE 8001 16383","+OK\r\n")])?
+    assert soon(mut a,"CLUSTER INFO","cluster_state:ok")?
+    assert soon(mut b,"CLUSTER INFO","cluster_state:ok")?
+    bcache.client.expect(mut a,[("SET foo 1","-MOVED 12182 ::1:${q}\r\n")])?
+    assert std.text.contains(bcache.client.ask(mut a,"CLUSTER NODES")?," ::1:${q}@${q+10000} master")
+    bcache.client.expect(mut b,[("SET foo 1","+OK\r\n")])?
+    bcache.client.close(b)
+    q
+}
+test "a cluster runs on IPv6 addresses, and starts again from its file" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        let line = "exec ${OURS} --port $$BC_PORT --bind ::1 --cluster-enabled yes --cluster-bus-port-protected-mode no --cluster-node-timeout 2000 --dir ${dir} --save '' --cluster-config-file"
+        let x = bcache.client.launch_on(.ClusterSix,"${line} x")?
+        defer bcache.client.stop(move x)
+        let a = up_six(x.port)?
+        let q = joined("${line} y",x.port,mut a)?
+        let z = bcache.client.launch_on(.ClusterSix,"export BC_PORT=${q}; ${line} y")?
+        defer bcache.client.stop(move z)
+        let c = up_six(q)?
+        assert soon(mut c,"CLUSTER INFO","cluster_state:ok")?
+        assert std.text.contains(bcache.client.ask(mut c,"CLUSTER NODES")?," ::1:${x.port}@${x.port+10000} master")
+        bcache.client.close(a); bcache.client.close(c)
+    }
+}
+test "bcache and Redis are in one cluster over IPv6, and follow each other there" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        let more = "--port $$BC_PORT --bind ::1 --cluster-enabled yes --cluster-bus-port-protected-mode no --cluster-node-timeout 2000 --repl-diskless-sync-delay 0 --dir ${dir} --save '' --dbfilename $$BC_PORT.rdb --cluster-config-file"
+        for (first,second) in [(OURS,THEIRS),(THEIRS,OURS)] {
+            let x = bcache.client.launch_on(.ClusterSix,"exec ${first} ${more} $$BC_PORT.conf")?
+            defer bcache.client.stop(move x)
+            let y = bcache.client.launch_on(.ClusterSix,"exec ${second} ${more} $$BC_PORT.conf")?
+            defer bcache.client.stop(move y)
+            let a = up_six(x.port)?
+            let b = up_six(y.port)?
+            bcache.client.expect(mut a,[("CLUSTER ADDSLOTSRANGE 0 16383","+OK\r\n"),("CLUSTER MEET ::1 ${y.port}","+OK\r\n")])?
+            assert soon(mut b,"CLUSTER INFO","cluster_state:ok")?
+            bcache.client.expect(mut b,[("GET foo","-MOVED 12182 ::1:${x.port}\r\n")])?
+            // Each node finishes its own startup delay, even after the peer knows the slots.
+            assert soon(mut a,"CLUSTER INFO","cluster_state:ok")?
+            bcache.client.expect(mut a,[("SET foo 1","+OK\r\n")])?
+            let its = bcache.client.ask(mut a,"CLUSTER MYID")?
+            bcache.client.expect(mut b,[("CLUSTER REPLICATE ${its[5..45]}","+OK\r\n")])?
+            assert soon(mut b,"INFO replication","master_link_status:up")?
+            bcache.client.expect(mut b,[("READONLY","+OK\r\n"),("GET foo","$$1\r\n1\r\n")])?
+            assert soon(mut a,"CLUSTER NODES"," ::1:${y.port}@${y.port+10000} slave ${its[5..45]}")?
+            bcache.client.close(a); bcache.client.close(b)
+        }
+    }
+}
+
+// ---- the process
+
+test "a server in the background has its number and its messages in files, and takes them along" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for server in [OURS,THEIRS] {
+            let dir = scratch()
+            let (port, reservation) = bcache.client.spare_port()?
+            defer { let _ = bcache.client.Sys.close(reservation) }
+            let started = bcache.client.run("cd ${dir}; ${server} --port ${port} --bind 127.0.0.1 --daemonize yes --pidfile ${dir}/pid --logfile log --unixsocket sock --save '' 2>&1; echo $$?")
+            assert started == "0\n"
+            bcache.client.ready(port)?
+            wait(300)
+            let c = bcache.client.connect(port)?
+            let number = "process_id:${std.text.trim(read("${dir}/pid"))}"
+            let info = bcache.client.ask(mut c,"INFO server")?
+            // It keeps no terminal, and its messages follow the name of the file.
+            let _ = bcache.client.ask(mut c,"CONFIG SET bind 1.2.3.4")?
+            let first = read("${dir}/log")
+            let _ = bcache.client.run("mv ${dir}/log ${dir}/old")
+            wait(1200)
+            let _ = bcache.client.ask(mut c,"PING")?
+            let _ = bcache.client.ask(mut c,"CONFIG SET bind 1.2.3.4")?
+            let second = read("${dir}/log")
+            bcache.client.send(c,bcache.client.frame("SHUTDOWN NOSAVE"))?
+            let _ = try { bcache.client.rest(mut c,5000)?.len() } catch { _ => 0 }
+            bcache.client.close(c)
+            wait(300)
+            assert std.text.contains(info,"\r\n${number}\r\n")
+            assert std.text.contains(first,"Could not create server TCP listening socket 1.2.3.4:${port}: bind: Can't assign requested address")
+            assert std.text.contains(second,"1.2.3.4:${port}")
+            bcache.client.same("left",bcache.client.run("ls ${dir}"),"log\nold\n")
+            let _ = bcache.client.run("rm -r ${dir}")
+        }
+    }
+}
+test "data comes back from the folder and the files that the settings name" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        for (line,add) in [("--dbfilename x.rdb","SAVE"),("--appendonly yes --appendfilename x.log --appenddirname logs --save ''","PING")] {
+            for turn in 0..2 {
+                let s = bcache.client.launch("exec ${OURS} --port $$BC_PORT --bind 127.0.0.1 --dir ${dir} ${line}")?
+                defer bcache.client.stop(move s)
+                bcache.client.ready(s.port)?
+                let c = bcache.client.connect(s.port)?
+                if turn == 0 { let _ = bcache.client.ask(mut c,"SET k 5")?; let _ = bcache.client.ask(mut c,add)?; () }
+                bcache.client.same(line,bcache.client.ask(mut c,"GET k")?,bcache.client.bulk("5"))
+                bcache.client.close(c)
+            }
+        }
+        assert bcache.client.run("ls ${dir}") == "logs\nx.rdb\n"
+        // Redis reads the snapshot, and bcache one of Redis.
+        let s = bcache.client.launch("exec ${THEIRS} --port $$BC_PORT --bind 127.0.0.1 --dir ${dir} --dbfilename x.rdb")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("GET k",bcache.client.bulk("5"))])?
+        bcache.client.close(c)
+    }
+}
+
+// ---- the environment, and a file that was written again
+
+// Runs our server twice in one folder with the same line. It is told to write its file of settings, and the second reads that and gets what the first noted.
+fn twice(ports: bcache.client.Ports, dir: str, line: str, first: |mut bcache.client.Client| -> std.Vec<(str,str)> fails E, then: |mut bcache.client.Client, std.Vec<(str,str)>| -> () fails E) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost, E } {
+    let noted: std.Vec<(str,str)> = std.Vec.new()
+    {
+        let s = bcache.client.launch_on(ports,"cd ${dir}; exec env ${line} --port $$BC_PORT 2>err")?
+        defer bcache.client.stop(move s)
+        try { bcache.client.ready(s.port)? } catch { e => { assert read("${dir}/err") == ""; fail e } }
+        let c = bcache.client.connect(s.port)?
+        noted=first(mut c)?
+        bcache.client.expect(mut c,[("CONFIG REWRITE","+OK\r\n")])?
+        bcache.client.close(c)
+    }
+    let s = bcache.client.launch_on(ports,"cd ${dir}; exec env ${line} --port $$BC_PORT 2>err")?
+    defer bcache.client.stop(move s)
+    try { bcache.client.ready(s.port)? } catch { e => { assert read("${dir}/err") == ""; fail e } }
+    let c = bcache.client.connect(s.port)?
+    then(mut c,noted)?
+    bcache.client.close(c)
+}
+fn one(mut c: bcache.client.Client, ask: str) -> std.Vec<(str,str)> needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let v: std.Vec<(str,str)> = std.Vec.new()
+    v.push((ask.clone(),bcache.client.ask(mut c,ask)?))
+    v
+}
+test "after CONFIG REWRITE a start with the same environment opens the same files" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for (line,file,log) in [("BC_SAVE=log","","log"),("BC_SAVE=HERE/a/log","","a/log"),("BC_SAVE=log","dir a\n","log"),("BC_SAVE=log","appendfilename mine\n","log"),("BC_SAVE=log","dir a\nappendonly yes\nappendfilename mine\n","log"),
+            ("BC_SNAPSHOT=HERE/a/s.rdb","appendonly yes\n","a/appendonlydir/appendonly.aof.1.incr.aof"),("BC_SNAPSHOT=a/s.rdb BC_SYNC=always","appendonly yes\n","a/appendonlydir/appendonly.aof.1.incr.aof"),("BC_SNAPSHOT=a/s.rdb BC_SAVE=log","dbfilename t.rdb\n","log")] {
+                let dir = scratch()
+                let _ = bcache.client.run("mkdir ${dir}/a")
+                put("${dir}/r.conf","bind 127.0.0.1\nsave ''\n${file}")
+                twice(.Client,dir,"${std.text.replace(line,"HERE",dir)} ${OURS} r.conf",|mut c: bcache.client.Client| -> std.Vec<(str,str)> { bcache.client.expect(mut c,[("SET k v","+OK\r\n"),is("appendonly","yes")])?; one(mut c,"CONFIG GET dir")? },
+                    |mut c: bcache.client.Client, was: std.Vec<(str,str)>| -> () { bcache.client.same("${line} ${file}",bcache.client.ask(mut c,"GET k")?,bcache.client.bulk("v")); bcache.client.expect(mut c,was)? })?
+                bcache.client.same("${line} ${file}",bcache.client.run("cd ${dir}; find . -type f -size +8c ! -name '*.rdb' ! -name '*.manifest' ! -name r.conf ! -name err | sort"),"./${log}\n")
+                let _ = bcache.client.run("rm -r ${dir}")
+            }
+        // The snapshot, and the file of a cluster that has one server.
+        let dir = scratch()
+        let _ = bcache.client.run("mkdir ${dir}/a")
+        put("${dir}/r.conf","bind 127.0.0.1\nsave ''\n")
+        twice(.Client,dir,"BC_SNAPSHOT=a/dump.rdb ${OURS} r.conf",|mut c: bcache.client.Client| -> std.Vec<(str,str)> { bcache.client.expect(mut c,[("SET k v","+OK\r\n"),("SAVE","+OK\r\n")])?; one(mut c,"CONFIG GET dbfilename")? },|mut c: bcache.client.Client, was: std.Vec<(str,str)>| -> () { bcache.client.expect(mut c,was)?; bcache.client.expect(mut c,[("GET k",bcache.client.bulk("v"))])? })?
+        bcache.client.same("one snapshot",bcache.client.run("cd ${dir}; find . -name '*.rdb'"),"./a/dump.rdb\n")
+        put("${dir}/r.conf","bind 127.0.0.1\nsave ''\ndir a\n")
+        twice(.Cluster,dir,"BC_CLUSTER=nodes BC_CLUSTER_PROTECTED=no ${OURS} r.conf",|mut c: bcache.client.Client| -> std.Vec<(str,str)> { one(mut c,"CLUSTER MYID")? },|mut c: bcache.client.Client, was: std.Vec<(str,str)>| -> () { bcache.client.expect(mut c,was)? })?
+        let _ = bcache.client.run("rm -r ${dir}")
+    }
+}
+test "after CONFIG REWRITE the environment decides nothing that was decided since" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        put("${dir}/r.conf","save 5 5\n")
+        let line = "BC_REPLICAOF='127.0.0.1 1' BC_MEMORY=9mb BC_EVICTION=allkeys-lru BC_PASSWORD=env BC_LINK_USER=u BC_LINK_PASSWORD=w BC_DATABASES=3 BC_NOTIFY=KEA BC_CLIENTS=50 BC_BACKLOG=2mb BC_SAVE=log BC_SYNC=always BC_REWRITE=9mb BC_SNAPSHOT=s.rdb BC_SNAPSHOT_TIMES='9 9' ${OURS} r.conf"
+        let wrong: std.Vec<str> = std.Vec.new()
+        twice(.Client,dir,line,|mut c: bcache.client.Client| -> std.Vec<(str,str)> {
+            bcache.client.expect(mut c,[("AUTH env","+OK\r\n"),is("maxmemory","9437184"),is("replicaof","127.0.0.1 1"),is("save","5 5"),("REPLICAOF no one","+OK\r\n"),("CONFIG SET bind '* -::*'","+OK\r\n"),("CONFIG SET bind '127.0.0.1'","+OK\r\n")])?
+            for c2 in ["maxmemory 0","maxmemory-policy noeviction","requirepass ''","masteruser ''","masterauth ''","notify-keyspace-events ''","maxclients 40","repl-backlog-size 1mb","appendfsync everysec","auto-aof-rewrite-min-size 64mb","save '3600 1 300 100 60 10000'"] {
+                bcache.client.expect(mut c,[("CONFIG SET ${c2}","+OK\r\n")])?
+            }
+            all_settings(mut c)?
+        },|mut c: bcache.client.Client, kept: std.Vec<(str,str)>| -> () {
+            let now = all_settings(mut c)?
+            assert now.len() > 200
+            for x in changed(kept,now,["port"]) { wrong.push(x.clone()) }
+            assert std.text.contains(bcache.client.ask(mut c,"ROLE")?,"master")
+        })?
+        bcache.client.same("settings",std.text.join(wrong,"\n"),"")
+        let text = read("${dir}/r.conf")
+        for l in ["\nreplicaof no one\n","\nmaxmemory 0\n","\nmaxmemory-policy noeviction\n","\nrequirepass \"\"\n","\nmasterauth \"\"\n","\nmasteruser \"\"\n","\nnotify-keyspace-events \"\"\n","\ndatabases 3\n"] { if !std.text.contains(text,l) { wrong.push(l.clone()) } }
+        bcache.client.same("lines",std.text.join(wrong,""),"")
+        let _ = bcache.client.run("rm -r ${dir}")
+        // What only a start decides. The lines stand in the file already, and hold.
+        let other = scratch()
+        put("${other}/r.conf","databases 16\naclfile ''\nappendonly no\ncluster-enabled no\nbind 127.0.0.1\ncluster-port 0\ncluster-bus-port-protected-mode yes\n")
+        twice(.Cluster,other,"BC_DATABASES=3 BC_USERS=none.acl BC_SAVE=log BC_CLUSTER=nodes BC_CLUSTER_PORT=2 BC_CLUSTER_PROTECTED=no ${OURS} r.conf",|mut c: bcache.client.Client| -> std.Vec<(str,str)> { bcache.client.expect(mut c,[is("databases","16")])?; one(mut c,"CONFIG GET appendonly")? },
+            |mut c: bcache.client.Client, was: std.Vec<(str,str)>| -> () { bcache.client.expect(mut c,was)?; bcache.client.expect(mut c,[is("databases","16"),is("aclfile",""),is("appendonly","no"),is("cluster-enabled","no"),is("cluster-port","0"),is("cluster-bus-port-protected-mode","yes")])? })?
+        let _ = bcache.client.run("rm -r ${other}")
+    }
+}
+test "BC_REPLICAOF takes an address in brackets, or says what it takes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        let one = bcache.client.launch("exec ${OURS} --port $$BC_PORT --bind ::1 127.0.0.1 --save '' --dir ${dir}")?
+        defer bcache.client.stop(move one)
+        bcache.client.ready(one.port)?
+        for v in ["[::1]:${one.port}","[::1] ${one.port}","::1:${one.port}","::1 ${one.port}","127.0.0.1:${one.port}"] {
+            let s = bcache.client.launch("BC_REPLICAOF='${v}' exec ${OURS} --port $$BC_PORT --bind 127.0.0.1 --save '' --dir ${dir}")?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            if !soon(mut c,"INFO replication","master_link_status:up")? { bcache.client.same(v,"does not follow","") }
+            bcache.client.close(c)
+        }
+        for v in ["[::1]","[::1]${one.port}","[::1","[a]:1","::1","a","a b","[::1]:0","a:70000",":1"] {
+            let (spare, reservation) = bcache.client.spare_port()?
+            defer { let _ = bcache.client.Sys.close(reservation) }
+            let said = bcache.client.run("cd ${dir}; BC_REPLICAOF='${v}' perl -e 'alarm 5; exec @ARGV' ${OURS} --port ${spare} --bind 127.0.0.1 --save '' 2>&1; echo $$?")
+            bcache.client.same(v,said,"BC_REPLICAOF must be a host and a port, such as 10.0.0.1 16380\n1\n")
+        }
+        let _ = bcache.client.run("rm -r ${dir}")
+    }
+}
+
+// ---- in its place
+
+test "CONFIG SET and CONFIG REWRITE run in their place in a transaction" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two([("r.conf","# a\n")],"r.conf --port $$BC_PORT --bind 127.0.0.1 --enable-protected-configs yes",|mut t: Two| -> () {
+            let _ = bcache.client.run("mkdir ${t.ours.folder}/sub ${t.theirs.folder}/sub")
+            both(mut t,["MULTI","CONFIG SET dir sub maxmemory 5mb","CONFIG GET dir","CONFIG GET maxmemory","CONFIG SET maxmemory 9mb","CONFIG GET maxmemory","CONFIG SET dir .. hz 20","CONFIG SET hz 30","CONFIG GET hz","CONFIG SET dir /nodir hz 40","PING","CONFIG SET hz x",
+                "CONFIG SET bind '127.0.0.1 ::1'","CONFIG GET bind","CONFIG SET bind 1.2.3.4","CONFIG GET bind","CONFIG SET requirepass one bind 127.0.0.1","CONFIG REWRITE","CONFIG SET requirepass two","EXEC","PING","CONFIG GET requirepass","CONFIG GET hz","CONFIG GET dir"])?
+            same_files(mut t,"in the middle")
+            assert std.text.contains(config(t.ours),"\nrequirepass \"one\"\n")
+            // The later port wins, and each answer is the one of its command.
+            let (far, reservation) = bcache.client.spare_port()?
+            defer { let _ = bcache.client.Sys.close(reservation) }
+            for c in ["MULTI","CONFIG SET port ${far}","CONFIG GET port","CONFIG SET port ${t.ours.port}"] { let _ = bcache.client.ask(mut t.ours.client,c)? }
+            bcache.client.expect(mut t.ours.client,[("EXEC","*3\r\n+OK\r\n*2\r\n$$4\r\nport\r\n$$${"${far}".len}\r\n${far}\r\n+OK\r\n")])?
+            bcache.client.close(bcache.client.connect(t.ours.port)?)
+            assert !bcache.client.listens(far)
+            both(mut t,["EVAL 'return redis.pcall(\"CONFIG\",\"SET\",\"port\",\"1\")' 0","EVAL 'return redis.pcall(\"CONFIG\",\"REWRITE\")' 0"])?
+        })?
+    }
+}
+test "of several settings that cannot be, CONFIG SET names the one that Redis names" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two([],"--port $$BC_PORT --bind 127.0.0.1",|mut t: Two| -> () {
+            for c in ["SLAVE-priority x","Replica-Priority x","HZ x databases 3","databases 3 HZ x","nosuch 1 HZ x","databases 3 nosuch 1","HZ 10 hz 11 nosuch 1","hz x nosuch 1","port x maxclients 1 bind 1.2.3.4","maxmemory x dir /nosuch","dir / requirepass z nosuch 2","PORT 99999","maxclients 0 port x",
+                "hz 22 bind 1.2.3.4 port x","array-sparse-kmax 1 hz x","hz 22 array-sparse-kmax 1","port 1 port 2","bind ' '","hz 22 bind 1.2.3.4 requirepass z","requirepass z bind 1.2.3.4 hz 22"] { both(mut t,["CONFIG SET ${c}","CONFIG GET bind","CONFIG GET hz","CONFIG GET requirepass"])? }
+            // The port that it has is no change, and one in use is told by what comes first.
+            let (p,q) = (t.ours.port,t.theirs.port)
+            for (a,b) in [("port ${p} bind 1.2.3.4","port ${q} bind 1.2.3.4"),("bind 127.0.0.1 port ${q}","bind 127.0.0.1 port ${p}"),("hz 22 port ${q} bind 127.0.0.1","hz 22 port ${p} bind 127.0.0.1")] {
+                let x = bcache.client.ask(mut t.ours.client,"CONFIG SET ${a}")?
+                let y = bcache.client.ask(mut t.theirs.client,"CONFIG SET ${b}")?
+                if x != y { t.wrong.push("${a}: ${x} in Redis: ${y}") }
+            }
+            both(mut t,["CONFIG GET hz","CONFIG GET port","PING"])?
+            // Passwords that ACL SETUSER gave stay when nothing changes. Redis drops them, and lets everybody in.
+            bcache.client.expect(mut t.ours.client,[("ACL SETUSER default >abc","+OK\r\n"),("CONFIG SET requirepass x bind 1.2.3.4","-ERR CONFIG SET failed (possibly related to argument 'bind') - Failed to bind to specified addresses.\r\n")])?
+            let c = bcache.client.connect(p)?
+            bcache.client.expect(mut c,[("PING","-NOAUTH Authentication required.\r\n"),("AUTH abc","+OK\r\n")])?
+            bcache.client.close(c)
+        })?
+    }
+}
+
+// ---- doors
+
+test "nobody who waits at a port is cut off when the port changes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        let s = bcache.client.launch("exec ${OURS} --port $$BC_PORT --bind 127.0.0.1 --save '' --dir ${dir}")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let a = bcache.client.connect(s.port)?
+        let (far, reservation) = bcache.client.spare_port()?
+        defer { let _ = bcache.client.Sys.close(reservation) }
+        // While a script runs, others come. Then the port changes, twice at once and with another address.
+        for change in ["CONFIG SET port ${far}","CONFIG SET port ${far} bind 127.0.0.1","CONFIG SET bind '127.0.0.1 ::1'","CONFIG SET bind 1.2.3.4","CONFIG SET port ${far} bind 1.2.3.4"] {
+            let ask = bcache.client.frame("EVAL 'local t=os.clock() repeat until os.clock()-t > 0.3 return 1' 0")
+            ask.push_bytes(bcache.client.frame(change).view_of())
+            ask.push_bytes(bcache.client.frame("CONFIG SET port ${s.port}").view_of())
+            bcache.client.send(a,ask.view_of())?
+            wait(50)
+            let them: std.Vec<bcache.client.Client> = std.Vec.new()
+            for _ in 0..40 { them.push(bcache.client.connect(s.port)?) }
+            for i in 0..them.len() { bcache.client.say(them[i],b"PING\r\n") }
+            let served = 0u64
+            for i in 0..them.len() { if bcache.client.pong(mut them[i],3000) { served += 1 } }
+            bcache.client.same(change,"${served}","40")
+            for c in them { bcache.client.close(c) }
+            for _ in 0..3 { let _ = bcache.client.read(mut a)? }
+            bcache.client.expect(mut a,[("PING","+PONG\r\n"),("CONFIG SET bind 127.0.0.1","+OK\r\n")])?
+        }
+        // An address twice cannot be. What had to close on the way opens again.
+        bcache.client.expect(mut a,[("CONFIG SET bind '127.0.0.1 ::1'","+OK\r\n"),("CONFIG SET bind '127.0.0.1 127.0.0.1'","-ERR CONFIG SET failed (possibly related to argument 'bind') - Failed to bind to specified addresses.\r\n"),is("bind","127.0.0.1 ::1")])?
+        bcache.client.close(bcache.client.connect_six(s.port)?)
+        bcache.client.close(bcache.client.connect(s.port)?)
+        bcache.client.close(a)
+        let _ = bcache.client.run("rm -r ${dir}")
+    }
+}
+test "an address may say which network it is on" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let near = "printf 'PING\\r\\n' | nc -6 -w 1"
+        two([],"--port $$BC_PORT --bind ::1%lo0 127.0.0.1 --protected-mode no",|mut t: Two| -> () {
+            both(mut t,["CONFIG GET bind"])?
+            for (binds,at) in [("fe80::1%lo0 127.0.0.1","fe80::1%lo0"),("::1%lo9 127.0.0.1","::1"),("fe80::1%lo9 127.0.0.1","::1"),("-fe80::1%lo9 127.0.0.1","::1"),("fe80::1%1 127.0.0.1","fe80::1%lo0"),("fe80::1 127.0.0.1","fe80::1%lo0"),("127.0.0.1%lo0","127.0.0.1")] {
+                both(mut t,["CONFIG SET bind '${binds}'","CONFIG GET bind"])?
+                let x = bcache.client.run("${std.text.replace(near,if at == "127.0.0.1" { "-6" } else { "" },"")} ${at} ${t.ours.port} 2>&1")
+                let y = bcache.client.run("${std.text.replace(near,if at == "127.0.0.1" { "-6" } else { "" },"")} ${at} ${t.theirs.port} 2>&1")
+                if x != y { t.wrong.push("${binds}: at ${at} ${x}, Redis ${y}") }
+            }
+            both(mut t,["CONFIG SET bind 'fe80::1%lo0 127.0.0.1'"])?
+            // From there to there.
+            let dir = scratch()
+            let s = bcache.client.launch("exec ${OURS} --port $$BC_PORT --bind 127.0.0.1 --replicaof fe80::1%lo0 ${t.ours.port} --bind-source-addr fe80::1%lo0 --save '' --dir ${dir}")?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            assert soon(mut c,"INFO replication","master_link_status:up")?
+            bcache.client.expect(mut c,[is("replicaof","fe80::1%lo0 ${t.ours.port}")])?
+            assert std.text.contains(bcache.client.ask(mut t.ours.client,"INFO replication")?,"slave0:ip=fe80::1,port=${s.port},state=online")
+            bcache.client.expect(mut c,[("REPLICAOF fe80::1%lo0 ${t.theirs.port}","+OK\r\n")])?
+            assert soon(mut c,"INFO replication","master_link_status:up")?
+            assert std.text.contains(bcache.client.ask(mut t.theirs.client,"INFO replication")?,"slave0:ip=fe80::1,port=${s.port},state=online")
+            bcache.client.close(c)
+            let _ = bcache.client.run("rm -r ${dir}")
+        })?
+    }
+}
+
+// ---- what clients see
+
+test "passwords of any bytes and of any length are taken from a file and written back" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let long = std.text.repeat("k ",10000)
+        two([("r.conf","requirepass \"a\\xffb\\xc3\"\nmasteruser \"\\x80\\xf4\\x8f\\xbf\\xbf\"\nmasterauth \"${long}\"\n")],"r.conf --port $$BC_PORT --bind 127.0.0.1",|mut t: Two| -> () {
+            both(mut t,["AUTH a","AUTH a\\xfeb\\xc3","AUTH a\\xffb\\xc3","CONFIG GET masterauth","CONFIG REWRITE"])?
+            same_files(mut t,"bytes")
+            for name in ["requirepass","masteruser","masterauth"] { bcache.client.same(name,bcache.client.run("grep -a ^${name} ${t.ours.folder}/r.conf"),bcache.client.run("grep -a ^${name} ${t.theirs.folder}/r.conf")) }
+            assert std.text.contains(config(t.ours),"requirepass \"a\\xffb\\xc3\"\nmasteruser \"\\x80\\xf4\\x8f\\xbf\\xbf\"\n")
+            // One that follows says the same bytes. Redis is the judge.
+            both(mut t,["CONFIG SET requirepass '\\xe9 z' masterauth '\\xe9 z' masteruser ''"])?
+            let _ = bcache.client.ask(mut t.ours.client,"REPLICAOF 127.0.0.1 ${t.theirs.port}")?
+            assert soon(mut t.ours.client,"INFO replication","master_link_status:up")?
+        })?
+    }
+}
+test "a renamed command helps under its new name" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let renamed = ""
+        let asks: std.Vec<str> = std.Vec.new()
+        for name in ["acl","client","command","config","function","latency","memory","module","object","pubsub","script","slowlog","xgroup","xinfo"] {
+            renamed.push("rename-command ${name} my${name}\n")
+            for sub in ["nosuch","help x y"] { asks.push("My${name} ${sub}") }
+            if name != "acl" && name != "config" { asks.push("my${name} help") }
+        }
+        two([("r.conf",renamed)],"r.conf --port $$BC_PORT --bind 127.0.0.1",|mut t: Two| -> () {
+            for c in asks {
+                let x = std.text.split(bcache.client.ask(mut t.ours.client,c)?,"\r\n")
+                let y = std.text.split(bcache.client.ask(mut t.theirs.client,c)?,"\r\n")
+                let k = if x[0].len > 0 && x[0].byte(0) == 42 { 1u64 } else { 0 }
+                if x[k] != y[k] { t.wrong.push("${c}: ${x[k]}, in Redis ${y[k]}") }
+            }
+        })?
+    }
+}
+/// What MONITOR says, but for the time, of a client that comes by the server's file.
+fn seen_by_file(s: Side) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Process } fails { bcache.client.Lost } {
+    let m = bcache.client.connect(s.port)?
+    let _ = bcache.client.ask(mut m,"MONITOR")?
+    let _ = bcache.client.run("printf 'GET a\\r\\n' | nc -w 1 -U ${s.folder}/s.sock")
+    let line = bcache.client.show(bcache.client.read(mut m)?)
+    let seen = line[(std.text.find(line," ") ?? 0)..line.len].clone()
+    bcache.client.close(m)
+    seen
+}
+test "MONITOR says by which socket in the file system a client came" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two([],"--port $$BC_PORT --bind 127.0.0.1 --unixsocket s.sock --slowlog-log-slower-than 0",|mut t: Two| -> () {
+            let said = seen_by_file(t.ours)?
+            bcache.client.same("MONITOR",said,seen_by_file(t.theirs)?)
+            assert std.text.contains(said,"[0 unix:s.sock]")
+        })?
+    }
+}
+test "clients past the limit are told so, and few files allow as many as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two([],"--port $$BC_PORT --bind 127.0.0.1 --maxclients 3",|mut t: Two| -> () {
+            both(mut t,["PING"])?
+            for port in [t.ours.port,t.theirs.port] {
+                let a = bcache.client.connect(port)?
+                let b = bcache.client.connect(port)?
+                let _ = bcache.client.ask(mut a,"PING")?
+                let _ = bcache.client.ask(mut b,"PING")?
+                let c = bcache.client.connect(port)?
+                // What it has sent does not cost it the answer. Redis answers before it could send.
+                if port == t.ours.port { bcache.client.say(c,b"PING\r\n") }
+                bcache.client.same("one too many",bcache.client.show(bcache.client.rest(mut c,3000)?),"-ERR max number of clients reached\r\n")
+                bcache.client.close(a); bcache.client.close(b); bcache.client.close(c)
+            }
+        })?
+        // The limit is that of the shell that starts them.
+        let dir = scratch()
+        let s = bcache.client.launch("ulimit -n 200; exec ${OURS} --port $$BC_PORT --bind 127.0.0.1 --save '' --dir ${dir}")?
+        defer bcache.client.stop(move s)
+        let r = bcache.client.launch("ulimit -n 200; exec ${THEIRS} --port $$BC_PORT --bind 127.0.0.1 --save '' --dir ${dir}")?
+        defer bcache.client.stop(move r)
+        let served: std.Vec<str> = std.Vec.new()
+        for port in [s.port,r.port] {
+            bcache.client.ready(port)?
+            wait(500)
+            let them: std.Vec<bcache.client.Client> = std.Vec.new()
+            let n = 0u64
+            for _ in 0..180 {
+                let c = bcache.client.connect(port)?
+                if bcache.client.ping(mut c,2000) { n += 1 }
+                them.push(move c)
+                if n+4 < them.len() { break }
+            }
+            served.push("${n}")
+            for c in them { bcache.client.close(c) }
+        }
+        bcache.client.same("at 200 files",served[0],served[1])
+        assert served[0] == "168"
+        let (spare, reservation) = bcache.client.spare_port()?
+        defer { let _ = bcache.client.Sys.close(reservation) }
+        let few = "cd ${dir}; ulimit -n 30; perl -e 'alarm 5; exec @ARGV' ${OURS} --port ${spare} --bind 127.0.0.1 --save '' 2>&1; echo $$?"
+        bcache.client.same("too few",bcache.client.run(few),"Your current 'ulimit -n' of 30 is not enough for the server to start. Please increase your open file limit to at least 10032. Exiting.\n1\n")
+        let _ = bcache.client.run("rm -r ${dir}")
+    }
+}
+test "servers of a cluster do without the command CLUSTER" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        let line = "exec ${OURS} --port $$BC_PORT --bind ::1 --cluster-enabled yes --cluster-bus-port-protected-mode no --cluster-node-timeout 2000 --dir ${dir} --save '' --cluster-config-file"
+        let q = 0u64
+        let p = 0u64
+        {
+            let x = bcache.client.launch_on(.ClusterSix,"${line} x")?
+            defer bcache.client.stop(move x)
+            p=x.port
+            let a = up_six(p)?
+            q=joined("${line} y",p,mut a)?
+            bcache.client.close(a)
+        }
+        put("${dir}/r.conf","rename-command CLUSTER ''\nrename-command PING ''\nrename-command AUTH ''\n")
+        let again = std.text.replace(line,"${OURS} ","${OURS} ${dir}/r.conf ")
+        let x = bcache.client.launch_on(.ClusterSix,"export BC_PORT=${p}; ${again} x")?
+        defer bcache.client.stop(move x)
+        let y = bcache.client.launch_on(.ClusterSix,"export BC_PORT=${q}; ${again} y")?
+        defer bcache.client.stop(move y)
+        let a = up_six(p)?
+        let b = up_six(q)?
+        assert soon(mut a,"SET k{foo2} 1","-MOVED")? || soon(mut a,"SET k{foo2} 1","+OK")?
+        // Longer than it takes to give up on each other.
+        wait(5000)
+        for _ in 0..20 {
+            bcache.client.expect(mut b,[("SET foo 1","+OK\r\n"),("CLUSTER INFO","-ERR unknown command 'CLUSTER', with args beginning with: 'INFO' \r\n")])?
+            bcache.client.expect(mut a,[("SET foo 1","-MOVED 12182 ::1:${q}\r\n")])?
+            wait(50)
+        }
+        bcache.client.close(a); bcache.client.close(b)
+        let _ = bcache.client.run("rm -r ${dir}")
+    }
+}
+
+test "a percentage and separate included files survive a configuration rewrite" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        put("${dir}/r.conf", "bind 127.0.0.1\nsave ''\ninclude *.inc\n")
+        put("${dir}/a.inc", "# comment without a final newline")
+        put("${dir}/b.inc", "timeout 42\n")
+        twice(.Client,dir, "${OURS} r.conf", |mut c: bcache.client.Client| -> std.Vec<(str, str)> {
+            bcache.client.expect(mut c, [is("timeout", "42"), ("CONFIG SET maxmemory-clients 5%", "+OK")])?
+            one(mut c, "CONFIG GET maxmemory-clients")?
+        }, |mut c: bcache.client.Client, was: std.Vec<(str, str)>| -> () {
+            bcache.client.expect(mut c, was)?
+            bcache.client.expect(mut c, [is("timeout", "42"), is("maxmemory-clients", "5%")])?
+        })?
+    }
+}
+
+test "internal list pops and replay use canonical names after renaming" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = scratch()
+        put("${dir}/r.conf", "bind 127.0.0.1\nsave ''\nappendonly yes\nrename-command ping health\nrename-command lpop popleft\nrename-command lpush left\nrename-command rpush lpush\n")
+        twice(.Client,dir, "${OURS} r.conf", |mut c: bcache.client.Client| -> std.Vec<(str, str)> {
+            bcache.client.expect(mut c, [("PING", "-ERR unknown command"), ("health", "+PONG"), ("LPUSH q a b c", ":3"), ("BLPOP q 1", "*2\r\n$$1\r\nq\r\n$$1\r\na\r\n")])?
+            one(mut c, "LRANGE q 0 -1")?
+        }, |mut c: bcache.client.Client, was: std.Vec<(str, str)>| -> () {
+            bcache.client.expect(mut c, was)?
+            bcache.client.expect(mut c, [("LRANGE q 0 -1", "*2\r\n$$1\r\nb\r\n$$1\r\nc\r\n")])?
+        })?
+    }
+}
+
+test "a quoted save schedule splits on a decoded newline" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two([("r.conf","save \"60\\n1\"\n")],"r.conf --port $$BC_PORT --bind 127.0.0.1",|mut t: Two| -> () {
+            both(mut t,["CONFIG GET save"])?
+            bcache.client.same("decoded save schedule",bcache.client.ask(mut t.ours.client,"CONFIG GET save")?,"*2\r\n$$4\r\nsave\r\n$$4\r\n60 1\r\n")
+        })?
+    }
+}

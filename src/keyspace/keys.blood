@@ -1,0 +1,189 @@
+namespace bcache;
+
+/// Whole keys permit XX together with GT or LT. Fields and members
+/// accept just one distinct flag. Both check conflicts after parsing.
+priv struct ExpiryFlags { nx: bool, xx: bool, gt: bool, lt: bool }
+
+priv fn no_expiry_flags() -> ExpiryFlags {
+    ExpiryFlags { nx: false, xx: false, gt: false, lt: false }
+}
+
+priv fn expiry_flag(mut flags: ExpiryFlags, word: [u8]) -> bool {
+    if eq(word, "nx") { flags.nx = true }
+    else if eq(word, "xx") { flags.xx = true }
+    else if eq(word, "gt") { flags.gt = true }
+    else if eq(word, "lt") { flags.lt = true }
+    else { return false }
+    true
+}
+
+/// An undated key behaves as if its deadline were infinitely far away.
+priv fn accepts_expiry(flags: ExpiryFlags, old: u64, new: u64) -> bool {
+    if old == 0 { return !flags.xx && !flags.gt }
+    !flags.nx && (!flags.gt || new > old) && (!flags.lt || new < old)
+}
+
+/// Deadlines are signed Unix milliseconds. Check the remaining range
+/// before converting seconds to milliseconds or adding a relative time.
+priv fn expiry_limit(keys: Keyspace, now: u64, absolute: bool) -> i64 {
+    if absolute { i64.MAX } else { i64.MAX - (keys.base + now).to_i64() }
+}
+
+/// absolute: the argument is a time of day; otherwise it counts from now.
+priv fn expire(d: [u8], a: Vec<u64>, n: u64, name: str, unit: i64, absolute: bool, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let flags = no_expiry_flags()
+    for j in 3..n {
+        let o = arg(d, a, j)
+        if !expiry_flag(mut flags, o) {
+            out.push_str("-ERR Unsupported option ")
+            quote(mut out, o, NONE)
+            out.push_str("\r\n")
+            return
+        }
+    }
+    if flags.nx && (flags.xx || flags.gt || flags.lt) {
+        out.push_str("-ERR NX and XX, GT or LT options at the same time are not compatible\r\n")
+        return
+    }
+    if flags.gt && flags.lt {
+        out.push_str("-ERR GT and LT options at the same time are not compatible\r\n")
+        return
+    }
+    let .Some(t) = int(arg(d, a, 2)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    if t > expiry_limit(s, now, absolute) / unit || t < i64.MIN / unit {
+        bad_expire(mut out, name)
+        return
+    }
+    let k = key(d, a, 1)
+    let i = live(mut s, k, now)
+    if i == NONE {
+        out.push_str(":0\r\n")
+        return
+    }
+    let old = date_of(s.cache,i)
+    // A deadline at or before now deletes the key, so its exact value only matters to GT and LT.
+    let new: u64 = if t <= 0 { 0 } else if !absolute { now + (t * unit).to_u64() }
+        else if (t * unit).to_u64() <= now + s.base && !s.applying { 0 } else if (t * unit).to_u64() <= s.base { 1 } else { (t * unit).to_u64() - s.base }
+    if !accepts_expiry(flags, old, new) {
+        out.push_str(":0\r\n")
+        return
+    }
+    if new == 0 { drop(mut s, k) } else { expire_at(mut s, i, new) }
+    out.push_str(":1\r\n")
+}
+
+/// Move a key within its database, optionally requiring an unused destination.
+priv fn rename(d: [u8], a: Vec<u64>, only_new: bool, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let to = key(d, a, 2)
+    let i = live(mut s, k, now)
+    if i == NONE {
+        out.push_str("-ERR no such key\r\n")
+        return
+    }
+    if k == to {
+        out.push_str(if only_new { ":0\r\n" } else { "+OK\r\n" })
+        return
+    }
+    let what = kind(s, i) // a target that has lapsed is removed below, and then this key may be in another row
+    if only_new && live(mut s, to, now) != NONE {
+        out.push_str(":0\r\n")
+        return
+    }
+    if (what == VECTORS && name_too_long(to, mut out)) || (what == BITMAP && bits_name_too_long(to, mut out)) { return }
+    move_key(mut s, k, to, now)
+    out.push_str(if only_new { ":1\r\n" } else { "+OK\r\n" })
+}
+
+/// The row of a key, found without counting that as a use of it, or NONE.
+priv fn look_up_unused(mut k: Keyspace, key: [u8], now: u64) -> u64 {
+    let still = k.still
+    k.still = true
+    let row = live(mut k, key, now)
+    k.still = still
+    row
+}
+
+/// All four time queries report -2 for a missing key and -1 for a persistent key.
+priv fn lapse_of(key: [u8], mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) -> Option<u64> {
+    let row = look_up_unused(mut k, key, now)
+    if row == NONE {
+        integer(mut out, -2)
+        return .None
+    }
+    let due = expiry(k, row)
+    if due == 0 {
+        integer(mut out, -1)
+        return .None
+    }
+    .Some(due)
+}
+
+/// `EXPIRETIME` and `PEXPIRETIME`. unit: how many milliseconds the reply counts as one.
+priv fn lapse_date(key: [u8], unit: u64, mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(due) = lapse_of(key, mut k, mut out, now) else { return }
+    // From May 2033, the longest EX and PX end on a date too large for a reply: the largest integer then.
+    let date = std.num.min(due + k.base, i64.MAX.to_u64())
+    count(mut out, rounded_to(date, unit))
+}
+
+/// `TTL` and `PTTL`.
+priv fn time_left(key: [u8], unit: u64, mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(due) = lapse_of(key, mut k, mut out, now) else { return }
+    count(mut out, rounded_to(if due > now { due - now } else { 0 }, unit))
+}
+
+/// Milliseconds in a larger unit, rounded to the nearest.
+priv fn rounded_to(ms: u64, unit: u64) -> u64 { (ms + unit / 2) / unit }
+
+/// Remove an expiry and report whether the key had one.
+priv fn persist(key: [u8], mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let row = live(mut k, key, now)
+    let lapses = row != NONE && expiry(k, row) != 0
+    if lapses { expire_at(mut k, row, 0) }
+    count(mut out, if lapses { 1 } else { 0 })
+}
+
+/// Name the kind of value stored at a key.
+priv fn type_command(key: [u8], mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let row = look_up_unused(mut k, key, now)
+    if row == NONE {
+        out.push_str("+none\r\n")
+        return
+    }
+    out.push_str(match kind(k, row) {
+        HASH => "+hash\r\n",
+        SET => "+set\r\n",
+        LIST => "+list\r\n",
+        ZSET => "+zset\r\n",
+        STREAM => "+stream\r\n",
+        ARRAY => "+array\r\n",
+        VECTORS => "+vectorset\r\n",
+        BITMAP => "+bitmap\r\n",
+        _ => "+string\r\n",
+    })
+}
+
+/// Remove each existing key and count the removals.
+priv fn delete(d: [u8], a: Vec<u64>, n: u64, mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let hits: u64 = 0
+    for j in 1..n {
+        if live(mut k, key(d, a, j), now) == NONE { continue }
+        hits += 1
+        drop(mut k, key(d, a, j))
+    }
+    count(mut out, hits)
+}
+
+/// `EXISTS` and `TOUCH`. TOUCH counts as use even when the client reads without a trace, and EXISTS never does.
+priv fn count_present(name: str, d: [u8], a: Vec<u64>, n: u64, mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let still = k.still
+    k.still = name == "exists"
+    let hits: u64 = 0
+    for j in 1..n { if live(mut k, key(d, a, j), now) != NONE { hits += 1 } }
+    k.still = still
+    count(mut out, hits)
+}

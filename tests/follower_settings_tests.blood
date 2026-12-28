@@ -1,0 +1,130 @@
+// The settings of a follower: replica-read-only, replica-ignore-maxmemory and propagation-error-behavior, beside a Redis leader and its follower.
+namespace bcache.follower_settings;
+
+const REDIS: str = "\"$${REDIS_SERVER:-redis-server}\" --port $$BC_PORT --bind 127.0.0.1 --save '' --appendonly no --repl-diskless-sync-delay 0 --dir \"$$(mktemp -d)\""
+fn note(mut said: str, who: str, mut c: bcache.client.Client, asked: [str]) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    for t in asked { std.text.push(mut said,"${who}: ${t} -> ${bcache.client.ask(mut c,t)?}\n") }
+}
+// The value of a field of INFO.
+pub fn field(mut c: bcache.client.Client, name: str) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.client.required(bcache.client.ask(mut c,"INFO everything")?, name)?
+}
+pub fn until(mut c: bcache.client.Client, name: str, wanted: str) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.client.await_field(mut c, "INFO everything", name, wanted, 1500, 5)?
+}
+// The same story told with two bcache servers and with two Redis servers.
+fn pairs(story: |mut bcache.client.Client, mut bcache.client.Client, mut str| -> () fails E) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost, E } {
+    let ours = std.Vec.new<str>()
+    for kind in [bcache.client.BCACHE,REDIS] {
+        let a = bcache.client.launch(kind)?
+        defer bcache.client.stop(move a)
+        let b = bcache.client.launch(kind)?
+        defer bcache.client.stop(move b)
+        bcache.client.ready(a.port)?
+        bcache.client.ready(b.port)?
+        let c = bcache.client.connect(a.port)?
+        let f = bcache.client.connect(b.port)?
+        bcache.client.expect(mut f,[("REPLICAOF 127.0.0.1 ${a.port}","+OK\r\n")])?
+        until(mut f,"master_link_status","up")?
+        let said = ""
+        story(mut c,mut f,mut said)?
+        ours.push(said)
+        bcache.client.close(c)
+        bcache.client.close(f)
+    }
+    bcache.client.same("replies",ours[0],ours[1])
+}
+fn settled(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } { bcache.client.expect(mut c,[("WAIT 1 5000",":1\r\n")])? }
+
+test "a follower with replica-read-only no takes writes as Redis does, and lapses the keys that it dated" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        pairs(|mut c, mut f, mut said| {
+            note(mut said,"leader",mut c,["SET a 1","SET led 1 PX 200","RPUSH l 1 2","SET t x","FUNCTION LOAD '#!lua name=lib\\x0aredis.register_function(\\x27put\\x27,function(k,a) return redis.call(\\x27set\\x27,k[1],a[1]) end)'"])?
+            settled(mut c)?
+            note(mut said,"follower",mut f,["CONFIG GET replica-read-only","CONFIG GET slave-read-only","SET a 2","MULTI","SET a 2","EXEC","EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,1)' 0","FCALL put 1 a 3","FUNCTION FLUSH","CONFIG SET replica-read-only maybe","CONFIG SET replica-read-only no","CONFIG GET replica-read-only"])?
+            assert field(mut f,"slave_read_only")? == "0"
+            note(mut said,"follower",mut f,["SET a 2","GET a","MULTI","INCR a","SET own 1 PX 150","EXEC","EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,7)' 0","FCALL put 1 a 3","GET a","PEXPIRE t 100","HSET h f v","PEXPIRE h 300000","SET long 1 EX 1000"])?
+            std.text.push(mut said,"tracked ${field(mut f,"slave_expires_tracked_keys")?}\n")
+            note(mut said,"follower",mut f,["COPY own other","RENAME h g"])?
+            std.sys.Clock.sleep(std.time.millis(500))
+            // The leader is alive but has none of these keys to call lapsed: they go by themselves. The one of the leader goes by its word.
+            note(mut said,"follower",mut f,["EXISTS own other t led","PERSIST g","EXISTS long"])?
+            note(mut said,"leader",mut c,["GET a","EXISTS own","DBSIZE"])?
+            // The leader does not hear of it, and what it writes goes over the other.
+            note(mut said,"leader",mut c,["SET a 9","APPEND t y"])?
+            settled(mut c)?
+            note(mut said,"follower",mut f,["GET a","GET t","CONFIG SET slave-read-only yes","SET a 5","GET a"])?
+        })?
+    }
+}
+test "an error in answer to the leader ends nothing on a follower that takes writes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        pairs(|mut c, mut f, mut said| {
+            note(mut said,"follower",mut f,["CONFIG SET replica-read-only no propagation-error-behavior panic","SET list text","SET n words"])?
+            note(mut said,"leader",mut c,["RPUSH list 1 2","INCR n","SET after 1"])?
+            settled(mut c)?
+            note(mut said,"follower",mut f,["GET list","GET n","GET after"])?
+            std.text.push(mut said,"${field(mut f,"unexpected_error_replies")?} ${field(mut f,"master_link_status")?}\n")
+            std.text.push(mut said,"copies ${field(mut c,"sync_full")?}\n")
+            // Once its clients write no more, such a thing cannot be their work, and this setting says to stop then.
+            note(mut said,"follower",mut f,["CONFIG SET replica-read-only yes propagation-error-behavior ignore","CONFIG GET propagation-error-behavior"])?
+        })?
+    }
+}
+test "a follower with propagation-error-behavior panic stops where it cannot follow" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        pairs(|mut c, mut f, mut said| {
+            note(mut said,"follower",mut f,["CONFIG SET replica-read-only no","SET list text","CONFIG SET replica-read-only yes propagation-error-behavior panic-on-replicas"])?
+            note(mut said,"leader",mut c,["RPUSH list 1 2"])?
+            let gone = false
+            for _ in 0..400 {
+                if !bcache.client.ping(mut f,100) { gone=true; break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert gone
+            std.text.push(mut said,"${gone}\n")
+        })?
+    }
+}
+test "a follower with replica-ignore-maxmemory no evicts by itself, and the leader keeps all" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        pairs(|mut c, mut f, mut said| {
+            let value = std.text.repeat("v",10000)
+            for i in 0..400 { bcache.client.expect(mut c,[("SET k${i} ${value}","+OK\r\n")])? }
+            settled(mut c)?
+            note(mut said,"follower",mut f,["CONFIG GET replica-ignore-maxmemory","CONFIG SET maxmemory-policy allkeys-lru maxmemory 3mb","DBSIZE"])?
+            bcache.client.expect(mut c,[("SET more ${value}","+OK\r\n")])?
+            settled(mut c)?
+            note(mut said,"follower",mut f,["DBSIZE","CONFIG SET replica-ignore-maxmemory no","CONFIG GET replica-ignore-maxmemory"])?
+            bcache.client.expect(mut c,[("SET again ${value}","+OK\r\n")])?
+            settled(mut c)?
+            note(mut said,"leader",mut c,["DBSIZE"])?
+            let left = std.text.parse_u64(std.text.trim_view(bcache.client.ask(mut f,"DBSIZE")?[1..4])) ?? 0
+            assert left > 20 && left < 330
+            assert bcache.client.counter(mut f,"evicted_keys")? > 70
+            assert field(mut f,"master_link_status")? == "up"
+        })?
+    }
+}
+
+test "CONFIG RESETSTAT clears errors from the leader and counting resumes on the same link" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        pairs(|mut leader, mut follower, mut said| {
+            assert bcache.client.ask(mut follower, "CONFIG SET replica-read-only no")? == "+OK\r\n"
+            assert bcache.client.ask(mut follower, "SET list text")? == "+OK\r\n"
+            for turn in [1u64, 2u64] {
+                assert bcache.client.ask(mut leader, "RPUSH list element")? == ":${turn}\r\n"
+                assert bcache.client.ask(mut leader, "SET after ${turn}")? == "+OK\r\n"
+                settled(mut leader)?
+                assert bcache.client.ask(mut follower, "GET list")? == "$$4\r\ntext\r\n"
+                assert bcache.client.ask(mut follower, "GET after")? == "$$1\r\n${turn}\r\n"
+                let before = bcache.client.required(bcache.client.ask(mut follower, "INFO stats")?, "unexpected_error_replies")?
+                assert bcache.client.ask(mut follower, "CONFIG RESETSTAT")? == "+OK\r\n"
+                let after = bcache.client.required(bcache.client.ask(mut follower, "INFO stats")?, "unexpected_error_replies")?
+                std.text.push(mut said, "round ${turn}: ${before} -> ${after}\n")
+                assert field(mut follower, "master_link_status")? == "up"
+            }
+            assert said == "round 1: 1 -> 0\nround 2: 1 -> 0\n"
+        })?
+    }
+}

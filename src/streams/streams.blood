@@ -1,0 +1,805 @@
+namespace bcache;
+
+// Streams. Entries sit in blocks of up to 100 entries or about 4 KB, oldest first, each block one run of bytes.
+// A block starts with the field names of its first entry, and later entries with the same names leave them out.
+// Blocks close where Redis closes its own, because ~ trims whole blocks and clients can see which.
+//
+// An entry: length of the rest, flags (1 deleted, 2 same names), milliseconds after the block's first ID,
+// sequence (after the first ID's when the milliseconds are equal), a field count unless the names are the same,
+// then names and values, each after its length. Numbers take 7 bits a byte, low bits first.
+
+// stream-node-max-entries and stream-node-max-bytes at the start: how many entries a block has, and how many bytes in Redis's
+// format. 0 entries: any number.
+priv const PACK: u64 = 100;
+priv const CHUNK_BYTES: u64 = 4096;
+priv const MOST_CHUNK: u64 = 1073741824;
+priv const PART: u64 = 128; // pending entries in a part
+priv const RUN: u64 = 512; // places in a run of a roll
+// Measured on macOS, like the sizes in types.blood: a block, a part of a pending list, a group, a consumer.
+priv const BLOCK_COST: u64 = 176;
+priv const PART_COST: u64 = 100;
+priv const GROUP_COST: u64 = 560;
+priv const USER_COST: u64 = 230;
+priv const LONGEST: i64 = 9223372036854775807
+
+@derive(Copy)
+priv struct Id { ms: u64, seq: u64 }
+// size: what the block takes in Redis's format, which decides when it is full. begin: where entries start.
+priv struct Chunk { priv first: Id, priv last: Id, priv live: u64, priv dead: u64, priv size: u64, priv begin: u64, priv names: u64, priv data: std.Vec<u8>, priv held: u64 }
+// edits: the last change to the entries, for WATCH. turn: the last change of any kind, for a rewrite of the log.
+// ticks: counts the notes made. life, most, once: see stream_once.blood.
+// blocks from `head` on are in use; `hollow` of them are empty, never the first or the last. added: entries ever added. cut: the highest ID deleted by name.
+priv struct Stream {
+    priv blocks: std.Vec<Chunk>, priv head: u64, priv hollow: u64, priv len: u64, priv added: i64, priv last: Id, priv first: Id, priv cut: Id,
+    priv groups: std.Vec<Group>, priv spare: std.Vec<u64>, priv names: Roll, priv bytes: u64, priv edits: u64, priv turn: u64,
+    priv ticks: i64, priv life: u32, priv most: u32, priv once: std.Vec<Once>,
+}
+// Groups keep their place in `groups`, and consumers theirs in `users`, which pending entries refer to.
+// loose: how many pending entries belong to no consumer. aged: once `lined`, the pending entries by time, the oldest on top, as (NONE-time, NONE-ms, NONE-seq);
+// one whose note has another time is left over.
+// spare, vacant: places free for the next one. names, order: the places in use, by name.
+priv struct Group { priv name: std.Vec<u8>, priv last: Id, priv read: i64, priv pel: Pel, priv users: std.Vec<User>, priv vacant: std.Vec<u64>, priv order: Roll,
+    priv loose: u64, priv aged: std.BinaryHeap<(u64,u64,u64)>, priv lined: bool }
+// Places in some order, in runs of up to 512, so that adding one moves few others.
+priv struct Roll { priv runs: std.Vec<std.Vec<u64>>, priv len: u64 }
+priv struct User { priv name: std.Vec<u8>, priv seen: i64, priv active: i64, priv pel: Pel }
+// Pending entries by ID. The group's list has a note for each; a consumer's list has only the IDs.
+// The time in a note is `ms * TICKS` and a number that counts up, so that no two are equal and the order in which entries were handed out stays known.
+// An entry given back belongs to no one: `who` is NONE, and the time counts up from GIVEN_BACK, before all others.
+priv const TICKS: i64 = 1048576;
+priv const GIVEN_BACK: i64 = -4611686018427387904;
+priv const LAST_MS: i64 = 8796093022207;
+// A sorted list in pages, as are Roll and the order of names in a vector set. The three stay apart: notes move with their IDs here, and pages of
+// names are never merged, which the memory reported for a vector set depends on.
+priv struct Pel { priv parts: std.Vec<Part>, priv len: u64, priv held: u64 }
+priv struct Part { priv ids: std.Vec<Id>, priv notes: std.Vec<Note> }
+@derive(Copy)
+priv struct Note { time: i64, count: i64, who: u64 }
+
+@derive(Copy)
+priv struct Num { v: u64, at: u64 }
+@derive(Copy)
+priv struct Entry { id: Id, dead: bool, same: bool, fields: u64, body: u64, flag: u64, next: u64 }
+@derive(Copy)
+priv struct Spot { ok: bool, block: u64, at: u64, next: u64, id: Id }
+// How far a trim goes: down to a number of entries, or up to an ID.
+@derive(Copy)
+priv enum TrimRule { MaxLen { most: u64 }, MinId { least: Id } }
+// What a trim or a deletion does about entries that groups refer to.
+@derive(Copy, Eq)
+priv enum RefPolicy { Keep, Drop, Acked }
+// rough: only whole blocks go. limit: the most entries to remove, 0 for no limit.
+@derive(Copy)
+priv struct Trim { rule: TrimRule, rough: bool, limit: u64, refs: RefPolicy }
+
+priv fn new_stream(life: u32, most: u32) -> Stream {
+    Stream { blocks: std.Vec.new<Chunk>(), head: 0, hollow: 0, len: 0, added: 0, last: x_zero(), first: x_zero(), cut: x_zero(), groups: std.Vec.new<Group>(), spare: std.Vec.new<u64>(), names: x_roll(), bytes: 0, edits: 0, turn: 0, ticks: 0, life, most, once: std.Vec.new<Once>() }
+}
+priv fn x_nothing() -> Chunk {
+    Chunk { first: x_zero(), last: x_zero(), live: 0, dead: 0, size: 0, begin: 0, names: 0, data: std.Vec.new<u8>(), held: 0 }
+}
+priv fn x_pel() -> Pel { Pel { parts: std.Vec.new<Part>(), len: 0, held: 0 } }
+
+// ---- IDs
+
+priv fn x_zero() -> Id { Id { ms: 0, seq: 0 } }
+priv fn x_top() -> Id { Id { ms: NONE, seq: NONE } }
+priv fn x_under(a: Id, b: Id) -> bool { a.ms < b.ms || (a.ms == b.ms && a.seq < b.seq) }
+priv fn x_same(a: Id, b: Id) -> bool { a.ms == b.ms && a.seq == b.seq }
+priv fn x_after(a: Id) -> Option<Id> {
+    if a.seq != NONE { return .Some(Id { ms: a.ms, seq: a.seq+1 }) }
+    if a.ms == NONE { return .None }
+    .Some(Id { ms: a.ms+1, seq: 0 })
+}
+priv fn x_prior(a: Id) -> Option<Id> {
+    if a.seq != 0 { return .Some(Id { ms: a.ms, seq: a.seq-1 }) }
+    if a.ms == 0 { return .None }
+    .Some(Id { ms: a.ms-1, seq: NONE })
+}
+@derive(Copy)
+priv struct Named { id: Id, open: bool }
+// Reads an ID. missing: the sequence when there is none. loose: also - and +. star: also `ms-*`, answered in `open`.
+priv fn x_id(whole: [u8], missing: u64, loose: bool, star: bool) -> Option<Named> {
+    if whole.len() > 127 { return .None }
+    let n: u64 = 0
+    while n < whole.len() && whole[n] != 0 { n += 1 }
+    let v=whole[0..n]
+    if n == 1 && (v[0] == 45 || v[0] == 43) {
+        if !loose { return .None }
+        return .Some(Named { id: if v[0] == 45 { x_zero() } else { x_top() }, open: false })
+    }
+    let dash: u64 = 0
+    while dash < n && v[dash] != 45 { dash += 1 }
+    let .Some(ms) = unsigned_word(v[0..dash]) else { return .None }
+    if dash == n { return .Some(Named { id: Id { ms, seq: missing }, open: false }) }
+    let tail=v[dash+1..n]
+    if star && tail.len() == 1 && tail[0] == 42 { return .Some(Named { id: Id { ms, seq: 0 }, open: true }) }
+    let .Some(seq) = unsigned_word(tail) else { return .None }
+    .Some(Named { id: Id { ms, seq }, open: false })
+}
+priv const NOT_ID: str = "-ERR Invalid stream ID specified as stream command argument\r\n"
+// An ID that must be complete enough to stand alone, with the error written when it is not.
+priv fn x_strict(v: [u8], mut out: std.bytes.Bytes) -> Option<Id> {
+    let .Some(r) = x_id(v,0,false,false) else { out.push_str(NOT_ID); return .None }
+    .Some(r.id)
+}
+// One end of a range, with the error written when it is not one; an opening parenthesis leaves the ID itself out.
+priv fn x_bound(v: [u8], start: bool, mut out: std.bytes.Bytes) -> Option<Id> {
+    let past=v.len() > 1 && v[0] == 40
+    let missing=if start { 0 } else { NONE }
+    let read=if past { x_id(v[1..v.len()],missing,false,false) } else { x_id(v,missing,true,false) }
+    let .Some(r) = read else { out.push_str(NOT_ID); return .None }
+    if !past { return .Some(r.id) }
+    let near: Option<Id> = if start { x_after(r.id) } else { x_prior(r.id) }
+    if near is .None { out.push_str(if start { "-ERR invalid start ID for the interval\r\n" } else { "-ERR invalid end ID for the interval\r\n" }) }
+    near
+}
+priv fn x_digits(v: u64) -> u64 {
+    let n: u64 = 1
+    let x=v
+    while x >= 10 { x=x/10; n += 1 }
+    n
+}
+priv fn x_words(id: Id) -> std.bytes.Bytes {
+    let t=std.bytes.Bytes.new()
+    t.push_u64(id.ms); t.push_str("-"); t.push_u64(id.seq)
+    t
+}
+priv fn x_show(mut out: std.bytes.Bytes, id: Id) {
+    out.push_str("$"); out.push_u64(x_digits(id.ms)+1+x_digits(id.seq)); out.push_str("\r\n")
+    out.push_u64(id.ms); out.push_str("-"); out.push_u64(id.seq); out.push_str("\r\n")
+}
+
+// ---- blocks
+
+priv fn x_put(mut v: std.Vec<u8>, n: u64) {
+    let x=n
+    while x >= 128 { v.push((x%128+128).to_u8()); x=x/128 }
+    v.push(x.to_u8())
+}
+priv fn x_width(n: u64) -> u64 {
+    let w: u64 = 1
+    let x=n
+    while x >= 128 { x=x/128; w += 1 }
+    w
+}
+@inline(always)
+priv fn x_read(b: [u8], from: u64) -> Num {
+    let c=b[from].to_u64()
+    if c < 128 { return Num { v: c, at: from+1 } }
+    let v=c-128
+    let unit: u64 = 128
+    let at=from+1
+    loop {
+        c=b[at].to_u64()
+        at += 1
+        if c < 128 { return Num { v: v+c*unit, at } }
+        v=v+(c-128)*unit
+        unit *= 128
+    }
+}
+// What a number, and text, take in a listpack.
+priv fn x_size_int(n: i64) -> u64 {
+    if n >= 0 && n <= 127 { return 2 }
+    if n >= -4096 && n <= 4095 { return 3 }
+    if n >= -32768 && n <= 32767 { return 4 }
+    if n >= -8388608 && n <= 8388607 { return 5 }
+    if n >= -2147483648 && n <= 2147483647 { return 6 }
+    10
+}
+priv fn x_size(v: [u8]) -> u64 {
+    let n=v.len()
+    if n > 0 && n <= 20 && v[0] < 58 { if int(v) is .Some(x) { return x_size_int(x) } }
+    let e=if n < 64 { n+1 } else if n < 4096 { n+2 } else { n+5 }
+    e+if e <= 127 { 1 } else if e < 16383 { 2 } else if e < 2097151 { 3 } else { 4 }
+}
+// The size of a-b, which wraps round as in Redis.
+priv fn x_size_gap(a: u64, b: u64) -> u64 {
+    if a >= b { if a-b > LONGEST.to_u64() { 10 } else { x_size_int((a-b).to_i64()) } }
+    else if b-a > LONGEST.to_u64() { 10 } else { x_size_int(0-(b-a).to_i64()) }
+}
+priv fn x_entry(c: Chunk, at: u64) -> Entry {
+    let n=x_read(c.data,at)
+    let ms=x_read(c.data,n.at+1)
+    let seq=x_read(c.data,ms.at)
+    let flags=c.data[n.at]
+    let same=flags >= 2
+    let fields=if same { Num { v: c.names, at: seq.at } } else { x_read(c.data,seq.at) }
+    let id=Id { ms: c.first.ms+ms.v, seq: if ms.v == 0 { c.first.seq+seq.v } else { seq.v } }
+    Entry { id, dead: flags%2 == 1, same, fields: fields.v, body: fields.at, flag: n.at, next: n.at+n.v }
+}
+priv fn x_matches(c: Chunk, d: [u8], a: std.Vec<u64>, from: u64, n: u64) -> bool {
+    if c.names != (n-from)/2 { return false }
+    let at: u64 = 0
+    for i in 0..c.names {
+        let l=x_read(c.data,at)
+        let f=arg(d,a,from+2*i)
+        if f.len() != l.v { return false }
+        for k in 0..l.v { if c.data[l.at+k] != f[k] { return false } }
+        at=l.at+l.v
+    }
+    true
+}
+// Writes the pairs in arguments `from` to `n` as an entry at the end of a block.
+priv fn x_write(mut c: Chunk, id: Id, d: [u8], a: std.Vec<u64>, from: u64, n: u64) {
+    let same=x_matches(c,d,a,from,n)
+    let ms=id.ms-c.first.ms
+    let seq=if ms == 0 { id.seq-c.first.seq } else { id.seq }
+    let pairs=(n-from)/2
+    let body=1+x_width(ms)+x_width(seq)
+    let size=2+x_size_gap(id.ms,c.first.ms)+x_size_gap(id.seq,c.first.seq)+x_size_int((pairs+3+if same { 0 } else { pairs+1 }).to_i64())
+    if !same { body += x_width(pairs); size=size+x_size_int(pairs.to_i64()) }
+    for i in from..n {
+        if same && (i-from)%2 == 0 { continue }
+        let v=arg(d,a,i)
+        body=body+x_width(v.len())+v.len()
+        size += x_size(v)
+    }
+    x_put(mut c.data,body)
+    c.data.push(if same { 2 } else { 0 })
+    x_put(mut c.data,ms)
+    x_put(mut c.data,seq)
+    if !same { x_put(mut c.data,pairs) }
+    for i in from..n {
+        if same && (i-from)%2 == 0 { continue }
+        let v=arg(d,a,i)
+        x_put(mut c.data,v.len())
+        c.data.push_bytes(v)
+    }
+    c.size += size
+    c.live += 1
+    c.last=id
+}
+priv fn x_charge(mut t: Stream, b: u64) {
+    let held=rounded(t.blocks[b].data.cap())+BLOCK_COST
+    t.bytes=t.bytes+held-t.blocks[b].held
+    t.blocks[b].held=held
+}
+priv fn x_append(mut t: Stream, id: Id, d: [u8], a: std.Vec<u64>, from: u64, n: u64, pack: u64, wide: u64) {
+    let total: u64 = 0
+    for i in from..n { total += arg(d,a,i).len() }
+    let b=t.blocks.len()
+    if b == t.head || t.blocks[b-1].size+total >= wide || (pack > 0 && t.blocks[b-1].live+t.blocks[b-1].dead >= pack) {
+        if b > t.head {
+            let tight=owned(t.blocks[b-1].data)
+            t.blocks[b-1].data=move tight
+            x_charge(mut t,b-1)
+        }
+        let c=x_nothing()
+        c.first=id
+        c.names=(n-from)/2
+        c.size=7+2+2+x_size_int(c.names.to_i64())+2
+        for i in 0..c.names {
+            let f=arg(d,a,from+2*i)
+            x_put(mut c.data,f.len())
+            c.data.push_bytes(f)
+            c.size += x_size(f)
+        }
+        c.begin=c.data.len()
+        if t.blocks.cap() == 0 { t.blocks=std.Vec.with_capacity<Chunk>(1) }
+        t.blocks.push(move c)
+        b += 1
+    }
+    x_write(mut t.blocks[b-1],id,d,a,from,n)
+    x_charge(mut t,b-1)
+    t.len += 1
+    if t.added < LONGEST { t.added += 1 }
+    t.last=id
+    if t.len == 1 { t.first=id }
+}
+// Empties a block. One between others keeps its place and its IDs until `x_tidy`, so no other block moves.
+priv fn x_shed(mut t: Stream, b: u64) {
+    t.bytes -= t.blocks[b].held
+    let c=x_nothing()
+    c.first=t.blocks[b].first
+    c.last=t.blocks[b].last
+    t.blocks[b]=move c
+    t.hollow += 1
+    while t.head < t.blocks.len() && t.blocks[t.head].live == 0 { t.head += 1; t.hollow -= 1 }
+    if t.head == t.blocks.len() { t.blocks=std.Vec.new<Chunk>(); t.head=0; return }
+    while t.blocks[t.blocks.len()-1].live == 0 { let _ = t.blocks.try_pop(); t.hollow -= 1 }
+}
+// Takes the empty blocks out, all in one pass.
+priv fn x_pack(mut t: Stream) {
+    let rest=std.Vec.with_capacity<Chunk>(t.blocks.len()-t.head-t.hollow)
+    for i in t.head..t.blocks.len() { if t.blocks[i].live > 0 { rest.push(t.blocks.replace(i,x_nothing()) ?? x_nothing()) } }
+    t.blocks=move rest
+    t.head=0
+    t.hollow=0
+}
+// After deleting: packs when most blocks are empty.
+priv fn x_tidy(mut t: Stream) { let n=t.head+t.hollow; if n > 32 && n*2 > t.blocks.len() { x_pack(mut t) } }
+// Before reading on from block to block: packs when there are many empty ones to pass.
+priv fn x_smooth(mut s: Keyspace, h: At<Streams>) { if s.streams[h.at].hollow*s.streams[h.at].hollow > s.streams[h.at].blocks.len() { x_pack(mut s.streams[h.at]); x_moved(mut s,h) } }
+priv fn x_strike(mut t: Stream, b: u64, e: Entry) {
+    t.blocks[b].data[e.flag]=if e.same { 3 } else { 1 }
+    t.blocks[b].live -= 1
+    t.blocks[b].dead += 1
+    t.len -= 1
+}
+
+// ---- finding entries
+
+// The first block whose last ID is not under `id`.
+priv fn x_block(t: Stream, id: Id) -> u64 {
+    let low=t.head
+    let high=t.blocks.len()
+    while low < high {
+        let mid=(low+high)/2
+        if x_under(t.blocks[mid].last,id) { low=mid+1 } else { high=mid }
+    }
+    low
+}
+// The first live entry not under `id`, looking from a place on.
+priv fn x_seek(t: Stream, block: u64, from: u64, id: Id) -> Spot {
+    let b=block
+    let at=from
+    while b < t.blocks.len() {
+        if at == 0 { at=t.blocks[b].begin }
+        while at < t.blocks[b].data.len() {
+            let e=x_entry(t.blocks[b],at)
+            if !e.dead && !x_under(e.id,id) { return Spot { ok: true, block: b, at, next: e.next, id: e.id } }
+            at=e.next
+        }
+        b += 1
+        at=0
+    }
+    Spot { ok: false, block: b, at: 0, next: 0, id: id }
+}
+priv fn x_from(t: Stream, id: Id) -> Spot { x_seek(t,x_block(t,id),0,id) }
+priv fn x_next(t: Stream, p: Spot) -> Spot { x_seek(t,p.block,p.next,p.id) }
+priv fn x_find(t: Stream, id: Id) -> Option<Spot> {
+    let b=x_block(t,id)
+    if b == t.blocks.len() || t.blocks[b].live == 0 || x_under(id,t.blocks[b].first) { return .None }
+    let at=t.blocks[b].begin
+    while at < t.blocks[b].data.len() {
+        let e=x_entry(t.blocks[b],at)
+        if !x_under(e.id,id) {
+            if e.dead || !x_same(e.id,id) { return .None }
+            return .Some(Spot { ok: true, block: b, at, next: e.next, id: id })
+        }
+        at=e.next
+    }
+    .None
+}
+// The last live entry not over `id`.
+priv fn x_upto(t: Stream, id: Id) -> Spot {
+    let best=Spot { ok: false, block: 0, at: 0, next: 0, id: id }
+    let b=x_block(t,id)
+    if b < t.blocks.len() { b += 1 }
+    while b > t.head {
+        b -= 1
+        let at=t.blocks[b].begin
+        while at < t.blocks[b].data.len() {
+            let e=x_entry(t.blocks[b],at)
+            if x_under(id,e.id) { break }
+            if !e.dead { best=Spot { ok: true, block: b, at, next: e.next, id: e.id } }
+            at=e.next
+        }
+        if best.ok { return best }
+    }
+    best
+}
+// The ID of the last live entry; 0-0 when there is none.
+priv fn x_final(t: Stream) -> Id {
+    if t.len == 0 { return x_zero() }
+    let c=t.blocks.len()-1
+    if t.blocks[c].dead == 0 { t.blocks[c].last } else { x_upto(t,x_top()).id }
+}
+priv fn x_refirst(mut t: Stream) { let id=if t.len == 0 { x_zero() } else { x_from(t,x_zero()).id }; t.first=id }
+
+// Writes an entry as its ID and its pairs.
+priv fn x_tell(mut out: std.bytes.Bytes, t: Stream, p: Spot) { x_tell_in(mut out,t.blocks[p.block],p.at) }
+priv fn x_tell_in(mut out: std.bytes.Bytes, c: Chunk, from: u64) {
+    let e=x_entry(c,from)
+    out.push_str("*2\r\n")
+    x_show(mut out,e.id)
+    array(mut out,e.fields*2)
+    x_told(mut out,c,e)
+}
+// The names and values of an entry.
+priv fn x_told(mut out: std.bytes.Bytes, c: Chunk, e: Entry) {
+    let name: u64 = 0
+    let at=e.body
+    for _ in 0..e.fields {
+        if e.same {
+            let l=x_read(c.data,name)
+            name=l.at+l.v
+            bulk(mut out,c.data[l.at..name])
+        } else {
+            let l=x_read(c.data,at)
+            at=l.at+l.v
+            bulk(mut out,c.data[l.at..at])
+        }
+        let l=x_read(c.data,at)
+        at=l.at+l.v
+        bulk(mut out,c.data[l.at..at])
+    }
+}
+
+// ---- pending entries
+
+priv fn x_stamp(mut t: Stream, ms: i64) -> i64 {
+    t.ticks += 1
+    (if ms < 0 { 0 } else if ms > LAST_MS { LAST_MS } else { ms })*TICKS+t.ticks%TICKS
+}
+// When an entry was handed out, in ms; 0 for one given back.
+priv fn x_when(note: Note) -> i64 { if note.time < 0 { 0 } else { note.time/TICKS } }
+priv fn x_rank(time: i64, id: Id) -> (u64,u64,u64) { (NONE-(if time < 0 { (time-GIVEN_BACK).to_u64() } else { time.to_u64()+4611686018427387904 }),NONE-id.ms,NONE-id.seq) }
+priv fn x_aged_cost(g: Group) -> u64 { if g.lined { rounded(32*g.aged.len()) } else { 0 } }
+// Puts a group's pending entries in order of time, and drops what is left over.
+priv fn x_line_up(mut t: Stream, g: u64) {
+    let was=x_aged_cost(t.groups[g])
+    let v=std.Vec.with_capacity<(u64,u64,u64)>(t.groups[g].pel.len)
+    for p in t.groups[g].pel.parts { for i in 0..p.ids.len() { v.push(x_rank(p.notes[i].time,p.ids[i])) } }
+    t.groups[g].aged=std.BinaryHeap.from_vec<(u64,u64,u64)>(move v)
+    t.groups[g].lined=true
+    t.bytes=t.bytes+x_aged_cost(t.groups[g])-was
+}
+// After a note got a new time.
+priv fn x_aging(mut t: Stream, g: u64, id: Id, time: i64) {
+    if !t.groups[g].lined { return }
+    if t.groups[g].aged.len() > 64+2*t.groups[g].pel.len { x_line_up(mut t,g); return }
+    let was=x_aged_cost(t.groups[g])
+    t.groups[g].aged.push(x_rank(time,id))
+    t.bytes=t.bytes+x_aged_cost(t.groups[g])-was
+}
+@derive(Copy)
+priv struct Oldest { id: Id, time: i64 }
+// Takes the pending entry off the queue that was handed out the longest ago.
+priv fn x_oldest(mut t: Stream, g: u64) -> Option<Oldest> {
+    if !t.groups[g].lined { x_line_up(mut t,g) }
+    let was=x_aged_cost(t.groups[g])
+    let found: Option<Oldest> = .None
+    while found is .None && t.groups[g].aged.pop() is .Some(top) {
+        let id=Id { ms: NONE-top.1, seq: NONE-top.2 }
+        let q=x_seat(t.groups[g].pel,id)
+        if !x_on(t.groups[g].pel,q) || !x_same(x_here(t.groups[g].pel,q),id) { continue }
+        let time=t.groups[g].pel.parts[q.block].notes[q.at].time
+        if x_rank(time,id).0 == top.0 { found=.Some(Oldest { id, time }) }
+    }
+    t.bytes=t.bytes+x_aged_cost(t.groups[g])-was
+    found
+}
+// Puts back what `x_oldest` took.
+priv fn x_return(mut t: Stream, g: u64, aside: std.Vec<Oldest>) {
+    let was=x_aged_cost(t.groups[g])
+    for x in aside { t.groups[g].aged.push(x_rank(x.time,x.id)) }
+    t.bytes=t.bytes+x_aged_cost(t.groups[g])-was
+}
+
+priv fn x_part(p: Part) -> u64 { PART_COST+rounded(p.ids.cap()*16)+rounded(p.notes.cap()*24) }
+// The first place whose ID is not under `id`.
+/// A place among parts: which part, and where in it.
+@derive(Copy)
+priv struct Seat { block: u64, at: u64 }
+priv fn x_seat(p: Pel, id: Id) -> Seat {
+    let low: u64 = 0
+    let high=p.parts.len()
+    while low < high {
+        let mid=(low+high)/2
+        if x_under(p.parts[mid].ids[p.parts[mid].ids.len()-1],id) { low=mid+1 } else { high=mid }
+    }
+    let block=low
+    if block == p.parts.len() { return Seat { block, at: 0 } }
+    low=0
+    high=p.parts[block].ids.len()
+    while low < high {
+        let mid=(low+high)/2
+        if x_under(p.parts[block].ids[mid],id) { low=mid+1 } else { high=mid }
+    }
+    Seat { block, at: low }
+}
+priv fn x_on(p: Pel, q: Seat) -> bool { q.block < p.parts.len() }
+priv fn x_step(p: Pel, q: Seat) -> Seat {
+    if q.at+1 < p.parts[q.block].ids.len() { Seat { block: q.block, at: q.at+1 } } else { Seat { block: q.block+1, at: 0 } }
+}
+priv fn x_here(p: Pel, q: Seat) -> Id { p.parts[q.block].ids[q.at] }
+priv fn x_has(p: Pel, id: Id) -> bool { let q=x_seat(p,id); x_on(p,q) && x_same(x_here(p,q),id) }
+priv fn x_note(p: Pel, id: Id) -> Note { let q=x_seat(p,id); p.parts[q.block].notes[q.at] }
+// Adds an ID known to be missing. noted: whether the list has notes.
+priv fn x_join(mut p: Pel, id: Id, note: Note, noted: bool) {
+    let q=x_seat(p,id)
+    let b=q.block
+    let at=q.at
+    if b == p.parts.len() {
+        if b == 0 { p.parts=std.Vec.with_capacity<Part>(1) }
+        if b == 0 || p.parts[b-1].ids.len() >= PART { p.parts.push(Part { ids: std.Vec.new<Id>(), notes: std.Vec.new<Note>() }); p.held += PART_COST } else { b -= 1 }
+        at=p.parts[b].ids.len()
+    } else if p.parts[b].ids.len() >= PART {
+        p.held=p.held-x_part(p.parts[b])
+        let upper=Part { ids: p.parts[b].ids.slice(PART/2,PART), notes: std.Vec.new<Note>() }
+        p.parts[b].ids.truncate(PART/2)
+        if noted { let more=p.parts[b].notes.slice(PART/2,PART); upper.notes=move more; p.parts[b].notes.truncate(PART/2) }
+        p.held=p.held+x_part(p.parts[b])+x_part(upper)
+        p.parts.insert(b+1,move upper) ?? ()
+        if at > PART/2 { b += 1; at=at-PART/2 }
+    }
+    p.held=p.held-x_part(p.parts[b])
+    p.parts[b].ids.insert_copy(at,id) ?? ()
+    if noted { p.parts[b].notes.insert_copy(at,note) ?? () }
+    p.held=p.held+x_part(p.parts[b])
+    p.len += 1
+}
+priv fn x_quit(mut p: Pel, id: Id, noted: bool) {
+    let q=x_seat(p,id)
+    let b=q.block
+    let _ = p.parts[b].ids.remove_copy(q.at) ?? id
+    if noted { let _ = p.parts[b].notes.remove_copy(q.at) ?? Note { time: 0, count: 0, who: 0 } }
+    p.len -= 1
+    let n=p.parts[b].ids.len()
+    if n == 0 { p.held=p.held-x_part(p.parts[b]); let _ = p.parts.try_remove(b); return }
+    if n > PART/4 || p.parts.len() == 1 { return }
+    if b+1 == p.parts.len() { b -= 1 }
+    if p.parts[b].ids.len()+p.parts[b+1].ids.len() > PART/2 { return }
+    p.held=p.held-x_part(p.parts[b])-x_part(p.parts[b+1])
+    for i in 0..p.parts[b+1].ids.len() {
+        let v=p.parts[b+1].ids[i]
+        p.parts[b].ids.push(v)
+        if noted { let w=p.parts[b+1].notes[i]; p.parts[b].notes.push(w) }
+    }
+    let _ = p.parts.try_remove(b+1)
+    p.held=p.held+x_part(p.parts[b])
+}
+priv fn x_user_add(mut t: Stream, g: u64, who: u64, id: Id) {
+    let was=t.groups[g].users[who].pel.held
+    x_join(mut t.groups[g].users[who].pel,id,Note { time: 0, count: 0, who: 0 },false)
+    t.bytes=t.bytes+t.groups[g].users[who].pel.held-was
+}
+priv fn x_user_cut(mut t: Stream, g: u64, who: u64, id: Id) {
+    let was=t.groups[g].users[who].pel.held
+    x_quit(mut t.groups[g].users[who].pel,id,false)
+    t.bytes=t.bytes+t.groups[g].users[who].pel.held-was
+}
+// Makes an entry pending for a consumer, taking it from whoever had it. The time comes in ms. Without a consumer it is given back.
+priv fn x_own(mut t: Stream, g: u64, id: Id, wish: Note) {
+    let time=if wish.who == NONE { t.ticks += 1; GIVEN_BACK+t.ticks } else { x_stamp(mut t,wish.time) }
+    let note=Note { time, count: wish.count, who: wish.who }
+    let q=x_seat(t.groups[g].pel,id)
+    let there=x_on(t.groups[g].pel,q) && x_same(x_here(t.groups[g].pel,q),id)
+    let idle=there && t.groups[g].pel.parts[q.block].notes[q.at].who == NONE
+    if idle { t.groups[g].loose -= 1 }
+    if note.who == NONE { t.groups[g].loose += 1 }
+    if there {
+        let had=t.groups[g].pel.parts[q.block].notes[q.at].who
+        t.groups[g].pel.parts[q.block].notes[q.at]=note
+        x_aging(mut t,g,id,time)
+        if had == note.who { return }
+        if had != NONE { x_user_cut(mut t,g,had,id) }
+    } else {
+        let was=t.groups[g].pel.held
+        x_join(mut t.groups[g].pel,id,note,true)
+        t.bytes=t.bytes+t.groups[g].pel.held-was
+        x_aging(mut t,g,id,time)
+    }
+    if note.who != NONE { x_user_add(mut t,g,note.who,id) }
+}
+priv fn x_free(mut t: Stream, g: u64, id: Id) -> bool {
+    if !x_has(t.groups[g].pel,id) { return false }
+    let who=x_note(t.groups[g].pel,id).who
+    let was=t.groups[g].pel.held
+    x_quit(mut t.groups[g].pel,id,true)
+    t.bytes=t.bytes+t.groups[g].pel.held-was
+    if who == NONE { t.groups[g].loose -= 1 } else { x_user_cut(mut t,g,who,id) }
+    if t.groups[g].pel.len == 0 {
+        t.bytes=t.bytes-x_aged_cost(t.groups[g])
+        t.groups[g].aged=std.BinaryHeap.new<(u64,u64,u64)>()
+        t.groups[g].lined=false
+    } else if t.groups[g].lined && t.groups[g].aged.len() > 64+2*t.groups[g].pel.len { x_line_up(mut t,g) }
+    true
+}
+// Whether some group has not read the entry, or has it pending.
+priv fn x_wanted(t: Stream, id: Id) -> bool {
+    for g in 0..t.groups.len() { if x_under(t.groups[g].last,id) || x_has(t.groups[g].pel,id) { return true } }
+    false
+}
+priv fn x_forget(mut t: Stream, id: Id) -> bool {
+    let changed=false
+    for g in 0..t.groups.len() { if x_free(mut t,g,id) { changed=true } }
+    changed
+}
+
+// ---- groups and consumers
+
+priv fn x_roll() -> Roll { Roll { runs: std.Vec.new<std.Vec<u64>>(), len: 0 } }
+// The first seat whose place does not come `before` the one looked for.
+priv fn x_roll_seat(r: Roll, before: |u64| -> bool) -> Seat {
+    let low: u64 = 0
+    let high=r.runs.len()
+    while low < high { let mid=(low+high)/2; if before(r.runs[mid][r.runs[mid].len()-1]) { low=mid+1 } else { high=mid } }
+    let block=low
+    if block == r.runs.len() { return Seat { block, at: 0 } }
+    low=0
+    high=r.runs[block].len()
+    while low < high { let mid=(low+high)/2; if before(r.runs[block][mid]) { low=mid+1 } else { high=mid } }
+    Seat { block, at: low }
+}
+priv fn x_roll_add(mut r: Roll, q: Seat, w: u64) {
+    let b=q.block
+    let at=q.at
+    r.len += 1
+    if b == r.runs.len() {
+        if b == 0 { r.runs=std.Vec.with_capacity<std.Vec<u64>>(1) }
+        if b == 0 || r.runs[b-1].len() >= RUN { r.runs.push(std.Vec.with_capacity<u64>(1)) } else { b -= 1 }
+        at=r.runs[b].len()
+    } else if r.runs[b].len() >= RUN {
+        let upper=r.runs[b].slice(RUN/2,RUN)
+        r.runs[b].truncate(RUN/2)
+        r.runs.insert(b+1,move upper) ?? ()
+        if at > RUN/2 { b += 1; at=at-RUN/2 }
+    }
+    r.runs[b].insert_copy(at,w) ?? ()
+}
+priv fn x_roll_cut(mut r: Roll, q: Seat) {
+    let b=q.block
+    let _ = r.runs[b].remove_copy(q.at) ?? 0
+    r.len -= 1
+    let n=r.runs[b].len()
+    if n == 0 { let _ = r.runs.try_remove(b); return }
+    if n > RUN/4 || r.runs.len() == 1 { return }
+    if b+1 == r.runs.len() { b -= 1 }
+    if r.runs[b].len()+r.runs[b+1].len() > RUN/2 { return }
+    for i in 0..r.runs[b+1].len() { let w=r.runs[b+1][i]; r.runs[b].push(w) }
+    let _ = r.runs.try_remove(b+1)
+}
+priv fn x_group_seat(t: Stream, name: [u8]) -> Seat { x_roll_seat(t.names,|g: u64| -> bool { earlier(t.groups[g].name,name) }) }
+priv fn x_equal(a: [u8], b: [u8]) -> bool { a == b }
+priv fn x_group(t: Stream, name: [u8]) -> u64 {
+    let q=x_group_seat(t,name)
+    if q.block == t.names.runs.len() { return NONE }
+    let g=t.names.runs[q.block][q.at]
+    if x_equal(t.groups[g].name,name) { g } else { NONE }
+}
+// A place without a group has read everything, so no entry waits for it.
+priv fn x_group_of(move name: std.Vec<u8>, last: Id, read: i64) -> Group {
+    Group { name: move name, last, read, pel: x_pel(), users: std.Vec.new<User>(), vacant: std.Vec.new<u64>(), order: x_roll(), loose: 0, aged: std.BinaryHeap.new<(u64,u64,u64)>(), lined: false }
+}
+priv fn x_gone() -> Group { x_group_of(std.Vec.new<u8>(),x_top(),-1) }
+priv fn x_new_group(mut t: Stream, name: [u8], last: Id, read: i64) {
+    let q=x_group_seat(t,name)
+    let fresh=x_group_of(owned(name),last,read)
+    let g=t.groups.len()
+    if t.spare.try_pop() is .Some(v) { g=v; t.groups[g]=move fresh } else {
+        if g == 0 { t.groups=std.Vec.with_capacity<Group>(1) }
+        t.groups.push(move fresh)
+    }
+    x_roll_add(mut t.names,q,g)
+    t.bytes=t.bytes+GROUP_COST+rounded(name.len())
+}
+priv fn x_end_group(mut t: Stream, g: u64) {
+    let all=GROUP_COST+rounded(t.groups[g].name.len())+t.groups[g].pel.held+x_aged_cost(t.groups[g])
+    for run in t.groups[g].order.runs { for w in run { all=all+USER_COST+rounded(t.groups[g].users[w].name.len())+t.groups[g].users[w].pel.held } }
+    t.bytes -= all
+    let q=x_group_seat(t,t.groups[g].name)
+    x_roll_cut(mut t.names,q)
+    t.groups[g]=x_gone()
+    t.spare.push(g)
+    if t.names.len == 0 { t.groups=std.Vec.new<Group>(); t.spare=std.Vec.new<u64>(); t.names=x_roll(); return }
+    if t.spare.len() <= 32 || t.spare.len()*2 <= t.groups.len() { return }
+    // Most places are free: the groups left move together.
+    let rest=std.Vec.with_capacity<Group>(t.names.len)
+    for b in 0..t.names.runs.len() {
+        for i in 0..t.names.runs[b].len() {
+            let old=t.names.runs[b][i]
+            t.names.runs[b][i]=rest.len()
+            rest.push(t.groups.replace(old,x_gone()) ?? x_gone())
+        }
+    }
+    t.groups=move rest
+    t.spare=std.Vec.new<u64>()
+}
+priv fn x_user_seat(g: Group, name: [u8]) -> Seat { x_roll_seat(g.order,|w: u64| -> bool { earlier(g.users[w].name,name) }) }
+priv fn x_user(g: Group, name: [u8]) -> u64 {
+    let q=x_user_seat(g,name)
+    if q.block == g.order.runs.len() { return NONE }
+    let w=g.order.runs[q.block][q.at]
+    if x_equal(g.users[w].name,name) { w } else { NONE }
+}
+// The consumer of that name, created when missing.
+priv fn x_enlist(mut t: Stream, g: u64, name: [u8], time: i64) -> u64 {
+    let had=x_user(t.groups[g],name)
+    if had != NONE { return had }
+    let q=x_user_seat(t.groups[g],name)
+    let fresh=User { name: owned(name), seen: time, active: -1, pel: x_pel() }
+    let w=t.groups[g].users.len()
+    if w == 0 { t.groups[g].users=std.Vec.with_capacity<User>(1) }
+    if t.groups[g].vacant.try_pop() is .Some(v) { w=v; t.groups[g].users[w]=move fresh } else { t.groups[g].users.push(move fresh) }
+    x_roll_add(mut t.groups[g].order,q,w)
+    t.bytes=t.bytes+USER_COST+rounded(name.len())
+    w
+}
+// Removes a consumer with what it has pending, and returns how much that was.
+priv fn x_dismiss(mut t: Stream, g: u64, name: [u8]) -> u64 {
+    let w=x_user(t.groups[g],name)
+    if w == NONE { return 0 }
+    let n=t.groups[g].users[w].pel.len
+    while t.groups[g].users[w].pel.len > 0 {
+        let id=t.groups[g].users[w].pel.parts[t.groups[g].users[w].pel.parts.len()-1].ids[0]
+        let _ = x_free(mut t,g,id)
+    }
+    let q=x_user_seat(t.groups[g],name)
+    x_roll_cut(mut t.groups[g].order,q)
+    t.bytes=t.bytes-USER_COST-rounded(name.len())
+    if t.groups[g].order.len == 0 { t.groups[g].users=std.Vec.new<User>(); t.groups[g].vacant=std.Vec.new<u64>(); t.groups[g].order=x_roll(); return n }
+    t.groups[g].users[w]=User { name: std.Vec.new<u8>(), seen: 0, active: -1, pel: x_pel() }
+    t.groups[g].vacant.push(w)
+    n
+}
+
+// ---- how far a group has read
+
+// Whether an entry from `id` on was deleted by name.
+priv fn x_holes(t: Stream, id: Id) -> bool { t.len > 0 && !x_same(t.cut,x_zero()) && !x_under(t.cut,id) }
+// How many entries were added up to `id`; -1 when that is unknown.
+priv fn x_reach(t: Stream, id: Id) -> i64 {
+    if t.added == 0 { return 0 }
+    if t.len == 0 && !x_under(t.last,id) { return t.added }
+    if !x_same(id,x_zero()) && x_under(id,t.cut) { return -1 }
+    if x_same(id,t.last) { return t.added }
+    if x_under(t.last,id) { return -1 }
+    if x_same(t.cut,x_zero()) || x_under(t.cut,t.first) {
+        if x_under(id,t.first) { return t.added-t.len.to_i64() }
+        if x_same(id,t.first) { return t.added-t.len.to_i64()+1 }
+    }
+    -1
+}
+priv fn x_lag(t: Stream, g: u64) -> Option<i64> {
+    if t.added == 0 || t.len == 0 { return .Some(0) }
+    let last=t.groups[g].last
+    if x_under(last,t.first) && x_under(t.cut,t.first) { return .Some(t.len.to_i64()) }
+    let read=t.groups[g].read
+    if read != -1 && !x_holes(t,last) { return .Some(t.added-read) }
+    let n=x_reach(t,last)
+    if n == -1 { .None } else { .Some(t.added-n) }
+}
+
+// ---- deleting
+
+// Removes one entry. False when it is not there.
+priv fn x_delete(mut t: Stream, id: Id) -> bool {
+    let .Some(p) = x_find(t,id) else { return false }
+    let e=x_entry(t.blocks[p.block],p.at)
+    x_strike(mut t,p.block,e)
+    if t.blocks[p.block].live == 0 { x_shed(mut t,p.block) }
+    if x_under(t.cut,id) { t.cut=id }
+    if t.len == 0 || x_same(id,t.first) { x_refirst(mut t) }
+    x_tidy(mut t)
+    true
+}
+priv fn x_trim(mut t: Stream, w: Trim) -> u64 {
+    let removed: u64 = 0
+    let b=t.head
+    let stop=false
+    while b < t.blocks.len() && !stop {
+        if t.blocks[b].live == 0 { b += 1; continue }
+        if w.rule is .MaxLen { most } { if t.len <= most { break } }
+        let n=t.blocks[b].live
+        if w.limit > 0 && removed+n > w.limit { break }
+        let whole=match w.rule {
+            .MaxLen { most } => t.len >= most+n,
+            .MinId { least } => x_under(t.blocks[b].last,least),
+        }
+        if w.refs == .Keep {
+            if whole { t.len -= n; removed += n; x_shed(mut t,b); b=if b < t.head { t.head } else { b+1 }; continue }
+            if w.rough { break }
+        }
+        let at=t.blocks[b].begin
+        while at < t.blocks[b].data.len() {
+            let e=x_entry(t.blocks[b],at)
+            let enough=match w.rule {
+                .MaxLen { most } => t.len <= most,
+                .MinId { least } => !x_under(e.id,least),
+            }
+            if enough { stop=true; break }
+            at=e.next
+            if e.dead || (w.refs == .Acked && x_wanted(t,e.id)) { continue }
+            if w.refs == .Drop { let _ = x_forget(mut t,e.id) }
+            x_strike(mut t,b,e)
+            removed += 1
+        }
+        if t.blocks[b].live == 0 { x_shed(mut t,b) }
+        b=if b < t.head { t.head } else { b+1 }
+    }
+    if removed > 0 { x_refirst(mut t); x_tidy(mut t) }
+    removed
+}

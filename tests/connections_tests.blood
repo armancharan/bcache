@@ -1,0 +1,1141 @@
+// How clients come, stay and go: 128 are served, 128 more wait up to 0.4 seconds for a place, and clients
+// that stop reading cannot keep theirs. Every test has a bcache of its own that holds one large value.
+namespace bcache.connections;
+
+priv const SLOTS: u64 = 128
+priv const REPLY: u64 = 60010 // bytes in the reply to one GET k
+
+fn get(times: u64) -> str { std.text.repeat("*2\r\n$$3\r\nGET\r\n$$1\r\nk\r\n",times) }
+
+fn replies(times: u64) -> str { std.text.repeat(bcache.client.bulk(std.text.repeat("v",60000)),times) }
+
+fn ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now()/1000000 }
+
+fn pause(wait: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(wait)) }
+
+// Starts bcache with the large value in it, and runs the body with its port and process number.
+fn served(body: |u64, i32| -> () fails E) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost, E } {
+    let s = bcache.client.launch("BC_CLIENTS=128 ${bcache.client.BCACHE}")?
+    defer bcache.client.stop(move s)
+    bcache.client.ready(s.port)?
+    let c = bcache.client.connect(s.port)?
+    bcache.client.send(c,"*3\r\n$$3\r\nSET\r\n$$1\r\nk\r\n${bcache.client.bulk(std.text.repeat("v",60000))}")?
+    let stored = bcache.client.read(mut c)?
+    bcache.client.close(c)
+    if stored != b"+OK\r\n" { fail bcache.client.Lost.Garbled }
+    body(s.port,s.pid)?
+}
+
+// A new client that has asked for a PONG.
+fn caller(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    bcache.client.say(c,b"PING\r\n")
+    c
+}
+
+fn several(port: u64, count: u64) -> Vec<bcache.client.Client> needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let cs: Vec<bcache.client.Client> = Vec.new()
+    for _ in 0..count { cs.push(bcache.client.connect(port)?) }
+    cs
+}
+
+fn drop_all(cs: Vec<bcache.client.Client>) needs { bcache.client.Sys } { for c in cs { bcache.client.close(c) } }
+
+// How many of these clients get no PONG. They have five seconds between them.
+fn unanswered(mut cs: Vec<bcache.client.Client>) -> u64 needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } {
+    let end = ms()+5000
+    let bad = 0u64
+    for i in 0..cs.len() {
+        let now = ms()
+        let left = if now+10 < end { end-now } else { 10 }
+        if !bcache.client.pong(mut cs[i],left.to_i32()) { bad += 1 }
+    }
+    bad
+}
+
+// This many clients, all served. Clients of an earlier check may still be leaving, so it tries for three seconds.
+fn fill(port: u64, count: u64) -> Vec<bcache.client.Client> needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    for _ in 0..6 {
+        let cs = several(port,count)?
+        for c in cs { bcache.client.say(c,b"PING\r\n") }
+        if unanswered(mut cs) == 0 { return cs }
+        drop_all(cs)
+        pause(500)
+    }
+    fail bcache.client.Lost.Slow
+}
+
+// A client with a place, as soon as there is one.
+fn enter(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    for _ in 0..1000 {
+        let c = bcache.client.connect(port)?
+        if bcache.client.ping(mut c,1000) { return c }
+        bcache.client.close(c)
+        pause(10)
+    }
+    fail bcache.client.Lost.Slow
+}
+
+// Whether a new client is served within `wait` milliseconds.
+fn welcome(port: u64, wait: i32) -> bool needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    let good = bcache.client.ping(mut c,wait)
+    bcache.client.close(c)
+    good
+}
+
+// Between hold and release the server stands still, and finds everything done meanwhile at one time.
+fn hold(pid: i32) needs { bcache.client.Sys, std.sys.Clock } { bcache.client.Sys.kill(pid,std.os.SIGSTOP); pause(10) }
+
+// A server that stands still ends the wait it was in with the first event alone. This PING is that event.
+fn hold_with(pid: i32, busy: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } { hold(pid); bcache.client.say(busy,b"PING\r\n"); pause(5) }
+
+fn release(pid: i32) needs { bcache.client.Sys, std.sys.Clock } { pause(30); bcache.client.Sys.kill(pid,std.os.SIGCONT); () }
+
+// How many files the server has open.
+fn files(pid: i32) -> u64 needs { std.sys.Process } {
+    std.text.parse_u64(std.text.trim_view(bcache.client.run("lsof -a -p ${pid} -d 0-9999 | wc -l"))) ?? 0
+}
+
+// Whether the server comes down to this many open files within five seconds.
+fn unlisted(pid: i32, wanted: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..50 {
+        if files(pid) == wanted { return true }
+        pause(100)
+    }
+    false
+}
+
+// Whether a client past the limit hears why within `wait` milliseconds, and then the end of the connection, not a reset.
+fn told(mut c: bcache.client.Client, wait: i32) -> bool needs { std.os.Libc, bcache.client.Sys } {
+    let why = try { bcache.client.more(mut c,wait)?; bcache.client.show(bcache.client.read(mut c)?) } catch { _ => "" }
+    why == "-ERR max number of clients reached\r\n" && try { bcache.client.more(mut c,wait)?; false } catch { bcache.client.Lost.Closed => true, _ => false }
+}
+// Whether the server ends this connection within `wait` milliseconds, having sent nothing. A reset is no proper end.
+fn shut(mut c: bcache.client.Client, wait: i32) -> bool needs { std.os.Libc, bcache.client.Sys } {
+    try { bcache.client.more(mut c,wait)?; false } catch { bcache.client.Lost.Closed => true, _ => false }
+}
+
+// Whether this connection stays open for `wait` milliseconds, with nothing sent.
+fn kept(mut c: bcache.client.Client, wait: i32) -> bool needs { std.os.Libc, bcache.client.Sys } {
+    try { bcache.client.more(mut c,wait)?; false } catch { bcache.client.Lost.Slow => true, _ => false }
+}
+
+/// How a client says it is done: with bytes after its commands, by closing its side, or both.
+struct Farewell { tail: str, finish: bool }
+
+// A command that breaks the protocol, so the server tells the client to go.
+const BROKEN: Farewell = Farewell { tail: "*x\r\n", finish: false }
+// The client closes its side.
+const CLOSED: Farewell = Farewell { tail: "", finish: true }
+
+// With every place taken, 16 clients ask for replies, never read them, and are then due to leave. A newcomer is
+// kept out at first. Each of the 16 has to go 10 to 20 seconds after it last took anything, not all at the same
+// moment, and the others keep their places.
+// More such clients would use up the memory that macOS shares between all connections.
+fn outlasted(port: u64, times: u64, bye: Farewell) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let quiet = fill(port,SLOTS-16)?
+    let cs: Vec<bcache.client.Client> = Vec.new()
+    for _ in 0..16 {
+        let c = bcache.client.connect_small(port)?
+        bcache.client.send(c,"${get(times)}${bye.tail}")?
+        if bye.finish { bcache.client.finish(c) }
+        cs.push(c)
+    }
+    let start = ms()
+    pause(1000)
+    let early = welcome(port,500)?
+    assert !early
+    let next: Vec<bcache.client.Client> = Vec.new()
+    let first = 0u64
+    while next.len() < 16 && ms()-start < 24000 {
+        let c = bcache.client.connect(port)?
+        if bcache.client.ping(mut c,500) { next.push(c) } else { bcache.client.close(c); pause(100) }
+        if next.len() == 1 && first == 0 { first=ms()-start }
+    }
+    let last = ms()-start
+    assert next.len() == 16
+    assert first >= 8000 && last <= 22000
+    for c in quiet { bcache.client.say(c,b"PING\r\n") }
+    assert unanswered(mut quiet) == 0
+    drop_all(next)
+    drop_all(quiet)
+    drop_all(cs)
+}
+
+struct Reader { c: bcache.client.Client, times: u64, from: u64, span: u64, most: u64, open: bool }
+
+/// How a client takes its `times` replies: spread evenly over `span` milliseconds, beginning after
+/// `wait`, at most `most` bytes at once.
+struct Pace { times: u64, wait: u64, span: u64, most: u64 }
+
+fn reader(port: u64, pace: Pace, bye: Farewell) -> Reader needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let c = bcache.client.connect_small(port)?
+    bcache.client.send(c,"${get(pace.times)}${bye.tail}")?
+    if bye.finish { pause(300); bcache.client.finish(c) }
+    Reader { c: c, times: pace.times, from: ms()+pace.wait, span: pace.span, most: pace.most, open: true }
+}
+
+// Reads for all of them, each at its own pace, until the server has closed every one.
+fn read_all(mut rs: Vec<Reader>) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } {
+    read_paced(mut rs,ms()+600000)
+}
+
+// The same, but from `hurry` on they read as fast as they can.
+fn read_paced(mut rs: Vec<Reader>, hurry: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } {
+    let left = rs.len()
+    while left > 0 {
+        for i in 0..rs.len() {
+            let now = ms()
+            if rs[i].open && (now >= hurry || now >= rs[i].from+rs[i].span*rs[i].c.buf.len()/(rs[i].times*REPLY)) {
+                let most = rs[i].most
+                let open = try { bcache.client.take(mut rs[i].c,0,most)?; true } catch { bcache.client.Lost.Slow => true, _ => false }
+                if !open { rs[i].open = false; left -= 1 }
+            }
+        }
+        pause(1)
+    }
+}
+
+fn complete(r: Reader) -> bool {
+    let text = replies(r.times)
+    let whole: [u8] = text
+    r.c.buf.len() >= whole.len && r.c.buf.len() < whole.len+200 && r.c.buf.view_range(0,whole.len) == whole
+}
+
+// Clients that are due to leave but still read, however slowly, get every reply.
+fn patient(port: u64, bye: Farewell) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let rs: Vec<Reader> = Vec.new()
+    rs.push(reader(port,Pace { times: 40, wait: 6000, span: 0, most: 65536 },bye)?) // nothing for 6 seconds, then all of it
+    rs.push(reader(port,Pace { times: 60, wait: 0, span: 14000, most: 65536 },bye)?)
+    rs.push(reader(port,Pace { times: 15, wait: 0, span: 22000, most: 4096 },bye)?)
+    read_all(mut rs)
+    for r in rs { assert complete(r); bcache.client.close(r.c) }
+}
+
+// The same at 24 KB a second. The system holds more than such a client reads in 10 seconds.
+fn crawling(port: u64, bye: Farewell) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let rs: Vec<Reader> = Vec.new()
+    let pace = Pace { times: 10, wait: 0, span: 10*REPLY*1000/24576, most: 4096 }
+    for _ in 0..6 { rs.push(reader(port,pace,bye)?) }
+    read_all(mut rs)
+    let good = 0u64
+    for r in rs { if complete(r) { good += 1 }; bcache.client.close(r.c) }
+    assert good >= 4
+}
+
+// Owed more than the system holds, so for over 10 seconds the server can write nothing more to
+// them, and only the falling count of undelivered bytes shows that they still read.
+fn backlogged(port: u64, bye: Farewell) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let rs: Vec<Reader> = Vec.new()
+    let pace = Pace { times: 30, wait: 0, span: 30*REPLY*1000/12288, most: 4096 }
+    for _ in 0..6 { rs.push(reader(port,pace,bye)?) }
+    read_paced(mut rs,ms()+25000)
+    for r in rs { assert complete(r); bcache.client.close(r.c) }
+}
+
+test "slow readers owed more than the system holds get every reply" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            backlogged(port,BROKEN)?
+        })?
+    }
+}
+
+test "clients that never read give up their places after a protocol error" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            outlasted(port,40,BROKEN)?
+        })?
+    }
+}
+
+test "clients that never read give up their places after closing their side" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            outlasted(port,17,CLOSED)?
+        })?
+    }
+}
+
+test "slow readers get every reply after a protocol error" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            patient(port,BROKEN)?
+        })?
+    }
+}
+
+test "slow readers get every reply after closing their side" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            patient(port,CLOSED)?
+        })?
+    }
+}
+
+test "very slow readers get every reply after a protocol error" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            crawling(port,BROKEN)?
+        })?
+    }
+}
+
+test "very slow readers get every reply after closing their side" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            crawling(port,CLOSED)?
+        })?
+    }
+}
+
+test "commands may arrive in pieces, cut at any byte" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let c = bcache.client.connect(port)?
+            let data = bcache.client.frames(["SET piece one","GET piece","ECHO two"])
+            for cut in 1..data.len() {
+                bcache.client.send(c,data.view_range(0,cut))?
+                pause(4)
+                bcache.client.send(c,data.view_range(cut,data.len()))?
+                let got = "${bcache.client.show(bcache.client.read(mut c)?)} ${bcache.client.show(bcache.client.read(mut c)?)} ${bcache.client.show(bcache.client.read(mut c)?)}"
+                bcache.client.same("cut at ${cut}",got,"+OK\r\n $$3\r\none\r\n $$3\r\ntwo\r\n")
+            }
+        })?
+    }
+}
+
+// Keeps the server busy for a moment, so that it finds what other clients send meanwhile in one round.
+fn occupy(c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    bcache.client.send(c,"EVAL \"for i=1,3000000 do end return 7\" 0\r\n")?
+    pause(5)
+}
+
+test "clients that ask together are each answered once, also around a slow command" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let busy = bcache.client.connect(port)?
+            let first = bcache.client.connect(port)?
+            let slow = bcache.client.connect(port)?
+            let last = bcache.client.connect(port)?
+            bcache.client.expect(mut busy,[("RPUSH l a b",":2\r\n")])?
+            for i in 1u64..6 {
+                occupy(busy)?
+                bcache.client.send(first,"INCR first\r\n")?
+                bcache.client.send(slow,"INCR slow\r\nLRANGE l 0 -1\r\nINCR slow\r\n")?
+                bcache.client.send(last,"INCR last\r\n")?
+                assert bcache.client.show(bcache.client.read(mut first)?) == ":${i}\r\n"
+                assert bcache.client.show(bcache.client.read(mut slow)?) == ":${2*i-1}\r\n"
+                assert bcache.client.show(bcache.client.read(mut slow)?) == "*2\r\n$$1\r\na\r\n$$1\r\nb\r\n"
+                assert bcache.client.show(bcache.client.read(mut slow)?) == ":${2*i}\r\n"
+                assert bcache.client.show(bcache.client.read(mut last)?) == ":${i}\r\n"
+            }
+            bcache.client.expect(mut first,[("GET first","$$1\r\n5\r\n")])?
+            bcache.client.expect(mut slow,[("GET slow","$$2\r\n10\r\n")])?
+            bcache.client.expect(mut last,[("GET last","$$1\r\n5\r\n")])?
+        })?
+    }
+}
+
+test "a waiting client is answered when others ask together" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let busy = bcache.client.connect(port)?
+            let first = bcache.client.connect(port)?
+            let waits = bcache.client.connect(port)?
+            let gives = bcache.client.connect(port)?
+            bcache.client.send(waits,"BLPOP l 0\r\n")?
+            pause(20)
+            occupy(busy)?
+            bcache.client.send(first,"GET none\r\n")?
+            bcache.client.send(gives,"RPUSH l v\r\nLLEN l\r\n")?
+            assert bcache.client.show(bcache.client.read(mut first)?) == "$$-1\r\n"
+            assert bcache.client.show(bcache.client.read(mut gives)?) == ":1\r\n"
+            assert bcache.client.show(bcache.client.read(mut gives)?) == ":0\r\n"
+            assert bcache.client.show(bcache.client.read(mut waits)?) == "*2\r\n$$1\r\nl\r\n$$1\r\nv\r\n"
+        })?
+    }
+}
+
+test "many large commands sent at once are each read whole" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let c = bcache.client.connect(port)?
+            let all = std.bytes.Bytes.new()
+            for i in 0..40 { all.push_bytes(bcache.client.frame("SET large${i} ${std.text.repeat("v",30000+i)}${i}").view_of()) }
+            bcache.client.send(c,all)?
+            for _ in 0..40 { assert bcache.client.show(bcache.client.read(mut c)?) == "+OK\r\n" }
+            for i in 0..40 {
+                bcache.client.expect(mut c,[("GET large${i}",bcache.client.bulk("${std.text.repeat("v",30000+i)}${i}"))])?
+            }
+        })?
+    }
+}
+
+test "2000 broken connections do no harm" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let before = files(pid)
+            for _ in 0..2000 {
+                let c = bcache.client.connect(port)?
+                bcache.client.say(c,get(1))
+                bcache.client.reset(c)
+            }
+            pause(200)
+            assert welcome(port,500)?
+            pause(200)
+            // no connection stays open in the server
+            assert before > 0 && files(pid) == before
+        })?
+    }
+}
+
+test "unread replies use little memory" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let c = bcache.client.connect_small(port)?
+            // 360 MB of replies.
+            bcache.client.send(c,std.text.repeat("*61\r\n$$4\r\nMGET\r\n${std.text.repeat("$$1\r\nk\r\n",60)}",100))?
+            for _ in 0..30 {
+                pause(100)
+                let used = std.text.parse_u64(std.text.trim_view(bcache.client.run("ps -o rss= -p ${pid}"))) ?? 0
+                assert used > 0 && used < 65536
+            }
+            assert welcome(port,500)?
+            // The client was kept, and can still read what it asked for.
+            let first = bcache.client.read(mut c)?
+            let wanted = "*60\r\n${replies(60)}"
+            let whole: [u8] = wanted
+            assert first.view_range(0,first.len()) == whole
+        })?
+    }
+}
+
+test "a reader that falls behind gets each reply once and in order" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let c = bcache.client.connect_small(port)?
+            for i in 0..10 { bcache.client.expect(mut c,[("SET k${i} ${std.text.repeat("${i}",30000)}","+OK\r\n")])? }
+            // Three commands go out for each reply read, so the server always holds some replies.
+            let sent = 0u64
+            for got in 0..180 {
+                for _ in 0..3 {
+                    if sent < 180 { bcache.client.send(c,bcache.client.frame("GET k${sent%10}"))?; sent += 1 }
+                }
+                let reply = bcache.client.read(mut c)?
+                assert reply.to_str()? == bcache.client.bulk(std.text.repeat("${got%10}",30000))
+            }
+            assert bcache.client.ping(mut c,5000)
+        })?
+    }
+}
+
+test "a client can leave and come straight back when every place is taken" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            for busy in [false,true] {
+                let refused = 0u64
+                for k in 0..200 {
+                    if busy { bcache.client.send(cs[0],get(400))?; std.sys.Clock.sleep(std.time.nanos(500000)) }
+                    let i = 1+k%(SLOTS-1)
+                    bcache.client.close(cs[i])
+                    cs[i] = bcache.client.connect(port)?
+                    if !bcache.client.ping(mut cs[i],5000) { refused += 1; bcache.client.close(cs[i]); cs[i] = enter(port)? }
+                    if busy { bcache.client.skip(mut cs[0],400*REPLY)? }
+                }
+                assert refused == 0
+            }
+
+            // Also when the new connection is there 2 ms before the old one closes.
+            let served = 0u64
+            for k in 0..50 {
+                let i = 1+k%(SLOTS-1)
+                let c = bcache.client.connect(port)?
+                pause(2)
+                bcache.client.close(cs[i])
+                if bcache.client.ping(mut c,5000) { served += 1; cs[i] = c } else { bcache.client.close(c); cs[i] = enter(port)? }
+            }
+            assert served > 40
+        })?
+    }
+}
+
+test "a client that finds no place is refused after a short wait" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            let start = ms()
+            let c = bcache.client.connect(port)?
+            assert told(mut c,5000)
+            let took = ms()-start
+            assert took >= 380 && took < 2000
+        })?
+    }
+}
+
+test "a waiting client is not kept back by a quiet one" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            let slow = 0u64
+            for k in 0..10 {
+                let i = 1+2*k
+                let quiet = bcache.client.connect(port)?
+                let new = bcache.client.connect(port)?
+                pause(5)
+                hold_with(pid,cs[0])
+                bcache.client.close(cs[i])
+                bcache.client.close(cs[i+1])
+                release(pid)
+                let start = ms()
+                bcache.client.say(new,b"PING\r\n")
+                assert bcache.client.pong(mut cs[0],5000)
+                if !bcache.client.pong(mut new,5000) || ms()-start > 200 { slow += 1 }
+                bcache.client.close(quiet)
+                bcache.client.close(new)
+                cs[i] = enter(port)?
+                cs[i+1] = enter(port)?
+            }
+            assert slow < 3
+        })?
+    }
+}
+
+test "QUIT frees a place at once" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            bcache.client.send(cs[1],b"*1\r\n$4\r\nQUIT\r\n")?
+            let bye = bcache.client.read(mut cs[1])?
+            assert bye == b"+OK\r\n"
+            assert shut(mut cs[1],5000)
+            let start = ms()
+            assert welcome(port,5000)?
+            assert ms()-start < 500
+        })?
+    }
+}
+
+test "a flood of clients is turned away while the others are served" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            for count in [50u64,100] {
+                let start = ms()
+                let extra = several(port,count)?
+                for i in 0..count {
+                    // An end, and not a reset.
+                    assert told(mut extra[i],5000)
+                }
+                assert ms()-start < 500
+                drop_all(extra)
+            }
+            for c in cs { bcache.client.say(c,b"PING\r\n") }
+            assert unanswered(mut cs) == 0
+            drop_all(cs)
+            let again = several(port,SLOTS)?
+            for c in again { bcache.client.say(c,b"PING\r\n") }
+            assert unanswered(mut again) == 0
+        })?
+    }
+}
+
+test "the next client in a place inherits nothing" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let others = fill(port,SLOTS-1)?
+            let c = enter(port)?
+            for _ in 0..20 {
+                let three = bcache.client.ask(mut c,"HELLO 3")?
+                assert std.text.starts_with(three,"%7")
+                bcache.client.close(c)
+                c = enter(port)?
+                let none = bcache.client.ask(mut c,"GET none")?
+                assert none == "$$-1\r\n"
+            }
+            for _ in 0..20 {
+                bcache.client.close(c)
+                enter_and_leave(port)?
+                c = bcache.client.connect(port)?
+                assert bcache.client.ping(mut c,1000)
+            }
+        })?
+    }
+}
+
+test "clients that sent QUIT leave no files open" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let others = fill(port,SLOTS-1)?
+            let c = enter(port)?
+            let before = files(pid)
+            assert before > SLOTS
+            let gone: Vec<bcache.client.Client> = Vec.new()
+            for _ in 0..20 {
+                let bye = bcache.client.ask(mut c,"QUIT")?
+                assert bye == "+OK\r\n"
+                gone.push(c)
+                c = enter(port)?
+            }
+            assert files(pid) == before
+        })?
+    }
+}
+
+test "replies before QUIT arrive when more input follows" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let others = fill(port,SLOTS-1)?
+            let wanted = "${replies(8)}+OK\r\n"
+            for _ in 0..20 {
+                let c = enter(port)?
+                bcache.client.send(c,"${get(8)}*1\r\n$$4\r\nQUIT\r\n${std.text.repeat("x",300000)}")?
+                pause(20)
+                let from = c.at
+                while c.buf.len() < from+wanted.len() { bcache.client.more(mut c,5000)? }
+                let whole: [u8] = wanted
+                assert c.buf.view_range(from,from+wanted.len()) == whole
+                bcache.client.close(c)
+            }
+        })?
+    }
+}
+
+test "a client can come back after leaving in the middle of a large command" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let others = fill(port,SLOTS-1)?
+            let large = std.text.repeat("*3\r\n$$3\r\nSET\r\n$$1\r\nm\r\n${bcache.client.bulk(std.text.repeat("v",40000))}",15)
+            let refused = 0u64
+            for _ in 0..40 {
+                let c = enter(port)?
+                bcache.client.send_some(c,large)
+                bcache.client.close(c)
+                // macOS can report such a close about 335 ms late. The 400 ms wait covers that.
+                if !welcome(port,5000)? { refused += 1 }
+                pause(30)
+            }
+            assert refused == 0
+        })?
+    }
+}
+
+test "a waiting client is served after the server was held up" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            for gone in [0u64,20] {
+                for _ in 0..3 {
+                    let cs = fill(port,SLOTS)?
+                    drop_all(several(port,gone)?)
+                    let new = caller(port)?
+                    pause(30)
+                    hold_with(pid,cs[0])
+                    bcache.client.close(cs[1])
+                    pause(500)
+                    release(pid)
+                    assert bcache.client.pong(mut cs[0],5000)
+                    assert bcache.client.pong(mut new,2000)
+                    cs[1] = new
+                    drop_all(cs)
+                }
+            }
+        })?
+    }
+}
+
+test "clients that leave at once do not use up the list" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            for _ in 0..3 {
+                let cs = fill(port,SLOTS)?
+                let live = several(port,118)?
+                drop_all(several(port,10)?)
+                pause(30)
+                hold_with(pid,cs[0])
+                drop_all(several(port,10)?)
+                let new = bcache.client.connect(port)?
+                release(pid)
+                assert bcache.client.pong(mut cs[0],5000)
+                assert kept(mut new,100)
+                bcache.client.close(new)
+                drop_all(live)
+                drop_all(cs)
+            }
+        })?
+    }
+}
+
+test "a place freed by the time limit goes to the waiting client" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS-1)?
+            let c = bcache.client.connect_small(port)?
+            bcache.client.send(c,get(15))?
+            pause(300)
+            bcache.client.finish(c)
+            let start = ms()
+            let took = 9000u64
+            pause(8500)
+            let early = welcome(port,500)?
+            assert !early
+            for k in [1u64,2] { // the limit may have been extended once
+                if took == 9000 {
+                    let now = ms()-start
+                    if now < 10000*k-250 { pause((10000*k-250-now).to_i64()) }
+                    let asked = ms()
+                    if welcome(port,2000)? { took = ms()-asked }
+                }
+            }
+            // It was free after about 250 ms.
+            assert took < 330
+        })?
+    }
+}
+
+test "128 clients can wait while 100 more take freed places" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            for _ in 0..2 {
+                let cs = fill(port,SLOTS)?
+                let first = several(port,SLOTS)?
+                pause(30)
+                hold(pid)
+                drop_all(cs)
+                let late = several(port,100)?
+                release(pid)
+                for c in first { bcache.client.say(c,b"PING\r\n") }
+                assert unanswered(mut first) == 0
+                drop_all(first)
+                for c in late { bcache.client.say(c,b"PING\r\n") }
+                assert unanswered(mut late) == 0
+                drop_all(late)
+            }
+        })?
+    }
+}
+
+test "clients that gave up waiting keep nobody out" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            pause(500)
+            let before = files(pid)
+            assert before > SLOTS
+            for i in 0..10 {
+                for count in [100u64,28] { drop_all(several(port,count)?); pause(20) }
+                let new = caller(port)?
+                pause(30)
+                bcache.client.close(cs[i])
+                assert bcache.client.pong(mut new,5000)
+                cs[i] = new
+            }
+            pause(500)
+            assert files(pid) == before
+        })?
+    }
+}
+
+test "clients that reset while waiting keep nobody out" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            for i in 0..10 {
+                for count in [100u64,28] {
+                    for c in several(port,count)? { bcache.client.reset(c) }
+                    pause(20)
+                }
+                let new = caller(port)?
+                pause(30)
+                bcache.client.close(cs[i])
+                assert bcache.client.pong(mut new,5000)
+                cs[i] = new
+            }
+        })?
+    }
+}
+
+test "the client that has waited longest is first" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            for i in 0..10 {
+                let four: Vec<bcache.client.Client> = Vec.new()
+                for _ in 0..4 { four.push(caller(port)?) }
+                pause(20)
+                bcache.client.close(cs[i])
+                assert bcache.client.pong(mut four[0],200)
+                drop_all(four)
+                pause(450)
+                cs[i] = enter(port)?
+            }
+        })?
+    }
+}
+
+test "refusing one client leaves the next one waiting" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            for i in 0..5 {
+                let a = bcache.client.connect(port)?
+                pause(200)
+                let b = caller(port)?
+                pause(300)
+                bcache.client.close(cs[i])
+                assert bcache.client.pong(mut b,200)
+                bcache.client.close(a)
+                bcache.client.close(b)
+                pause(450)
+                cs[i] = enter(port)?
+            }
+        })?
+    }
+}
+
+test "a client beyond the 128 waiting is closed at once" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            let waiting = several(port,SLOTS)?
+            pause(30)
+            let beyond = several(port,10)?
+            for i in 0..10 { assert told(mut beyond[i],150) }
+        })?
+    }
+}
+
+test "waiting clients cost the others nothing" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            let alone = Vec.filled<f64>(0,0.0)
+            for _ in 0..100 { alone.push(round_trip(mut cs[0])?) }
+            let wait: Vec<bcache.client.Client> = Vec.new()
+            let since: Vec<u64> = Vec.new()
+            let next = 0u64
+            let pings = Vec.filled<f64>(0,0.0)
+            let before = cpu(pid)
+            let start = ms()
+            while ms()-start < 2000 {
+                if wait.len()-next < 100 { wait.push(bcache.client.connect(port)?); since.push(ms()) }
+                while next < wait.len() && ms()-since[next] > 450 { bcache.client.close(wait[next]); next += 1 }
+                pings.push(round_trip(mut cs[0])?)
+            }
+            let after = cpu(pid)
+            assert before >= 0.0 && after >= before
+            let used = after-before
+            assert used < 0.3*(ms()-start).to_f64()/1000.0
+            assert middle(mut pings) < 3.0*middle(mut alone)+0.5
+        })?
+    }
+}
+
+// A small client that asks for much, reads nothing, and breaks its connection off.
+fn enter_and_leave(port: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    for _ in 0..1000 {
+        let c = bcache.client.connect_small(port)?
+        if bcache.client.ping(mut c,1000) {
+            bcache.client.send(c,get(60))?
+            pause(30)
+            bcache.client.reset(c)
+            pause(20)
+            return
+        }
+        bcache.client.close(c)
+        pause(10)
+    }
+    fail bcache.client.Lost.Slow
+}
+
+// How long one PING takes, in milliseconds.
+fn round_trip(mut c: bcache.client.Client) -> f64 needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let start = std.sys.Clock.now()
+    if !bcache.client.ping(mut c,5000) { fail bcache.client.Lost.Slow }
+    let took = (std.sys.Clock.now()-start).to_f64()/1000000.0
+    pause(4)
+    took
+}
+
+fn middle(mut xs: Vec<f64>) -> f64 { std.perf.stats.sort_f64(mut xs); xs[xs.len()/2] }
+
+// Seconds of processor time the server has used.
+fn cpu(pid: i32) -> f64 needs { std.sys.Process } {
+    std.num.parse_f64(std.text.trim_view(bcache.client.run("ps -o time= -p ${pid} | awk -F: '{ print 60*$$(NF-1)+$$NF }'"))) ?? -1.0
+}
+
+test "replies already queued arrive when a client is told to go and then closes its side" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            for tail in ["*x\r\n","QUIT\r\n"] {
+                let rs: Vec<Reader> = Vec.new()
+                rs.push(reader(port,Pace { times: 15, wait: 300, span: 0, most: 65536 },Farewell { tail: tail.clone(), finish: true })?)
+                read_all(mut rs)
+                for r in rs { assert complete(r); bcache.client.close(r.c) }
+            }
+        })?
+    }
+}
+
+// Whether the server has let go of a client that it told to go. Until then it accepts what the client sends.
+fn dropped(c: bcache.client.Client) -> bool needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } {
+    for _ in 0..2 {
+        let gone = try { bcache.client.send(c,b"x")?; false } catch { _ => true }
+        if gone { return true }
+        pause(30)
+    }
+    false
+}
+
+test "a newcomer takes the place of the client told to go first" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let cs = fill(port,SLOTS)?
+            for i in [5u64,2,9] {
+                bcache.client.say(cs[i],b"*x\r\n")
+                pause(100)
+            }
+            assert !dropped(cs[5]) && !dropped(cs[2]) && !dropped(cs[9])
+            let first = caller(port)?
+            assert bcache.client.pong(mut first,300)
+            assert dropped(cs[5]) && !dropped(cs[2]) && !dropped(cs[9])
+            let second = caller(port)?
+            assert bcache.client.pong(mut second,300)
+            assert dropped(cs[2]) && !dropped(cs[9])
+        })?
+    }
+}
+
+test "a client still sending after a protocol error gets its replies and a proper end" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.send(c,b"PING\r\n*x\r\n")?
+            for _ in 0..20 { pause(50); bcache.client.send(c,b"PING\r\n")? }
+            let said = bcache.client.rest(mut c,1000)?
+            assert said.to_str()? == "+PONG\r\n-ERR Protocol error: invalid multibulk length\r\n"
+        })?
+    }
+}
+
+// Where the server listens, as lsof names it.
+fn listens(pid: i32) -> str needs { std.sys.Process } {
+    bcache.client.run("lsof -nP -a -p ${pid} -iTCP -sTCP:LISTEN -Fn | grep '^n'")
+}
+
+test "only this computer can connect" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            assert listens(pid) == "n127.0.0.1:${port}\n"
+        })?
+    }
+}
+
+test "the port is 16380 when none is given" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = bcache.client.launch("(unset BC_PORT; exec ${bcache.client.BCACHE} 2>${dir}/err)")?
+        defer bcache.client.stop(move s)
+        let found = ""
+        for _ in 0..50 {
+            pause(20)
+            found = listens(s.pid)
+            if found.len > 0 || bcache.client.Sys.kill(s.pid,0) != 0 { break }
+        }
+        if found.len == 0 {
+            // Another program may have that port already. Then bcache cannot start.
+            assert bcache.client.Sys.kill(s.pid,0) != 0
+            let message = bcache.client.run("cat ${dir}/err")
+            assert std.text.contains(message,"listen: ") && std.text.contains(message,"in use")
+        } else if found != "n127.0.0.1:16380\n" { fail bcache.client.Lost.Garbled }
+    }
+}
+
+test "a low open-file limit is raised" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = bcache.client.launch("(ulimit -Sn 64; BC_CLIENTS=128 exec ${bcache.client.BCACHE})")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        // 128 clients and the 128 that wait all need a file, and one more client is still told to go.
+        let cs = fill(s.port,SLOTS)?
+        let waiting = several(s.port,SLOTS)?
+        pause(30)
+        let beyond = several(s.port,10)?
+        for i in 0..10 { assert told(mut beyond[i],150) }
+        drop_all(beyond)
+        drop_all(cs)
+        for c in waiting { bcache.client.say(c,b"PING\r\n") }
+        assert unanswered(mut waiting) == 0
+        drop_all(waiting)
+    }
+}
+
+test "an open-file limit that cannot be raised is refused with a message" {
+    provide { std.sys.SystemProcess } {
+        let said = bcache.client.run("(ulimit -n 64; BC_PORT=20001 ${bcache.client.BCACHE}) 2>&1 >/dev/null; echo \"exit $$?\"")
+        assert std.text.contains(said,"open-file limit")
+        assert std.text.contains(said,"exit 1\n")
+    }
+}
+
+test "thousands of clients are served at once, and the places they leave are used again" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = bcache.client.launch(bcache.client.BCACHE.clone())?
+        let (port,pid) = (s.port,s.pid)
+        defer bcache.client.stop(move s)
+        bcache.client.ready(port)?
+        let quiet = files(pid)
+        let stay = fill(port,2000)?
+        for _ in 0..2 {
+            let leave = fill(port,2000)?
+            for i in 0..2000 { bcache.client.say(stay[i],b"PING\r\n") }
+            assert unanswered(mut stay) == 0
+            assert files(pid) == quiet+4000
+            drop_all(leave)
+            assert unlisted(pid,quiet+2000)
+        }
+        // Those that stayed still get their own replies.
+        for i in 0..2000 { bcache.client.send(stay[i],bcache.client.frame("ECHO n${i}"))? }
+        for i in 0..2000 { bcache.client.same("n${i}",bcache.client.show(bcache.client.read(mut stay[i])?),bcache.client.show(bcache.client.bulk("n${i}"))) }
+        drop_all(stay)
+        assert unlisted(pid,quiet)
+    }
+}
+
+test "the number of clients can be set, and a bad number is refused" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for bad in ["0","50001","-1","x","10 000","99999999999999999999"] {
+            let said = bcache.client.run("BC_CLIENTS='${bad}' BC_PORT=20001 ${bcache.client.BCACHE} 2>&1 >/dev/null; echo \"exit $$?\"")
+            bcache.client.same(bad,said,"BC_CLIENTS must be a number from 1 to 50000\nexit 1\n")
+        }
+        bcache.client.served_with("BC_CLIENTS=1",|port: u64| -> () {
+            let c = enter(port)?
+            assert !welcome(port,1000)?
+            bcache.client.close(c)
+            let d = enter(port)?
+            assert bcache.client.ping(mut d,1000)
+            bcache.client.close(d)
+        })?
+    }
+}
+
+const ROUNDS: u64 = 18
+// The footprint is taken after this round, when the allocator has settled.
+const WARM: u64 = 5
+// Five 8 MiB payloads of allocator variation. Retaining one payload per request adds twelve.
+const VARIATION: u64 = 41943040
+
+/// Sends `head`, then a bulk string of `size` x bytes, in pieces of 64 KiB. `size` is a multiple of that.
+fn send_bulk(c: bcache.client.Client, head: str, size: u64) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let piece = std.bytes.of_str(std.text.repeat("x",65536))
+    bcache.client.send(c,std.bytes.of_str("${head}$$${size}\r\n"))?
+    for _ in 0..size/65536 { bcache.client.send(c,piece)? }
+    bcache.client.send(c,b"\r\n")?
+}
+
+/// Holds Redis and bcache to a level footprint over many rounds of one kind of request.
+/// Footprints are measured on macOS only; elsewhere the rounds still run.
+fn stays_level(prepare: |mut bcache.client.Client| -> () fails E, round: |mut bcache.client.Client, u64| -> () fails E) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost, E } {
+    for line in ["\"$${REDIS_SERVER:-redis-server}\" --port $$BC_PORT --bind 127.0.0.1 --save '' --appendonly no",bcache.client.BCACHE.clone()] {
+        let s = bcache.client.launch(line)?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        defer bcache.client.close(c)
+        prepare(mut c)?
+        let warm = 0u64
+        for i in 0..ROUNDS {
+            round(mut c,i)?
+            if !std.os.linux() && i == WARM { warm = bcache.client.footprint(s.pid)? }
+        }
+        if !std.os.linux() { assert bcache.client.footprint(s.pid)? < warm+VARIATION }
+    }
+}
+
+test "large requests give back their input buffers after use on macOS" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        stays_level(|mut c: bcache.client.Client| -> () {},|mut c: bcache.client.Client, i: u64| -> () {
+            let echo = i%2 == 1
+            send_bulk(c,if echo { "*2\r\n$$4\r\nECHO\r\n" } else { "*3\r\n$$3\r\nSET\r\n$$1\r\nk\r\n" },8388608)?
+            if echo { bcache.client.skip(mut c,8388620)? } else { assert bcache.client.read(mut c)?.view_of() == b"+OK\r\n" }
+            assert bcache.client.ask(mut c,"STRLEN k")? == ":8388608\r\n"
+        })?
+    }
+}
+
+test "large aggregate replies release their working memory on macOS" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        stays_level(|mut c: bcache.client.Client| -> () {
+            send_bulk(c,"*3\r\n$$3\r\nSET\r\n$$1\r\nk\r\n",1048576)?
+            assert bcache.client.read(mut c)?.view_of() == b"+OK\r\n"
+        },|mut c: bcache.client.Client, _: u64| -> () {
+            bcache.client.send(c,b"MGET k k k k k k k k\r\nPING\r\n")?
+            bcache.client.skip(mut c,4+8*(1048576+12))?
+            assert bcache.client.pong(mut c,3000)
+        })?
+    }
+}
+
+// A list of 8 values of 512 KiB under the key `k`.
+fn long_list(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    for _ in 0..8 {
+        send_bulk(c,"*3\r\n$$5\r\nRPUSH\r\n$$1\r\nk\r\n",524288)?
+        let _ = bcache.client.read(mut c)?
+    }
+    assert bcache.client.ask(mut c,"LLEN k")? == ":8\r\n"
+}
+
+test "large dumps release their working memory on macOS" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        stays_level(|mut c: bcache.client.Client| -> () { long_list(mut c)? },|mut c: bcache.client.Client, _: u64| -> () {
+            assert bcache.client.ask(mut c,"EVAL 'return #redis.call(\"DUMP\",KEYS[1]) > 0 and 1 or 0' 1 k")? == ":1\r\n"
+        })?
+    }
+}
+
+test "large Lua replies release their working memory on macOS" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        stays_level(|mut c: bcache.client.Client| -> () { long_list(mut c)? },|mut c: bcache.client.Client, _: u64| -> () {
+            bcache.client.send(c,bcache.client.frames(["EVAL 'return redis.call(\"LRANGE\",KEYS[1],0,-1)' 1 k","PING"]).view_of())?
+            bcache.client.skip(mut c,4+8*(524288+11))?
+            assert bcache.client.pong(mut c,3000)
+        })?
+    }
+}
+
+test "frames of the protocol are read as loosely, and ended as firmly, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let ping = "*1\r\n$$4\r\nPING\r\n"
+                for (sent, wanted) in [
+                    ("*1\r\n$$4\r\nPINGxx${ping}", "+PONG\r\n+PONG\r\n"),
+                    ("*1\rx$$4\r\nPING\r\n${ping}", "+PONG\r\n+PONG\r\n"),
+                    ("*1\r\n$$4\rxPING\r\n${ping}", "+PONG\r\n+PONG\r\n"),
+                    ("*1\r\n:4\r\nPING\r\n", "-ERR Protocol error: expected '$$', got ':'\r\n"),
+                    // A browser that was tricked into talking to the server.
+                    ("*1\r\n$$4\r\nPOST\r\n${ping}", ""),
+                    ("*2\r\n$$5\r\nHost:\r\n$$1\r\nx\r\n${ping}", ""),
+                    ("POST / HTTP/1.1\r\n${ping}", ""),
+                ] {
+                    let c = bcache.client.connect(port)?
+                    bcache.client.send(c, std.bytes.of_str(sent))?
+                    bcache.client.finish(c)
+                    let got = try { bcache.client.show(bcache.client.rest(mut c, 3000)?) } catch { bcache.client.Lost.Reset => "", other => { fail other } }
+                    bcache.client.same(bcache.client.show(std.bytes.of_str(sent)), got, wanted)
+                    bcache.client.close(c)
+                }
+            }
+            p.compared += 7
+        })?
+    }
+}
+
+test "a protocol error is not told to a client that wants no replies" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            for mode in ["OFF", "SKIP"] { bcache.client.ends(port, std.bytes.of_str("CLIENT REPLY ${mode}\r\n*1\r\n:3\r\n"), "")? }
+        })?
+    }
+}

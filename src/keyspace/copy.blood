@@ -1,0 +1,140 @@
+namespace bcache;
+
+// COPY. A collection is cloned as it is laid out, not built again member by member. A clone is allocated to fit, so its
+// bytes are counted afresh.
+
+priv fn copy(d: [u8], a: std.Vec<u64>, n: u64, alone: bool, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let replace=false
+    let home=s.db
+    let target=home
+    let j: u64 = 3
+    while j < n {
+        if eq(arg(d,a,j),"replace") { replace=true; j += 1 }
+        else if eq(arg(d,a,j),"db") && j+1 < n {
+            target=database(s,arg(d,a,j+1),NOT_INT,mut out)
+            if target == NONE { return }
+            j += 2
+        } else { out.push_str(SYNTAX); return }
+    }
+    if alone && target != 0 { say_fault(mut out,"DB index is out of range"); return }
+    let from=key(d,a,1)
+    let to=key(d,a,2)
+    if from == to && target == home { out.push_str(SAME_OBJECT); return }
+    let i=live(mut s,from,now)
+    if i == NONE { count(mut out,0); return }
+    turn_to(mut s,target)
+    if target != home && s.dates.soonest <= now { fade_key(mut s,to,true,now) }
+    let there=quietly(mut s,to,now)
+    turn_to(mut s,home)
+    if there != NONE && !replace { count(mut out,0); return }
+    // Looking up the second key may have moved the first.
+    i=seek(s.cache,from)
+    let expiry=expiry(s,i)
+    let kept=blessed(s,from)
+    let want=kind(s,i)
+    if (want == VECTORS && name_too_long(to,mut out)) || (want == BITMAP && bits_name_too_long(to,mut out)) { return }
+    if want == TEXT {
+        let v = owned(value_of(s.cache,i))
+        let form = text_form(s.cache,i)
+        turn_to(mut s,target)
+        store_text(mut s,to,v,expiry,now,form)
+    }
+    else {
+        let at=seat_at(s,i)
+        let dates=if want == HASH || want == SET { dated_fields(s,At<Hashes> { at }) } else { std.Vec.new<(std.Vec<u8>,u64)>() }
+        turn_to(mut s,target)
+        there=seek(s.cache,to)
+        let h=if there == NONE { make_any(mut s,to,want,now) } else { remake_any(mut s,there,want,now) }
+        match want {
+            LIST => copy_list(mut s,At<Lists> { at },At<Lists> { at: h }),
+            ZSET => copy_zset(mut s,At<Zsets> { at },At<Zsets> { at: h }),
+            STREAM => copy_stream(mut s,At<Streams> { at },At<Streams> { at: h }),
+            ARRAY => copy_array(mut s,At<Arrays> { at },At<Arrays> { at: h }),
+            VECTORS => copy_vectors(mut s,At<VectorSets> { at },At<VectorSets> { at: h }),
+            BITMAP => copy_bitmap(mut s,At<Bitmaps> { at },At<Bitmaps> { at: h }),
+            _ => copy_hash(mut s,to,At<Hashes> { at },At<Hashes> { at: h },dates),
+        }
+        if expiry != 0 { let k=seek(s.cache,to); expire_at(mut s,k,expiry) }
+    }
+    mark(mut s,to)
+    if kept { bless_key(mut s,to) } else { let _ = unbless_key(mut s,to) }
+    turn_to(mut s,home)
+    count(mut out,1)
+}
+priv fn copy_hash(mut s: Keyspace, key: [u8], from: At<Hashes>, to: At<Hashes>, dates: std.Vec<(std.Vec<u8>,u64)>) {
+    let before=hash_bytes(s,to)
+    let fresh=s.hashes[from.at].clone()
+    fresh.dates=0
+    if fresh.big != 0 {
+        let table=s.bigs[fresh.big.to_u64()-1].table.clone()
+        fresh.big=(hold_table(mut s,move table)+1).to_u32()
+    }
+    let flat=owned(hash_flat(s,from))
+    Hash.stand(mut fresh,no_spot(),0)
+    s.edits += 1
+    fresh.edits=s.edits
+    s.hashes[to.at]=move fresh
+    fill_entry(mut s.hash_pages,mut s.hashes,to.at,flat)
+    reweigh(mut s,before,hash_bytes(s,to))
+    for (name,date) in dates { date_field(mut s,key,to,name,date) }
+}
+priv fn copy_zset(mut s: Keyspace, from: At<Zsets>, to: At<Zsets>) {
+    let before=zset_bytes(s,to)
+    let fresh=s.zsets[from.at].clone()
+    if fresh.big != 0 {
+        let r=s.rankings[fresh.big.to_u64()-1].clone()
+        r.held=ranking_held(r)
+        fresh.big=(hold_ranking(mut s,move r)+1).to_u32()
+    }
+    let flat=owned(zset_flat(s,from))
+    Zset.stand(mut fresh,no_spot(),0)
+    s.zsets[to.at]=move fresh
+    fill_entry(mut s.zset_pages,mut s.zsets,to.at,flat)
+    zset_changed(mut s,to,before)
+}
+priv fn copy_list(mut s: Keyspace, from: At<Lists>, to: At<Lists>) {
+    let before=list_bytes(s,to)
+    let fresh=s.lists[from.at].clone()
+    if fresh.big != 0 {
+        let c=s.chains[fresh.big.to_u64()-1].clone()
+        c.bytes=block(c.first.data.cap())+block(c.ring.cap()*LIST_BLOCK_BYTES)
+        for b in c.ring { c.bytes=c.bytes+block(b.data.cap()) }
+        fresh.big=(hold_chain(mut s,move c)+1).to_u32()
+    }
+    let flat=owned(list_flat(s,from))
+    List.stand(mut fresh,no_spot(),0)
+    s.lists[to.at]=move fresh
+    fill_entry(mut s.list_pages,mut s.lists,to.at,flat)
+    list_changed(mut s,to,before)
+}
+priv fn copy_stream(mut s: Keyspace, from: At<Streams>, to: At<Streams>) {
+    let before=s.streams[to.at].bytes
+    let t=s.streams[from.at].clone()
+    t.bytes=0
+    for i in 0..t.blocks.len() {
+        if t.blocks[i].live == 0 { t.blocks[i].held=0; continue }
+        t.blocks[i].held=rounded(t.blocks[i].data.cap())+BLOCK_COST
+        t.bytes += t.blocks[i].held
+    }
+    for run in t.names.runs {
+        for g in run {
+            t.groups[g].pel.held=pel_bytes(t.groups[g].pel)
+            t.bytes=t.bytes+GROUP_COST+rounded(t.groups[g].name.len())+t.groups[g].pel.held+x_aged_cost(t.groups[g])
+            for line in t.groups[g].order.runs {
+                for w in line {
+                    t.groups[g].users[w].pel.held=pel_bytes(t.groups[g].users[w].pel)
+                    t.bytes=t.bytes+USER_COST+rounded(t.groups[g].users[w].name.len())+t.groups[g].users[w].pel.held
+                }
+            }
+        }
+    }
+    s.edits += 1
+    t.edits=s.edits
+    t.turn=s.edits
+    t.bytes += once_cost(t)
+    if t.once.len() > 0 { t.once[0].listed=false }
+    s.streams[to.at]=move t
+    watch_names(mut s,to)
+    reweigh(mut s,before,s.streams[to.at].bytes)
+}
+priv fn pel_bytes(p: Pel) -> u64 { let n: u64 = 0; for part in p.parts { n += x_part(part) }; n }

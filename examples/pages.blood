@@ -1,0 +1,18 @@
+/// A cache for the responses of a web server.
+namespace bcache.examples.pages;
+
+@derive(std.Json, std.Eq)
+pub struct Response { pub status: u64, pub kind: str, pub body: str }
+
+/// The response for a path: the one that was kept, or a new one from `render`, kept for a minute when it succeeded.
+pub fn respond(path: str, render: |str| -> Response) -> Response needs { bcache.Store } {
+    // A cache that fails must not take the site down: the page is rendered as if there were none.
+    let kept=try { bcache.get_json<Response>("page:${path}")? } catch { _ => .None }
+    if kept is .Some(r) { return r }
+    let r=render(path)
+    if r.status == 200 { try { bcache.set_json_for<Response>("page:${path}",r,std.time.seconds(60))? } catch { _ => () } }
+    r
+}
+
+/// After an edit, so that the next visitor sees it.
+pub fn changed(path: str) needs { bcache.Store } fails { bcache.Error } { let _ = bcache.Store.delete("page:${path}")? }

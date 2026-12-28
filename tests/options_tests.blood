@@ -1,0 +1,546 @@
+// Commands made at random from what Redis says about its own commands with COMMAND DOCS, sent to
+// bcache and to Redis. Replies and what is stored must be the same, and every option of every
+// command here must have been accepted at least once, so an option that Redis gains is noticed.
+namespace bcache.options;
+
+struct Part { name: str, kind: str, token: str, optional: bool, many: bool, repeats: bool, kids: std.Vec<Part> }
+struct Made { name: str, group: str, parts: std.Vec<Part> }
+// One reply taken apart: a text, or a list of others.
+struct Node { text: str, kids: std.Vec<Node> }
+
+fn node(raw: [u8], mut at: u64) -> Node {
+    let from = at+1
+    while raw[at] != 13 { at += 1 }
+    let head = std.text.from_utf8_lossy(raw[from..at])
+    let kind = raw[from-1]
+    at += 2
+    let size = std.text.parse_i64(head) ?? 0
+    let kids: std.Vec<Node> = std.Vec.new()
+    if kind == '$' {
+        if size < 0 { return Node { text: "", kids: move kids } }
+        let start = at
+        at += size.to_u64()+2
+        return Node { text: std.text.from_utf8_lossy(raw[start..at-2]), kids: move kids }
+    }
+    if kind == '*' && size > 0 { for _ in 0..size { kids.push(node(raw,mut at)) } }
+    Node { text: head, kids: move kids }
+}
+fn part(n: Node) -> Part {
+    let p = Part { name: "", kind: "", token: "", optional: false, many: false, repeats: false, kids: std.Vec.new() }
+    let i = 0u64
+    while i+1 < n.kids.len() {
+        match n.kids[i].text.clone() {
+            "name" => { p.name = std.text.ascii_lower_str(n.kids[i+1].text) }
+            "type" => { p.kind = n.kids[i+1].text.clone() }
+            "token" => { p.token = n.kids[i+1].text.clone() }
+            "flags" => { for f in n.kids[i+1].kids { if f.text == "optional" { p.optional = true }; if f.text == "multiple" { p.many = true }; if f.text == "multiple_token" { p.repeats = true } } }
+            "arguments" => { for k in n.kids[i+1].kids { p.kids.push(part(k)) } }
+            _ => ()
+        }
+        i += 2
+    }
+    p
+}
+// all: the commands in OTHERS too.
+fn made(name: str, n: Node, mut out: std.Vec<Made>, all: bool) {
+    let m = Made { name: std.text.replace(std.text.ascii_upper_str(name),"|"," "), group: "", parts: std.Vec.new() }
+    let i = 0u64
+    while i+1 < n.kids.len() {
+        match n.kids[i].text.clone() {
+            "group" => { m.group = n.kids[i+1].text.clone() }
+            "arguments" => { for k in n.kids[i+1].kids { m.parts.push(part(k)) } }
+            "subcommands" => { let j = 0u64; while j+1 < n.kids[i+1].kids.len() { made(n.kids[i+1].kids[j].text,n.kids[i+1].kids[j+1],mut out,all); j += 2 }; return }
+            _ => ()
+        }
+        i += 2
+    }
+    if all || !std.text.contains(OTHERS," ${std.text.split(m.name," ")[0]} ") { out.push(move m) }
+}
+// Commands about connections, scripts, the server or its settings, each with tests of its own, and those that scan.
+const OTHERS: str = " SHUTDOWN REPLICAOF SLAVEOF PSYNC SYNC MONITOR SUBSCRIBE PSUBSCRIBE SSUBSCRIBE UNSUBSCRIBE PUNSUBSCRIBE SUNSUBSCRIBE WAIT WAITAOF CLIENT DEBUG CLUSTER FAILOVER MIGRATE AUTH ACL CONFIG INFO COMMAND LATENCY MEMORY OBJECT DUMP SLOWLOG HOTKEYS SCRIPT FUNCTION TIME LASTSAVE SAVE BGSAVE BGREWRITEAOF HELLO RESET QUIT MODULE RESTORE-ASKING TRIMSLOTS LOLWUT PFDEBUG PFSELFTEST BLESS BACKUP REPLCONF ROLE MULTI EXEC DISCARD WATCH UNWATCH EVAL EVALSHA EVAL_RO EVALSHA_RO FCALL FCALL_RO PUBSUB RESTORE ASKING READONLY READWRITE FLUSHALL FLUSHDB SWAPDB SELECT RANDOMKEY SCAN SSCAN HSCAN ZSCAN "
+
+const START: [str; 36] = ["FLUSHALL","HIMPORT PREPARE fs p q","SET s1 hello","SET s2 hallo-world","SET n1 10","SET n2 3.5","RPUSH l1 a b c d a b","RPUSH l2 1 2 3 10","SADD e1 a b c d","SADD e2 b c 1 2",
+    "ZADD z1 1 a 2 b 3 c 3 d 0 e","ZADD z2 0 a 0 b 0 c 0 d","GEOADD g1 13.361389 38.115556 a 15.087269 37.502669 b 2.3 48.8 c","GEOADD g2 1 1 a 2 2 d","HSET h1 a 1 b 2 c x d 4.5","HSET h2 a foo f1 1",
+    "XADD x1 1-1 a 1","XADD x1 2-1 b 2 a 3","XADD x1 3-1 c 3","XGROUP CREATE x1 g 0","XREADGROUP GROUP g a COUNT 2 STREAMS x1 >","XADD x2 5-5 f v","XGROUP CREATE x2 g $$",
+    "SETBIT b1 7 1","SETBIT b1 70 1","SET b2 foobar","PFADD p1 a b c","PFADD p2 c d","ARSET a1 0 5","ARSET a1 1 7","ARSET a1 100 hello","ARSET a2 3 1",
+    "VADD v1 VALUES 3 1 2 3 a","VADD v1 VALUES 3 1 0 3 b SETATTR '{\"y\":5}'","VADD v1 VALUES 3 -1 2 1 c","VADD v2 VALUES 3 1 1 1 a"]
+
+fn pick(mut r: std.rand.Rng, of: str) -> str { let l = std.text.split(of," "); l[r.below(l.len())].clone() }
+fn has(names: str, name: str) -> bool { std.text.contains(" ${names} "," ${name} ") }
+fn value(mut r: std.rand.Rng, p: Part, group: str) -> str {
+    let n = p.name.clone()
+    let odd = r.below(100)
+    match p.kind.clone() {
+        "key" => {
+            if odd < 8 { return pick(mut r,"s1 l1 e1 z1 h1 x1 n1 a1 v1") }
+            if odd < 20 { return pick(mut r,"new1 new2") }
+            return pick(mut r,match group { "string" => "s1 s2 n1 n2", "list" => "l1 l2", "set" => "e1 e2", "sorted-set" => "z1 z2", "geo" => "g1 g2", "hash" => "h1 h2", "stream" => "x1 x2", "bitmap" => "b1 b2", "hyperloglog" => "p1 p2", "array" => "a1 a2", "generic" => "s1 l1 e1 z1 h1 x1 n1 a1 v1", _ => "v1 v2" })
+        }
+        "pattern" => { return pick(mut r,"* a* ? [a-c] x *1") }
+        "unix-time" => { return pick(mut r,"2000000000 2000000000000 1 0 -5 1999999999") }
+        "integer" => {
+            if has("seconds milliseconds ttl ex px",n) { return pick(mut r,"0 -1 1000000 2000000 x 9223372036854775807 1000000 1000000") }
+            if odd < 5 { return pick(mut r,"x  9223372036854775807 -9223372036854775808 1.5 99999999999999999999") }
+            return pick(mut r,"0 1 1 2 2 3 3 4 5 10 100 -1 -2 -3 7 1000")
+        }
+        "double" => {
+            if n == "timeout" { return "0.001" }
+            if odd < 5 { return pick(mut r,"x  nan 1e400") }
+            return pick(mut r,"0 1 2 -1 1.5 0.5 inf -inf 3 1e3 50")
+        }
+        _ => ()
+    }
+    // Neither can be reached while the test runs, or already is.
+    if n == "min-idle-time" { return pick(mut r,"0 0 1000000 -1 x") }
+    if n == "vector" { return pick(mut r,"3,1,2,3 3,0,0,1 3,-1,2,0.5 2,1,2 3,1") }
+    if n == "fieldset-name" { return pick(mut r,"fs fs fs f2") }
+    // The digests of hello and of 10, one of neither and one that is too short.
+    if std.text.ends_with(n,"digest") { return pick(mut r,"9555e8555c62dcfd d0698444ed39c832 0123456789abcdef 12") }
+    if has("last-id max-deleted-id",n) { return pick(mut r,"9-9 9-9 2-1 0-0 6-0 x") }
+    if has("id stream-id start-id lastid threshold ids",n) || group == "stream" && has("start end",n) { return pick(mut r,"0 1-1 2-1 3-1 5-5 6-0 - + (1-1 $$ 9-9 2 0-0 x") }
+    if n == "min" || n == "max" { return pick(mut r,"-inf +inf 0 1 (1 3 (3 - + [a (b [c") }
+    if n == "type" { return pick(mut r,"string list set zset hash stream") }
+    if n == "encoding" { return pick(mut r,"u8 i5 u1 i64 u63 u64") }
+    if n == "offset" { return pick(mut r,"0 1 #1 7 100 -1") }
+    if has("start stop end index from to",n) { return pick(mut r,"0 1 2 -1 -2 - + [a (1 5") }
+    if n == "consumer" { return pick(mut r,"a b") }
+    if n == "group" { return pick(mut r,"g g g nog") }
+    if n == "unit" { return pick(mut r,"m km ft mi") }
+    if n == "expr" || n == "expression" { return pick(mut r,".y==5 .y>1 .z") }
+    if has("value increment weight element member field item data",n) { return pick(mut r,"a b c d a 1 2 5 10 -1 foo  e") }
+    pick(mut r,"a b c 1 2 x foo 0")
+}
+/// A command being made: its words, the options in it, and the places of numbers that say how many items follow.
+struct Line { words: std.Vec<str>, used: std.Vec<str>, counts: std.Vec<u64> }
+
+fn add_parts(mut line: Line, mut r: std.rand.Rng, parts: std.Vec<Part>, group: str) {
+    for p in parts { add(mut line,mut r,p,group) }
+}
+/// Adds the words of one part, as often as it takes it.
+fn add(mut line: Line, mut r: std.rand.Rng, p: Part, group: str) {
+    if p.optional && r.below(10) < 6 { return }
+    let times = if p.many { 1+r.below(4)*r.below(2) } else { 1 }
+    let from = line.words.len()
+    for t in 0..times {
+        if p.token != "" && (t == 0 || p.repeats) {
+            if p.token != "\"\"" { line.words.push(if r.below(10) == 0 { std.text.ascii_lower_str(p.token) } else { p.token.clone() }) }
+            line.used.push(std.text.ascii_upper_str(p.token))
+        }
+        if p.kind == "pure-token" { continue }
+        if p.kind == "oneof" { let i = r.below(p.kids.len()); add(mut line,mut r,p.kids[i],group) }
+        else if p.kind == "block" { add_parts(mut line,mut r,p.kids,group) }
+        else {
+            let v = value(mut r,p,group)
+            if p.name == "vector" && std.text.ascii_upper_str(line.words[line.words.len()-1]) == "FP32" { let zero = std.text.repeat(std.text.from_scalar(0),3); line.words.push("${zero}@${zero}B${zero}A") } // the numbers 2, 32 and 8
+            else if p.name == "vector" { for x in std.text.split(v,",") { line.words.push(x.clone()) } } else { line.words.push(move v) }
+            if std.text.starts_with(p.name,"num") { line.counts.push(line.words.len()-1) }
+        }
+    }
+    if line.counts.len() > 0 && !std.text.starts_with(p.name,"num") && line.counts[line.counts.len()-1]+1 < line.words.len() {
+        let at = line.counts.pop() ?? 0
+        let size = if p.kind == "block" { times } else { line.words.len()-std.num.max(from,at+1) }
+        if r.below(20) > 0 { line.words[at] = "${size}" }
+    }
+}
+/// The name of a command and words for its parts.
+fn made_line(mut r: std.rand.Rng, command: Made) -> Line {
+    let line = Line { words: std.Vec.new(), used: std.Vec.new(), counts: std.Vec.new() }
+    for w in std.text.split(command.name," ") { line.words.push(w.clone()) }
+    add_parts(mut line,mut r,command.parts,command.group)
+    line.used.push("itself")
+    line
+}
+// Sometimes a word too few or too many. Not where a wait could then last forever, nor where an ID could
+// become a number of milliseconds that passed on one of the servers only.
+fn spoil(mut r: std.rand.Rng, name: str, mut line: Line) {
+    if !std.text.starts_with(name,"B") && !std.text.starts_with(name,"XREAD") && !std.text.ends_with(name,"CLAIM") && line.words.len() > 1 {
+        if r.below(25) == 0 { let gone = 1+r.below(line.words.len()-1); let _ = line.words.remove(gone) ?? "" }
+        if r.below(33) == 0 { line.words.push(pick(mut r,"x LIMIT 0")) }
+    }
+}
+/// Replaces the words with which a test could wait for long, or could not compare the two sides.
+fn made_safe(mut p: bcache.compat.Pair, name: str, mut line: Line) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    for j in 1..line.words.len() {
+        if std.text.ascii_upper_str(line.words[j-1]) == "BLOCK" { line.words[j] = "1" }
+        if line.words[j] == "*" && !has("KEYS SORT SORT_RO",name) && !used_in(line.used,"IDMP") && !used_in(line.used,"IDMPAUTO") { line.words[j] = "9-9" }
+    }
+    // An order by text means something only where all scores are the same, and Redis does not copy vector sets.
+    if std.text.contains(name,"LEX") || used_in(line.used,"BYLEX") {
+        bcache.compat.tell(mut p,["DEL z2","ZADD z2 0 a 0 b 0 c 0 d"])?
+        for j in 1..line.words.len() { if line.words[j] == "z1" { line.words[j] = "z2" } }
+    }
+    if name == "COPY" { for j in 1..line.words.len() { if line.words[j] == "v1" { line.words[j] = "s1" } } }
+}
+fn framed(l: std.Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("*${l.len()}\r\n")
+    for w in l { b.push_str("$$${w.len()}\r\n${w}\r\n") }
+    b
+}
+// The replies to a command and to the ECHO behind it, without the latter: a command can have more than one, or none.
+fn told(mut c: bcache.client.Client, mark: str) -> std.Vec<str> needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out: std.Vec<str> = std.Vec.new()
+    loop {
+        let b = bcache.client.read(mut c)?
+        let s = bcache.client.show(b.view_of())
+        if s == "$$${mark.len()}\r\n${mark}\r\n" { return out }
+        out.push(move s)
+    }
+}
+// The lines of a reply in order of their text, without what depends on the clock or on how a server stores things.
+fn plain(name: str, reply: str) -> str {
+    let lines: std.Vec<str> = std.Vec.new()
+    let skip = false
+    for l in std.text.split(reply,"\r\n") {
+        let x = l.clone()
+        if skip { skip = false; continue }
+        if has("radix-tree-keys radix-tree-nodes idle inactive seen-time active-time pids-tracked iids-tracked slice-size slices directory-size",x) { skip = true }
+        let from = if std.text.starts_with(x,":") { 1 } else { 0 }
+        if x.len() >= from+13 && (std.text.starts_with(x[from..x.len()],"17") || std.text.starts_with(x[from..x.len()],"18")) { x = "now" }
+        if has("TTL PTTL HTTL HPTTL STTL SPTTL",name) && x.len() > 3 { x = "left" }
+        if name == "XPENDING" && from == 1 { x = "idle or count" }
+        if x.len() > 0 && x.byte(0) == '$' { continue }
+        lines.push(move x)
+    }
+    std.Vec.sort_by(mut lines,|a: str, b: str| -> std.Ordering { std.text.cmp(a,b) })
+    let out = ""
+    for l in lines { std.text.push(mut out,l); std.text.push(mut out,"\n") }
+    out
+}
+
+// What is stored, without times of this year and next.
+fn timeless(move d: bcache.save.Dump) -> bcache.save.Dump {
+    for i in 0..d.rows.len() {
+        let out = ""
+        for l in std.text.split(d.rows[i],"\r\n") { std.text.push(mut out,if l.len() == 14 && (std.text.starts_with(l,":17") || std.text.starts_with(l,":18")) { "now" } else { l }); std.text.push(mut out,"\r\n") }
+        d.rows[i] = out
+    }
+    d
+}
+
+/// What Redis says about its commands, in order of their names.
+fn documented(mut c: bcache.client.Client, protocol: u64) -> std.Vec<Made> needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.client.send(c,bcache.client.frame(if protocol == 3 { "HELLO 2" } else { "PING" }))?
+    let _ = bcache.client.read(mut c)?
+    bcache.client.send(c,bcache.client.frame("COMMAND DOCS"))?
+    let raw = bcache.client.read(mut c)?
+    if protocol == 3 { let _ = bcache.client.ask(mut c,"HELLO 3")? }
+    let at = 0u64
+    let docs = node(raw.view_of(),mut at)
+    let all: std.Vec<Made> = std.Vec.new()
+    let i = 0u64
+    while i+1 < docs.kids.len() { made(docs.kids[i].text,docs.kids[i+1],mut all,false); i += 2 }
+    std.Vec.sort_by(mut all,|a: Made, b: Made| -> std.Ordering { std.text.cmp(a.name,b.name) })
+    all
+}
+// What is stored must be the same too.
+fn same_stored(mut p: bcache.compat.Pair, seed: u64, recent: str) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let x = timeless(bcache.save.dump(mut p.ours,"")?)
+    let y = timeless(bcache.save.dump(mut p.theirs,"")?)
+    bcache.save.alike("seed ${seed}, after${recent}",x,y,3000)
+}
+/// Fills both servers again, and forgets what was sent since the last time.
+fn begin_anew(mut p: bcache.compat.Pair, mut recent: str) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.compat.tell(mut p,START)?
+    recent = ""
+}
+/// The command of one of the options that are still to be accepted.
+fn still_left(mut r: std.rand.Rng, left: std.Map<str,u64>) -> u64 {
+    let some = 0u64
+    let stop = r.below(left.len())
+    let k = 0u64
+    for v in left.values_view() { if k == stop { some = v }; k += 1 }
+    some
+}
+fn same_answer(name: str, x: std.Vec<str>, y: std.Vec<str>) -> bool {
+    if x.len() == 1 && y.len() == 2 && name == "SET" { x[0] == y[1] }
+    else if x.len() != y.len() { false }
+    else if x.len() == 0 { true }
+    else if has("SPOP SRANDMEMBER HRANDFIELD ZRANDMEMBER VRANDMEMBER VEMB VLINKS VINFO VSIM ARINFO",name) { x[0].byte(0) == y[0].byte(0) }
+    else { plain(name,x[0]) == plain(name,y[0]) }
+}
+
+fn mix(protocol: u64, seed: u64, least: u64, most: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.compat.both(protocol,|mut p: bcache.compat.Pair| -> () {
+        let all = documented(mut p.theirs,protocol)?
+        // The options that both servers still have to accept.
+        let left: std.Map<str,u64> = std.Map.new()
+        for m in 0..all.len() { options(all[m].name,all[m].parts,m,mut left); left.put("${all[m].name}: itself",m) }
+        let total = left.len()
+        let r = std.rand.seeded(seed)
+        let recent = ""
+        let n = 0u64
+        while n < least || left.len() > 0 && n < most {
+            if n%40 == 0 {
+                if n > 0 {
+                    same_stored(mut p,seed,recent)?
+                    if p.differ.len() > 5 { break }
+                }
+                begin_anew(mut p,mut recent)?
+            }
+            let which = if n < least { r.below(all.len()) } else { still_left(mut r,left) }
+            n += 1
+            let name = all[which].name.clone()
+            let line = made_line(mut r,all[which])
+            let original = line.words.clone()
+            spoil(mut r,name,mut line)
+            let unchanged = original == line.words
+            made_safe(mut p,name,mut line)?
+            let sent = ""
+            for w in line.words { std.text.push(mut sent,if w == "" { " ''" } else { " ${w}" }) }
+            std.text.push(mut recent," |${sent}")
+            let b = framed(line.words)
+            b.push_bytes(bcache.client.frame("ECHO mark${n}").view_of())
+            bcache.client.send(p.ours,b)?
+            bcache.client.send(p.theirs,b)?
+            let x = told(mut p.ours,"mark${n}")?
+            let y = told(mut p.theirs,"mark${n}")?
+            p.compared += 1
+            if !same_answer(name,x,y) { p.differ.push("seed ${seed}:${sent}\n bcache ${if x.len() == 0 { "nothing" } else { bcache.client.short(x[0]) }}\n redis  ${if y.len() == 0 { "nothing" } else { bcache.client.short(y[y.len()-1]) }}") }
+            if unchanged && x.len() > 0 && y.len() > 0 && x[0].byte(0) != '-' && y[0].byte(0) != '-' { for u in line.used { let _ = left.remove("${name}: ${u}") } }
+            // Choices of the server, distances whose last digit may differ, IDs from the clock and names that were too old
+            // from the start: the next step begins anew, without a look at what is stored.
+            if name == "SPOP" || name == "XIDMPRECORD" || used_in(line.used,"STOREDIST") || used_in(line.used,"IDMP") || used_in(line.used,"IDMPAUTO") {
+                begin_anew(mut p,mut recent)?
+            }
+        }
+        let never = ""
+        for k in left.keys_view() { std.text.push(mut never,"${k}; ") }
+        assert total > 700
+        assert "after ${n} commands never accepted by both: ${never}" == "after ${n} commands never accepted by both: "
+    })?
+}
+fn asked(mut c: bcache.client.Client, command: str) -> std.bytes.Bytes needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } { bcache.client.send(c,bcache.client.frame(command))?; bcache.client.read(mut c)? }
+fn used_in(used: std.Vec<str>, name: str) -> bool { for u in used { if u == name { return true } }; false }
+fn options(name: str, parts: std.Vec<Part>, m: u64, mut left: std.Map<str,u64>) {
+    for p in parts {
+        if p.token != "" { left.put("${name}: ${std.text.ascii_upper_str(p.token)}",m) }
+        options(name,p.kids,m,mut left)
+    }
+}
+
+test "every option of every command about keys works as in Redis, in random commands" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { mix(2,1,4000,20000)? }
+}
+test "and so in RESP3" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { mix(3,2,4000,20000)? }
+}
+
+// ---- The commands left out above: what kind of reply each gives
+
+// The kinds in a reply, without its contents: a list whose items are all of one kind counts as one of them.
+fn kinds(raw: [u8], mut at: u64) -> str {
+    let kind = raw[at]
+    let from = at+1
+    while raw[at] != 13 { at += 1 }
+    let size = std.text.parse_i64(std.text.from_utf8_lossy(raw[from..at])) ?? 0
+    at += 2
+    if kind == '$' || kind == '=' || kind == '!' {
+        if size < 0 { return "none" }
+        at += size.to_u64()+2
+        return if kind == '=' { "verbatim" } else { "text" }
+    }
+    if kind == '_' || (kind == '*' && size < 0) { return "none" }
+    if kind == '+' { return "status" }
+    if kind == '-' { return "error ${std.text.split(std.text.from_utf8_lossy(raw[from..at-2])," ")[0]}" }
+    if kind == ':' { return "number" }
+    if kind == ',' { return "fraction" }
+    if kind == '#' { return "yes or no" }
+    let count = if kind == '%' { size*2 } else { size }
+    let parts: std.Vec<str> = std.Vec.new()
+    for _ in 0..count { let k = kinds(raw,mut at); if !has_word(parts,k) { parts.push(move k) } }
+    std.Vec.sort_by(mut parts,|a: str, b: str| -> std.Ordering { std.text.cmp(a,b) })
+    let out = if kind == '%' { "map" } else if kind == '~' { "set" } else if kind == '>' { "push" } else { "list" }
+    for k in parts { std.text.push(mut out," (${k})") }
+    out
+}
+fn has_word(of: std.Vec<str>, w: str) -> bool { for x in of { if x == w { return true } }; false }
+
+const REST: [str; 182] = ["SET k v","SET n 5","RPUSH l a b","SADD s a b","ZADD z 1 a 2 b","HSET h f v","ACL CAT","ACL CAT read","ACL SETUSER u on >p ~* +get","ACL DRYRUN u GET k","ACL DRYRUN u SET k v","ACL GENPASS","ACL GETUSER u","ACL GETUSER none","ACL HELP","ACL LIST","ACL LOAD","ACL SAVE",
+    "ACL LOG RESET","AUTH u wrong","ACL LOG","ACL USERS","ACL WHOAMI","ACL DELUSER u","ASKING","READONLY","READWRITE","SAVE","BGSAVE","CLIENT CACHING YES","CLIENT TRACKING ON","CLIENT TRACKINGINFO","CLIENT TRACKING OFF","CLIENT TRACKINGINFO","CLIENT GETNAME","CLIENT SETNAME me","CLIENT GETNAME","CLIENT GETREDIR",
+    "CLIENT HELP","CLIENT ID","CLIENT INFO","CLIENT KILL ID 99999","CLIENT KILL TYPE SLAVE","CLIENT KILL ID 99999 SKIPME NO","CLIENT LIST","CLIENT NO-EVICT ON","CLIENT NO-TOUCH ON","CLIENT PAUSE 1 WRITE","CLIENT PAUSE 1 ALL","CLIENT UNPAUSE","CLIENT SETINFO LIB-NAME x","CLIENT UNBLOCK 99999","CLIENT UNBLOCK 99999 TIMEOUT","CLIENT UNBLOCK 99999 ERROR","CLIENT REPLY ON",
+    "COMMAND COUNT","COMMAND DOCS get","COMMAND GETKEYS GET k","COMMAND GETKEYSANDFLAGS SET k v","COMMAND HELP","COMMAND INFO get","COMMAND INFO nope","COMMAND LIST","COMMAND","CONFIG GET maxmemory","CONFIG HELP","CONFIG RESETSTAT","CONFIG REWRITE","CONFIG SET maxmemory 0",
+    "DUMP k","DUMP none","EVAL 'return 1' 0","EVAL 'return {1,{2},false}' 0","EVAL 'return {ok=\"fine\"}' 0","EVAL 'return redis.call(\"hgetall\",\"h\")' 0","EVAL_RO 'return 1' 0","SCRIPT LOAD 'return 1'","EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0","EVALSHA_RO e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0",
+    "SCRIPT EXISTS x","SCRIPT HELP","SCRIPT KILL","SCRIPT FLUSH","FAILOVER ABORT","FUNCTION LOAD '#!lua name=a\\x0aredis.register_function{function_name=\"f\",callback=function() return 1 end,flags={\"no-writes\"}}'","FCALL f 0","FCALL_RO f 0","FUNCTION LIST","FUNCTION LIST WITHCODE","FUNCTION DUMP","FUNCTION STATS","FUNCTION HELP","FUNCTION KILL","FUNCTION RESTORE x","FUNCTION RESTORE x APPEND","FUNCTION RESTORE x REPLACE","FUNCTION FLUSH ASYNC","FUNCTION FLUSH SYNC","FUNCTION DELETE a","FUNCTION FLUSH",
+    "HOTKEYS START METRICS 1 NET","GET k","HOTKEYS STOP","HOTKEYS GET","HOTKEYS RESET","HOTKEYS GET","HOTKEYS HELP","HSCAN h 0","HSCAN h 0 NOVALUES","SSCAN s 0","ZSCAN z 0","SCAN 0","INFO","INFO server","LASTSAVE","LATENCY DOCTOR","LATENCY GRAPH x","LATENCY HELP","LATENCY HISTOGRAM","LATENCY HISTORY x","LATENCY LATEST","LATENCY RESET",
+    "MEMORY DOCTOR","MEMORY HELP","MEMORY MALLOC-STATS","MEMORY PURGE","MEMORY USAGE k","MEMORY USAGE none","MIGRATE 127.0.0.1 1 none 0 100","OBJECT ENCODING k","OBJECT ENCODING none","OBJECT FREQ k","OBJECT HELP","OBJECT IDLETIME k","OBJECT REFCOUNT k","PUBSUB CHANNELS","PUBSUB HELP","PUBSUB NUMPAT","PUBSUB NUMSUB a","PUBSUB SHARDCHANNELS","PUBSUB SHARDNUMSUB a",
+    "RANDOMKEY","REPLCONF LISTENING-PORT 1","REPLICAOF NO ONE","SLAVEOF NO ONE","RESTORE k 0 x","ROLE","SELECT 1","SELECT 0","CONFIG SET slowlog-log-slower-than 0","GET k","SLOWLOG GET 1","SLOWLOG HELP","SLOWLOG LEN","SLOWLOG RESET","SWAPDB 0 1","SWAPDB 0 1","TIME","WAIT 0 1","WAITAOF 0 0 1","WATCH k","UNWATCH","MULTI","GET k","HGETALL h","EXEC","MULTI","DISCARD","EXEC",
+    "SUBSCRIBE a","UNSUBSCRIBE a","PSUBSCRIBE a","PUNSUBSCRIBE a","SSUBSCRIBE a","SUNSUBSCRIBE a","RESET","HELLO 9","FLUSHDB","FLUSHDB ASYNC","FLUSHDB SYNC","FLUSHALL","BGREWRITEAOF x"]
+// In a cluster of one server.
+const SLOTS: [str; 47] = ["CLUSTER INFO","CLUSTER ADDSLOTS 1 2 3","CLUSTER ADDSLOTSRANGE 4 5 0 0","CLUSTER DELSLOTS 3","CLUSTER DELSLOTSRANGE 4 5","CLUSTER DELSLOTSRANGE 4 5","CLUSTER ADDSLOTSRANGE 3 16383","CLUSTER BUMPEPOCH","CLUSTER COUNT-FAILURE-REPORTS none","CLUSTER COUNTKEYSINSLOT 1","CLUSTER FAILOVER","CLUSTER FAILOVER FORCE","CLUSTER FAILOVER TAKEOVER","CLUSTER FORGET none",
+    "CLUSTER GETKEYSINSLOT 1 10","CLUSTER HELP","CLUSTER HELP x","CLUSTER KEYSLOT a","CLUSTER LINKS","CLUSTER MEET x 1","CLUSTER MIGRATION STATUS ALL","CLUSTER MIGRATION CANCEL ALL","CLUSTER MYID","CLUSTER MYSHARDID","CLUSTER NODES","CLUSTER REPLICAS none","CLUSTER REPLICATE none","CLUSTER SAVECONFIG","CLUSTER SAVECONFIG x","CLUSTER SET-CONFIG-EPOCH 9",
+    "CLUSTER SETSLOT 1 STABLE","CLUSTER SETSLOT 1 NODE none","CLUSTER SHARDS","CLUSTER SHARDS x","CLUSTER SLAVES none","CLUSTER SLOT-STATS SLOTSRANGE 0 1","CLUSTER SLOT-STATS ORDERBY key-count LIMIT 1","CLUSTER SLOTS","ASKING","READONLY","READWRITE","SPUBLISH a b","PUBSUB SHARDCHANNELS","CLUSTER FLUSHSLOTS","CLUSTER RESET","CLUSTER RESET SOFT","CLUSTER RESET HARD"]
+
+fn answers(mut ours: bcache.client.Client, mut theirs: bcache.client.Client, protocol: u64, list: [str]) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out = ""
+    if protocol == 3 { let _ = bcache.client.ask(mut ours,"HELLO 3")?; let _ = bcache.client.ask(mut theirs,"HELLO 3")? }
+    for c in list {
+        bcache.client.send(ours,bcache.client.frame(c))?
+        bcache.client.send(theirs,bcache.client.frame(c))?
+        let x = bcache.client.read(mut ours)?
+        let y = bcache.client.read(mut theirs)?
+        let i = 0u64
+        let j = 0u64
+        let a = kinds(x.view_of(),mut i)
+        let b = kinds(y.view_of(),mut j)
+        if a != b { std.text.push(mut out,"${c} in RESP${protocol}: ${a}, in Redis ${b}\n") }
+        if c == "RESET" && protocol == 3 { let _ = bcache.client.ask(mut ours,"HELLO 3")?; let _ = bcache.client.ask(mut theirs,"HELLO 3")? }
+    }
+    out
+}
+test "all other commands give the kind of reply that Redis gives, in RESP2 and RESP3" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for protocol in 2u64..4 {
+            for cluster in [false,true] {
+                let one = bcache.client.launch_on(if cluster { .Cluster } else { .Client },"${if cluster { "BC_BIND=127.0.0.1 BC_CLUSTER_PROTECTED=no BC_CLUSTER=$$(mktemp -d)/n" } else { "BC_SNAPSHOT=$$(mktemp -d)/s" }} ${bcache.client.BCACHE}")?
+                defer bcache.client.stop(move one)
+                let other = bcache.client.launch_on(if cluster { .Cluster } else { .Client },if cluster { "${bcache.cluster.REDIS} --dir $$(mktemp -d)" } else { bcache.replication.REDIS })?
+                defer bcache.client.stop(move other)
+                bcache.client.ready(one.port)?
+                bcache.client.ready(other.port)?
+                let x = bcache.client.connect(one.port)?
+                let y = bcache.client.connect(other.port)?
+                let found = if cluster { answers(mut x,mut y,protocol,SLOTS)? } else { answers(mut x,mut y,protocol,REST)? }
+                assert found == ""
+                bcache.client.close(x)
+                bcache.client.close(y)
+            }
+        }
+    }
+}
+
+// Commands with something wrong in them, one | after another: between them they get most errors that a client can.
+const FAULTS: [str; 17] = [
+    "VADD v VALUES 3 1 2 3 a|VADD v REDUCE 2 VALUES 3 1 2 3 a|VADD w REDUCE 2 VALUES 3 1 2 3 a|VADD w REDUCE 2 VALUES 4 1 2 3 4 b|VADD w REDUCE 1 VALUES 3 1 2 3 b|VADD w VALUES 2 1 2 b|VADD v VALUES 0 a|VADD v VALUES -1 a|VADD v FOO 3 1 2 3 a|VSIM v ELE a EPSILON x|VSIM v ELE a EPSILON 2|VSIM v ELE a FILTER-EF x|VSIM v ELE a FILTER '(((' |VSIM v FOO a|VSIM v ELE a FOO|VSIM v ELE a COUNT x|VSIM v ELE a COUNT 0|VSIM v ELE a COUNT -1|VSIM v ELE a EF 0|VSIM v ELE a EF x|VRANGE v - + x|VRANGE v - + COUNT 1|VRANDMEMBER v x|VREM v|VADD v VALUES 3 1 2 3 a EF 0|VADD v VALUES 3 1 2 3 a M 0|VADD v VALUES 3 1 2 3 a M 9999",
+    "AUTH x|AUTH default x|AUTH 'internal connection' x|HELLO 2 AUTH a b|HELLO 2 FOO|HELLO 2 SETNAME 'a b'|HELLO 9|HELLO x|CLIENT SETNAME 'a b'|CLIENT SETINFO LIB-NAME 'a b'|CLIENT SETINFO FOO x",
+    "MIGRATE 127.0.0.1 1 k 0 10|MIGRATE 127.0.0.1 1 k 0 10 KEYS a|MIGRATE 127.0.0.1 1 '' 0 10 KEYS a|MIGRATE 127.0.0.1 x k 0 10|SET k v|MIGRATE 127.0.0.1 1 k 0 10 FOO|MIGRATE 127.0.0.1 1 k 0 10 AUTH",
+    "SCAN x|SCAN 0 NOVALUES|SSCAN s 0 NOVALUES|SCAN 0 TYPE foo|SCAN 0 TYPE module|SCAN 0 TYPE gcra|SCAN 0 COUNT 0|HSCAN h x|DELEX k FOO a|DELEX k IFEQ|DELEX k IFDEQ zz|SET k v IFEQ|SET k v NX XX|SET k v EX 1 PX 1|SET k v KEEPTTL EX 5|SET k v GET NX|SET k v EX 0|SET k v PXAT x",
+    "GEOADD g 1 1 a|GEOSEARCH g FROMMEMBER a FROMLONLAT 1 1 BYRADIUS 1 m|GEOSEARCH g BYRADIUS 1 m|GEOSEARCH g FROMMEMBER a|GEOSEARCH g FROMMEMBER a BYRADIUS 1 m BYBOX 1 1 m|GEOSEARCH g FROMMEMBER a BYRADIUS 1 m ANY|GEOSEARCH g FROMMEMBER a BYRADIUS 1 m COUNT 0|GEOSEARCHSTORE d g FROMMEMBER a BYRADIUS 1 m WITHDIST|GEORADIUS g 1 1 1 m WITHDIST STORE x|GEORADIUS g 1 1 -1 m|GEORADIUS g 1 1 1 foo|GEOSEARCH g FROMMEMBER a BYBOX -1 1 m|GEORADIUS g 200 1 1 m",
+    "HOTKEYS|HOTKEYS FOO|HOTKEYS START|HOTKEYS STOP x|HOTKEYS RESET x|HOTKEYS START METRICS 1 CPU SLOTS 1 0 SLOTS 1 0|HOTKEYS START METRICS 1 CPU SLOTS 2 0|HOTKEYS START METRICS 1 CPU SLOTS 2 0 0|HOTKEYS START METRICS 1 CPU SLOTS 1 99999|HOTKEYS START METRICS 1 CPU SLOTS 0|HOTKEYS START METRICS 1 CPU CPU|HOTKEYS START METRICS 9 CPU|HOTKEYS START METRICS 1 FOO|HOTKEYS START METRICS 1 CPU SAMPLE 0|HOTKEYS START METRICS 1 CPU COUNT 0|HOTKEYS START METRICS 1 CPU DURATION x",
+    "MULTI|WATCH a|DISCARD|MULTI|SUBSCRIBE a|EXEC|RESET|FUNCTION LOAD '#!lua x=1\\x0areturn'|FUNCTION LOAD '#!lua\\x0areturn'|FUNCTION LOAD 'x'|FUNCTION LOAD ''|FUNCTION LOAD '#!foo name=a\\x0areturn'|FUNCTION LOAD '#!lua name=a b\"\\x0areturn'|FUNCTION LOAD '#!lua name=a'|FUNCTION LOAD '#!lua name=a name=b\\x0areturn'|FUNCTION LOAD '#!lua name=a!\\x0areturn'|FUNCTION LOAD '#!lua name=a\\x0areturn 1'|FUNCTION LOAD FOO x|FUNCTION RESTORE x FOO|FUNCTION FLUSH FOO|FUNCTION LIST FOO|FUNCTION DELETE x|FCALL x 0|FCALL x -1|FCALL x 5|SCRIPT DEBUG FOO|SCRIPT FLUSH FOO|SCRIPT KILL|FUNCTION KILL",
+    "EVAL '#!lua flags=foo\\x0areturn 1' 0|EVAL '#!lua x=\"\\x0areturn 1' 0|EVAL '#!foo\\x0areturn 1' 0|EVAL '#!lua name=x\\x0areturn 1' 0|EVAL 'return redis.call(\"subscribe\",\"a\")' 0|EVAL 'return redis.call(\"psubscribe\",\"a\")' 0|EVAL 'return redis.call(\"ssubscribe\",\"a\")' 0|EVAL 'return redis.call(\"monitor\")' 0|EVAL 'return redis.call(\"shutdown\")' 0|EVAL 'return redis.call(\"shutdown\",\"nosave\")' 0|EVAL 'return redis.call(\"wait\",0,0)' 0|EVAL 'return redis.call(\"waitaof\",0,0,0)' 0|EVAL 'return redis.call(\"client\",\"pause\",\"1\")' 0|EVAL 'return redis.call()' 0|EVAL 'return redis.call({})' 0|EVAL 'return redis.call(\"get\")' 0|EVAL 'return redis.call(\"foo\")' 0|EVAL 'redis.register_function(\"a\",function() end)' 0|EVAL 'return redis.setresp(9)' 0|EVAL 'return redis.log(9,\"x\")' 0|EVAL 'return redis.log()' 0|EVAL 'return redis.sha1hex()' 0|EVAL 'return redis.error_reply()' 0|EVAL 'return redis.set_repl()' 0|EVAL 'return redis.set_repl(99)' 0|EVAL 'x=1' 0|EVAL 'return x' 0|EVAL 'return redis.acl_check_cmd()' 0|EVAL 'return redis.acl_check_cmd(\"foo\")' 0|EVAL 'local function f(n) return {f(n)} end return f(1)' 0|EVAL 'local t={} t[1]=t return t' 0|EVAL 'error(\"x\")' 0|EVAL 'error({err=\"ERR y\"})' 0|EVAL 'return cjson.decode(\"{\")' 0|EVAL 'return cmsgpack.unpack(\"\")' 0|EVAL_RO 'return redis.call(\"set\",\"a\",\"b\")' 0|EVAL 'return 1' x|EVAL 'return 1' -1|EVAL 'return 1' 2 a|EVAL 'return (' 0",
+    "ARSET a 0 1|ARSET a 18446744073709551615 1|ARSET a 18446744073709551614 1 2|ARINSERT a|ARSEEK a x|ARGREP a 0 - RE ''|ARGREP a 0 - RE '('|ARGREP a 0 - RE '(a)\\x5c1'|ARGREP a 0 -|ARGREP a 0 - FOO x|ARGREP a 0 - RE|ARGREP a x - EXACT a|AROP a 0 - FOO|AROP a 0 - MATCH|AROP a 0 -|ARGETRANGE a 0 9999999|ARSCAN a 0 - LIMIT 0|ARSCAN a 0 - LIMIT x|ARDEL a x|ARDELRANGE a 0|ARMSET a 0|ARRING a 0 x|ARRING a x y|ARLASTITEMS a 0|ARLASTITEMS a x|ARLASTITEMS a 99999999999",
+    "HSET h f v|HEXPIRE h 10 FIELDS 1 f FIELDS 1 f|HEXPIRE h 10 f|HEXPIRE h 10 NX XX FIELDS 1 f|HEXPIRE h 10 FIELDS 2 f|HEXPIRE h 10 FIELDS 0 f|HSETEX h FXX FNX FIELDS 1 f v|HSETEX h EX 1 PX 1 FIELDS 1 f v|HSETEX h KEEPTTL EX 1 FIELDS 1 f v|HSETEX h FIELDS 1 f v FIELDS 1 f v|HSETEX h EX|HSETEX h FIELDS 1 f|HSETEX h f v|HSETEX h EX FIELDS 1 f v|HGETEX h EX 1 PERSIST FIELDS 1 f|HGETEX h EX 1 PX 1 FIELDS 1 f|HGETEX h f|HGETEX h EX|HGETDEL h f|HGETDEL h FIELDS 2 f|HGETDEL h FIELDS x f|HTTL h f|HTTL h FIELDS 1|HPERSIST h FIELDS 0|HRANDFIELD h x|HRANDFIELD h 1 FOO|HRANDFIELD h -9223372036854775808 WITHVALUES|HINCRBY h f 1|HINCRBYFLOAT h f 1|HSET h",
+    "SADD s a|SEXPIRE s 10 a|SEXPIRE s 10 MEMBERS 1 a MEMBERS 1 a|SEXPIRE s 10 NX XX MEMBERS 1 a|SEXPIRE s 10 MEMBERS 2 a|SEXPIRE s 10 GT|SADDEX s MXX MNX MEMBERS 1 a|SADDEX s EX 1 PX 1 MEMBERS 1 a|SADDEX s EX 1 KEEPTTL MEMBERS 1 a|SADDEX s MEMBERS 1 a MEMBERS 1 a|SADDEX s EX|SADDEX s a|SADDEX s MEMBERS 1|SADDEX s MEMBERS|STTL s a|STTL s MEMBERS 1|SPERSIST s MEMBERS|SINTERCARD 0 a|SINTERCARD 1 s LIMIT -1|SINTERCARD 3 s|SPOP s -1|SRANDMEMBER s x",
+    "XTRIM x|XTRIM x FOO 1|XTRIM x MAXLEN -1|XTRIM x MAXLEN 1 LIMIT 5|XTRIM x MAXLEN = 1 LIMIT 5|XADD x * a|XADD x MAXLEN 1 MINID 1 * a b|XADD x 0-0 a b|XADD x 1-1 a b|XADD x 1-1 a b|XADD x 1-0 a b|XADD x a a b|XDELEX x 1|XDELEX x IDS 1|XDELEX x IDS 2 1-1|XDELEX x IDS 0 1-1|XDELEX x FOO IDS 1 1-1|XACKDEL x g IDS 0|XACKDEL x g|XREAD STREAMS x|XREAD COUNT 1|XREAD STREAMS x >|XREADGROUP GROUP g c STREAMS x $$|XREADGROUP GROUP g c STREAMS x >|XREADGROUP STREAMS x >|XREAD GROUP g c STREAMS x >|XGROUP CREATE x g y|XGROUP CREATE x g 0|XGROUP CREATE x g 0|XGROUP CREATE nokey g 0|XGROUP CREATE x h 0 ENTRIESREAD -5|XGROUP SETID x nog 0|XPENDING x nog|XPENDING x g IDLE|XPENDING x g IDLE x - + 1|XCLAIM x g c x 1|XCLAIM x g c 0 1 FOO|XAUTOCLAIM x g c 0 0 COUNT 0|XAUTOCLAIM x g c 0 0 FOO|XINFO STREAM x FOO|XINFO STREAM x FULL COUNT x|XSETID x 0-1|XSETID x 5 ENTRIESADDED 0|XSETID x 5 MAXDELETEDID 9|XSETID nokey 1|XCFGSET x|XCFGSET x IDMP-DURATION 0|XADD x IDMP p * a b|XADD x IDMP '' i * a b|XADD x IDMP p '' * a b|XADD x IDMP p i IDMPAUTO q * a b|XNACK x g FOO IDS 1 1-1|XNACK x g FAIL IDS 1 1-1 RETRYCOUNT -1",
+    "SET f 1e308|INCRBYFLOAT f 1e308|INCRBYFLOAT f inf|INCRBYFLOAT f x|SET n 9223372036854775807|INCR n|INCRBY n 1|DECRBY n -9223372036854775808|INCREX n BYINT 1|INCREX n BYFLOAT inf|INCREX f BYFLOAT 1e308|INCREX n BYINT x|INCREX n BYINT 1 BYFLOAT 1|INCREX n UBOUND 1 LBOUND 2|INCREX n EX 0|INCREX n ENX|LCS a b LEN IDX|LCS a b FOO|LCS h b|SETRANGE k -1 x|SETRANGE k 536870911 xx|SETBIT k 4294967296 1|SETBIT k 0 2|SETBIT k x 1|GETBIT k -1|BITCOUNT k 1|BITCOUNT k 0 1 FOO|BITPOS k 2|BITPOS k 1 0 1 FOO|BITOP NOT a b c|BITOP FOO a b|BITOP DIFF a b|BITOP DIFF1 a b|BITFIELD k GET u64 0|BITFIELD k GET i65 0|BITFIELD k GET u8 -1|BITFIELD k OVERFLOW FOO|BITFIELD_RO k SET u8 0 1|MSETEX 0 a b|MSETEX 2 a b|MSETEX 1 a b FOO|GETEX k EX 1 PERSIST|GETEX k FOO|MSET a|MSETNX a",
+    "ZADD z NX XX 1 a|ZADD z GT LT 1 a|ZADD z GT NX 1 a|ZADD z INCR 1 a 2 b|ZADD z x a|ZADD z 1|ZADD z inf a|ZINCRBY z -inf a|ZUNION 0 a|ZUNION 1 z WEIGHTS|ZUNION 1 z WEIGHTS x|ZUNION 1 z AGGREGATE FOO|ZUNIONSTORE d 0 a|ZINTERCARD 1 z LIMIT -1|ZRANGE z 0 1 LIMIT 1 1|ZRANGE z a b BYLEX|ZRANGE z a b BYSCORE|ZRANGE z 0 1 BYSCORE BYLEX|ZRANGE z - + BYLEX WITHSCORES|ZRANGESTORE d z 0 1 WITHSCORES|ZRANGEBYSCORE z 0 1 LIMIT 1|ZMPOP 0 z MIN|ZMPOP 1 z FOO|ZMPOP 1 z MIN COUNT 0|ZMOVEMEMBER z d a|ZMOVEMEMBER z d MEMBERS 1|ZMOVEMEMBER z d MEMBERS 0 a|ZMOVE z d FOO|ZRANDMEMBER z 1 FOO|ZRANK z a FOO|ZPOPMIN z -1",
+    "SORT z BY|SORT z LIMIT 1|SORT z FOO|SORT k|RPUSH l a b|SORT l|LPOS l a RANK 0|LPOS l a COUNT -1|LPOS l a MAXLEN -1|LPOS l a FOO 1|LINSERT l FOO a b|LSET l 9 x|LSET none 0 x|LMOVE l l FOO LEFT|LMPOP 0 l LEFT|LMPOP 1 l FOO|LMPOP 1 l LEFT COUNT 0|LMOVEM l m LEFT LEFT COUNT 0|LMOVEM l m LEFT LEFT EXACTLY 1 COUNT 1|LPOP l -1|BLPOP l x|BLPOP l -1|BLPOP l 1e300|BLMPOP 0 0 l LEFT|LREM l x a",
+    "CONFIG SET foo 1|CONFIG SET maxmemory x|CONFIG SET maxmemory-policy x|CONFIG SET save x|CONFIG SET save '1'|CONFIG SET hz x|CONFIG SET maxmemory 1 maxmemory 2|CONFIG SET databases 5|CONFIG SET notify-keyspace-events q|CONFIG SET client-output-buffer-limit x|CONFIG SET array-slice-size 300|CONFIG REWRITE|CONFIG SET x|CONFIG GET",
+    "WAIT x 1|WAIT 0 -1|WAITAOF 2 0 0|WAITAOF 1 0 0|WAITAOF 0 0 -1|FAILOVER|FAILOVER ABORT|FAILOVER TO 127.0.0.1 1|FAILOVER TO 127.0.0.1 x|FAILOVER FORCE|FAILOVER TIMEOUT -1|FAILOVER TO 127.0.0.1 1 FORCE|REPLICAOF 127.0.0.1 x|REPLICAOF 127.0.0.1 99999|REPLCONF foo|REPLCONF foo bar|REPLCONF rdb-filter-only foo|REPLCONF rdb-filter-only functions|REPLCONF rdb-filter-only ''|REPLCONF listening-port x|REPLCONF ACK 1 x|ROLE x|SWAPDB x 1|SWAPDB 0 x|SWAPDB 0 99|SELECT x|SELECT 99|MOVE k 0|MOVE k x|MOVE k 99|COPY k k|COPY k j DB 99|COPY k j DB x|RENAME none x|RESTORE k 0 x|RESTORE q -1 x|RESTORE q 0 x|RESTORE q 0 x IDLETIME -1|RESTORE q 0 x FREQ 300|RESTORE q 0 x FOO|OBJECT FREQ k|OBJECT FOO|SLOWLOG GET -2|SLOWLOG GET x|CLIENT KILL x|CLIENT KILL ID x|CLIENT KILL TYPE foo|CLIENT KILL USER none|CLIENT KILL SKIPME foo|CLIENT KILL MAXAGE x|CLIENT LIST TYPE foo|CLIENT LIST ID x|CLIENT PAUSE x|CLIENT PAUSE 1 FOO|CLIENT REPLY FOO|CLIENT NO-EVICT foo|CLIENT NO-TOUCH foo|CLIENT UNBLOCK x|CLIENT UNBLOCK 1 FOO|CLIENT CACHING yes|CLIENT CACHING foo|CLIENT TRACKING foo|CLIENT TRACKING on OPTIN OPTOUT|CLIENT TRACKING on PREFIX a|CLIENT TRACKING on REDIRECT 9999|CLIENT TRACKING on BCAST PREFIX a PREFIX ab|COMMAND GETKEYS foo|COMMAND GETKEYS PING|COMMAND GETKEYS GET|COMMAND LIST FILTERBY FOO x|PFADD k a|PFCOUNT k|PFMERGE d k|SHUTDOWN FOO|SHUTDOWN ABORT|SHUTDOWN SAVE NOSAVE|SHUTDOWN NOW ABORT|BGSAVE FOO|BGREWRITEAOF x|ASKING|READONLY|READWRITE|CLUSTER INFO|MEMORY USAGE k SAMPLES -1|MEMORY USAGE k FOO|MEMORY FOO|LATENCY FOO|EXPIRE k 9223372036854775807|EXPIRE k x|EXPIRE k 1 NX XX|EXPIRE k 1 GT LT|EXPIRE k 1 FOO|GETDEL h|GET h|LPUSH k a|OBJECT ENCODING"]
+test "commands with mistakes get the errors of Redis, word for word" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            // One at a time: in a pipeline Redis leaves out the reply to a wrong password.
+            for row in FAULTS { for c in std.text.split(row,"|") { bcache.compat.compare(mut p,"alone",[c.clone()])? } }
+            assert p.compared == 503
+        })?
+    }
+}
+
+// The same in a cluster of one server.
+const ASTRAY: [str; 8] = [
+    "GET a|SET a 1|CLUSTER SETSLOT 1 NODE x|CLUSTER ADDSLOTSRANGE 0 16383|CLUSTER ADDSLOTS 1|CLUSTER ADDSLOTS 1 1|CLUSTER ADDSLOTS x|CLUSTER ADDSLOTS 99999|CLUSTER ADDSLOTSRANGE 1|CLUSTER ADDSLOTSRANGE 5 1|CLUSTER DELSLOTS 1 1|SET a 1",
+    "SELECT 1|SELECT 0|MOVE a 1|COPY a a DB 1|COPY a b DB 0|COPY {a}1 {a}2 DB 1|SWAPDB 0 1|SWAPDB 0 0|FAILOVER|REPLICAOF 127.0.0.1 1|REPLICAOF NO ONE|SLAVEOF 127.0.0.1 1",
+    "RPUSH l 1 2|SORT l BY w_*|SORT l GET w_*|SORT l BY nosort|SORT l GET #|SORT l BY w_{l}*|SORT l BY {l}w_*|SORT l GET {l}w_*|SORT_RO l BY w_*|SORT l BY w_* GET x_*|MGET a b|MSET a 1 b 2|DEL a b|EVAL 'return 1' 2 a b|EVAL 'return redis.call(\"get\",\"b\")' 1 a|EVAL '#!lua flags=no-cluster\\x0areturn 1' 0|EVAL '#!lua\\x0areturn redis.call(\"get\",\"b\")' 1 a|EVAL '#!lua flags=allow-cross-slot-keys\\x0areturn redis.call(\"get\",\"b\")' 1 a|EVAL 'return redis.call(\"get\",\"b\")' 0",
+    "CLUSTER MEET 127.0.0.1|CLUSTER MEET 127.0.0.1 x|CLUSTER MEET 127.0.0.1 1 x|CLUSTER MEET 127.0.0.1 1 0|CLUSTER MEET 127.0.0.1 1 99999|CLUSTER MEET 127.0.0.1 99999|CLUSTER MEET foo 1|CLUSTER SET-CONFIG-EPOCH -1|CLUSTER SET-CONFIG-EPOCH x|CLUSTER SET-CONFIG-EPOCH 5|CLUSTER SET-CONFIG-EPOCH 5|CLUSTER FORGET x|CLUSTER REPLICATE x|CLUSTER FAILOVER FOO|CLUSTER FAILOVER|CLUSTER FAILOVER FORCE|CLUSTER RESET FOO|CLUSTER RESET|CLUSTER RESET HARD|CLUSTER FLUSHSLOTS|CLUSTER COUNTKEYSINSLOT 99999|CLUSTER COUNTKEYSINSLOT x|CLUSTER GETKEYSINSLOT 1 -1|CLUSTER GETKEYSINSLOT 99999 1|CLUSTER KEYSLOT|CLUSTER REPLICAS x|CLUSTER COUNT-FAILURE-REPORTS x|CLUSTER FOO|CLUSTER SETSLOT 1|CLUSTER SETSLOT 1 FOO|CLUSTER SETSLOT 1 MIGRATING x|CLUSTER SETSLOT 1 IMPORTING x|CLUSTER SETSLOT 99999 STABLE|CLUSTER SETSLOT 1 STABLE|CLUSTER LINKS x",
+    "CLUSTER SLOT-STATS|CLUSTER SLOT-STATS FOO|CLUSTER SLOT-STATS SLOTSRANGE 5 1|CLUSTER SLOT-STATS SLOTSRANGE 1|CLUSTER SLOT-STATS SLOTSRANGE x 1|CLUSTER SLOT-STATS SLOTSRANGE 1 99999|CLUSTER SLOT-STATS ORDERBY foo|CLUSTER SLOT-STATS ORDERBY cpu-usec|CLUSTER SLOT-STATS ORDERBY key-count LIMIT 0|CLUSTER SLOT-STATS ORDERBY key-count LIMIT x|CLUSTER SLOT-STATS ORDERBY key-count DESC ASC|CLUSTER SLOT-STATS ORDERBY key-count FOO",
+    "CLUSTER MIGRATION|CLUSTER MIGRATION FOO|CLUSTER MIGRATION IMPORT|CLUSTER MIGRATION IMPORT 1|CLUSTER MIGRATION IMPORT 5 1|CLUSTER MIGRATION IMPORT x 1|CLUSTER MIGRATION IMPORT 1 2|CLUSTER MIGRATION IMPORT 1 2 2 3|CLUSTER MIGRATION IMPORT 1 99999|CLUSTER MIGRATION STATUS|CLUSTER MIGRATION STATUS FOO|CLUSTER MIGRATION STATUS ID|CLUSTER MIGRATION STATUS ID x|CLUSTER MIGRATION STATUS ALL x|CLUSTER MIGRATION CANCEL|CLUSTER MIGRATION CANCEL FOO|CLUSTER MIGRATION CANCEL ID x|CLUSTER MIGRATION CANCEL ALL",
+    "HOTKEYS START METRICS 1 CPU SLOTS 1 0|HOTKEYS STOP|HOTKEYS START METRICS 1 CPU SLOTS 2 0 0|HOTKEYS START METRICS 1 CPU SLOTS 2 0|HOTKEYS START METRICS 1 CPU SLOTS 1 0 SLOTS 1 0|HOTKEYS START METRICS 1 CPU SLOTS 1 99999|HOTKEYS START METRICS 1 CPU SLOTS 0|HOTKEYS START METRICS 1 CPU SLOTS x 0|CLUSTER DELSLOTS 7|HOTKEYS START METRICS 1 CPU SLOTS 1 7|HOTKEYS RESET",
+    "PUBSUB SHARDCHANNELS|SSUBSCRIBE a b|RESET|MULTI|GET a|GET b|EXEC|MULTI|SELECT 1|EXEC|MULTI|PSUBSCRIBE x|SUBSCRIBE x|SSUBSCRIBE x|MONITOR|EXEC|RESET|WATCH a b|SCAN 0 TYPE foo|KEYS *|DBSIZE|FLUSHALL|READONLY|READWRITE|ASKING|INFO cluster|XREAD STREAMS a b 0 0|BLPOP a b 1|ZUNION 2 a b|OBJECT FREQ a|MIGRATE 127.0.0.1 1 '' 0 10 KEYS a b|MIGRATE 127.0.0.1 1 a 0 10 KEYS a b|MIGRATE 127.0.0.1 1 a 0 10|MIGRATE 127.0.0.1 1 '' 0 10|CLUSTER ADDSLOTSRANGE 0 16383|MIGRATE 127.0.0.1 1 a 0 10|MIGRATE 127.0.0.1 1 '' 0 10 KEYS a a|MIGRATE 127.0.0.1 1 '' 0 10 KEYS a b|RESTORE b 0 x|AUTH 'internal connection' x"]
+test "commands with mistakes get the errors of Redis in a cluster too" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let one = bcache.client.launch_on(.Cluster,"BC_BIND=127.0.0.1 BC_CLUSTER_PROTECTED=no BC_CLUSTER=$$(mktemp -d)/n ${bcache.client.BCACHE}")?
+        defer bcache.client.stop(move one)
+        let other = bcache.client.launch_on(.Cluster,"${bcache.cluster.REDIS} --dir $$(mktemp -d)")?
+        defer bcache.client.stop(move other)
+        bcache.client.ready(one.port)?
+        bcache.client.ready(other.port)?
+        let p = bcache.compat.Pair { ports: (one.port,other.port), ours: bcache.client.connect(one.port)?, theirs: bcache.client.connect(other.port)?, compared: 0, differ: std.Vec.new() }
+        for i in 0..ASTRAY.len() {
+            for c in std.text.split(ASTRAY[i],"|") { bcache.compat.compare(mut p,"alone",[c.clone()])? }
+            // The first row gives away all slots.
+            if i == 0 { for port in [one.port,other.port] { bcache.cluster.until(port,"CLUSTER INFO","cluster_state:ok")? } }
+        }
+        let all = ""
+        for x in p.differ { std.text.push(mut all,"${x}\n") }
+        assert all == ""
+        assert p.compared == 159
+    }
+}
+
+// More of them, for one server, for one that follows, and for one whose leader is gone.
+const MORE: [str; 7] = [
+    "SET n -9223372036854775808|INCREX n BYINT 1 LBOUND 9223372036854775807 SATURATE|INCREX n BYINT 1 LBOUND 9223372036854775807|SET f -1.7e308|INCREX f BYFLOAT 1 LBOUND 1.7e308 SATURATE|SET m 9223372036854775807|INCREX m BYINT 1 SATURATE|INCREX m BYINT 1|INCREX f BYFLOAT -1.7e308|INCREX f BYFLOAT inf|INCREX f BYFLOAT nan|INCREX f BYFLOAT 1 UBOUND inf|SET g inf|INCREX g BYFLOAT 1|INCRBYFLOAT g 1",
+    "SET k v|EVAL 'redis.register_function(\"a\",function() end)' 0|FUNCTION LOAD '#!lua name=a\\x0aredis.register_function(\"f\",function() redis.register_function(\"g\",function() end) end)'|FCALL f 0|FUNCTION LOAD '#!lua name=b\\x0awhile true do end'|FUNCTION LOAD '#!lua\\x0a'|FUNCTION LOAD '#!lua '|FUNCTION LOAD '#!'|FUNCTION LOAD '#!lua name='|GETEX k EX|GETEX k EX abc|HEXPIRE h|HGETEX h EX FIELDS 1 a|HGETEX h PXAT|HSETEX h EX FIELDS|SADDEX s EX MEMBERS 1 a|SADDEX s MEMBERS 1|SADDEX s NX|XTRIM x MAXLEN|XTRIM x APPROX 1|XTRIM x LIMIT 1|XTRIM x KEEPREF|XADD x NOMKSTREAM * a b|XDELEX x KEEPREF|XDELEX x KEEPREF ACKED IDS 1 1-1|XACKDEL x g KEEPREF|XACKDEL x g FOO",
+    "VADD v VALUES 3 1 2 3 a|VADD v REDUCE x VALUES 3 1 2 3 a|VADD v REDUCE 0 VALUES 3 1 2 3 a|VADD p REDUCE 2 VALUES 4 1 2 3 4 a|VADD p REDUCE 3 VALUES 4 1 2 3 4 b|VADD p REDUCE 2 VALUES 5 1 2 3 4 5 b|VADD p VALUES 2 1 2 b|VADD p VALUES 4 1 2 3 4 b|VSIM v FOO a b|VSIM v VALUES x 1|VSIM v VALUES 3 1 2|VSIM v VALUES 3 1 x 3|VSIM v VALUES 0 1|VSIM v FP32 abc|VSIM v ELE nope|VSIM p VALUES 3 1 2 3|VADD v VALUES x a|VADD v FP32 abc a|VSETATTR v|VEMB v a FOO|VLINKS v a FOO|VSIM v ELE a TRUTH NOTHREAD FOO",
+    "BITFIELD k GET u64 0|BITFIELD k GET i65 0|BITFIELD k GET x8 0|BITFIELD k GET u8 x|BITFIELD k GET u8 #x|BITFIELD k GET u8 -1|BITFIELD k SET u8 0 x|BITFIELD k GET u8 99999999999|RESTORE q 0 x FREQ 300|RESTORE q 0 x FREQ -1|RESTORE q 0 x FREQ x|RESTORE q 0 x IDLETIME x|SCAN 0 TYPE foo|OBJECT FREQ k|GEORADIUS g 1 1 1 m WITHDIST STORE x|GEOSEARCHSTORE d g FROMLONLAT 1 1 BYRADIUS 1 m WITHHASH",
+    "MULTI|PSUBSCRIBE x|SUBSCRIBE x|SSUBSCRIBE x|MONITOR|SHUTDOWN|SHUTDOWN SAVE|SYNC|PSYNC ? -1|EXEC|EVAL 'return redis.call(\"psubscribe\",\"x\")' 0|EVAL 'return redis.pcall(\"monitor\")' 0|EVAL 'return redis.call(\"sync\")' 0|FAILOVER TO 127.0.0.1 1|FAILOVER TIMEOUT 100|FAILOVER TIMEOUT 100 FORCE|FAILOVER TO 127.0.0.1 1 TIMEOUT 5 FORCE|FAILOVER ABORT|REPLICAOF NO ONE|WAITAOF 1 0 0",
+    "CONFIG SET maxmemory 1|EVAL '#!lua\\x0areturn 1' 0|EVAL '#!lua flags=allow-oom\\x0areturn redis.call(\"set\",\"a\",\"b\")' 0|EVAL 'return redis.call(\"set\",\"a\",\"b\")' 0|EVAL '#!lua flags=no-writes\\x0areturn redis.call(\"set\",\"a\",\"b\")' 0|EVAL '#!lua flags=no-writes\\x0areturn redis.call(\"get\",\"k\")' 0|SET a b|CONFIG SET maxmemory 0",
+    "REPLCONF ip-address xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|REPLCONF capa foo|REPLCONF rdb-only x|REPLCONF rdb-only 1|REPLCONF rdb-filter-only functions|SYNC|RESET"]
+const FOLLOWING: [str; 1] = [
+    "GET a|SET a 1|EVAL 'return redis.call(\"set\",\"a\",\"b\")' 0|EVAL '#!lua\\x0areturn 1' 0|EVAL '#!lua flags=no-writes\\x0areturn 1' 0|FAILOVER|FAILOVER ABORT|FAILOVER TIMEOUT 1|FAILOVER TO 127.0.0.1 28642|WAIT 1 1|WAITAOF 1 0 1|WAITAOF 0 1 1|SWAPDB 0 1|FLUSHALL|CONFIG SET appendonly no|FUNCTION LOAD '#!lua name=a\\x0aredis.register_function(\"f\",function() end)'|FUNCTION FLUSH|FUNCTION DELETE a|MULTI|SET a 1|EXEC|MULTI|GET a|EXEC|BLPOP l 1|PUBLISH a b|PFCOUNT p|SPUBLISH a b|GETEX a|EXPIRE a 1|DEL a|XREADGROUP GROUP g c STREAMS x >|SORT l STORE d|SORT l|GEORADIUS g 1 1 1 m STORE d|GEORADIUS_RO g 1 1 1 m|BITFIELD k GET u8 0|BITFIELD k SET u8 0 1|EVAL_RO 'return 1' 0|MIGRATE 127.0.0.1 1 a 0 1|RESTORE a 0 x|OBJECT ENCODING a|COPY a b|TOUCH a"]
+const DESERTED: [str; 1] = [
+    "CONFIG SET replica-serve-stale-data no|GET a|SET a 1|PING|EVAL 'return 1' 0|EVAL '#!lua\\x0areturn 1' 0|EVAL '#!lua flags=allow-stale\\x0areturn 1' 0|EVAL '#!lua flags=allow-stale\\x0areturn redis.call(\"get\",\"a\")' 0|EVAL '#!lua flags=allow-stale,no-writes\\x0areturn redis.call(\"echo\",\"a\")' 0|MULTI|GET a|EXEC|SUBSCRIBE a|RESET|PUBLISH a b|KEYS *|DBSIZE|SELECT 1|SELECT 0|WATCH a|UNWATCH|FCALL f 0|SCRIPT LOAD x|FUNCTION LIST|LASTSAVE|AUTH a b|SYNC"]
+/// LASTSAVE is local to each follower. Its RESP integer must agree with
+/// persistence INFO and fall between launch and the current server time.
+fn last_save(mut c: bcache.client.Client, before: u64)
+    needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+        let info = bcache.client.ask(mut c, "INFO")?
+        let saved = bcache.client.number_in(info, "rdb_last_save_time")?
+        let now = bcache.client.number_in(info, "server_time_usec")? / 1000000
+        assert saved >= before && saved <= now
+        bcache.client.same("LASTSAVE", bcache.client.ask(mut c, "LASTSAVE")?, ":${saved}\r\n")
+    }
+
+fn alone(mut p: bcache.compat.Pair, rows: [str], before: u64)
+    needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+        for row in rows {
+            for command in std.text.split(row, "|") {
+                if command == "LASTSAVE" {
+                    last_save(mut p.ours, before)?
+                    last_save(mut p.theirs, before)?
+                    p.compared += 1
+                } else {
+                    bcache.compat.compare(mut p, "alone", [command.clone()])?
+                }
+            }
+        }
+    }
+test "a server alone, one that follows, and one whose leader is gone give the errors of Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let ours = bcache.client.launch(bcache.client.BCACHE.clone())?
+        defer bcache.client.stop(move ours)
+        let theirs = bcache.client.launch(bcache.replication.REDIS)?
+        defer bcache.client.stop(move theirs)
+        for port in [ours.port,theirs.port] { bcache.client.ready(port)? }
+        let differ: std.Vec<str> = std.Vec.new()
+        let compared = 0u64
+        let first = bcache.compat.Pair { ports: (ours.port,theirs.port), ours: bcache.client.connect(ours.port)?, theirs: bcache.client.connect(theirs.port)?, compared: 0, differ: std.Vec.new() }
+        let before = bcache.client.counter(mut first.ours, "server_time_usec")? / 1000000
+        alone(mut first, MORE, before)?
+        // They start only now, since one of them could be there before the servers were asked alone.
+        let near = bcache.client.launch("BC_REPLICAOF='127.0.0.1 ${ours.port}' ${bcache.client.BCACHE}")?
+        defer bcache.client.stop(move near)
+        let far = bcache.client.launch("${bcache.replication.REDIS} --replicaof 127.0.0.1 ${theirs.port}")?
+        defer bcache.client.stop(move far)
+        for port in [near.port,far.port] { bcache.client.ready(port)? }
+        let second = bcache.compat.Pair { ports: (near.port,far.port), ours: bcache.client.connect(near.port)?, theirs: bcache.client.connect(far.port)?, compared: 0, differ: std.Vec.new() }
+        bcache.client.await_field(mut second.ours, "INFO replication", "master_link_status", "up", 300, 50)?
+        bcache.client.await_field(mut second.theirs, "INFO replication", "master_link_status", "up", 300, 50)?
+        alone(mut second, FOLLOWING, before)?
+        compared += first.compared+second.compared
+        for d in first.differ { differ.push(d.clone()) }
+        for d in second.differ { differ.push(d.clone()) }
+        let _ = bcache.client.run("kill -9 ${ours.pid} ${theirs.pid}")
+        let p = bcache.compat.Pair { ports: (near.port,far.port), ours: bcache.client.connect(near.port)?, theirs: bcache.client.connect(far.port)?, compared: 0, differ: std.Vec.new() }
+        bcache.client.await_field(mut p.ours, "INFO replication", "master_link_status", "down", 300, 50)?
+        bcache.client.await_field(mut p.theirs, "INFO replication", "master_link_status", "down", 300, 50)?
+        alone(mut p, DESERTED, before)?
+        for d in p.differ { differ.push(d.clone()) }
+        let all = ""
+        for d in differ { std.text.push(mut all,"${d}\n") }
+        assert all == ""
+        assert compared+p.compared == 186
+    }
+}

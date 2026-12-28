@@ -1,0 +1,589 @@
+namespace bcache;
+// The log: a file of records, each holding the effects of one round of commands. A record starts
+// with its length (8 bytes), a checksum of its contents that also covers its place in the file (8), and a
+// checksum of those two (4), so a damaged length is told apart from a record cut short.
+// size: bytes of the file known to be written in full. held: sealed records not written yet.
+// root: size when the log was last loaded or rewritten. synced: when it last reached the disk.
+// dirty: written since then. folder: the directory must reach the disk too. error: why the last
+// write failed, or 0. records, safe: how many were made since the start, and how many of those are on the disk.
+// reach: how much of the stream of a leader is. retry: when to try again. suspect: a sync failed. The system may have dropped
+// what it could not write, and a later sync does not say so, so only a new log ends this. name: the file as BC_SAVE gives it. path: the file
+// itself, with no links on the way, so that a rewrite replaces the file and not a link to it.
+// plain: commands go to the append-only files of Redis (aof.blood) as they are, without records. tag: what messages start with.
+// told: how much of the effects of this round is in `held` or written already.
+extern service Disk {
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    fn link(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link";
+    fn realpath(path: std.ffi.CStr, mut out: [u8]) -> u64 = "realpath";
+    fn getcwd(mut out: [u8]) -> u64 = "getcwd";
+    fn nap(us: u32) -> i32 = "usleep";
+    // See unshared.blood.
+    fn regions(pid: i32, what: i32, from: u64, mut found: [u8]) -> i32 = "proc_pidinfo";
+    fn own_number() -> i32 = "getpid";
+}
+// Makes what was written to a file last. Apart from the rest so that tests can make it fail.
+service Drive default Drive.Live {
+    fn sync(fd: i32) fails { std.os.Errno };
+}
+layer Drive.Live: Drive needs { std.os.Libc } {
+    fn sync(fd: i32) fails { std.os.Errno } { to_disk(fd)? }
+}
+@derive(Copy, Eq)
+priv enum Sync { Always, Second, No }
+priv struct Save {
+    priv on: bool, priv name: str, priv path: str, priv fd: i32, priv sync: Sync,
+    priv size: u64, priv held: std.bytes.Bytes, priv root: u64, priv least: u64,
+    priv synced: u64, priv dirty: bool, priv folder: bool, priv records: u64, priv safe: u64, priv reach: u64, priv error: i32, priv retry: u64, priv suspect: bool, priv said: u64,
+    priv growth: u64, // auto-aof-rewrite-percentage
+    priv plain: bool, priv tag: str, priv told: u64,
+}
+
+priv const MAGIC: str = "BCSAVE1\n"
+priv const HEAD: u64 = 20
+priv const SECTOR: u64 = 512
+priv const PATH_ROOM: u64 = 4096 // PATH_MAX, on Linux the larger
+priv const MODE: u32 = 384 // rw-------
+priv const ALONE: i32 = 6 // LOCK_EX|LOCK_NB
+priv const APPEND: i32 = 8
+priv const LINUX_APPEND: i32 = 1024
+priv const FULL_SYNC: i32 = 51 // F_FULLFSYNC
+priv const RETRY: u64 = 1000
+priv const ONCE: u64 = 1073741824 // macOS refuses to read or write 2 GB in one call
+
+priv fn new_save() -> Save {
+    Save { on: false, name: "", path: "", fd: -1, sync: Sync.Second, size: 0, held: std.bytes.Bytes.new(), root: 0, least: 67108864, synced: 0, dirty: false, folder: false, records: 0, safe: 0, reach: 0, error: 0, retry: 0, suspect: false, said: 0, growth: 100, plain: false, tag: "BC_SAVE", told: 0 }
+}
+priv fn reason(code: i32) -> str { std.os.Errno.message(std.os.Errno { code: code }) }
+
+// ---- records
+
+priv fn seal(mut out: std.bytes.Bytes, place: u64, body: [u8]) {
+    let head=std.bytes.Bytes.with_capacity(HEAD)
+    head.push_u64_le(body.len())
+    let sum=std.hash.xxh64(body,place)
+    head.push_u64_le(sum)
+    let check=std.hash.crc32c(head.view_of())
+    head.push_u32_le(check)
+    out.push_bytes(head.view_of())
+    out.push_bytes(body)
+}
+
+// ---- files
+
+priv fn letters(s: str) -> std.bytes.Bytes { let b=std.bytes.Bytes.with_capacity(s.len()); b.push_str(s); b }
+
+priv fn open_file(path: str, more: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let append=if std.os.linux() { LINUX_APPEND } else { APPEND }
+    std.os.Libc.open(path,std.os.O_RDWR|std.os.O_CREAT|std.os.O_CLOEXEC|append|more,MODE)?
+}
+// Makes a folder, or gives a file a second name.
+priv fn new_folder(path: str) needs { Disk } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = Disk.mkdir(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } },FOLDER_MODE)?
+    }
+}
+priv fn second_name(from: str, to: str) needs { Disk } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = Disk.link(std.ffi.CStr.from_str(from) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } },std.ffi.CStr.from_str(to) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } })?
+    }
+}
+// Where a file that exists really is.
+priv fn real(path: str) -> str needs { Disk } fails { std.os.Errno } {
+    let b=std.bytes.Bytes.zeroed(PATH_ROOM)
+    let found=provide { std.mem.Arena } {
+        try { Disk.realpath(std.ffi.CStr.from_str(path)?,mut b.slice_mut(0,PATH_ROOM)) != 0 } catch { std.Malformed { .. } => false }
+    }
+    if !found { fail std.os.Errno { code: std.os.EIO } }
+    let end=b.view_of().find_byte(0,PATH_ROOM,0)
+    b.view_range(0,end).to_str() ?? fail std.os.Errno { code: std.os.EINVAL }
+}
+// The folder that the server runs in, or "". Not by `real`, since the first path given to the system costs 80 KB.
+priv fn here() -> str needs { Disk } {
+    let b=std.bytes.Bytes.zeroed(PATH_ROOM)
+    if Disk.getcwd(mut b.slice_mut(0,PATH_ROOM)) == 0 { return "" }
+    let end=b.view_of().find_byte(0,PATH_ROOM,0)
+    (b.view_range(0,end).to_str() ?? "").clone()
+}
+// Appends all of it. The answer is how much was written, and the error that stopped it or 0.
+priv fn pour(fd: i32, d: [u8]) -> (u64, i32) needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < d.len() {
+        let end=if d.len()-at > ONCE { at+ONCE } else { d.len() }
+        let code: i32 = 0
+        let n=try { std.os.Libc.write(fd,d[at..end])? } catch { std.os.Errno { code: c } => { code=c; -1i64 } }
+        if n > 0 { at += n.to_u64(); continue }
+        if code == std.os.EINTR { continue }
+        return (at,if code == 0 { std.os.ENOSPC } else { code })
+    }
+    (at,0)
+}
+// On macOS fsync leaves data in the drive's own cache, which a power cut empties. F_FULLFSYNC does
+// not, but a file system may lack it.
+priv fn to_disk(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.linux() { std.os.Libc.fdatasync(fd)?; return }
+    let known=try { std.os.Libc.fcntl(fd,FULL_SYNC,0)?; true } catch {
+        std.os.Errno { code } => { if code != std.os.ENOTSUP && code != std.os.EINVAL && code != 25 { fail std.os.Errno { code: code } }; false }
+    }
+    if !known { std.os.Libc.fsync(fd)?; () }
+}
+// Makes a new or renamed file's name last.
+priv fn folder_to_disk(path: str) needs { std.os.Libc, bcache.net.Mac } fails { std.os.Errno } {
+    let b=letters(path)
+    let cut=b.len()
+    while cut > 0 && b.view_of()[cut-1] != 47 { cut -= 1 }
+    let name=std.bytes.Bytes.new()
+    if cut == 0 { name.push_str(".") } else { name.push_bytes(b.view_range(0,cut)) }
+    let fd=std.os.Libc.open(name.to_str() ?? ".",std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)?
+    let code: i32 = 0
+    try { std.os.Libc.fsync(fd)?; () } catch { std.os.Errno { code: c } => { code=c } }
+    let _ = bcache.net.Mac.close(fd)
+    if code != 0 { fail std.os.Errno { code: code } }
+}
+
+// ---- start
+
+// Opens the log and runs what it holds. False, with the reason printed, when the server must not start.
+priv fn begin_saving(mut s: State, name: str, now: u64, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, bcache.net.Mac } {
+    let step="open"
+    let path=""
+    let opened=try {
+        let _ = bcache.net.Mac.close(open_file(name,0)?)
+        step="find"
+        path=real(name)?
+        step="open"
+        let lock=std.os.Libc.open("${path}.lock",std.os.O_RDWR|std.os.O_CREAT|std.os.O_CLOEXEC,MODE)?
+        step="lock"
+        std.os.Libc.flock(lock,ALONE)?
+        step="open"
+        let fd=open_file(path,0)?
+        step="lock"
+        std.os.Libc.flock(fd,ALONE)?
+        step="read"
+        s.save.size=Disk.lseek(fd,0,2)?.to_u64()
+        s.save.fd=fd
+        0i32
+    } catch { std.os.Errno { code } => code }
+    if opened != 0 {
+        if step == "lock" && opened == std.os.EAGAIN { bcache.net.say("BC_SAVE: another server is using ${name}\n") }
+        else { bcache.net.say("BC_SAVE: cannot ${step} ${name}: ${reason(opened)}\n") }
+        return false
+    }
+    s.save.name=name.clone()
+    s.save.path=path
+    s.save.on=true
+    clear_way(s) // a server that was killed may have left it
+    run_log(mut s,now,look)
+}
+// Runs what the log holds, into databases that are empty.
+priv fn run_log(mut s: State, now: u64, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, bcache.net.Mac } {
+    begin_loading(mut s,s.save.size)
+    s.k.limit=NONE
+    s.k.evicts=false
+    let base=s.k.base
+    s.k.base=0
+    s.fx.replaying=true
+    let good=load(mut s,look)
+    end_loading(mut s)
+    s.fx.replaying=false
+    base=s.k.base
+    if !good { return false }
+    s.fx.db=s.client.db
+    s.client.db=0
+    settle_dates(mut s,base,now)
+    s.save.root=s.save.size
+    s.save.synced=now
+    // The last server may have stopped before it synced what was just read.
+    s.save.dirty=true
+    retune(mut s)
+    true
+}
+// Dates in a log are times of day. A key whose date passed meanwhile lapses like any other.
+priv fn settle_dates(mut s: State, base: u64, now: u64) {
+    let seen=first_use(s.k,now)
+    for db in 0..shelves(s.k) {
+        turn_to(mut s.k,db)
+        s.k.floor=NONE
+        s.k.next=NONE
+        for i in 0..s.k.cache.rows.len() {
+            let at=expiry(s.k,i)
+            let local=if at == 0 { 0 } else if at <= base { 1 } else { at-base }
+            date_row(mut s.k.cache,i,local)
+            s.k.cache.rows[i].seen=seen
+            due(mut s.k,local)
+        }
+        localize_dates(mut s.k,base)
+    }
+    turn_to(mut s.k,0)
+}
+
+// Reads d.len() bytes at a place in the file.
+priv fn fetch(fd: i32, mut d: std.bytes.Bytes, place: u64, len: u64) -> i32 needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < len {
+        let code: i32 = 0
+        let n=try { std.os.Libc.pread(fd,mut d.slice_mut(at,if len-at > ONCE { at+ONCE } else { len }),(place+at).to_i64())? } catch { std.os.Errno { code: c } => { code=c; -1i64 } }
+        if n > 0 { at += n.to_u64(); continue }
+        if code == std.os.EINTR { continue }
+        return if code == 0 { std.os.EIO } else { code }
+    }
+    0
+}
+
+/// Loads the log: every record that is whole runs as the commands it holds. False, with the reason printed, when the
+/// server must not start.
+priv fn load(mut s: State, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, bcache.net.Mac } {
+    let path = s.save.name.clone()
+    let fd = s.save.fd
+    let size = s.save.size
+    if !begin_file(mut s) { return false }
+    let place = MAGIC.len() // beyond the end of a file that was just begun
+    let head = std.bytes.Bytes.zeroed(HEAD)
+    let body = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let a = std.Vec.new<u64>()
+    while place < size {
+        match next_saved(fd, place, size, mut head, mut body) {
+            .Whole { end } => {
+                if !replay(body.view_range(0, end-place-HEAD), mut a, mut s, mut out) { return cannot_run(s, path, place) }
+                place = end
+                if !look(mut s, place) { return false }
+            }
+            .Torn => { return cut_short(mut s, place) }
+            .Damaged => { return damaged(path, place, "a checksum does not match") }
+            .Unreadable { code } => {
+                bcache.net.say("BC_SAVE: cannot read ${path}: ${reason(code)}\n")
+                return false
+            }
+        }
+    }
+    true
+}
+/// Checks the first bytes of the file, and writes them where the file is new or was cut short before anything was saved.
+priv fn begin_file(mut s: State) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
+    let path = s.save.name.clone()
+    let fd = s.save.fd
+    let size = s.save.size
+    let start = letters(MAGIC)
+    let magic = start.view_of()
+    let head = std.bytes.Bytes.zeroed(HEAD)
+    let first = if size < magic.len() { size } else { magic.len() }
+    let code = fetch(fd, mut head, 0, first)
+    if code != 0 {
+        bcache.net.say("BC_SAVE: cannot read ${path}: ${reason(code)}\n")
+        return false
+    }
+    if head.view_range(0, first) != magic[0..first] {
+        bcache.net.say("BC_SAVE: ${path} is not a bcache log, or its first bytes are damaged\n")
+        return false
+    }
+    if size >= magic.len() { return true }
+    let bad = try {
+        Disk.ftruncate(fd, 0)?
+        let (_, e) = pour(fd, magic)
+        if e != 0 { fail std.os.Errno { code: e } }
+        to_disk(fd)?
+        folder_to_disk(s.save.path)?
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+    if bad != 0 {
+        bcache.net.say("BC_SAVE: cannot write ${path}: ${reason(bad)}\n")
+        return false
+    }
+    s.save.size = magic.len()
+    true
+}
+/// What is at a place in the log. end: where the record after a whole one begins.
+priv enum SavedRecord { Whole { end: u64 }, Torn, Damaged, Unreadable { code: i32 } }
+/// Reads the record at `place` into `body`, and tells one that was cut short from one that is damaged.
+priv fn next_saved(fd: i32, place: u64, size: u64, mut head: std.bytes.Bytes, mut body: std.bytes.Bytes) -> SavedRecord needs { std.os.Libc } {
+    if size-place < HEAD { return .Torn }
+    let e = fetch(fd, mut head, place, HEAD)
+    if e != 0 { return .Unreadable { code: e } }
+    let h = head.view_of()
+    if std.bytes.load_u32_le(h, 16).to_u64() != std.hash.crc32c(h[0..16]).to_u64() {
+        let sector = (place/SECTOR+1)*SECTOR
+        if blank_from(fd, if sector < place+HEAD && sector < size { sector } else { place }, size) { return .Torn }
+        return .Damaged
+    }
+    let len = std.bytes.load_u64_le(h, 0)
+    if len > size-place-HEAD { return .Torn }
+    if body.len() < len { body = std.bytes.Bytes.zeroed(if len < PIECE { PIECE } else { len }) }
+    let f = fetch(fd, mut body, place+HEAD, len)
+    if f != 0 { return .Unreadable { code: f } }
+    if std.hash.xxh64(body.view_range(0, len), place) != std.bytes.load_u64_le(h, 8) {
+        // The length of the last record can reach the disk before all of its contents. What is missing then
+        // is zero to the end of the file from the start of a sector, and a record that was written ends in a line feed.
+        let end = place+HEAD+len
+        let sector = (end-1)/SECTOR*SECTOR
+        if blank_from(fd, if sector > place { sector } else { place }, size) { return .Torn }
+        return .Damaged
+    }
+    .Whole { end: place+HEAD+len }
+}
+/// Says why a record with sound bytes could not be run. The answer is false, for the server not to start.
+priv fn cannot_run(s: State, path: str, place: u64) -> bool needs { std.os.Libc } {
+    if s.r.missing != NONE {
+        bcache.net.say("BC_SAVE: ${path} uses database ${s.r.missing}, and there are only ${s.k.databases} here. Not starting, and the file is unchanged. Set BC_DATABASES to ${s.r.missing+1} or more.\n")
+        return false
+    }
+    damaged(path, place, "a command in it cannot be run")
+}
+
+// Whether only zero bytes remain, which some file systems leave after a power cut.
+priv fn blank_from(fd: i32, place: u64, size: u64) -> bool needs { std.os.Libc } {
+    let d=std.bytes.Bytes.zeroed(65536)
+    let at=place
+    while at < size {
+        let n=if size-at < 65536 { size-at } else { 65536 }
+        if fetch(fd,mut d,at,n) != 0 { return false }
+        for x in d.view_range(0,n) { if x != 0 { return false } }
+        at += n
+    }
+    true
+}
+
+priv fn cut_short(mut s: State, place: u64) -> bool needs { std.os.Libc, Disk } {
+    let path=s.save.name.clone()
+    let lost=s.save.size-place
+    let bad=try { Disk.ftruncate(s.save.fd,place.to_i64())?; to_disk(s.save.fd)?; 0i32 } catch { std.os.Errno { code } => code }
+    if bad != 0 { bcache.net.say("BC_SAVE: cannot shorten ${path}: ${reason(bad)}\n"); return false }
+    bcache.net.say("BC_SAVE: ${path} ended in the middle of a record. Its last ${lost} bytes were cut off and the rest was loaded.\n")
+    s.save.size=place
+    true
+}
+priv fn damaged(path: str, place: u64, what: str) -> bool needs { std.os.Libc } {
+    bcache.net.say("BC_SAVE: ${path} is damaged at byte ${place}: ${what}. Not starting, and the file is unchanged. Restore a copy, or cut the file to ${place} bytes to keep only what came before.\n")
+    false
+}
+
+// Whether the server writes this command to the log. Others are written as what they did.
+priv fn logged(x: Spec, n: u64) -> bool {
+    match command_name(x) {
+        "set" => n == 3 || n == 5,
+        "select" => n == 2,
+        "function" => n >= 2, // LOAD, DELETE and FLUSH
+        "multi" | "exec" => n == 1, // they hold together what a follower must run at once
+        _ => x.writes && !x.turns && !x.unlogged,
+    }
+}
+// A whole vector set, as `vectors_portion` writes it, a compressed bitmap, or a stream that remembers names, as `exactly` does: the only RESTOREs in a log. And slots whose keys go.
+priv fn whole_piece(d: [u8], a: std.Vec<u64>, n: u64) -> bool { (n == 4 && eq(arg(d,a,0),"restore") && arg(d,a,2) == b"0" && arg(d,a,3).len() > 0 && (arg(d,a,3)[0].to_u64() == T_MODULE || arg(d,a,3)[0].to_u64() == T_STREAM_ONCE || arg(d,a,3)[0].to_u64() == T_BITMAP)) || (n > 4 && eq(arg(d,a,0),"trimslots")) }
+priv fn line_ends(d: [u8], at: u64) -> bool { at+1 < d.len() && d[at] == 13 && d[at+1] == 10 }
+// A count or length in the log, written without a sign or leading zeros. 0 when it is anything else.
+priv fn num(d: [u8]) -> u64 {
+    if d.len() == 0 || d.len() > 12 || (d[0] == 48 && d.len() > 1) { return 0 }
+    let x: u64 = 0
+    for c in d { if c < 48 || c > 57 { return 0 }; x = x*10+c.to_u64()-48 }
+    x
+}
+// Whether SELECT asks for a database that this server does not have.
+priv fn beyond_last(s: State, d: [u8], a: std.Vec<u64>, n: u64) -> bool { n == 2 && eq(arg(d,a,0),"select") && num(arg(d,a,1)) >= s.k.databases }
+// Runs the commands in a record. False when one is malformed, is not one the server writes, or fails.
+priv fn replay(d: [u8], mut a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes) -> bool needs { Lua, Outside } {
+    let inside=false // between MULTI and EXEC
+    s.client.entered=true // the log is the server's own; each client's own flag is read before its commands
+    let pos: u64 = 0
+    while pos < d.len() {
+        let end=d.find_byte(pos,d.len(),13)
+        if d[pos] != 42 || !line_ends(d,end) { return false }
+        let n=num(d[pos+1..end])
+        if n == 0 || n > ANY { return false }
+        pos=end+2
+        a.clear()
+        for _ in 0..n {
+            if pos >= d.len() || d[pos] != 36 { return false }
+            let e=d.find_byte(pos,d.len(),13)
+            if !line_ends(d,e) { return false }
+            let len=num(d[pos+1..e])
+            if len == 0 && (e != pos+2 || d[pos+1] != 48) { return false }
+            if len > d.len() || !line_ends(d,e+2+len) { return false }
+            a.push(e+2)
+            a.push(e+2+len)
+            pos=e+4+len
+        }
+        let .Some(x) = any_command(s.commands,arg(d,a,0)) else { return false }
+        if !logged(x,n) && !whole_piece(d,a,n) { return false }
+        if n == 5 && eq(arg(d,a,0),"set") && !eq(arg(d,a,3),"pxat") { return false }
+        if eq(arg(d,a,0),"multi") || eq(arg(d,a,0),"exec") {
+            if n > 1 || eq(arg(d,a,0),"exec") != inside { return false }
+            inside=!inside
+            continue
+        }
+        if beyond_last(s,d,a,n) { s.r.missing=num(arg(d,a,1)); return false }
+        out.clear()
+        let _ = run(d,a,n,mut s,mut out,0)
+        if out.len() == 0 || out.view_of()[0] == 45 { return false }
+    }
+    !inside
+}
+
+// ---- running
+
+/// When both files fail, Redis reports the snapshot error first.
+priv fn unsaved(s: State) -> str {
+    if unsafe_now(s) { return UNSNAPPED }
+    "-MISCONF Errors writing to the AOF file: ${reason(s.save.error)}\r\n"
+}
+
+/// Refuse writes that cannot be persisted or replicated.
+priv fn check_durability(s: State) fails { Refused } {
+    if s.save.error != 0 || unsafe_now(s) { fail Refused { reply: unsaved(s) } }
+    if lonely(s) { fail Refused { reply: LONELY_WRITE } }
+}
+
+/// A client command checks storage before the replica's read-only policy.
+priv fn check_writable(s: State) fails { Refused } {
+    check_durability(s)?
+    if only_follows(s) { fail Refused { reply: READONLY } }
+}
+
+priv fn failing(mut s: State, code: i32, what: str, now: u64) needs { std.os.Libc } {
+    if s.save.error == 0 || now-s.save.said >= 30000 {
+        tell_log(s,WARNING,"${s.save.tag}: cannot ${what} ${s.save.name}: ${reason(code)}. Writes are refused until this works.\n")
+        s.save.said=now
+    }
+    s.save.error=code
+    s.save.retry=now+RETRY
+}
+
+// Between two rounds: writes what the last one did, then lets its replies go. False when the server
+// must stop, because writes that were promised to be on disk are not.
+priv fn tend(mut s: State, mut net: bcache.net.Net, pace: i64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    let now=bcache.net.ms()
+    if !gather_effects(mut s) { return false }
+    if s.fx.out.len() > 0 {
+        s.fx.messages=false
+        s.fx.out.clear()
+        s.aof.replay.measured = 0
+        if s.fx.out.cap() > 4*PIECE { s.fx.out=std.bytes.Bytes.new() }
+    }
+    s.save.told=0
+    if s.save.error == 0 || now >= s.save.retry { put_down(mut s,now) }
+    if s.save.error != 0 && s.save.sync == Sync.Always {
+        bcache.net.say("${s.save.tag}: stopping, because ${if s.save.plain { "appendfsync" } else { "BC_SYNC" }} is always and a write was not saved.\n")
+        return false
+    }
+    if s.r.waits > 0 { settle_waits(mut s); deliver(mut s,mut net) }
+    let good=steady(mut s)
+    bcache.net.settle(mut net,good && s.save.held.len() == 0)
+    if !s.l.busy && !s.save.plain { rewriting(mut s,now) }
+    bcache.net.bound(mut net,if pace >= 0 { pace } else if s.copy.busy { 0 } else if s.save.error != 0 { RETRY.to_i64() } else if s.save.dirty && s.save.sync == Sync.Second && !calm_now(s) { until(s.save.synced+RETRY,bcache.net.ms()) } else { -1 })
+    true
+}
+// Whether syncs wait for the copy of the process that writes a base file or a snapshot: no-appendfsync-on-rewrite.
+priv fn calm_now(s: State) -> bool { s.aof.calm && s.save.plain && twin_out(s) }
+priv fn until(at: u64, now: u64) -> i64 { if at > now { (at-now).to_i64() } else { 0 } }
+
+/// Writes what is held, and syncs the file when a sync is due.
+priv fn put_down(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if s.save.held.len() > 0 && !write_held(mut s, now) { return }
+    if s.save.suspect || calm_now(s) { return }
+    if sync_due(s, now) && !sync_file(mut s, now) { return }
+    // Syncing the current file cannot repair an earlier segment. Keep
+    // the write error and the last confirmed offset until the new base lands.
+    if s.aof.doubt { return }
+    if !s.save.dirty { landed(mut s) }
+    working(mut s)
+}
+/// False when some of what is held stays held: the write failed, or DEBUG holds it back.
+priv fn write_held(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
+    // What DEBUG asks for.
+    if s.dbg.stalled { return false }
+    if s.dbg.doze > 0 { Disk.nap(s.dbg.doze.to_u32()) }
+    if s.dbg.broken {
+        failing(mut s, std.os.EIO, "write", now)
+        return false
+    }
+    let start = std.perf.now_ns()
+    let (done, code) = pour(s.save.fd, s.save.held.view_of())
+    spike_since(mut s, "aof-write", start)
+    spike_since(mut s, if twin_out(s) { "aof-write-active-child" } else { "aof-write-alone" }, start)
+    if done > 0 { s.save.dirty = true }
+    if code != 0 {
+        take_back(mut s, done)
+        failing(mut s, code, "write", now)
+        return false
+    }
+    s.save.size += done
+    s.save.held.clear()
+    s.aof.at = s.fx.db
+    s.aof.torn = false
+    if s.save.held.cap() > 4*PIECE { s.save.held = std.bytes.Bytes.new() }
+    true
+}
+/// Takes half a record back out of the file. Where that fails too, the rest goes after it later.
+priv fn take_back(mut s: State, done: u64) needs { Disk } {
+    let back = done == 0 || try { Disk.ftruncate(s.save.fd, s.save.size.to_i64())?; true } catch { std.os.Errno { code: _ } => false }
+    if back { return }
+    s.aof.torn = true
+    s.save.held.consume(done)
+    s.save.size += done
+}
+priv fn sync_due(s: State, now: u64) -> bool {
+    s.save.dirty && (s.save.sync == Sync.Always || s.save.error != 0 || (s.save.sync == Sync.Second && now >= s.save.synced+RETRY))
+}
+/// False when the sync failed, after which what the file holds is not known.
+priv fn sync_file(mut s: State, now: u64) -> bool needs { std.os.Libc, Drive, bcache.net.Mac } {
+    let start = std.perf.now_ns()
+    let code = try { Drive.sync(s.save.fd)?; if s.save.folder { folder_to_disk(s.save.path)? }; 0i32 } catch { std.os.Errno { code: c } => c }
+    spike_since(mut s, if s.save.sync == Sync.Always { "aof-fsync-always" } else { "aof-fsync" }, start)
+    if code != 0 {
+        s.save.suspect = true
+        failing(mut s, code, "sync", now)
+        return false
+    }
+    s.save.folder = false
+    s.save.dirty = false
+    s.save.synced = now
+    true
+}
+// Everything so far is on the disk.
+priv fn landed(mut s: State) {
+    // Commands without a base file are worth nothing after a restart.
+    if s.save.plain && s.aof.stand != Stand.On { return }
+    s.save.safe=s.save.records
+    if s.save.reach != s.r.offset { s.save.reach=s.r.offset; if s.r.wanted && follows(s) { s.r.wanted=false; s.r.ack=true } }
+}
+// Whether this server has that much on its disk. Before the first base file is there, a restart finds nothing.
+priv fn is_safe(s: State, record: u64) -> bool { s.save.safe >= record && s.aof.stand != Stand.Waiting }
+priv fn working(mut s: State) needs { std.os.Libc } {
+    if s.save.error == 0 { return }
+    s.save.error=0
+    tell_log(s,WARNING,"${s.save.tag}: ${s.save.name} can be written again. Writes are accepted.\n")
+}
+
+// The persistence part of INFO.
+priv fn save_info(s: State, mut t: std.bytes.Bytes) {
+    let c=s.aof.child != 0 || (s.copy.busy && !s.copy.away)
+    let wanted=s.copy.wanted || s.aof.wanted
+    line_of(mut t,"loading",if s.z.filling.on { 1 } else { 0 })
+    line_of(mut t,"async_loading",0)
+    snapshot_info(s,mut t)
+    line_of(mut t,"aof_enabled",if s.save.on || s.aof.stand != Stand.Off { 1 } else { 0 })
+    line_of(mut t,"aof_rewrite_in_progress",if c { 1 } else { 0 })
+    line_of(mut t,"aof_rewrite_scheduled",if wanted { 1 } else { 0 })
+    t.push_str("aof_last_rewrite_time_sec:"); if s.copy.took == NONE { t.push_str("-1") } else { t.push_u64(s.copy.took/1000) }
+    t.push_str("\r\naof_current_rewrite_time_sec:"); if c { t.push_u64(gone_by(s.k.wall,s.copy.began)/1000000) } else { t.push_str("-1") }
+    t.push_str("\r\naof_last_bgrewrite_status:"); t.push_str(if s.copy.ok { "ok" } else { "err" }); t.push_str("\r\n")
+    line_of(mut t,"aof_last_cow_size",s.own.rewrite)
+    line_of(mut t,"aof_rewrites",s.copy.count)
+    line_of(mut t,"aof_rewrites_consecutive_failures",s.copy.failures)
+    t.push_str("aof_last_write_status:"); t.push_str(if s.save.error == 0 { "ok" } else { "err" }); t.push_str("\r\n")
+    line_of(mut t,"backup_in_progress",if backing_up(s) { 1 } else { 0 })
+    line_of(mut t,"module_fork_in_progress",0)
+    line_of(mut t,"module_fork_last_cow_size",0)
+    if !keeps_log(s) { filling_info(s,mut t); return }
+    line_of(mut t,"aof_current_size",s.save.size+s.aof.rest)
+    line_of(mut t,"aof_base_size",s.save.root)
+    line_of(mut t,"aof_pending_rewrite",if wanted { 1 } else { 0 })
+    line_of(mut t,"aof_buffer_length",s.save.held.len()+s.fx.out.len()-s.save.told)
+    // Syncs are done between rounds, so none is ever pending or late.
+    line_of(mut t,"aof_pending_bio_fsync",0)
+    line_of(mut t,"aof_delayed_fsync",0)
+    if s.aof.yes { line_of(mut t, "aof_cmd_duration", s.aof.replay.micros) }
+    filling_info(s,mut t)
+}
+priv fn line_of(mut t: std.bytes.Bytes, name: str, v: u64) { t.push_str(name); t.push_str(":"); t.push_u64(v); t.push_str("\r\n") }

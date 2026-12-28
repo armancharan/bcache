@@ -1,0 +1,176 @@
+namespace bcache;
+
+// MIGRATE sends RESTORE payloads using the oldest format each value requires.
+
+// ---- moving keys
+
+// MIGRATE. The keys go once the current round is over, and the client waits until then.
+priv fn migrate(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let copy=false
+    let replace=false
+    let login=std.bytes.Bytes.new()
+    let first: u64 = 3
+    let last: u64 = 4
+    let j: u64 = 6
+    while j < n {
+        let o=arg(d,a,j)
+        if eq(o,"copy") { copy=true }
+        else if eq(o,"replace") { replace=true }
+        else if eq(o,"auth") && j+1 < n { j += 1; login.clear(); array(mut login,2); word(mut login,"AUTH"); bulk(mut login,arg(d,a,j)) }
+        else if eq(o,"auth2") && j+2 < n { j += 2; login.clear(); array(mut login,3); word(mut login,"AUTH"); bulk(mut login,arg(d,a,j-1)); bulk(mut login,arg(d,a,j)) }
+        else if eq(o,"keys") {
+            if arg(d,a,3).len() > 0 { say_fault(mut out,"When using MIGRATE KEYS option, the key argument must be set to the empty string"); return }
+            first=j+1
+            last=n
+            break
+        } else { out.push_str(SYNTAX); return }
+        j += 1
+    }
+    let .Some(limit) = int(arg(d,a,5)) else { out.push_str(NOT_INT); return }
+    let .Some(db) = int(arg(d,a,4)) else { out.push_str(NOT_INT); return }
+    let port=int(arg(d,a,2)) ?? 0
+    let keys=std.Vec.new<std.Vec<u8>>()
+    let found=s.k.tallies.found
+    let absent=s.k.tallies.absent
+    for i in first..last { if live(mut s.k,arg(d,a,i),now) != NONE { keys.push(owned(arg(d,a,i))) } else { tell(mut s.k,TELL_MISS,"keymiss",arg(d,a,i)) } }
+    // Count the source lookup, not later work to send the values.
+    s.f.hits=s.f.hits+(s.k.tallies.found-found)
+    s.f.misses=s.f.misses+(s.k.tallies.absent-absent)
+    if keys.len() == 0 { out.push_str("+NOKEY\r\n"); return }
+    if port == 0 { out.push_str("-IOERR error or timeout connecting to the client\r\n"); return }
+    if port < 0 || port > 65535 { say_fault(mut out,"Invalid port"); return }
+    if s.tx.whole || waiting(s) { say_fault(mut out,"MIGRATE cannot be used inside a transaction"); return }
+    if !wait_for(mut s,.Server,false,1,0,0,now) { return }
+    s.c.jobs.push(Move { id: s.client.id, from: s.client.db, db, host: text_at(d,a,1), port: port.to_u64(), limit: if limit <= 0 { 1000 } else { limit.to_u64() }, copy, replace, login: move login, keys: move keys })
+}
+priv fn carry(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, std.os.Libc, bcache.net.Mac, std.sys.Dns } {
+    if s.c.line >= 0 && now > s.c.line_used+10000 { bcache.net.part(mut net,s.c.line); s.c.line=-1 }
+    if s.c.jobs.len() == 0 || s.z.paused { return }
+    let jobs=std.Vec.new<Move>()
+    std.mem.swap(mut jobs,mut s.c.jobs)
+    for k in 0..jobs.len() {
+        let at=NONE
+        for w in 0..s.b.waits.len() { if s.b.waits[w].id == jobs[k].id && waits_without_keys(s.b.waits[w].reason) { at=w } }
+        if at == NONE { continue } // the client went
+        let out=std.bytes.Bytes.new()
+        carry_one(mut s,mut net,jobs[k],mut out,now)
+        answer_wait(mut s,at,s.save.on,move out)
+    }
+}
+priv fn carry_one(mut s: State, mut net: bcache.net.Net, m: Move, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside, std.os.Libc, bcache.net.Mac, std.sys.Dns } {
+    s.client.db=m.from
+    turn_to(mut s.k,m.from)
+    let .Some(shipment) = restore_commands(mut s,m,mut out,now) else { return }
+    if shipment.sent.len() == 0 { out.push_str("+NOKEY\r\n"); return }
+    let .Some(at) = whereabouts(m.host) else { out.push_str("-IOERR error or timeout connecting to the client\r\n"); return }
+    let .Some(head) = open_target(mut s,mut net,at,m,mut out) else { return }
+    // A new connection would need setup again. Never retry RESTORE by itself in that case.
+    let got=ask_target(mut s,mut net,at,m,shipment.commands.view_of(),shipment.sent.len(),head == 0,mut out)
+    if m.login.len() > 0 { close_target(mut s,mut net) }
+    let .Some((answer, received))=got else { return }
+    s.c.line_used=now
+    let lines=std.text.split(answer.to_str() ?? "","\r\n")
+    if received > shipment.sent.len() || lines.len() < received { close_target(mut s,mut net); target_error(mut out,""); return }
+    let trouble=delete_moved(mut s,m,shipment.sent,lines,received,now)
+    if trouble != "" { target_error(mut out,trouble) }
+    else if received < shipment.sent.len() { out.push_str(TARGET_READ_ERROR) }
+    else { out.push_str("+OK\r\n") }
+}
+// The commands that put keys back together at the target, and the places in the MIGRATE of the keys that they are for.
+priv struct Shipment { priv commands: std.bytes.Bytes, priv sent: std.Vec<u64> }
+// None when a value is too large, which the client is told.
+priv fn restore_commands(mut s: State, m: Move, mut out: std.bytes.Bytes, now: u64) -> Option<Shipment> {
+    let commands=std.bytes.Bytes.new()
+    let sent=std.Vec.new<u64>()
+    for i in 0..m.keys.len() {
+        let r=live(mut s.k,m.keys[i],now)
+        if r == NONE { continue }
+        let e=std.bytes.Bytes.new()
+        put_payload(mut e,s,r)
+        if e.len() > MAX_VALUE { say_fault(mut out,"a key is too large to be moved"); return .None }
+        array(mut commands,if m.replace { 5 } else { 4 })
+        word(mut commands,if s.c.on { "RESTORE-ASKING" } else { "RESTORE" }); bulk(mut commands,m.keys[i]); word(mut commands,"${if expiry(s.k,r) == 0 { 0 } else if expiry(s.k,r) > now { expiry(s.k,r)-now } else { 1 }}"); bulk(mut commands,e.view_of())
+        if m.replace { word(mut commands,"REPLACE") }
+        sent.push(i)
+    }
+    .Some(Shipment { commands: move commands, sent: move sent })
+}
+// Logs in at the target and selects the database, where either is needed. Gives the count of commands that took.
+// None when the target did not accept them, which the client is told: RESTORE must not be sent then.
+priv fn open_target(mut s: State, mut net: bcache.net.Net, at: bcache.net.At, m: Move, mut out: std.bytes.Bytes) -> Option<u64> needs { bcache.net.Mac, std.os.Libc } {
+    let to="${m.host}:${m.port}"
+    if s.c.line_to != to { bcache.net.part(mut net,s.c.line); s.c.line=-1; s.c.line_to=to }
+    let setup=std.bytes.Bytes.new()
+    setup.push_bytes(m.login.view_of())
+    let chooses=m.db != 0 || (s.c.line >= 0 && s.c.line_db != 0)
+    if chooses { setup.push_bytes(words(["SELECT","${m.db}"]).view_of()) }
+    let head=(if m.login.len() > 0 { 1u64 } else { 0 })+(if chooses { 1 } else { 0 })
+    if head > 0 {
+        let .Some((reply, received))=ask_target(mut s,mut net,at,m,setup.view_of(),head,true,mut out) else { return .None }
+        if received < head { out.push_str(TARGET_READ_ERROR); return .None }
+        let lines=std.text.split(reply.to_str() ?? "","\r\n")
+        for i in 0..head {
+            if i >= lines.len() || lines[i] != "+OK" {
+                close_target(mut s,mut net)
+                target_error(mut out,if i < lines.len() { lines[i].clone() } else { "" })
+                return .None
+            }
+        }
+    }
+    s.c.line_db=m.db
+    .Some(head)
+}
+// Deletes the keys that the target says it has, unless they were to be copied. Gives the first error, "" for none.
+priv fn delete_moved(mut s: State, m: Move, sent: std.Vec<u64>, replies: std.Vec<str>, received: u64, now: u64) -> str needs { Lua, Outside } {
+    let trouble=""
+    let words_out=std.bytes.Bytes.new()
+    let ends=std.Vec.new<u64>()
+    put_word(mut words_out,mut ends,letters("DEL").view_of())
+    // Keep unacknowledged keys here even if the destination might have received them.
+    for i in 0..received {
+        let r=replies[i].clone()
+        if r == "+OK" { put_word(mut words_out,mut ends,m.keys[sent[i]]) } else if trouble == "" { trouble=if r == "" { "-" } else { r } }
+    }
+    if !m.copy && ends.len() > 2 {
+        let whole=s.tx.whole
+        s.tx.whole=true
+        let done=std.bytes.Bytes.new()
+        run_inside(words_out.view_of(),ends,ends.len()/2,mut s,mut done,now)
+        s.tx.whole=whole
+    }
+    trouble
+}
+
+priv const TARGET_WRITE_ERROR: str = "-IOERR error or timeout writing to target instance\r\n"
+priv const TARGET_READ_ERROR: str = "-IOERR error or timeout reading to target instance\r\n"
+
+/// A stale cached connection can be reopened before the first reply.
+/// A timeout leaves the result unknown, so never repeat the operation.
+priv fn ask_target(mut s: State, mut net: bcache.net.Net, at: bcache.net.At, m: Move, request: [u8], count: u64, retry: bool, mut out: std.bytes.Bytes) -> Option<(std.bytes.Bytes, u64)> needs { bcache.net.Mac, std.os.Libc } {
+    let cached = s.c.line >= 0
+    let got = bcache.net.exchange(mut net, mut s.c.line, at, m.port, m.host, request, count, m.limit)
+    if cached && retry && (got is .Unsent || got is .Silent) {
+        got = bcache.net.exchange(mut net, mut s.c.line, at, m.port, m.host, request, count, m.limit)
+    }
+    match got {
+        .Answered { words, count } => return .Some((move words, count)),
+        .Unreachable => out.push_str("-IOERR error or timeout connecting to the client\r\n"),
+        .Unsent => out.push_str(TARGET_WRITE_ERROR),
+        .Silent => out.push_str(TARGET_READ_ERROR),
+        .TimedOut { writing } => out.push_str(if writing { TARGET_WRITE_ERROR } else { TARGET_READ_ERROR }),
+    }
+    .None
+}
+
+/// Discard the session with its authentication and selected database.
+priv fn close_target(mut s: State, mut net: bcache.net.Net) needs { bcache.net.Mac, std.os.Libc } {
+    bcache.net.part(mut net, s.c.line)
+    s.c.line = -1
+    s.c.line_db = 0
+}
+
+priv fn target_error(mut out: std.bytes.Bytes, message: str) {
+    out.push_str("-ERR Target instance replied with error: ")
+    out.push_str(if message.len() > 1 { message[1..message.len()] } else { "nothing" })
+    out.push_str("\r\n")
+}

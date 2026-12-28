@@ -1,0 +1,378 @@
+namespace bcache;
+
+// The members of a large hash or set. Rows sit side by side in no order: removal moves the last row into the gap.
+// Rows and slots stand in chunks: a growing collection never copies all its rows, and the chunks that it gives back
+// serve again, while the allocator keeps hold of large blocks that are freed.
+// Names and values share pages as in table_pages.blood, but without heads: the name says which row an entry is.
+// Slots find rows as in table.blood, but they grow by a half or a third at a time, so that few of them are spare.
+
+// Every whole chunk takes PAGE_MOST bytes, as a page does, so that any of them fits where another was freed.
+priv const CHUNK_ROWS: u64 = 2730
+priv const CHUNK_SLOTS: u64 = 8190
+// The length of an entry that has a page to itself.
+priv const OWN_PAGE: u16 = 65535
+// An entry that has gone holds this in place of the length of its name, then what it took in two bytes.
+priv const GONE: u8 = 255
+priv const GONE_SIZE: u64 = 3
+priv const MEMBER_SLOTS_LEAST: u64 = 8
+// How many old slots move with each change.
+priv const MEMBER_MIGRATE: u64 = 32
+
+/// mark: the hash of the name. page, at: where the entry stands. len: how long it is, or OWN_PAGE.
+/// An entry is its name, packed as in pack.blood, then its value. With a page to itself, it says the length of the
+/// name in four bytes instead.
+@derive(Copy)
+priv struct MemberRow { priv mark: u32, priv page: u32, priv at: u16, priv len: u16 }
+/// bytes: what the chunks take, for the memory count.
+priv struct Chunks { priv all: std.Vec<std.Vec<MemberRow>>, priv count: u64, priv bytes: u64 }
+/// all: each holds a row's number plus one, below as many bits of its name's hash as fit.
+/// bytes: what they take, for the memory count.
+/// A name's own slot follows from the high bits of its hash, so that the count can be any number.
+priv struct Slots { priv all: std.Vec<std.Vec<u32>>, priv count: u64, priv bits: u32, priv bytes: u64 }
+/// taken: the slots that are not empty.
+priv struct Members {
+    priv seed: std.crypto.SipKey, priv rows: Chunks, priv pages: EntryPages,
+    priv slots: Slots, priv old: Slots, priv migrate_at: u64, priv taken: u64,
+}
+
+@inline(always)
+priv fn row_at(rows: Chunks, i: u64) -> MemberRow { rows.all[i/CHUNK_ROWS][i%CHUNK_ROWS] }
+@inline(always)
+priv fn set_row(mut rows: Chunks, i: u64, m: MemberRow) { rows.all[i/CHUNK_ROWS][i%CHUNK_ROWS]=m }
+priv fn add_member(mut rows: Chunks, x: MemberRow) {
+    let c=rows.count/CHUNK_ROWS
+    if c == rows.all.len() { rows.all.push(std.Vec.new<MemberRow>()) }
+    let cap=rows.all[c].cap()
+    if rows.all[c].len() == cap {
+        // Behind many whole chunks, another costs little. The first ones grow as they fill.
+        let wide=std.Vec.with_capacity<MemberRow>(if c >= 8 { CHUNK_ROWS } else { std.num.min(CHUNK_ROWS,cap+cap/2+8) })
+        wide.append_copy(rows.all[c])
+        rows.bytes += block(wide.cap()*12)-block(cap*12)
+        rows.all[c]=move wide
+    }
+    rows.all[c].push(x)
+    rows.count += 1
+}
+priv fn drop_last(mut rows: Chunks) {
+    rows.count -= 1
+    let c=rows.count/CHUNK_ROWS
+    rows.all[c].truncate(rows.count%CHUNK_ROWS)
+    if rows.all[c].len() == 0 { rows.bytes -= block(rows.all[c].cap()*12); let _ = rows.all.try_pop() }
+}
+
+priv fn no_slots() -> Slots { Slots { all: std.Vec.new<std.Vec<u32>>(), count: 0, bits: 0, bytes: 0 } }
+/// Enough slots for so many rows to fill three quarters of them at most: a power of two, or one and a half.
+priv fn member_slots(n: u64) -> Slots {
+    let size=MEMBER_SLOTS_LEAST
+    while size/4*3 < n { size=if (size&(size-1)) == 0 { size/2*3 } else { size/3*4 } }
+    let bits=0u32
+    while (1u64<<bits.to_u64()) < size { bits += 1 }
+    let all=std.Vec.with_capacity<std.Vec<u32>>((size+CHUNK_SLOTS-1)/CHUNK_SLOTS)
+    let left=size
+    let bytes=block(all.cap()*24)
+    while left > 0 {
+        let chunk=std.Vec.filled<u32>(std.num.min(left,CHUNK_SLOTS),0)
+        left -= chunk.len()
+        bytes += block(chunk.cap()*4)
+        all.push(move chunk)
+    }
+    Slots { all: move all, count: size, bits, bytes }
+}
+@inline(always)
+priv fn slot_at(s: Slots, at: u64) -> u32 { s.all[at/CHUNK_SLOTS][at%CHUNK_SLOTS] }
+@inline(always)
+priv fn write_slot(mut s: Slots, at: u64, x: u32) { s.all[at/CHUNK_SLOTS][at%CHUNK_SLOTS]=x }
+@inline(always)
+priv fn home_of(size: u64, h: u32) -> u64 { (h.to_u64()*size)>>32 }
+@inline(always)
+priv fn slot_value(s: Slots, h: u32, i: u64) -> u32 { (h<<s.bits)|(i+1).to_u32() }
+@inline(always)
+priv fn slot_row(s: Slots, x: u32) -> u64 { (x.to_u64()&((1u64<<s.bits.to_u64())-1))-1 }
+
+priv fn new_members(seed: std.crypto.SipKey, first: u64) -> Members {
+    Members {
+        seed, rows: Chunks { all: std.Vec.new<std.Vec<MemberRow>>(), count: 0, bytes: 0 }, pages: no_pages(),
+        slots: if first > 0 { member_slots(first) } else { no_slots() }, old: no_slots(), migrate_at: 0, taken: 0,
+    }
+}
+/// What it takes without names and values.
+priv fn frame(t: Members) -> u64 { t.rows.bytes+block(t.rows.all.cap()*24)+t.slots.bytes+t.old.bytes }
+/// What a member's name and value take, for the memory count.
+priv fn member_bytes(t: Members, i: u64) -> u64 {
+    let m=row_at(t.rows,i)
+    if m.len == OWN_PAGE { block(t.pages.all[m.page.to_u64()].data.cap()) } else { member_room(m) }
+}
+// What an entry takes on its page: enough to say so once it has gone.
+@inline(always)
+priv fn member_room(m: MemberRow) -> u64 { std.num.max(m.len.to_u64(),GONE_SIZE) }
+/// How long a member's name and value are together.
+priv fn member_len(t: Members, i: u64) -> u64 { member_name_in(t,i).len()+member_value(t,i).len() }
+priv fn weigh(t: Members) -> u64 {
+    let n=frame(t)
+    for i in 0..t.rows.count { n += member_bytes(t,i) }
+    n
+}
+
+@inline(always)
+priv fn member_name_in(t: Members, i: u64) -> [u8] from { t } {
+    let m=row_at(t.rows,i)
+    if m.len == OWN_PAGE { return long_name(t.pages.all[m.page.to_u64()].data) }
+    body(t.pages.all[m.page.to_u64()].data,m.at.to_u64())
+}
+priv fn long_name(d: [u8]) -> [u8] from { d } { d[4..4+std.bytes.load_u32_le(d,0).to_u64()] }
+@inline(always)
+priv fn member_value(t: Members, i: u64) -> [u8] from { t } {
+    let m=row_at(t.rows,i)
+    let q=m.page.to_u64()
+    if m.len == OWN_PAGE { return t.pages.all[q].data[4+long_name(t.pages.all[q].data).len()..t.pages.all[q].data.len()] }
+    let at=m.at.to_u64()
+    t.pages.all[q].data[past(t.pages.all[q].data,at)..at+m.len.to_u64()]
+}
+
+/// The row that holds a name, or NONE.
+priv fn seek_member(t: Members, name: [u8]) -> u64 { if t.rows.count == 0 { NONE } else { seek_hashed(t,name,mark_of(t.seed,name)) } }
+/// The same when the name's hash is known. All tables of one server share a seed.
+priv fn seek_hashed(t: Members, name: [u8], h: u32) -> u64 {
+    if t.rows.count == 0 { return NONE }
+    let i=seek_among(t,t.slots,name,h)
+    if i != NONE || t.old.count == 0 { return i }
+    seek_among(t,t.old,name,h)
+}
+@inline
+priv fn seek_among(t: Members, s: Slots, name: [u8], h: u32) -> u64 {
+    let size=s.count
+    let at=home_of(size,h)
+    let mark=h<<s.bits
+    let most=1u32<<s.bits
+    loop {
+        let x=slot_at(s,at)
+        if x == 0 { return NONE }
+        if (x^mark) < most && x != MOVED_SLOT {
+            let i=slot_row(s,x)
+            if member_name_in(t,i) == name { return i }
+        }
+        at += 1
+        if at == size { at=0 }
+    }
+}
+// Which slot holds a row, whose name has this hash, or NONE.
+priv fn slot_holding(s: Slots, h: u32, i: u64) -> u64 {
+    let size=s.count
+    if size == 0 { return NONE }
+    let at=home_of(size,h)
+    let x=slot_value(s,h,i)
+    while slot_at(s,at) != x {
+        if slot_at(s,at) == 0 { return NONE }
+        at += 1
+        if at == size { at=0 }
+    }
+    at
+}
+// Takes the first slot that is free for a hash. Tells whether it was empty.
+priv fn fill_slot(mut s: Slots, h: u32, i: u64) -> bool {
+    let k=home_of(s.count,h)
+    let c=k/CHUNK_SLOTS
+    let at=k%CHUNK_SLOTS
+    let value=slot_value(s,h,i)
+    loop {
+        let end=s.all[c].len()
+        while at < end {
+            let x=s.all[c][at]
+            if x == 0 || x == MOVED_SLOT { s.all[c][at]=value; return x == 0 }
+            at += 1
+        }
+        c=if c+1 == s.all.len() { 0 } else { c+1 }
+        at=0
+    }
+}
+// Gives a row another number in the slot that holds it.
+priv fn renumber_slot(mut t: Members, h: u32, from: u64, to: u64) {
+    let at=slot_holding(t.slots,h,from)
+    if at != NONE { write_slot(mut t.slots,at,slot_value(t.slots,h,to)); return }
+    let at=slot_holding(t.old,h,from)
+    write_slot(mut t.old,at,slot_value(t.old,h,to))
+}
+@inline
+priv fn advance_members(mut t: Members) {
+    let size=t.old.count
+    if size == 0 { return }
+    let end=std.num.min(t.migrate_at+MEMBER_MIGRATE,size)
+    while t.migrate_at < end {
+        let x=slot_at(t.old,t.migrate_at)
+        if x != 0 && x != MOVED_SLOT {
+            let i=slot_row(t.old,x)
+            let h=row_at(t.rows,i).mark
+            if fill_slot(mut t.slots,h,i) { t.taken += 1 }
+            write_slot(mut t.old,t.migrate_at,MOVED_SLOT)
+        }
+        t.migrate_at += 1
+    }
+    if t.migrate_at == size { t.old=no_slots(); t.migrate_at=0 }
+}
+
+// Writes an entry. The mark is for the caller to fill in.
+priv fn place_member(mut p: EntryPages, name: [u8], value: [u8]) -> MemberRow {
+    let len=head_size(name.len())+name.len()+value.len()
+    if len > SHORT_MOST {
+        let data=std.Vec.with_capacity<u8>(4+name.len()+value.len())
+        data.resize_u8(4,0)
+        data.put_u32_le(0,name.len().to_u32())
+        data.push_bytes(name)
+        data.push_bytes(value)
+        let page=add_page(mut p,EntryPage { data: move data, used: 0, live: 0 })
+        return MemberRow { mark: 0, page: page.to_u32(), at: 0, len: OWN_PAGE }
+    }
+    let m=stand_member(mut p,len)
+    let spot=EntrySpot { page: m.page, at: m.at.to_u32(), room: 0 }
+    let from=write_packed(mut p,spot,0,name)
+    if value.len() > 0 { write_entry(mut p,spot,from,value) }
+    m
+}
+// Finds room for an entry on the page being filled.
+@inline
+priv fn stand_member(mut p: EntryPages, len: u64) -> MemberRow {
+    let room=std.num.max(len,GONE_SIZE)
+    let q=page_for(mut p,room)
+    let at=p.all[q].used
+    p.all[q].used += room
+    p.all[q].live += room
+    MemberRow { mark: 0, page: q.to_u32(), at: at.to_u16(), len: len.to_u16() }
+}
+// Gives back what an entry took, once its row stands elsewhere or has gone. Every other row must be in its place.
+priv fn free_member(mut t: Members, m: MemberRow) {
+    let q=m.page.to_u64()
+    if m.len == OWN_PAGE { t.pages.all[q].data=std.Vec.new<u8>(); t.pages.idle.push(m.page); return }
+    let room=member_room(m)
+    let at=m.at.to_u64()
+    t.pages.all[q].data[at]=GONE
+    t.pages.all[q].data[at+1]=(room%256).to_u8()
+    t.pages.all[q].data[at+2]=(room/256).to_u8()
+    t.pages.all[q].live -= room
+    if t.pages.all[q].live == 0 && q == t.pages.tail { t.pages.all[q].used=0; return }
+    if t.pages.all[q].used-t.pages.all[q].live > t.pages.all[q].data.len()/8*3 || t.pages.all[q].live == 0 { gather_members(mut t,q) }
+}
+// Moves what is left on a page to the page being filled.
+priv fn gather_members(mut t: Members, q: u64) {
+    let old=drop_page(mut t.pages,q)
+    let at=0u64
+    while at < old.used {
+        if old.data[at] == GONE { at += old.data[at+1].to_u64()+old.data[at+2].to_u64()*256; continue }
+        let i=row_standing(t,mark_of(t.seed,body(old.data,at)),q,at)
+        let was=row_at(t.rows,i)
+        let m=stand_member(mut t.pages,was.len.to_u64())
+        m.mark=was.mark
+        let len=was.len.to_u64()
+        let to=m.at.to_u64()
+        let _ = std.slice.copy_bytes(mut t.pages.all[m.page.to_u64()].data[to..to+len],old.data[at..at+len])
+        set_row(mut t.rows,i,m)
+        at += member_room(was)
+    }
+    // Only now, so that no entry moved above is taken for one that stood here.
+    t.pages.idle.push(q.to_u32())
+}
+// The row whose entry stands at a place, found by the hash of its name.
+priv fn row_standing(t: Members, h: u32, q: u64, at: u64) -> u64 {
+    let i=standing_among(t,t.slots,h,q,at)
+    if i != NONE { i } else { standing_among(t,t.old,h,q,at) }
+}
+priv fn standing_among(t: Members, s: Slots, h: u32, q: u64, at: u64) -> u64 {
+    let size=s.count
+    let k=home_of(size,h)
+    let mark=h<<s.bits
+    let most=1u32<<s.bits
+    loop {
+        let x=slot_at(s,k)
+        if x == 0 { return NONE }
+        if (x^mark) < most && x != MOVED_SLOT {
+            let i=slot_row(s,x)
+            let m=row_at(t.rows,i)
+            if m.page.to_u64() == q && m.at.to_u64() == at && m.len != OWN_PAGE { return i }
+        }
+        k += 1
+        if k == size { k=0 }
+    }
+}
+
+/// The rows of the names that have this hash.
+priv fn marked_rows(t: Members, h: u32) -> std.Vec<u64> {
+    let v=std.Vec.new<u64>()
+    rows_marked(t,t.slots,h,mut v)
+    if t.old.count > 0 { rows_marked(t,t.old,h,mut v) }
+    v
+}
+priv fn rows_marked(t: Members, s: Slots, h: u32, mut v: std.Vec<u64>) {
+    let k=home_of(s.count,h)
+    loop {
+        let x=slot_at(s,k)
+        if x == 0 { return }
+        if x != MOVED_SLOT { let i=slot_row(s,x); if row_at(t.rows,i).mark == h { v.push(i) } }
+        k += 1
+        if k == s.count { k=0 }
+    }
+}
+
+/// Adds a member. Its name must be missing.
+priv fn insert_member(mut t: Members, name: [u8], value: [u8]) -> u64 {
+    advance_members(mut t)
+    let i=t.rows.count
+    let h=mark_of(t.seed,name)
+    if t.slots.count/4*3 < t.taken+1 {
+        // Slots that members have left count too. Room for some more keeps the next time far enough away.
+        let wide=member_slots(i+i/8+1)
+        t.old=std.mem.replace(mut t.slots,move wide)
+        t.migrate_at=0
+        t.taken=0
+    }
+    let m=place_member(mut t.pages,name,value)
+    m.mark=h
+    add_member(mut t.rows,m)
+    if fill_slot(mut t.slots,h,i) { t.taken += 1 }
+    i
+}
+/// Replaces a member's value. One of the same length is written over the old one.
+priv fn refill_member(mut t: Members, i: u64, value: [u8]) {
+    advance_members(mut t)
+    let was=row_at(t.rows,i)
+    if was.len != OWN_PAGE && member_value(t,i).len() == value.len() {
+        let end=was.at.to_u64()+was.len.to_u64()
+        let _ = std.slice.copy_bytes(mut t.pages.all[was.page.to_u64()].data[end-value.len()..end],value)
+        return
+    }
+    let name=owned(member_name_in(t,i))
+    let m=place_member(mut t.pages,name,value)
+    m.mark=was.mark
+    set_row(mut t.rows,i,m)
+    free_member(mut t,was)
+}
+/// Removes a member. The last row takes its number.
+priv fn remove_member(mut t: Members, i: u64) {
+    advance_members(mut t)
+    let was=row_at(t.rows,i)
+    let from=slot_holding(t.slots,was.mark,i)
+    if from != NONE { t.taken -= leave_slot(mut t.slots,from) } else { let at=slot_holding(t.old,was.mark,i); write_slot(mut t.old,at,MOVED_SLOT) }
+    let end=t.rows.count-1
+    if i != end {
+        let m=row_at(t.rows,end)
+        renumber_slot(mut t,m.mark,end,i)
+        set_row(mut t.rows,i,m)
+    }
+    drop_last(mut t.rows)
+    free_member(mut t,was)
+}
+// Marks a slot as left. Before an empty one, those that were left empty too: nobody has to look past them.
+priv fn leave_slot(mut s: Slots, from: u64) -> u64 {
+    let k=from
+    write_slot(mut s,k,MOVED_SLOT)
+    if slot_at(s,if k+1 == s.count { 0 } else { k+1 }) != 0 { return 0 }
+    let many=0u64
+    while slot_at(s,k) == MOVED_SLOT { write_slot(mut s,k,0); many += 1; k=if k == 0 { s.count-1 } else { k-1 } }
+    many
+}
+/// Finds rows by as many slots as they need, once most have gone. The rows keep their order, which a scan depends on.
+priv fn shorten_members(mut t: Members) {
+    t.slots=member_slots(t.rows.count)
+    t.old=no_slots()
+    t.migrate_at=0
+    t.taken=t.rows.count
+    for i in 0..t.rows.count { let h=row_at(t.rows,i).mark; let _ = fill_slot(mut t.slots,h,i) }
+}

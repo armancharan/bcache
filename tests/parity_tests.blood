@@ -1,0 +1,426 @@
+// What Redis's own tests showed to be missing: rules about memory, followers and scripts, beside a real Redis, and
+// moving from Redis to bcache while both run.
+namespace bcache.parity;
+
+test "memory limits, lost leaders and too few followers refuse the same commands as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let library = "'#!lua name=l\\x0aredis.register_function{function_name=\\x27f1\\x27,callback=function() return 1 end,flags={\\x27no-writes\\x27}} redis.register_function{function_name=\\x27f2\\x27,callback=function() return redis.call(\\x27get\\x27,\\x27x\\x27) end,flags={\\x27allow-stale\\x27,\\x27no-writes\\x27}} redis.register_function(\\x27f3\\x27,function() return 1 end)'"
+            let small = "'#!lua name=m\\x0aredis.register_function(\\x27f9\\x27,function() return 1 end)'"
+            let writes = "'return redis.call(\\x27set\\x27,\\x27x\\x27,1)'"
+            let words = ["GET x","SET x 2","DEL nothing","PING","MULTI","GET x","EXEC","MULTI","SET x 1","EXEC","MULTI","EVAL ${writes} 0","EXEC","EVAL ${writes} 0","EVAL_RO 'return redis.call(\\x27get\\x27,\\x27x\\x27)' 0",
+                "EVAL '#!lua\\x0areturn 1' 0","EVAL '#!lua flags=no-writes\\x0areturn 1' 0","EVAL '#!lua flags=allow-oom\\x0areturn 1' 0","EVAL '#!lua flags=allow-stale,no-writes\\x0areturn redis.call(\\x27get\\x27,\\x27x\\x27)' 0",
+                "FCALL f1 0","FCALL f2 0","FCALL f3 0","FUNCTION LOAD ${small}","FUNCTION DELETE m","MULTI","FUNCTION DELETE l","EXEC","MULTI","FUNCTION LOAD ${small}","EXEC","FUNCTION DELETE m","FUNCTION LOAD REPLACE ${library}","PUBLISH a b","SCRIPT EXISTS a","CONFIG GET appendonly","CLIENT GETNAME","ACL WHOAMI","DBSIZE","TYPE x","WATCH x","UNWATCH","XADD s 1-1 a b","EXPIRE x 100"]
+            bcache.compat.compare(mut p,"to begin with",["SET x 1","FUNCTION LOAD ${library}"])?
+            for (name,on,off) in [("a full cache",["CONFIG SET maxmemory 1","PING","PING","PING"],["CONFIG SET maxmemory 0"]),
+                ("too few followers",["CONFIG SET min-slaves-to-write 1","CONFIG GET min-replicas-to-write","CONFIG SET min-replicas-max-lag -1","CONFIG SET min-replicas-to-write 1 min-slaves-to-write 2"],["CONFIG SET min-replicas-max-lag 0"]),
+                ("a lost leader",["CONFIG SET replica-serve-stale-data no","CONFIG SET replica-serve-stale-data maybe","REPLICAOF 127.0.0.1 0","INFO nothing"],["REPLICAOF NO ONE"])] {
+                    bcache.compat.compare(mut p,name,on)?
+                    bcache.compat.compare(mut p,name,words)?
+                    bcache.compat.compare(mut p,"after ${name}",off)?
+                    bcache.compat.compare(mut p,"after ${name}",["SET x 1","GET x"])?
+                }
+        })?
+    }
+}
+
+// What two sections of INFO say about errors, without what time it took.
+fn counted(port: u64) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    let all = bcache.client.ask(mut c,"INFO errorstats commandstats")?
+    let out = ""
+    // Redis gives the commands in any order.
+    for start in ["errorstat","cmdstat_set:","cmdstat_eval:"] {
+        for l in std.text.split(all,"\r\n") { if std.text.starts_with(l,start) { for w in std.text.split(l,",") { if !std.text.starts_with(w,"usec") { out = "${out}${w};" } } } }
+    }
+    out
+}
+
+test "what a script is refused counts once, and sets it sorts come in order" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for body in ["return redis.call(\\x27set\\x27,\\x27x\\x27,1)","return redis.pcall(\\x27set\\x27,\\x27x\\x27,1)","redis.pcall(\\x27set\\x27,\\x27x\\x27,1) return 1","return redis.call(\\x27select\\x27,99)","return redis.call(\\x27nope\\x27)"] {
+                bcache.compat.compare(mut p,"a script",["CONFIG SET maxmemory 1","CONFIG RESETSTAT","EVAL '${body}' 0"])?
+                assert "${body}: ${counted(p.ports.0)?}" == "${body}: ${counted(p.ports.1)?}"
+            }
+            bcache.compat.compare(mut p,"sorting",["CONFIG SET maxmemory 0","SADD m b aaa c a 10 9","EVAL 'return redis.call(\\x27sort\\x27,\\x27m\\x27,\\x27by\\x27,\\x27_\\x27)' 0",
+                "EVAL 'return redis.call(\\x27sort_ro\\x27,\\x27m\\x27,\\x27by\\x27,\\x27_\\x27,\\x27desc\\x27,\\x27limit\\x27,1,3)' 0","SORT m BY _ STORE o","LRANGE o 0 -1"])?
+        })?
+    }
+}
+
+test "reading what a key is does not count as use" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let _ = bcache.client.ask(mut c,"SET k v EX 1000")?
+            std.sys.Clock.sleep(std.time.millis(2100))
+            for w in ["EXISTS k","TYPE k","TTL k","PTTL k","EXPIRETIME k","PEXPIRETIME k"] {
+                let _ = bcache.client.ask(mut c,w)?
+                assert "${w}: ${bcache.client.ask(mut c,"OBJECT IDLETIME k")? != ":0\r\n"}" == "${w}: true"
+            }
+            bcache.client.expect(mut c,[("GET k","$$1\r\nv\r\n"),("OBJECT IDLETIME k",":0\r\n")])?
+            bcache.client.close(c)
+        })?
+    }
+}
+
+test "a client may send a long pipeline before it reads any reply" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let v = std.text.repeat("v",100)
+            let _ = bcache.client.ask(mut c,"SET k ${v}")?
+            let line = bcache.client.frame("GET k")
+            let all = std.bytes.Bytes.new()
+            for _ in 0..300000 { all.push_bytes(line.view_of()) }
+            bcache.client.send(c,all.view_of())?
+            bcache.client.skip(mut c,300000*108)?
+            bcache.client.expect(mut c,[("PING","+PONG\r\n")])?
+            bcache.client.close(c)
+        })?
+    }
+}
+
+test "SYNC gives a snapshot, and what changes after it at once" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let _ = bcache.client.ask(mut c,"SET k v")?
+            for round in 0u64..3 {
+                let x = bcache.client.connect(port)?
+                bcache.client.send(x,b"SYNC\r\n")?
+                let size: u64 = 0
+                let head: u64 = 0
+                while head == 0 || x.buf.len() < head+size {
+                    bcache.client.more(mut x,5000)?
+                    let s = bcache.client.show(x.buf.view_of())
+                    let from = std.text.find(s,"$$") ?? { continue }
+                    let to = std.text.find(s,"\r\n") ?? { continue }
+                    if head == 0 { size = std.text.parse_u64(s[from+1..to]) ?? 0; head = to+2 }
+                }
+                assert bcache.client.show(x.buf.view_range(head,head+5)) == "REDIS"
+                x.at = head+size
+                let start = std.perf.now_ns()
+                let _ = bcache.client.ask(mut c,"SET n ${round}")?
+                let got = ""
+                while !std.text.contains(got,"n\r\n") { got = "${got}${bcache.client.show(bcache.client.read(mut x)?.view_of())}" }
+                let took = (std.perf.now_ns()-start)/1000000
+                assert "${round}: ${took < 500}, ${std.text.contains(got,"$$1\r\n${round}\r\n")}" == "${round}: true, true"
+                bcache.client.close(x)
+            }
+            bcache.client.expect(mut c,[("CONFIG RESETSTAT","+OK\r\n"),("PING","+PONG\r\n")])?
+            assert std.text.contains(bcache.client.ask(mut c,"CLIENT INFO")?," tot-net-in=")
+            bcache.client.close(c)
+        })?
+    }
+}
+
+test "a server follows Redis through a cut and a crash, takes over, and Redis can follow it" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let r = std.rand.seeded(seed)
+        let dir = bcache.save.folder()
+        let old = bcache.client.launch(bcache.replication.REDIS)?
+        defer bcache.client.stop(move old)
+        bcache.client.ready(old.port)?
+        let c = bcache.client.connect(old.port)?
+        bcache.replication.random(mut c,mut r,60)?
+        let big = std.text.repeat("b",300000)
+        for w in ["SET big ${big}","XADD st 1-1 a b","XGROUP CREATE st g 0","XREADGROUP GROUP g one STREAMS st >","FUNCTION LOAD '#!lua name=l\\x0aredis.register_function{function_name=\\x27f\\x27,callback=function() return 7 end,flags={\\x27no-writes\\x27}}'"] { let _ = bcache.client.ask(mut c,w)? }
+        let settings = "BC_REPLICAOF='127.0.0.1 ${old.port}' BC_SAVE=${dir}/log"
+        let near = bcache.replication.server(settings)?
+        defer bcache.client.stop(move near)
+        bcache.client.ready(near.port)?
+        let n = bcache.client.connect(near.port)?
+        bcache.replication.up(mut n)?
+        for round in 0..3 {
+            bcache.replication.random(mut c,mut r,20)?
+            if round == 1 { let _ = bcache.client.ask(mut c,"CLIENT KILL TYPE replica")? }
+            bcache.replication.random(mut c,mut r,20)?
+            bcache.replication.up(mut n)?
+            let _ = bcache.replication.agree("round ${round}",mut c,old.port,[near.port],1)?
+        }
+        bcache.client.expect(mut n,[("SET a b","-READONLY"),("FCALL f 0",":7\r\n")])?
+        bcache.client.close(n)
+        std.sys.Clock.sleep(std.time.millis(1200))
+        bcache.save.crash(near)
+        bcache.replication.random(mut c,mut r,20)?
+        let fresh = bcache.replication.server(settings)?
+        defer bcache.client.stop(move fresh)
+        bcache.client.ready(fresh.port)?
+        let f = bcache.client.connect(fresh.port)?
+        bcache.replication.up(mut f)?
+        let _ = bcache.replication.agree("after a crash",mut c,old.port,[fresh.port],1)?
+        let before = bcache.save.look(old.port,"")?
+        bcache.client.expect(mut f,[("REPLICAOF NO ONE","+OK\r\n"),("FCALL f 0",":7\r\n")])?
+        let _ = bcache.client.ask(mut f,"SET clock 1 PX 100000")?
+        let now = bcache.save.date(bcache.client.ask(mut f,"PEXPIRETIME clock")?)-99900
+        let _ = bcache.client.ask(mut f,"DEL clock")?
+        bcache.save.alike("after taking over",bcache.save.unlapsed(bcache.save.look(fresh.port,"")?,now),bcache.save.unlapsed(before,now),110)
+        bcache.replication.random(mut f,mut r,20)?
+        let _ = bcache.client.ask(mut c,"REPLICAOF 127.0.0.1 ${fresh.port}")?
+        bcache.replication.up(mut c)?
+        let _ = bcache.replication.agree("Redis follows",mut f,fresh.port,[old.port],1)?
+    }
+}
+
+// A leader that says these words one after the other, whatever it hears, and then stays.
+fn leader(words: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    bcache.client.launch("{ printf '+OK\\r\\n+OK\\r\\n'; ${words} sleep 15; } | nc -l 127.0.0.1 $$BC_PORT")?
+}
+
+test "a snapshot that comes in parts lands in its database, and does not get into files half way" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let id = std.text.repeat("a",40)
+        // Thirty bytes: a key in database 3, a wait, and another.
+        let old = leader("printf '+FULLRESYNC ${id} 7\\r\\n$$30\\r\\nREDIS0011\\376\\003\\000\\001a\\0011'; sleep 2; printf '\\000\\001b\\0012\\377\\000\\000\\000\\000\\000\\000\\000\\000';")?
+        defer bcache.client.stop(move old)
+        let near = bcache.replication.server("BC_SNAPSHOT=${dir}/dump.rdb BC_SNAPSHOT_TIMES='1 1'")?
+        defer bcache.client.stop(move near)
+        bcache.client.ready(near.port)?
+        let c = bcache.client.connect(near.port)?
+        bcache.client.expect(mut c,[("SET kept 1","+OK\r\n"),("SAVE","+OK\r\n")])?
+        let _ = bcache.client.run("cp ${dir}/dump.rdb ${dir}/first")
+        std.sys.Clock.sleep(std.time.millis(300))
+        let _ = bcache.client.ask(mut c,"REPLICAOF 127.0.0.1 ${old.port}")?
+        bcache.replication.until(mut c,"master_sync_in_progress","1")?
+        for _ in 0..10 { bcache.client.expect(mut c,[("PING",""),("SAVE","-LOADING"),("BGSAVE","-LOADING")])?; std.sys.Clock.sleep(std.time.millis(100)) }
+        assert bcache.client.run("cmp ${dir}/dump.rdb ${dir}/first && echo same") == "same\n"
+        bcache.replication.up(mut c)?
+        bcache.client.expect(mut c,[("DBSIZE",":0\r\n"),("SELECT 3","+OK\r\n"),("DBSIZE",":2\r\n"),("GET b","$$1\r\n2\r\n")])?
+        bcache.client.close(c)
+    }
+}
+
+test "a leader that says its stream is nowhere is left, and does no harm" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let id = std.text.repeat("a",40)
+        let file = "REDIS0011\\377\\000\\000\\000\\000\\000\\000\\000\\000"
+        for (place,after) in [("-5",""),("7","printf '*4\\r\\n$$8\\r\\nREPLCONF\\r\\n$$6\\r\\nBCACHE\\r\\n$$1\\r\\nx\\r\\n$$2\\r\\n-5\\r\\n';")] {
+            let old = leader("printf '+FULLRESYNC ${id} ${place}\\r\\n$$18\\r\\n${file}'; ${after} printf '*3\\r\\n$$3\\r\\nSET\\r\\n$$1\\r\\na\\r\\n$$1\\r\\n1\\r\\n';")?
+            defer bcache.client.stop(move old)
+            let near = bcache.replication.server("")?
+            defer bcache.client.stop(move near)
+            bcache.client.ready(near.port)?
+            let c = bcache.client.connect(near.port)?
+            let _ = bcache.client.ask(mut c,"REPLICAOF 127.0.0.1 ${old.port}")?
+            std.sys.Clock.sleep(std.time.millis(700))
+            assert bcache.replication.info(mut c,"master_link_status")? == "down"
+            bcache.client.expect(mut c,[("REPLICAOF NO ONE","+OK\r\n"),("EXISTS a",":0\r\n"),("SET b 1","+OK\r\n")])?
+            bcache.client.close(c)
+        }
+    }
+}
+
+test "counting in Redis does not make a follower start again" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let old = bcache.client.launch(bcache.replication.REDIS)?
+        defer bcache.client.stop(move old)
+        bcache.client.ready(old.port)?
+        let near = bcache.replication.server("BC_REPLICAOF='127.0.0.1 ${old.port}'")?
+        defer bcache.client.stop(move near)
+        bcache.client.ready(near.port)?
+        let c = bcache.client.connect(old.port)?
+        let n = bcache.client.connect(near.port)?
+        bcache.replication.up(mut n)?
+        for i in 0..20 { bcache.client.expect(mut c,[("PFADD h a${i} b${i}",":1\r\n"),("PFCOUNT h",""),("EVAL 'return redis.call(\\x27pfcount\\x27,\\x27h\\x27)' 0","")])? }
+        bcache.client.expect(mut c,[("SET last 1","+OK\r\n")])?
+        let _ = bcache.client.ask(mut c,"WAIT 1 3000")?
+        assert bcache.client.ask(mut n,"PFCOUNT h")? == bcache.client.ask(mut c,"PFCOUNT h")?
+        assert std.text.contains(bcache.client.ask(mut c,"INFO stats")?,"sync_full:1\r\n")
+        bcache.client.close(c); bcache.client.close(n)
+    }
+}
+
+test "one that reads its snapshot slowly holds up neither others nor a save" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = bcache.replication.server("BC_SNAPSHOT=${dir}/dump.rdb BC_SNAPSHOT_TIMES=")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        for i in 0..10 { let _ = bcache.client.ask(mut c,"SET k${i} ${std.text.repeat("v",2000000)}")? }
+        let slow = bcache.client.connect_small(s.port)?
+        bcache.client.send(slow,b"SYNC\r\n")?
+        std.sys.Clock.sleep(std.time.millis(300))
+        bcache.client.expect(mut c,[("BGSAVE","+Background")])?
+        let start = std.perf.now_ns()
+        let x = bcache.client.connect(s.port)?
+        bcache.client.send(x,b"SYNC\r\n")?
+        while x.buf.len() < 20000000 { bcache.client.more(mut x,3000)? }
+        for _ in 0..100 { if std.text.contains(bcache.client.ask(mut c,"INFO persistence")?,"rdb_saves:1\r\n") { break }; std.sys.Clock.sleep(std.time.millis(30)) }
+        assert std.text.contains(bcache.client.ask(mut c,"INFO persistence")?,"rdb_saves:1\r\n")
+        assert std.perf.now_ns()-start < 20000000000
+        bcache.client.close(x); bcache.client.close(slow); bcache.client.close(c)
+    }
+}
+
+test "all of a pipeline runs when its client finishes sending before it reads" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let _ = bcache.client.ask(mut c,"SET k ${std.text.repeat("v",200)}")?
+            let line = bcache.client.frame("GET k")
+            let all = std.bytes.Bytes.new()
+            for _ in 0..100000 { all.push_bytes(line.view_of()) }
+            all.push_bytes(bcache.client.frame("INCR done").view_of())
+            let x = bcache.client.connect_small(port)?
+            bcache.client.send(x,all.view_of())?
+            bcache.client.finish(x)
+            std.sys.Clock.sleep(std.time.millis(300))
+            bcache.client.skip(mut x,100000*208)?
+            assert bcache.client.show(bcache.client.read(mut x)?.view_of()) == ":1\r\n"
+            bcache.client.expect(mut c,[("GET done","$$1\r\n1\r\n")])?
+            bcache.client.close(c); bcache.client.close(x)
+        })?
+    }
+}
+
+/// Hold a snapshot or command stream at a named boundary until the reader is ready.
+fn copy_gate(dir: str) -> str {
+    "gate() { i=0; until test -f ${dir}/$$1; do i=$$((i+1)); test $$i -lt 500 || exit 1; sleep 0.02; done; };"
+}
+
+/// The leader waits for each observation before sending the next part.
+fn copy_step(mut c: bcache.client.Client, total: str, read: str, left: str, percent: str)
+    needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.replication.until(mut c, "master_sync_read_bytes", read)?
+    let info = bcache.client.ask(mut c, "INFO replication")?
+    assert bcache.client.required(info, "master_sync_in_progress")? == "1"
+    assert bcache.client.required(info, "master_sync_total_bytes")? == total
+    assert bcache.client.required(info, "master_sync_read_bytes")? == read
+    assert bcache.client.required(info, "master_sync_left_bytes")? == left
+    assert bcache.client.required(info, "master_sync_perc")? == percent
+    let _ = bcache.client.number_in(info, "master_sync_last_io_seconds_ago")?
+}
+
+test "INFO reports bytes received before a snapshot record is complete and during a walk" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for walk in [false, true] {
+            let dir = bcache.save.folder()
+            let id = std.text.repeat("a", 40)
+            let gate = copy_gate(dir)
+            let start = "printf '+FULLRESYNC ${id} 7\\r\\n'; gate start;"
+            let finish = "\\377\\000\\000\\000\\000\\000\\000\\000\\000"
+            let data = if walk {
+                "printf '$$18\\r\\nREDIS0011${finish}*3\\r\\n$$3\\r\\nSET\\r\\n$$1\\r\\na\\r\\n$$1\\r\\n1\\r\\n'; gate end; printf '*4\\r\\n$$8\\r\\nREPLCONF\\r\\n$$6\\r\\nBCACHE\\r\\n$$40\\r\\n${id}\\r\\n$$1\\r\\n7\\r\\n';"
+            } else {
+                "printf '$$30\\r\\nREDIS0011\\376\\000\\000\\001a\\001'; gate value; printf '1'; gate next; printf '\\000'; gate end; printf '\\001b\\0012${finish}';"
+            }
+            let source = leader("${gate} ${start} ${data}")?
+            defer bcache.client.stop(move source)
+            let replica = bcache.replication.server("")?
+            defer bcache.client.stop(move replica)
+            bcache.client.ready(replica.port)?
+            let c = bcache.client.connect(replica.port)?
+            defer bcache.client.close(c)
+            assert bcache.client.ask(mut c, "REPLICAOF 127.0.0.1 ${source.port}")? == "+OK\r\n"
+            bcache.replication.until(mut c, "master_sync_in_progress", "1")?
+            copy_step(mut c, "-1", "0", "-1", "-0.00")?
+            assert bcache.client.run("touch ${dir}/start && echo ok") == "ok\n"
+            if walk {
+                copy_step(mut c, "0", "27", "-27", "0.00")?
+            } else {
+                copy_step(mut c, "30", "15", "15", "50.00")?
+                assert bcache.client.run("touch ${dir}/value && echo ok") == "ok\n"
+                copy_step(mut c, "30", "16", "14", "53.33")?
+                assert bcache.client.run("touch ${dir}/next && echo ok") == "ok\n"
+                copy_step(mut c, "30", "17", "13", "56.67")?
+                std.sys.Clock.sleep(std.time.millis(1200))
+                assert bcache.client.counter(mut c, "master_sync_last_io_seconds_ago")? >= 1
+            }
+            assert bcache.client.run("touch ${dir}/end && echo ok") == "ok\n"
+            bcache.replication.up(mut c)?
+            let info = bcache.client.ask(mut c, "INFO replication")?
+            assert bcache.client.required(info, "master_sync_in_progress")? == "0"
+            for name in ["total_bytes", "read_bytes", "left_bytes", "perc", "last_io_seconds_ago"] {
+                assert bcache.client.figure(info, "master_sync_${name}") is .None
+            }
+            assert bcache.client.ask(mut c, "GET a")? == "$$1\r\n1\r\n"
+            if !walk { assert bcache.client.ask(mut c, "GET b")? == "$$1\r\n2\r\n" }
+        }
+    }
+}
+
+test "a full copy retains hidden keys for later updates from the leader" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let id = std.text.repeat("a", 40)
+        let wait = copy_gate(dir)
+        // A deadline before this process started exercises local time conversion too.
+        let deadline = "\\374\\001\\000\\000\\000\\000\\000\\000\\000"
+        let data = "REDIS0011\\376\\000${deadline}\\000\\001k\\001a\\377\\000\\000\\000\\000\\000\\000\\000\\000"
+        let append = "*3\\r\\n$$6\\r\\nAPPEND\\r\\n$$1\\r\\nk\\r\\n$$1\\r\\nb\\r\\n"
+        let persist = "*2\\r\\n$$7\\r\\nPERSIST\\r\\n$$1\\r\\nk\\r\\n"
+        let mark = "*3\\r\\n$$3\\r\\nSET\\r\\n$$4\\r\\nmark\\r\\n$$1\\r\\n"
+        let source = leader("${wait} printf '+FULLRESYNC ${id} 7\\r\\n$$34\\r\\n${data}'; gate append; printf '${append}${mark}1\\r\\n'; gate persist; printf '${persist}${mark}2\\r\\n';")?
+        defer bcache.client.stop(move source)
+        let replica = bcache.replication.server("")?
+        defer bcache.client.stop(move replica)
+        bcache.client.ready(replica.port)?
+        let c = bcache.client.connect(replica.port)?
+        defer bcache.client.close(c)
+        bcache.client.expect(mut c, [("REPLICAOF 127.0.0.1 ${source.port}", "+OK\r\n")])?
+        bcache.replication.up(mut c)?
+        bcache.client.expect(mut c, [("DBSIZE", ":1\r\n"), ("GET k", "$$-1\r\n")])?
+        assert bcache.client.counter(mut c, "rdb_last_load_keys_expired")? == 0
+        assert bcache.client.counter(mut c, "rdb_last_load_keys_loaded")? == 1
+        for (step, marker, reply) in [("append", "1", "$$-1\r\n"), ("persist", "2", "$$2\r\nab\r\n")] {
+            assert bcache.client.run("touch ${dir}/${step} && echo ok") == "ok\n"
+            bcache.cluster.until(replica.port, "GET mark", "$$1\r\n${marker}\r\n")?
+            bcache.client.expect(mut c, [("GET k", reply.clone()), ("DBSIZE", ":2\r\n")])?
+        }
+    }
+}
+
+/// Accept successive connections on the same port and record each RESTORE.
+/// Send one complete acknowledgement and optionally part of a second one.
+fn one_receipt(dir: str, tail: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let target = bcache.client.launch("{ printf '+OK\\r\\n${tail}'; sleep 5; } | sh -c 'exec nc -lk 127.0.0.1 $$BC_PORT > ${dir}/requests'")?
+    std.sys.Clock.sleep(std.time.millis(100))
+    move target
+}
+
+test "MIGRATE removes only acknowledged keys when the next reply is incomplete" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            for copy in [false, true] {
+                let dir = bcache.save.folder()
+                let target = one_receipt(dir, "+O")?
+                defer bcache.client.stop(move target)
+                let mode = if copy { "COPY " } else { "" }
+                bcache.client.expect(mut c, [
+                    ("MSET a 1 b 2 c 3", "+OK\r\n"),
+                    ("MIGRATE 127.0.0.1 ${target.port} '' 0 300 ${mode}KEYS a b c", "-IOERR error or timeout reading to target instance\r\n"),
+                    ("GET a", if copy { "$$1\r\n1\r\n" } else { "$$-1\r\n" }),
+                    ("GET b", "$$1\r\n2\r\n"), ("GET c", "$$1\r\n3\r\n")
+                ])?
+                assert bcache.client.run("grep -ac '^RESTORE' ${dir}/requests") == "3\n"
+            }
+        })?
+    }
+}
+
+test "MIGRATE never retries a cached transfer that timed out awaiting confirmation" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let dir = bcache.save.folder()
+            let target = one_receipt(dir, "")?
+            defer bcache.client.stop(move target)
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [
+                ("MSET warm 1 keep 2", "+OK\r\n"),
+                ("MIGRATE 127.0.0.1 ${target.port} warm 0 1000", "+OK\r\n"),
+                ("MIGRATE 127.0.0.1 ${target.port} keep 0 300", "-IOERR error or timeout reading to target instance\r\n"),
+                ("GET warm", "$$-1\r\n"), ("GET keep", "$$1\r\n2\r\n")
+            ])?
+            // One warm-up and one attempted transfer. No third RESTORE.
+            assert bcache.client.run("grep -ac '^RESTORE' ${dir}/requests") == "2\n"
+        })?
+    }
+}

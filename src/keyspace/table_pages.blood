@@ -1,0 +1,230 @@
+namespace bcache;
+
+// Where a table keeps the names and values of its rows, and where small collections keep their members. Short entries
+// share pages, because the allocator rounds a block of their own up by as much as half. A long entry has a page to itself.
+// A short entry stands behind four bytes: the number of its row or, once it has gone, what it took. Only an entry
+// that is still there has a row that points back at it. When a quarter of a page has gone, the entries that are left move to the page being filled.
+
+priv const PAGE_LEAST: u64 = 1016
+priv const PAGE_MOST: u64 = 32760
+priv const PAGE_HEAD: u64 = 4
+// The most room that a short entry takes.
+priv const SHORT_MOST: u64 = 4096
+
+/// used: where the next entry goes. live: what the entries still there take, with their heads.
+priv struct EntryPage { priv data: std.Vec<u8>, priv used: u64, priv live: u64 }
+/// idle: the pages that hold nothing. tail: the page being filled, or NONE. bytes: the size of all shared pages.
+priv struct EntryPages { priv all: std.Vec<EntryPage>, priv idle: std.Vec<u32>, priv tail: u64, priv bytes: u64 }
+/// Where an entry stands. room: how long it may grow there.
+@derive(Copy)
+priv struct EntrySpot { priv page: u32, priv at: u32, priv room: u32 }
+
+/// What has an entry: a row of a table, or a small collection. No room means that there is none.
+priv trait Entered {
+    fn spot(x: Self) -> EntrySpot
+    fn len(x: Self) -> u64
+    fn stand(mut x: Self, spot: EntrySpot, len: u64)
+}
+priv fn no_spot() -> EntrySpot { EntrySpot { page: 0, at: 0, room: 0 } }
+
+priv fn no_pages() -> EntryPages { EntryPages { all: std.Vec.new<EntryPage>(), idle: std.Vec.new<u32>(), tail: NONE, bytes: 0 } }
+priv fn is_long(spot: EntrySpot) -> bool { spot.room.to_u64() > SHORT_MOST }
+/// What an entry takes, for the memory count.
+priv fn spot_bytes(spot: EntrySpot) -> u64 {
+    if spot.room == 0 { 0 } else if is_long(spot) { block(spot.room.to_u64()) } else { spot.room.to_u64()+PAGE_HEAD }
+}
+@inline(always)
+priv fn entry_view<T: Entered>(p: EntryPages, x: T) -> [u8] from { p } {
+    let spot=T.spot(x)
+    if spot.room == 0 { return b"" }
+    p.all[spot.page.to_u64()].data[spot.at.to_u64()..spot.at.to_u64()+T.len(x)]
+}
+
+priv fn add_page(mut p: EntryPages, move page: EntryPage) -> u64 {
+    match p.idle.try_pop() {
+        .Some(x) => { p.all[x.to_u64()]=move page; x.to_u64() }
+        .None => { p.all.push(move page); p.all.len()-1 }
+    }
+}
+// The page being filled, or a new one when it lacks the room. Pages grow with the table, up to PAGE_MOST.
+@inline
+priv fn page_for(mut p: EntryPages, need: u64) -> u64 {
+    if p.tail != NONE && p.all[p.tail].used+need <= p.all[p.tail].data.len() { return p.tail }
+    next_page(mut p,need)
+}
+priv fn next_page(mut p: EntryPages, need: u64) -> u64 {
+    if p.tail != NONE && p.all[p.tail].live == 0 {
+        let q=p.tail
+        let _ = drop_page(mut p,q)
+        p.idle.push(q.to_u32())
+    }
+    let size=std.num.max(need,std.num.min(PAGE_MOST,std.num.max(PAGE_LEAST,p.bytes)))
+    p.bytes += size
+    p.tail=add_page(mut p,EntryPage { data: std.Vec.zeroed_u8(size), used: 0, live: 0 })
+    p.tail
+}
+/// Writes a name and its value for a row, with room to grow when `room` is more than both take.
+priv fn place_entry(mut p: EntryPages, row: u64, name: [u8], value: [u8], room: u64) -> EntrySpot {
+    if room > SHORT_MOST { return place_long(mut p,name,value,room) }
+    let spot=reserve_short(mut p,row,room)
+    let q=spot.page.to_u64()
+    let at=spot.at.to_u64()
+    let middle=at+name.len()
+    let _ = std.slice.copy_bytes(mut p.all[q].data[at..middle],name)
+    let _ = std.slice.copy_bytes(mut p.all[q].data[middle..middle+value.len()],value)
+    spot
+}
+@inline
+priv fn reserve_short(mut p: EntryPages, row: u64, room: u64) -> EntrySpot {
+    let q=page_for(mut p,room+PAGE_HEAD)
+    let at=p.all[q].used+PAGE_HEAD
+    p.all[q].data.put_u32_le(at-PAGE_HEAD,row.to_u32())
+    p.all[q].used=at+room
+    p.all[q].live += room+PAGE_HEAD
+    EntrySpot { page: q.to_u32(), at: at.to_u32(), room: room.to_u32() }
+}
+priv fn place_long(mut p: EntryPages, name: [u8], value: [u8], room: u64) -> EntrySpot {
+    let data=std.Vec.with_capacity<u8>(room)
+    data.push_bytes(name)
+    data.push_bytes(value)
+    let room=data.cap().to_u32()
+    let page=add_page(mut p,EntryPage { data: move data, used: 0, live: 0 })
+    EntrySpot { page: page.to_u32(), at: 0, room }
+}
+/// Gives the newest entry on a page more room where it stands. False when it is not the newest, or the page is full.
+priv fn stretch(mut p: EntryPages, mut spot: EntrySpot, room: u64) -> bool {
+    let q=spot.page.to_u64()
+    let at=spot.at.to_u64()
+    if is_long(spot) || room > SHORT_MOST || at+spot.room.to_u64() != p.all[q].used || at+room > p.all[q].data.len() { return false }
+    p.all[q].used=at+room
+    p.all[q].live += room-spot.room.to_u64()
+    spot.room=room.to_u32()
+    true
+}
+/// Gives back the spot of an entry that has gone or moved. Every row must be in its place.
+priv fn free_spot<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, spot: EntrySpot) {
+    let q=spot.page.to_u64()
+    if is_long(spot) { p.all[q].data=std.Vec.new<u8>(); p.idle.push(spot.page); return }
+    let size=spot.room.to_u64()+PAGE_HEAD
+    p.all[q].data.put_u32_le(spot.at.to_u64()-PAGE_HEAD,size.to_u32())
+    p.all[q].live -= size
+    if p.all[q].live == 0 && q == p.tail { p.all[q].used=0; return }
+    if p.all[q].used-p.all[q].live > p.all[q].data.len()/4 || p.all[q].live == 0 { vacate(mut p,mut rows,q) }
+}
+// Takes a shared page away, with whatever is left on it. Its number is not idle yet.
+priv fn drop_page(mut p: EntryPages, q: u64) -> EntryPage {
+    let old=std.mem.replace(mut p.all[q],EntryPage { data: std.Vec.new<u8>(), used: 0, live: 0 })
+    p.bytes -= old.data.len()
+    if p.tail == q { p.tail=NONE }
+    old
+}
+// Moves what is left on a page to the page being filled.
+priv fn vacate<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, q: u64) {
+    let old=drop_page(mut p,q)
+    let at=0u64
+    while at < old.used {
+        let size=std.bytes.load_u32_le(old.data,at).to_u64()
+        let row=size
+        if row_stands_at(rows,row,q,at) {
+            size=T.spot(rows[row]).room.to_u64()+PAGE_HEAD
+            let to=page_for(mut p,size)
+            let from=p.all[to].used
+            let _ = std.slice.copy_bytes(mut p.all[to].data[from..from+size],old.data[at..at+size])
+            p.all[to].used += size
+            p.all[to].live += size
+            let room=T.spot(rows[row]).room
+            let len=T.len(rows[row])
+            T.stand(mut rows[row],EntrySpot { page: to.to_u32(), at: (from+PAGE_HEAD).to_u32(), room },len)
+        }
+        at += size
+    }
+    // Only now, so that no entry moved above can stand where a dead one stood.
+    p.idle.push(q.to_u32())
+}
+/// Whether a row's entry is the one behind the head at a place.
+priv fn row_stands_at<T: Entered>(rows: std.Vec<T>, row: u64, q: u64, head: u64) -> bool {
+    if row >= rows.len() { return false }
+    let spot=T.spot(rows[row])
+    spot.room != 0 && spot.page.to_u64() == q && spot.at.to_u64() == head+PAGE_HEAD
+}
+/// Follows a row to its new number.
+priv fn renumber(mut p: EntryPages, spot: EntrySpot, row: u64) {
+    if !is_long(spot) { p.all[spot.page.to_u64()].data.put_u32_le(spot.at.to_u64()-PAGE_HEAD,row.to_u32()) }
+}
+/// Takes the bytes between two places of an entry out and leaves a gap of `size` there, for the caller to fill.
+/// The entry moves when it lacks the room, or has far too much.
+priv fn open_gap<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, i: u64, from: u64, to: u64, size: u64) {
+    let spot=T.spot(rows[i])
+    let len=T.len(rows[i])
+    let need=len-(to-from)+size
+    if need == 0 {
+        T.stand(mut rows[i],no_spot(),0)
+        if spot.room != 0 { free_spot(mut p,mut rows,spot) }
+        return
+    }
+    let room=spot.room.to_u64()
+    if room != 0 && room <= 2*need+32 && (need <= room || stretch(mut p,mut spot,need)) {
+        let q=spot.page.to_u64()
+        let at=spot.at.to_u64()
+        if is_long(spot) && need > len { p.all[q].data.resize_u8(need,0) }
+        if size != to-from && to != len { p.all[q].data.copy_within(at+from+size,at+to,len-to) }
+        if is_long(spot) && need < len { p.all[q].data.truncate(need) }
+        T.stand(mut rows[i],spot,need)
+        return
+    }
+    // One that grows bit by bit gets an eighth to spare.
+    let more=if room == 0 || need < len { need } else { need+need/8 }
+    if need <= SHORT_MOST { more=std.num.min(more,SHORT_MOST) }
+    let fresh=reserve(mut p,i,need,more)
+    if len > 0 {
+        let old=spot.page.to_u64()
+        let q=fresh.page.to_u64()
+        let was=spot.at.to_u64()
+        let at=fresh.at.to_u64()
+        if q == old {
+            p.all[q].data.copy_within(at,was,from)
+            p.all[q].data.copy_within(at+from+size,was+to,len-to)
+        } else {
+            let source=std.mem.replace(mut p.all[old].data,std.Vec.new<u8>())
+            let _ = std.slice.copy_bytes(mut p.all[q].data[at..at+from],source[was..was+from])
+            let _ = std.slice.copy_bytes(mut p.all[q].data[at+from+size..at+need],source[was+to..was+len])
+            p.all[old].data=move source
+        }
+    }
+    T.stand(mut rows[i],fresh,need)
+    if room != 0 { free_spot(mut p,mut rows,spot) }
+}
+priv fn reserve(mut p: EntryPages, row: u64, need: u64, room: u64) -> EntrySpot {
+    if room <= SHORT_MOST { return reserve_short(mut p,row,room) }
+    let data=std.Vec.with_capacity<u8>(room)
+    data.resize_u8(need,0)
+    let room=data.cap().to_u32()
+    let page=add_page(mut p,EntryPage { data: move data, used: 0, live: 0 })
+    EntrySpot { page: page.to_u32(), at: 0, room }
+}
+/// Writes bytes at a place in an entry.
+@inline
+priv fn write_entry(mut p: EntryPages, spot: EntrySpot, at: u64, x: [u8]) {
+    let from=spot.at.to_u64()+at
+    let _ = std.slice.copy_bytes(mut p.all[spot.page.to_u64()].data[from..from+x.len()],x)
+}
+/// The same as `pack`, at a place in an entry. Gives the place after it.
+priv fn write_packed(mut p: EntryPages, spot: EntrySpot, at: u64, x: [u8]) -> u64 {
+    let q=spot.page.to_u64()
+    let from=spot.at.to_u64()+at
+    let n=x.len()
+    if n < 254 { p.all[q].data[from]=n.to_u8() } else {
+        p.all[q].data[from]=254
+        p.all[q].data[from+1]=(n%256).to_u8()
+        p.all[q].data[from+2]=(n/256).to_u8()
+    }
+    let head=head_size(n)
+    let _ = std.slice.copy_bytes(mut p.all[q].data[from+head..from+head+n],x)
+    at+head+n
+}
+/// Puts bytes in place of all that an entry holds.
+priv fn fill_entry<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, i: u64, x: [u8]) {
+    let len=T.len(rows[i])
+    open_gap(mut p,mut rows,i,0,len,x.len())
+    if x.len() > 0 { write_entry(mut p,T.spot(rows[i]),0,x) }
+}

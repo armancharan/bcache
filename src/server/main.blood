@@ -1,0 +1,1123 @@
+namespace bcache;
+// The data, and all that is needed to change it: entries, collections, deadlines, eviction, the memory count and
+// the clock's latest reading. It knows nothing of clients, sockets or files.
+priv struct Keyspace {
+    priv cache: Table,
+    priv floor: u64, // no stored deadline is earlier. It may be early (a key was deleted or overwritten), never late, so a full cache scans only when a deadline may have passed
+    priv dates: Dates,
+    priv hashes: std.Vec<Hash>,
+    priv hash_pages: EntryPages, // the members of small hashes and sets
+    priv bigs: std.Vec<Big>,
+    priv idle: std.Vec<u64>,
+    priv lists: std.Vec<List>,
+    priv list_pages: EntryPages,
+    priv chains: std.Vec<ListChain>,
+    priv loose: std.Vec<u64>, // chains that no list uses
+    priv zsets: std.Vec<Zset>,
+    priv zset_pages: EntryPages,
+    priv streams: std.Vec<Stream>,
+    priv arrays: std.Vec<Array>,
+    priv vectors: std.Vec<VectorSet>,
+    priv bitmaps: std.Vec<Bitmap>,
+    priv searches: std.Vec<Search>,
+    priv vector_sets: u64,
+    priv turns: u64,
+    priv rankings: std.Vec<Ranking>,
+    priv vacant: std.Vec<u64>,
+    priv spare: std.Vec<std.Vec<u64>>, // free slots, by kind
+    priv seed: std.crypto.SipKey, // the secret behind every hash
+    priv blessed: Table,
+    priv barred: bool,
+    priv used: u64, // bytes held, by weight
+    priv aside: u64,
+    priv timed: bool,
+    priv longest_lapse: u64,
+    priv longest_evict: u64,
+    priv held: u64, // bytes of commands still arriving
+    priv limit: u64,
+    priv evicts: bool, // whether a full cache drops keys, by `policy`, or refuses new ones
+    priv policy: Policy,
+    priv chance: std.rand.Rng,
+    priv hunt: u64, // where the last search for a key with a date ended
+    priv bulk: u64,
+    priv sample: u64,
+    priv steep: u64,
+    priv fading: u64,
+    priv rolls: u64, // random numbers drawn
+    priv cursor: u64, // where the sweep has got to
+    priv swept: u64,
+    priv next: u64, // as `floor`, for the entries that a sweep in progress has checked
+    priv set_limits: SetLimits,
+    priv wall: u64, // the time of day in microseconds
+    priv base: u64, // what to add to a deadline to get its time of day
+    priv life: u32, priv most: u32, priv pack: u64, priv wide: u64, priv zset_most: u64, priv zset_long: u64, priv senders: std.Vec<u64>, priv sweep_at: u64,
+    // edits counts changes to collections, dirty those to text, dates and whole keys.
+    priv edits: u64, priv dirty: u64, priv watched: std.SecureMap<std.Vec<u8>, Watched>,
+    // applying: the changes come from another server, which also says when keys lapse. decides: nothing else does.
+    priv old: bool, // the key was there before the sorted set was, or the command only added to it
+    priv skew: i64, // see worth.blood
+    priv budget: u64, priv behind: bool, priv over_since: u64, priv over_time: u64, // see relieve
+    priv applying: bool, priv decides: bool, priv evicts_too: bool, // or it evicts by itself, although another server says when keys lapse
+    // naps: what lapsed stays until someone asks for it. shows: and is given out as if it had not lapsed.
+    priv naps: bool, priv shows: bool,
+    // named: which words of the last command name a field or a member whose date it changed, or that it gave one.
+    priv named: std.Vec<u64>,
+    priv packs: bool, // bitmap-default-roaring
+    // The keys that lapsed or were evicted, kept while someone must hear of them (tells) and until `pass_on` has told them.
+    // Each with its database. faded: the same for single fields, with their keys, and whether it was a set.
+    // hears: which events someone listens for. news: those that wait to be sent.
+    priv hears: u64, priv news: std.Vec<News>,
+    // traced: some client tracks what it read. moved: the keys that changed, and whether a command did it. wiped: all are gone. still: uses do not count now.
+    priv traced: bool, priv moved: std.Vec<(std.Vec<u8>, bool)>, priv wiped: bool, priv still: bool,
+    // db: the number of the open database. others: the ones put away, by number. databases: how many there may be. spin: whose turn it is.
+    // away_field, away_floor: no date in `others` is earlier, of fields and of keys.
+    priv db: u64, priv others: std.Vec<Shelf>, priv databases: u64, priv spin: u64, priv away_field: u64, priv away_floor: u64, priv walk: Progress,
+    priv tallies: Tallies,
+    priv veil: std.bytes.Bytes, // in a cluster, a bit for each slot whose keys must not be seen, or nothing
+    priv tells: bool, priv lapsed: std.Vec<(u64, std.Vec<u8>)>, priv faded: std.Vec<(u64, std.Vec<u8>, std.Vec<u8>, bool)>,
+}
+// A watched key: how often it changed, and by whose sessions it is watched.
+priv struct Watched { priv changes: u64, priv by: std.Vec<u64> }
+// The client whose commands are being run, copied in from its connection and back out afterwards.
+priv struct Client {
+    // proto chooses RESP2 or RESP3. A renamed client sends its new name back to the connection.
+    priv proto: u64, priv id: u64, priv name: std.bytes.Bytes, priv renamed: bool,
+    priv entered: bool, // whether it has given the password, or needs none
+    priv db: u64, // the database it chose
+    priv user: u64, priv free: bool, // who it is, and whether nothing is refused to that user
+    priv subscribed: u64,
+    priv last: u64, // which command came last, as its place in the table and one, or 0
+    priv quiet: u64, // CLIENT REPLY, see clients.blood
+    priv inner: bool, // it proved that it is a server of this cluster
+    priv ends: bool, // its connection closes after the reply
+    priv notes: std.Vec<(bcache.net.Note, std.Vec<u8>)>, // what it said about itself, to be kept with its connection
+}
+// MULTI and WATCH: each open transaction, who watches each key, whether EXEC is running now, and the room left in its reply.
+priv struct Transactions {
+    priv sessions: std.Vec<Session>, priv whole: bool, priv room: u64, priv part: u64, // of how many commands the transaction that runs has
+    priv forms: Forms, // what HIMPORT PREPARE named
+}
+priv struct State {
+    priv k: Keyspace, priv commands: Commands,
+    priv tx: Transactions,
+    priv client: Client,
+    priv who: Access,
+    priv p: Pubsub, priv t: Tracking, priv n: Newsroom,
+    priv o: Observed, // the slow log, latencies and what MONITOR shows
+    priv doors: bcache.net.Doors, // where clients come in
+    priv asks: std.Vec<Query>, // what the last commands want to know about the connections
+    priv present: u64, priv most: u64, // clients connected, and the most there may be
+    priv l: Scripts, priv fx: Effects,
+    priv save: Save, priv aof: Files, priv backup: Backup, priv copy: Rewrite,
+    priv b: Blocking, priv r: Replication, priv c: Cluster,
+    priv snap: Snapshots, priv own: Unshared,
+    priv z: Rest, // CLIENT PAUSE, SHUTDOWN and FAILOVER
+    priv f: Figures, // what INFO counts
+    priv x: Knobs, // settings
+    priv dbg: Debugging,
+    // What the server was started with. Last, so that what every command reads stays near the front.
+    priv g: Given,
+}
+
+priv const VERSION: str = "0.1.0"
+priv const REDIS_VERSION: str = "8.12.2" // the Redis that this one is compatible with
+priv const NONE: u64 = 18446744073709551615
+priv const STRANGER: u64 = 16384 // bytes in one argument, before the password is given
+priv const FIRST_KEYS: u64 = 32768 // space taken at the start; the table grows from there
+priv const MAX_VALUE: u64 = 536870912
+priv const MAX_REPLY: u64 = 1073741824
+priv const CLOSE: u64 = bcache.net.CLOSE
+priv const PAUSE: u64 = 4194304 // replies waiting to be sent before the next command must wait
+priv const LINE: u64 = 65536 // longest line in a request
+priv const NOT_INT: str = "-ERR value is not an integer or out of range\r\n"
+priv const SYNTAX: str = "-ERR syntax error\r\n"
+priv const WRONGPASS: str = "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+priv const NOAUTH: str = "-NOAUTH Authentication required.\r\n"
+priv const HELLO_FIRST: str = "-NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time\r\n"
+priv const BAD_NAME: str = "-ERR Client names cannot contain spaces, newlines or special characters.\r\n"
+priv const NOT_FLOAT: str = "-ERR value is not a valid float\r\n"
+priv const FULL: str = "-OOM command not allowed when used memory > 'maxmemory'.\r\n"
+priv const TOO_LONG: str = "-ERR string exceeds maximum allowed size (proto-max-bulk-len)\r\n"
+
+/// Create the keyspace with its memory limit and eviction policy.
+priv fn new_keyspace(seed: std.crypto.SipKey, limit: u64, evicts: bool) -> Keyspace {
+    let spare = std.Vec.new<std.Vec<u64>>()
+    for _ in 0..9 { spare.push(std.Vec.new<u64>()) }
+    Keyspace {
+        named: std.Vec.new<u64>(), aside: 0, timed: false, longest_lapse: 0, longest_evict: 0, naps: false, shows: false,
+        bulk: MAX_VALUE, sample: 5, steep: 10, fading: 1,
+        tallies: no_tallies(), edits: 0, dirty: 0,
+        watched: std.SecureMap.with_key<std.Vec<u8>, Watched>(seed),
+        old: false, skew: 0, budget: NONE, behind: false, over_since: 0, over_time: 0,
+        applying: false, packs: false, veil: std.bytes.Bytes.new(), decides: true, evicts_too: false,
+        traced: false, moved: std.Vec.new<(std.Vec<u8>, bool)>(), wiped: false, still: false, tells: false,
+        lapsed: std.Vec.new<(u64, std.Vec<u8>)>(),
+        faded: std.Vec.new<(u64, std.Vec<u8>, std.Vec<u8>, bool)>(),
+        db: 0, others: std.Vec.new<Shelf>(), databases: DATABASES, spin: 0,
+        away_field: NONE, away_floor: NONE, walk: no_progress(seed),
+        dates: new_dates(), cache: new_table(seed, FIRST_KEYS),
+        hashes: std.Vec.new<Hash>(), hash_pages: no_pages(), bigs: std.Vec.new<Big>(), idle: std.Vec.new<u64>(),
+        lists: std.Vec.new<List>(), list_pages: no_pages(), chains: std.Vec.new<ListChain>(), loose: std.Vec.new<u64>(),
+        zsets: std.Vec.new<Zset>(), zset_pages: no_pages(), streams: std.Vec.new<Stream>(),
+        arrays: std.Vec.new<Array>(), vectors: std.Vec.new<VectorSet>(), bitmaps: std.Vec.new<Bitmap>(),
+        searches: std.Vec.new<Search>(), vector_sets: 0, turns: 0,
+        rankings: std.Vec.new<Ranking>(), vacant: std.Vec.new<u64>(),
+        spare: move spare, seed, used: 0, held: 0, limit, evicts,
+        blessed: new_table(seed, 0), barred: false, policy: Policy.Recent,
+        chance: std.rand.seeded(std.crypto.SipKey.hash13(seed, b"chance")),
+        hunt: 0, rolls: 0, cursor: 0, swept: 0, next: NONE, floor: NONE,
+        wall: 0, base: 0, life: LIFE, most: NAMES, pack: PACK, wide: CHUNK_BYTES,
+        set_limits: SetLimits { integers: 512, packed: 128, bytes: 64 },
+        zset_most: 128, zset_long: 64,
+        senders: std.Vec.new<u64>(), sweep_at: NONE, hears: 0, news: std.Vec.new<News>()
+    }
+}
+
+/// Create the server state shared by the command handlers.
+priv fn new_state(seed: std.crypto.SipKey, limit: u64, evicts: bool, move secret: str) -> State {
+    let k = new_keyspace(seed, limit, evicts)
+    let table = new_commands()
+    let who = new_access(table, secret)
+    let ping = rule_at(who.rules, b"ping")
+    State {
+        doors: bcache.net.no_doors(), dbg: new_debugging(seed), x: new_knobs(), g: not_given(), f: new_figures(seed),
+        k: move k, commands: move table, z: new_rest(), l: new_scripts(seed), who: move who,
+        tx: Transactions {
+            sessions: std.Vec.new<Session>(), whole: false, room: MAX_REPLY, part: 0, forms: no_forms(seed)
+        },
+        client: Client {
+            db: 0, entered: false, user: DEFAULT_USER, free: false, proto: 2, id: 0,
+            name: std.bytes.Bytes.new(), renamed: false, subscribed: 0, last: 0,
+            quiet: 0, inner: false, ends: false, notes: std.Vec.new<(bcache.net.Note, std.Vec<u8>)>()
+        },
+        asks: std.Vec.new<Query>(), present: 0, most: 0,
+        p: new_pubsub(seed), t: new_tracking(seed), n: new_newsroom(),
+        o: new_observed(seed, ping), fx: new_effects(),
+        save: new_save(), aof: new_files(), backup: new_backup(), copy: new_rewrite(),
+        b: new_blocking(seed), r: new_replication(seed),
+        c: new_cluster(), snap: new_snapshots(), own: no_unshared()
+    }
+}
+
+/// Validate and serve one command, returning whether the connection stays open.
+priv fn serve(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool needs { Lua, Outside } {
+    let op=arg(d,a,0)
+    let .Some(x) = command_in(s,op) else {
+        spoil(mut s)
+        unsaid(mut s)
+        out.push_str("-ERR unknown command '"); quote(mut out,op,128); out.push_str("'")
+        if n > 1 { out.push_str(", with args beginning with: ") }
+        let mark=out.len()
+        for i in 1..n {
+            let used=out.len()-mark
+            if used >= 128 { break }
+            out.push_str("'"); quote(mut out,arg(d,a,i),128-used); out.push_str("' ")
+        }
+        out.push_str("\r\n")
+        return true
+    }
+    // Not for a client that waited and is now served by the command of another.
+    if s.z.others && !s.b.again && (!x.brief || n > BRIEF_WORDS) { s.z.lets=true; return true }
+    s.client.last=x.id+1
+    let name=command_name(x)
+    if s.k.db != s.client.db { let to=s.client.db; turn_to(mut s.k,to) }
+    if n < x.min || n > x.max || (x.step == 2 && n%2 == 0) {
+        if name == "exec" { reject(mut s,mut out); if s.p.lines[PUB_MONITOR].len() > 0 { show_monitors(name,d,a,n,mut s) }; return true }
+        // DEBUG comes here until it is allowed to everyone.
+        if name == "debug" && n > 1 { if !may_debug(s) { spoil(mut s); out.push_str(NO_DEBUG); return true } }
+        else if name != "ping" || !waiting(s) {
+            spoil(mut s)
+            wrong_count(mut out,name)
+            return true
+        }
+    }
+    if name == "pubsub" && pub_bad_args(d,a,n,mut out) { spoil(mut s); return true }
+    if !s.client.entered && name != "auth" && name != "hello" && name != "quit" && name != "reset" {
+        if name == "exec" { discarded_because(NOAUTH,mut out) } else { out.push_str(NOAUTH) }
+        return true
+    }
+    if !s.client.free && !s.k.applying && !s.fx.replaying && barred(name,x,d,a,n,mut s,mut out) { return true }
+    if pub_restricted(name,d,a,n,s,mut out) { return true }
+    if s.p.lines[PUB_MONITOR].len() > 0 && monitors(s) && !s.k.applying && (x.writes || of_data(x)) { spoil(mut s); x_fault(mut out,"Replica can't interact with the keyspace"); return true }
+    if s.c.on && !s.tx.whole && !s.k.applying && !s.fx.replaying {
+        // ASKING holds for one command, or for one transaction.
+        s.c.asked=s.c.asking
+        if s.c.asking && name != "asking" && name != "multi" && (name == "exec" || !waiting(s)) { s.c.asking=false }
+        if elsewhere(name,d,a,n,x,mut s,mut out,now) { return true }
+    }
+    let writes=alters(x,name,d,a) || (x.scripts && says(name,d,a,s)&(UNSAID|NO_WRITES) == 0)
+    if follows(s) && !s.k.applying {
+        if cut_off(s) && !s.tx.whole && (!runs_stale(name,x,d,a,n) || (x.scripts && says(name,d,a,s)&(UNSAID|ALLOW_STALE) == 0)) { spoil(mut s); out.push_str(if !s.r.loose && (writes || changes_libraries(name,d,a,n)) { READONLY } else { CUT_OFF }); return true }
+        if !s.r.filled && !x.filling && !runs_early(name,x,d,a,n) { spoil(mut s); out.push_str(LOADING); return true }
+        if writes && !s.tx.whole && !s.r.loose { spoil(mut s); out.push_str(READONLY); return true }
+    }
+    if s.z.filling.on && !s.fx.replaying && !s.tx.whole && !runs_early(name,x,d,a,n) { spoil(mut s); out.push_str(LOADING); return true }
+    if s.save.error != 0 && !s.tx.whole && !s.k.applying && name != "exec" && (name == "ping" || writes) {
+        spoil(mut s)
+        out.push_str(unsaved(s))
+        return true
+    }
+    if s.snap.failed && unsafe_now(s) && !s.tx.whole && !s.k.applying && name != "exec" && (name == "ping" || writes) { spoil(mut s); out.push_str(UNSNAPPED); return true }
+    if writes && s.r.quorum > 0 && !s.tx.whole && !s.k.applying && lonely(s) { spoil(mut s); out.push_str(LONELY_WRITE); return true }
+    if x.scripts && !s.tx.whole && !s.l.busy && !s.k.applying && says(name,d,a,s)&(UNSAID|NO_WRITES|ALLOW_OOM) == 0 && full(s.k) && !make_room(mut s,now) { spoil(mut s); out.push_str(FULL); return true }
+    if s.l.busy && !passes_busy(name,x,d,a,n) {
+        let why=busy_with(s)
+        if name == "exec" {
+            if waiting(s) { let at=mine(s); let _ = finish(mut s,at) }
+            discarded_because(why,mut out)
+        } else { spoil(mut s); out.push_str(why) }
+        return true
+    }
+    if s.tx.sessions.len() > 0 && waiting(s) && !x.now {
+        if changes_libraries(name,d,a,n) && (if eq(arg(d,a,1),"load") || eq(arg(d,a,1),"restore") { no_room_for_libraries(mut s,mut out) } else { libraries_fixed(mut s,mut out) }) { spoil(mut s); return true }
+        enqueue(x,name,d,a,n,mut s,mut out,now)
+        return true
+    }
+    if x.scripts {
+        if s.p.lines[PUB_MONITOR].len() > 0 { show_monitors(name,d,a,n,mut s) } // before what it runs
+        pass_on(mut s)
+        let start=begins(s)
+        let had=out.len()
+        run_code(name,d,a,n,mut s,mut out,now)
+        pass_on(mut s)
+        if s.b.ask.on { stay(d,a,n,mut s,mut out) }
+        ran(x,name,d,a,n,mut s,start,s.l.busy,out.len()-had)
+        return true
+    }
+    if !x.keys {
+        // Each command makes room, one that has nothing to do with keys too.
+        if full(s.k) && !s.tx.whole && !s.k.applying && !room_for(mut s,mut out,now) && (name == "subscribe" || name == "psubscribe" || name == "ssubscribe") { out.push_str(FULL); return true }
+        pass_on(mut s)
+        // What was gathered goes by the rules as they were.
+        if s.t.waiting && (name == "acl" || name == "auth" || name == "hello" || name == "reset") { flush_casts(mut s) }
+        let start=begins(s)
+        let had=out.len()
+        connection(name,d,a,n,mut s,mut out,now)
+        if s.k.traced && !s.k.applying { let id=s.client.id; tell_trackers(mut s,id,if s.b.again { NONE } else { id }) }
+        pass_on(mut s)
+        // A script has a reply format of its own.
+        if (s.p.live > 0 || s.t.known.len() > 0) && !s.l.inside { pub_touch(mut s) }
+        let waits=s.b.ask.on
+        if waits && !s.b.again { stay(d,a,n,mut s,mut out) }
+        ran(x,name,d,a,n,mut s,start,waits,if out.len() > had { out.len()-had } else { 0 })
+        // RESET from a follower would put its answer into the stream of writes: as in Redis, the connection ends.
+        return name != "quit" && !s.client.ends && !(name == "reset" && leads_to(s,s.client.id))
+    }
+    // A transaction was let in as a whole, so its commands are not refused one by one.
+    if !s.tx.whole && !s.k.applying && full(s.k) && !room_for(mut s,mut out,now) && refused(x,d,a) {
+        if !x_amiss(name,d,a,n,mut out) { out.push_str(FULL) }
+        return true
+    }
+    let aside=std.Vec.new<Aside>()
+    // What lapsed on the way goes to followers in one transaction with what the command did.
+    let whole=s.fx.on && !s.tx.whole && marks_groups(s)
+    if whole { pass_on(mut s) }
+    let from=s.fx.out.len()
+    if s.k.dates.soonest <= now {
+        if !s.k.decides || (s.k.naps && !fades_all(name)) {
+            // A follower takes nothing away before its leader says so, and does not show it either.
+            if passes_over(name) || (!s.k.decides && n > 2 && fields_named(name,d,a,n) is .Some(_)) { let w=keys_of(name,d,a,n,x.step); let i=w.first; while i != 0 { lift_lapsed(mut s.k,key(d,a,i),now,mut aside); i=next_key(w.end,w.step,i) } }
+            else if n > 2 && fields_named(name,d,a,n) is .Some(w) {
+                fade_named(mut s.k,key(d,a,1),d,a,w,!looks_at_field(name),now)
+                if name == "smove" { fade_named(mut s.k,key(d,a,2),d,a,w,true,now) }
+            }
+        }
+        else {
+            let w=keys_of(name,d,a,n,x.step)
+            let i=w.first
+            while i != 0 { fade_key(mut s.k,key(d,a,i),!looks_at_field(name),now); i=next_key(w.end,w.step,i) }
+        }
+    }
+    let own=writes && own_writes(s)
+    if own { clear_lapsed(name,x,d,a,n,mut s,now) }
+    if s.k.applying && s.k.evicts_too && full(s.k) { let _ = make_room(mut s,now) }
+    let was=s.k.dirty+s.k.edits
+    let edits=s.k.edits
+    let turns=s.k.turns
+    s.k.old=false
+    let mark=out.len()
+    let start=begins(s)
+    let found=s.k.tallies.found
+    let absent=s.k.tallies.absent
+    if s.k.hears != 0 { news_before(name,x,d,a,n,mut s,now) }
+    if x.turns { take_first(name,d,a,n,mut s,mut out,now) }
+
+    else if name == "memory" { memory(d,a,n,mut s,mut out,now) } // which also asks the scripts
+    else if !s.fx.on { keyspace(name,d,a,n,mut s,mut out,now) }
+    else {
+        let at=out.len()
+        expect_effects(name,d,a,n,x.step,mut s)
+        keyspace(name,d,a,n,mut s,mut out,now)
+        note_effects(name,d,a,n,x.step,mut s,out,at)
+    }
+    if own { lend(name,x,d,a,n,mut s) }
+    if x.worth != WORTH_SAME && s.k.dirty+s.k.edits != was { let grown=s.k.dirty+s.k.edits-was; let more=s.k.edits-edits; count_worth(x,name,d,a,n,mut s.k,out,mark,grown-more,more) }
+    if aside.len() > 0 { put_back(mut s.k,aside) }
+    if x.looks != 0 { add_looks(name,x,d,a,n,mut s,s.k.tallies.found-found,s.k.tallies.absent-absent) }
+    if by_change(s.k.policy) && s.k.dirty+s.k.edits != was { changed_now(name,x,d,a,n,mut s,now) }
+    if s.k.hears != 0 {
+        tell_after(name,x,d,a,n,mut s,out,mark)
+        if !s.b.again { let id=s.client.id; spread_news(mut s,id) }
+    }
+    if s.k.traced {
+        // Group and consumer changes travel with a slot but do not invalidate client caches.
+        if s.k.turns != turns && sending(s) {
+            let w=keys_of(name,d,a,n,x.step)
+            let i=w.first
+            while i != 0 && i < n { note_change(mut s,key(d,a,i)); i=next_key(w.end,w.step,i) }
+        }
+        // Clients of a follower hear of what its leader changed when the piece of the stream is worked off.
+        if s.k.applying { if s.k.edits != edits { edited_keys(name,x,d,a,n,mut s,edits) } } else { after_tracked(name,x,d,a,n,mut s,edits) }
+    }
+    pass_on(mut s)
+    if whole && s.fx.out.len() > from { together(mut s.fx.out,from) }
+    if s.b.live > 0 && s.k.dirty+s.k.edits != was { touched(x,name,d,a,n,x.step,mut s) }
+    let waits=s.b.ask.on
+    if waits && !s.b.again { stay(d,a,n,mut s,mut out) }
+    ran(x,name,d,a,n,mut s,start,waits,if out.len() > mark { out.len()-mark } else { 0 })
+    true
+}
+
+/// Reads both clocks. Returns the one that never jumps, in ms.
+priv fn tell_time(mut s: Keyspace) -> u64 needs { bcache.net.Mac } {
+    let now = bcache.net.ms()
+    s.wall = bcache.net.wall()
+    // Rounded up, so a key never shows more time than its date allows.
+    s.base = bcache.net.rebase(s.base, (s.wall + 999) / 1000, now)
+    now
+}
+/// Why the server stops, or does not start: it was told to, it cannot go on and has said why, or that is still to be said.
+priv enum Stop { Told, Broken, Wrong { why: str } }
+
+/// Who sent what came in.
+@derive(Copy, Eq)
+priv enum Sender { Client, Leader, Task, Bus }
+
+/// Identify the source of the next input.
+priv fn sender(net: bcache.net.Net) -> Sender {
+    if bcache.net.from_link(net) { return .Leader }
+    if bcache.net.from_task(net) { return .Task }
+    if bcache.net.on_bus(net) { .Bus } else { .Client }
+}
+
+/// Serves clients until the server is to stop. With `filling` only those who sent something by now.
+priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+    bcache.net.heed_limits(mut net, s.x.most_input)
+    let parse = bcache.net.parse()
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let turned = false
+    loop {
+        let input = bcache.net.next(mut net)
+        forget_departed(mut s, mut net)
+        if filling && bcache.net.called(mut net) != 0 { s.z.ends_by = .Some(0) }
+        if input {
+            // What other servers send may take long to carry out.
+            if !(sender(net) is .Client) { bcache.net.send_ready(mut net) }
+            match sender(net) {
+                .Client => serve_client(mut s, mut net, mut parse, mut out)?,
+                .Leader => hear_leader(mut s, mut net)?,
+                .Task => hear_mover(mut s, mut net),
+                .Bus => hear_servers(mut s, mut net)?,
+            }
+        } else if !filling {
+            between_inputs(mut s, mut net)?
+        } else if turned || s.z.ends_by.is_some() {
+            back_to_filling(mut s, mut net)
+            return
+        } else {
+            turned = true
+        }
+    }
+}
+
+/// What departed clients had queued, watched or waited for goes before anything is refused, evicted or handed out.
+priv fn forget_departed(mut s: State, mut net: bcache.net.Net) {
+    while bcache.net.departed(mut net) is .Some(gone) {
+        pub_gone(mut s, gone.id)
+        if s.t.known.len() > 0 { forget_client(mut s, gone.id) }
+        let at = s.tx.sessions.len()
+        while at > 0 {
+            at -= 1
+            if s.tx.sessions[at].id == gone.id { let _ = finish(mut s, at) }
+        }
+        let _ = forget_forms(mut s, gone.id)
+        if s.dbg.watched.len() > 0 { forget_debugger(mut s, gone.id) }
+        if s.c.on { lost_call(mut s, gone.id) }
+        let peer = peer_at(s, gone.id)
+        if peer != NONE { try {
+            let _ = s.r.peers.remove(peer)?
+            ()
+        } catch { _ => () } }
+        if gone.parked != 0 && s.b.waits[gone.parked - 1].id == gone.id { unwait(mut s, gone.parked - 1) }
+    }
+}
+
+/// Everyone who sent something while the data was loading has been served, so the loading goes on.
+priv fn back_to_filling(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+    deliver(mut s, mut net)
+    pub_deliver(mut s, mut net, bcache.net.ms())
+    if bcache.net.holds(net) { bcache.net.settle(mut net, true) }
+    bcache.net.rounds(mut net, false)
+    bcache.net.bound(mut net, -1)
+}
+
+/// All that is done between two rounds of input, or when a moment has come that `soonest` named.
+priv fn between_inputs(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+    let now = tell_time(mut s.k)
+    end_pause(mut s, now)
+    if s.g.looked is .Some(at) && now >= at { write_to_log(mut s, now) }
+    use_source(mut s, mut net)
+    if !s.l.busy && s.c.frozen == 0 { tire(mut s, now) } // what a script does may still come in time
+    let start = std.perf.now_ns()
+    let written = s.f.written
+    if s.l.busy {
+        go_on(mut s, mut net)
+        if !s.l.busy { bcache.net.read_again(mut net) }
+    }
+    // Nothing else touches the data while a script is set aside.
+    if !s.l.busy { clear_away(mut s, now) }
+    if s.o.least > 0 { spike_since(mut s, "expire-cycle", start) }
+    rouse(mut s, now, NONE)
+    keep_up_cluster(mut s, mut net, now)?
+    if !s.l.busy { snapshotting(mut s, now) }
+    if s.dbg.debuggers.len() > 0 { end_debuggers(mut s, false) }
+    if !s.l.busy { search_on(mut s) }
+    deliver(mut s, mut net)
+    pub_deliver(mut s, mut net, now)
+    if s.p.asked {
+        s.p.asked = false
+        if !s.c.on && s.c.jobs.len() == 0 && s.c.line < 0 { bcache.net.rounds(mut net, false) }
+    }
+    if replicating(s) {
+        keep_following(mut s, mut net, now)
+        share(mut s, mut net, now)
+        bcache.net.rounds(mut net, replicating(s) || s.c.on)
+    }
+    if !s.l.busy { tend_files(mut s, now) }
+    write_down(mut s, mut net)?
+    let signal = bcache.net.called(mut net)
+    if signal != 0 { told_to_end(mut s, signal, now) }
+    if s.z.paused { wind_down(mut s, mut net, now)? }
+    bcache.net.probe(mut net, s.x.probe, s.most)
+    guard_doors(s, mut net)
+    see_off(mut s, mut net, now)
+    thin_out(mut s, mut net, now)
+    if limits_crowd(s) { bcache.net.rounds(mut net, true) }
+    bcache.net.hush(mut net, s.z.paused)
+    if restless(s) {
+        bcache.net.rounds(mut net, true)
+        bcache.net.bound(mut net, 0)
+    }
+    bcache.net.alarm(mut net, soonest(s, now))
+    s.f.tended += std.perf.now_ns() - start - (s.f.written - written)
+}
+
+/// Takes away what lapsed, and what no longer fits.
+priv fn clear_away(mut s: State, now: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+    // Keys that are on their way here may get later dates yet.
+    if soonest_field(s.k) <= now && !importing(s) { fade_all(mut s.k, now) }
+    if s.k.sweep_at <= now { sweep_senders(mut s.k, now) }
+    look_for_lapsed(mut s, now)
+    lapse_lent(mut s, now)
+    if s.k.behind { let _ = make_room(mut s, now) }
+}
+
+/// Advance cluster work between client requests.
+priv fn keep_up_cluster(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } fails { Stop } {
+    if s.c.on {
+        if !cluster_round(mut s, mut net, now) { fail Stop.Broken }
+    } else if (s.c.jobs.len() > 0 || s.c.line >= 0) && !s.l.busy {
+        carry(mut s, mut net, now)
+    }
+}
+
+/// Writes the effects of the last round to the log, when there is one, and lets the replies go that waited for that.
+priv fn write_down(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } fails { Stop } {
+    let pace = pace_of_walk(s, mut net)
+    if s.save.on {
+        bcache.net.hold(mut net, true)
+        let from = std.perf.now_ns()
+        if !tend(mut s, mut net, pace) { fail Stop.Broken }
+        s.f.written += std.perf.now_ns() - from
+        return
+    }
+    s.fx.out.clear()
+    s.fx.messages = false
+    s.save.told = 0
+    if bcache.net.holds(net) {
+        let good = steady(mut s)
+        bcache.net.settle(mut net, good)
+    }
+    bcache.net.hold(mut net, s.r.feeding && !follows(s))
+    bcache.net.bound(mut net, pace)
+}
+
+/// One more step to the end of the server, or to the end of its lead.
+priv fn wind_down(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } fails { Stop } {
+    if ends(mut s, now) {
+        tidy_up(s, net)
+        fail Stop.Told
+    }
+    hand_over(mut s, now)
+    if s.z.paused {
+        s.p.asked = true
+        bcache.net.rounds(mut net, true)
+    }
+    deliver(mut s, mut net)
+}
+
+/// Keeps strangers out while the server has no password and its settings say so.
+priv fn guard_doors(s: State, mut net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+    bcache.net.guard(mut net, s.g.guarded && s.who.users[0].open)
+}
+
+/// Makes calls from the address that `bind-source-addr` names, once that was set.
+priv fn use_source(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+    if !s.g.source { return }
+    s.g.source = false
+    bcache.net.leave_from(mut net, knob_text(s, row_of("bind-source-addr")))
+}
+
+/// Takes in what the server that this one follows sent.
+priv fn hear_leader(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } fails { Stop } {
+    let now = tell_time(mut s.k)
+    hear(mut s, mut net, now)
+    if s.r.broken { fail Stop.Broken }
+    deliver(mut s, mut net)
+    pub_soon(mut s, mut net, now)
+}
+
+/// Takes in what came for a move of slots.
+priv fn hear_mover(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+    let now = tell_time(mut s.k)
+    look_up(mut s, now)
+    hear_task(mut s, mut net, now)
+    deliver(mut s, mut net)
+    pub_soon(mut s, mut net, now)
+    if restless(s) { bcache.net.bound(mut net, 0) }
+    bcache.net.alarm(mut net, soonest(s, now))
+}
+
+/// Takes in what another server of the cluster sent.
+priv fn hear_servers(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } fails { Stop } {
+    let now = tell_time(mut s.k)
+    look_up(mut s, now)
+    if !hear_bus(mut s, mut net, now) { fail Stop.Broken }
+    pub_soon(mut s, mut net, now)
+    bcache.net.hush(mut net, s.z.paused)
+    bcache.net.alarm(mut net, soonest(s, now))
+}
+
+/// Runs what one client sent, and hands its reply over to be sent.
+priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.net.Parse, mut out: std.bytes.Bytes) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+    // One large command or reply must not hold its memory for good.
+    if out.cap() > 2 * PAUSE { out = std.bytes.Bytes.with_capacity(65536) }
+    if parse.args.cap() > 4096 { parse = bcache.net.parse() }
+    out.clear()
+    bcache.net.resume(mut net, mut parse)
+    take_client(mut s, net)
+    let now = tell_time(mut s.k)
+    if s.c.on { take_marks(mut s, net, now) }
+    if s.p.live > 0 { pub_before(mut s, mut out) }
+    let used = run_input(mut s, mut net, mut parse, mut out, now)
+    if pub_is_cut(s, s.client.id) {
+        bcache.net.dismiss(mut net, s.b.place, s.client.id)
+        pub_deliver(mut s, mut net, now)
+        return
+    }
+    try { give_client(mut s, mut net, now)? } catch { stop => { bcache.net.send_ready(mut net); fail stop } }
+    if s.asks.len() > 0 {
+        if answer_asks(mut s, mut net, mut out, now) {
+            used = CLOSE
+            if s.dbg.left {
+                end_debugging(mut s, mut net, now)
+                return
+            }
+        }
+        bcache.net.heed_limits(mut net, s.x.most_input)
+        // From here on replies wait until the log has what they tell of.
+        if s.save.on { bcache.net.hold(mut net, true) }
+    }
+    if see_out(mut s, mut net, now) { used = CLOSE }
+    if s.fx.wrote { bcache.net.doubt(mut net) }
+    if s.z.held {
+        s.z.held = false
+        bcache.net.withhold(mut net)
+    }
+    if s.b.parked != 0 {
+        bcache.net.park(mut net, s.b.parked)
+        s.b.parked = 0
+    }
+    bcache.net.reply(mut net, used, mut parse, mut out)
+    deliver(mut s, mut net)
+    pub_soon(mut s, mut net, now)
+    if replicating(s) || s.c.jobs.len() > 0 { bcache.net.rounds(mut net, true) }
+    if s.z.paused || restless(s) {
+        s.p.asked = true
+        bcache.net.rounds(mut net, true)
+    }
+    if restless(s) { bcache.net.bound(mut net, 0) }
+    bcache.net.hush(mut net, s.z.paused)
+    bcache.net.alarm(mut net, soonest(s, now))
+}
+
+/// Makes the current connection the client whose commands run. `give_client` is the way back.
+priv fn take_client(mut s: State, net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+    s.k.held = bcache.net.held(net)
+    s.present = bcache.net.present(net)
+    s.client.proto = bcache.net.proto(net)
+    s.client.db = bcache.net.db(net)
+    s.client.quiet = bcache.net.quiet(net)
+    s.k.still = bcache.net.still(net)
+    s.client.id = bcache.net.id(net)
+    s.client.subscribed = pub_count(s, s.client.id)
+    s.client.name.clear()
+    s.client.name.push_bytes(bcache.net.name(net))
+    s.client.renamed = false
+    s.client.ends = false
+    let place = bcache.net.place(net)
+    let known = bcache.net.user_of(net, place)
+    if known == 0 {
+        let named = bcache.net.certified(net, place)
+        welcome(mut s, named)
+    } else {
+        let entered = bcache.net.entered(net)
+        become_user(mut s, known, entered)
+    }
+    s.fx.wrote = false
+    s.b.place = place
+    let (from, door) = bcache.net.peer(net)
+    s.o.from = from
+    s.o.door = door
+}
+
+/// What a connection keeps for the cluster, as bits.
+priv const MARK_READER: u64 = 1 // it sent READONLY
+priv const MARK_ASKING: u64 = 2
+priv const MARK_INNER: u64 = 4 // it is a server of this cluster
+
+/// Recover cluster flags from the connection before serving the client.
+priv fn take_marks(mut s: State, net: bcache.net.Net, now: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+    let marks = bcache.net.marks(net)
+    s.c.reader = marks & MARK_READER != 0
+    s.c.asking = marks & MARK_ASKING != 0
+    s.client.inner = marks & MARK_INNER != 0
+    s.c.sealed = bcache.net.sealed(net, s.b.place)
+    if s.c.veiled { draw_veil(mut s) }
+    look_up(mut s, now)
+}
+
+/// Pack cluster flags for the next request on this connection.
+priv fn marks_of(s: State) -> u64 {
+    (if s.c.reader { MARK_READER } else { 0 }) | (if s.c.asking { MARK_ASKING } else { 0 }) | (if s.client.inner { MARK_INNER } else { 0 })
+}
+
+/// Runs the commands that are there, and counts and measures them. Answers what `batch` does.
+priv fn run_input(mut s: State, mut net: bcache.net.Net, mut parse: bcache.net.Parse, mut out: std.bytes.Bytes, now: u64) -> u64 needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+    if now != s.o.checked && (s.o.measures || s.o.hot.kept) { read_burnt(mut s, now) }
+    let (piped, ended) = (s.f.piped, s.f.ended)
+    bcache.net.stir(mut net, now)
+    add_batch(mut s, bcache.net.flow(net), now)
+    s.z.others = bcache.net.others_wait(net)
+    let used = batch(bcache.net.input(net), mut parse, mut s, mut out, now)
+    s.z.others = false
+    if s.z.lets {
+        s.z.lets = false
+        bcache.net.send_ready(mut net)
+        let more = batch(bcache.net.input(net)[used..], mut parse, mut s, mut out, now)
+        used = if more == CLOSE { CLOSE } else { used + more }
+    }
+    if s.doors.moved {
+        guard_doors(s, mut net)
+        bcache.net.take_doors(mut net, mut s.doors)
+    }
+    // CONFIG RESETSTAT sets the second count back to 0.
+    bcache.net.tally(mut net, s.f.ended - ended, if s.f.piped < piped { s.f.piped } else { s.f.piped - piped })
+    if s.r.peers.len() > 0 {
+        let i = peer_at(s, s.client.id)
+        if i != NONE { s.r.peers[i].heard = s.k.wall / 1000 }
+    }
+    if s.o.unmeasured > 0 || s.o.hot.fresh || (s.f.piped > piped + 100 && s.o.measures) { measure(mut s) }
+    if s.f.fresh {
+        s.f.fresh = false
+        bcache.net.forget_longest(mut net)
+    }
+    if s.g.looked is .Some(at) && now >= at { write_to_log(mut s, now) }
+    used
+}
+
+/// Gives the connection what its client's commands changed about it, and the sockets what they changed in the settings.
+priv fn give_client(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } fails { Stop } {
+    bcache.net.probe(mut net, s.x.probe, s.most)
+    guard_doors(s, mut net)
+    bcache.net.heed_limits(mut net, s.x.most_input)
+    if limits_crowd(s) { bcache.net.rounds(mut net, true) }
+    if s.k.over_since != 0 && !full(s.k) { roomy(mut s.k) }
+    bcache.net.set_proto(mut net, s.client.proto)
+    bcache.net.set_db(mut net, s.client.db)
+    bcache.net.set_quiet(mut net, s.client.quiet)
+    s.k.still = false
+    bcache.net.set_user(mut net, s.client.user, s.client.entered)
+    if s.c.on {
+        bcache.net.set_marks(mut net, marks_of(s))
+        // What this server says must last, so it is written first.
+        if !keep_config(mut s) || !post_mail(mut s, mut net) { fail Stop.Broken }
+    }
+    if s.client.renamed { bcache.net.set_name(mut net, s.client.name) }
+    bcache.net.touch(mut net, s.client.last, now)
+    if s.client.notes.len() == 0 { return }
+    let notes = std.mem.replace(mut s.client.notes, std.Vec.new<(bcache.net.Note, std.Vec<u8>)>())
+    for (what, v) in notes { bcache.net.note(mut net, what, v) }
+}
+
+/// A script was debugged in this process and its client is gone. The session may have changed something.
+priv fn end_debugging(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+    s.dbg.left = false
+    bcache.net.dismiss(mut net, s.b.place, s.client.id)
+    if s.save.on { bcache.net.hold(mut net, true) }
+    bcache.net.rounds(mut net, true)
+    deliver(mut s, mut net)
+    pub_deliver(mut s, mut net, now)
+    bcache.net.alarm(mut net, soonest(s, now))
+}
+// When to look at things again even without input, or 0. A server with followers, or that follows, does so every second.
+priv const LONG_NAP: u64 = 3600000 // ms: the timer cannot count as far as dates reach
+
+/// Whether something goes on between commands, so that the server must not sleep.
+priv fn restless(s: State) -> bool { s.l.busy || s.c.eager || s.k.searches.len() > 0 || s.k.behind }
+
+/// Zero means no alarm is scheduled.
+priv fn earlier_of(at: u64, due: u64) -> u64 {
+    if at == 0 || (due != 0 && due < at) { due } else { at }
+}
+
+/// Choose the next wake-up time in milliseconds, or zero if nothing is scheduled.
+priv fn soonest(s: State, now: u64) -> u64 {
+    let at = if s.c.frozen != 0 { 0 } else { alarm(s) }
+    at = earlier_of(at, pub_alarm(s))
+    if replicating(s) { at = earlier_of(at, now + 1000) }
+    // Nothing says when a server that gets slots has read what was sent.
+    let pace = if sending(s) { 1 } else { pace_of(s) }
+    if s.c.on { at = earlier_of(at, now + pace) }
+    // Fields and members leave when their time is up although no command comes: those that are due at once, others up to a tenth of a second late.
+    let field = soonest_field(s.k)
+    if field != NONE && s.k.decides && !s.k.naps {
+        let due = if field <= now { if s.k.veil.len() > 0 { now + 100 } else { now + 1 } } else if field < now + 100 { now + 100 } else { field }
+        if due > now + LONG_NAP { due = now + LONG_NAP }
+        at = earlier_of(at, due)
+    }
+    if s.k.sweep_at != NONE {
+        let due = if s.k.sweep_at <= now { now + 1 } else { s.k.sweep_at }
+        at = earlier_of(at, due)
+    }
+    if s.dbg.debuggers.len() > 0 { at = earlier_of(at, now + 100) }
+    at = earlier_of(at, lapse_alarm(s, now))
+    if s.x.idle > 0 || s.x.normal.hard > 0 || s.x.normal.soft > 0 { at = earlier_of(at, s.x.looked + 1000) }
+    if s.r.lent_at != NONE {
+        let due = if s.r.lent_at <= now { now + 1 } else if s.r.lent_at > now + LONG_NAP { now + LONG_NAP } else { s.r.lent_at }
+        at = earlier_of(at, due)
+    }
+    at = earlier_of(at, rest_alarm(s, now))
+    // Something is to be said to other servers.
+    if (s.r.asking && s.r.peers.len() > 0) || (s.r.ack && s.r.link == Link.Live) { return now }
+    at = earlier_of(at, snapshot_alarm(s))
+    at = earlier_of(at, files_alarm(s, now))
+    at
+}
+
+/// Start the server and map shutdown and startup errors to exit codes.
+pub fn main() -> u8 {
+    provide { Lua, Outside.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Dns.Live, std.os.Libc, Twin, Disk, Begin, std.sys.SystemFs, Drive.Live, bcache.net.Mac, std.sys.SystemEnv, std.sys.Random.Live } {
+        try {
+            start(std.os.args_bytes())?
+            0
+        } catch {
+            Stop.Told => 0,
+            Stop.Broken => 1,
+            Stop.Wrong { why } => {
+                bcache.net.say(why)
+                1
+            }
+        }
+    }
+}
+
+/// Where a server keeps what must last, or "" for each that it does without.
+priv struct Places { priv log: str, priv cluster: str, priv snapshot: str, priv times: str }
+
+/// Sets the server up, first from the environment, then from the command line and its file, and serves until it is to stop.
+priv fn start(given: std.Vec<std.bytes.Bytes>) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env, std.sys.Process, std.sys.Random } fails { Stop } {
+    answer_question(given)?
+    let plain = given.len() > 0 // started as redis-server is, and so with its values
+    let s = first_state(plain)?
+    take_basics(mut s, plain)?
+    take_ports(mut s, plain)?
+    take_leader(mut s, plain)?
+    let places = take_places(mut s, plain)?
+    if plain { take_given(mut s, given, mut places)? }
+    s.f.process = std.sys.Process.pid().to_u64()
+    s.f.began = bcache.net.ms()
+    admit_users(mut s, plain)?
+    if plain { write_to_log(mut s, s.f.began) }
+    let .Some(net) = bcache.net.start(opening(s, plain)) else { fail Stop.Broken }
+    defer bcache.net.end(move net)
+    set_up_net(mut s, mut net)?
+    if places.cluster != "" { join_cluster(mut s, mut net, places.cluster, plain)? }
+    if plain { write_pid(mut s) }
+    bcache.net.heed(mut net)
+    load_data(mut s, mut net, places)?
+    if s.g.leader is .Some(to) {
+        follow_server(mut s, to.host.clone(), to.port, bcache.net.ms())
+        s.g.leader = .None
+        look_soon(mut net)
+    }
+    if s.c.on {
+        sort_out(mut s)
+        sit_out(mut s, bcache.net.ms())
+        look_soon(mut net)
+    }
+    catch_up_files(mut s, bcache.net.ms())
+    turns(mut s, mut net, false)?
+}
+
+/// Some words ask for an answer and no server, such as --version.
+priv fn answer_question(given: std.Vec<std.bytes.Bytes>) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } fails { Stop } {
+    match asked_at_start(given) {
+        .Start => (),
+        .Refuse { text } => fail Stop.Wrong { why: text },
+        .Print { text } => {
+            try { std.os.print(text)? } catch { std.os.Errno { code: _ } => () }
+            fail Stop.Told
+        }
+        .CheckSystem => { if check_system() { fail Stop.Told } else { fail Stop.Broken } }
+    }
+}
+
+/// Create the initial state before reading the server settings.
+priv fn first_state(plain: bool) -> State needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env, std.sys.Random } fails { Stop } {
+    // The map's hash takes a secret chosen at each start, so clients cannot prepare keys that collide.
+    let seed = try { std.crypto.SipKey.random()? } catch { std.os.Errno { .. } => fail Stop.Broken }
+    let limit = size(bcache.net.setting("BC_MEMORY", if plain { "0" } else { "2gb" }))
+    if limit == NONE { fail Stop.Wrong { why: "BC_MEMORY must be a size such as 512mb or 2gb, or 0 for no limit\n" } }
+    let .Some(secret) = bcache.net.password() else { fail Stop.Wrong { why: "BC_PASSWORD must be 1 to ${bcache.net.LONGEST} bytes of text\n" } }
+    new_state(seed, if limit == 0 { NONE } else { limit }, false, move secret)
+}
+
+/// The machine, the folder, the users' names and the limits.
+priv fn take_basics(mut s: State, plain: bool) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env, std.sys.Random } fails { Stop } {
+    s.k.budget = budget_for(10)
+    s.x.collates = Lua.locale(b"") == 2
+    s.f.system = bcache.net.system()
+    s.f.bind = bcache.net.setting("BC_BIND", if plain { REDIS_BIND } else { "127.0.0.1" })
+    if s.f.bind != REDIS_BIND && !bcache.net.addresses(s.f.bind) { fail Stop.Wrong { why: "BC_BIND must be addresses such as 127.0.0.1 or ::1\n" } }
+    s.f.folder = here()
+    s.g.on = plain
+    s.g.root = s.f.folder.clone()
+    if plain { note_environment(mut s) }
+    s.f.physical = bcache.net.physical()
+    s.f.path = std.os.self_path() ?? ""
+    let _ = tell_time(mut s.k)
+    s.f.run = new_stream_name(mut s.k)
+    s.k.databases = std.text.parse_u64(bcache.net.setting("BC_DATABASES", "${DATABASES}")) ?? 0
+    if s.k.databases == 0 || s.k.databases > MOST_DATABASES { fail Stop.Wrong { why: "BC_DATABASES must be a number from 1 to ${MOST_DATABASES}\n" } }
+    s.n.flags = news_flags(bcache.net.setting("BC_NOTIFY", ""))
+    if s.n.flags == NONE { fail Stop.Wrong { why: "BC_NOTIFY: ${BAD_LETTER}\n" } }
+    if !set_policy(mut s.k, bcache.net.setting("BC_EVICTION", "noeviction"), 0) { fail Stop.Wrong { why: "BC_EVICTION must be one of ${POLICY_NAMES}\n" } }
+    s.who.dice = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail Stop.Broken }
+    s.who.link_user = bcache.net.setting("BC_LINK_USER", "")
+    let word = bcache.net.setting("BC_LINK_PASSWORD", "")
+    if word != "" {
+        s.who.link_word = word
+        s.who.link_set = true
+    } else if s.who.link_user != "" { fail Stop.Wrong { why: "BC_LINK_USER needs BC_LINK_PASSWORD\n" } }
+    s.who.path = bcache.net.setting("BC_USERS", "")
+    s.copy = new_rewrite()
+    s.most = bcache.net.clients()
+    if s.most == 0 { fail Stop.Wrong { why: "BC_CLIENTS must be a number from 1 to 50000\n" } }
+    s.k.wall = bcache.net.wall()
+    s.copy.stored = s.k.wall / 1000000
+}
+
+/// Read the requested listening ports.
+priv fn take_ports(mut s: State, plain: bool) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+    s.r.own = bcache.net.port(if plain { REDIS_PORT } else { 16380 })
+    if !secure_environment(mut s) { fail Stop.Broken }
+    // No clients in the clear, when there is a port for the others.
+    let only_sealed = s.r.own == 0 && bcache.net.setting("BC_PORT", "") == "0" && (plain || knob(s, "tls-port") > 0)
+    if s.r.own == 0 && !only_sealed { fail Stop.Wrong { why: "BC_PORT must be a port from 1024 to 65535\n" } }
+}
+
+/// Read the configured upstream address and credentials.
+priv fn take_leader(mut s: State, plain: bool) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+    s.r.stream = new_stream_name(mut s.k)
+    s.r.room = size(bcache.net.setting("BC_BACKLOG", "1mb"))
+    if s.r.room == NONE || s.r.room < 16384 { fail Stop.Wrong { why: "BC_BACKLOG must be a size from 16kb, such as 1mb\n" } }
+    if !allow_debug(mut s, bcache.net.setting("BC_DEBUG_COMMAND", "no")) { fail Stop.Wrong { why: "BC_DEBUG_COMMAND must be no, yes or local\n" } }
+    let (host, port) = leader_named(bcache.net.setting("BC_REPLICAOF", ""))
+    if port > 65535 { fail Stop.Wrong { why: "BC_REPLICAOF must be a host and a port, such as 10.0.0.1 16380\n" } }
+    s.g.leader = if host == "" { .None } else { .Some(Endpoint { host, port }) }
+    let clusters = bcache.net.setting("BC_CLUSTER", "") != ""
+    if !clusters && !plain { return }
+    if clusters && s.g.leader is .Some(_) { fail Stop.Wrong { why: "BC_REPLICAOF cannot be used with BC_CLUSTER: the servers of a cluster agree on who follows whom\n" } }
+    s.c.patience = std.text.parse_u64(bcache.net.setting("BC_CLUSTER_TIMEOUT", "15000")) ?? 0
+    if s.c.patience < 100 || s.c.patience > 3600000 { fail Stop.Wrong { why: "BC_CLUSTER_TIMEOUT must be a number of milliseconds from 100 to 3600000\n" } }
+}
+
+/// Resolve the files used for persistence and cluster membership.
+priv fn take_places(mut s: State, plain: bool) -> Places needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+    let log = bcache.net.setting("BC_SAVE", "")
+    if log != "" || plain {
+        s.save.sync = match bcache.net.setting("BC_SYNC", "everysec") {
+            "always" => .Always,
+            "everysec" => .Second,
+            "no" => .No,
+            _ => fail Stop.Wrong { why: "BC_SYNC must be always, everysec or no\n" },
+        }
+        s.save.least = size(bcache.net.setting("BC_REWRITE", "64mb"))
+        if s.save.least == NONE { fail Stop.Wrong { why: "BC_REWRITE must be a size such as 64mb, or 0 to rewrite only when asked\n" } }
+        if s.save.least == 0 { s.save.least = NONE }
+    }
+    for (variable, name) in AOF_VARIABLES {
+        let v = bcache.net.setting(variable, "\n") // what no setting is
+        if v == "\n" || (log != "" && name == "appendfsync") { continue }
+        let why = take_aof_setting(mut s, name, v)
+        if why != "" { fail Stop.Wrong { why: "${variable}: ${why}\n" } }
+    }
+    if log != "" && s.aof.yes { fail Stop.Wrong { why: "BC_SAVE and BC_APPENDONLY cannot be used together: a server keeps one log\n" } }
+    Places { log, cluster: bcache.net.setting("BC_CLUSTER", ""), snapshot: bcache.net.setting("BC_SNAPSHOT", ""), times: bcache.net.setting("BC_SNAPSHOT_TIMES", SNAP_TIMES) }
+}
+
+/// Reads the command line and the files it names. What they say wins over the environment.
+priv fn take_given(mut s: State, given: std.Vec<std.bytes.Bytes>, mut places: Places) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+    let .Some(times) = snapshot_times(letters(places.times).view_of()) else { fail Stop.Wrong { why: "BC_SNAPSHOT_TIMES must be pairs of seconds and changes such as \"${SNAP_TIMES}\", or empty to save only when asked\n" } }
+    s.snap.times = move times
+    places.log = whole_name(s, places.log)
+    places.cluster = whole_name(s, places.cluster)
+    s.who.path = whole_name(s, s.who.path)
+    s.g.said.snapshot = whole_name(s, places.snapshot)
+    // These have no other place to wait for a line about them.
+    s.g.lines.active = true
+    for (variable, name) in [("BC_CLUSTER_PORT", "cluster-port"), ("BC_CLUSTER_PROTECTED", "cluster-bus-port-protected-mode")] {
+        if !bcache.net.is_set(variable) { continue }
+        let why = start_setting(mut s, name, letters(bcache.net.setting(variable, "")).view_of(), 1, 0)
+        if why != "" { fail Stop.Wrong { why: "${variable}: ${why}\n" } }
+    }
+    if !read_given(mut s, given, bcache.net.ms()) { fail Stop.Broken }
+    if s.g.unknown != "" { fail Stop.Wrong { why: "Unresolved Configuration(s) Detected:\n${s.g.unknown}Module Configuration detected without loadmodule directive or no ApplyConfig call: aborting\n" } }
+    places.snapshot = "${if s.f.folder == "/" { "" } else { s.f.folder.clone() }}/${knob_text(s, row_of("dbfilename"))}"
+    places.times = times_text(s)
+    // The file of BC_SAVE is the log until a line says that there is none. Redis's files are kept where nothing names that one.
+    if s.g.said.logs == .No { places.log = "" } else if places.log != "" { s.aof.yes = false }
+    match s.g.said.cluster {
+        .Yes => {
+            let file = knob_text(s, row_of("cluster-config-file"))
+            if places.cluster == "" || file != "nodes.conf" { places.cluster = file }
+        }
+        .No => { places.cluster = "" }
+        .Nothing => (),
+    }
+    if places.cluster != "" && s.g.leader is .Some(_) { fail Stop.Wrong { why: "replicaof directive not allowed in cluster mode\n" } }
+    if says_yes(s, "syslog-enabled") { bcache.net.say("syslog-enabled: bcache does not write to the system's log. Its messages go to logfile, or else to the standard error output.\n") }
+    if says_yes(s, "daemonize") && !go_away() { fail Stop.Told }
+}
+
+/// Makes the users, and looks whether the server would stand open to other machines.
+priv fn admit_users(mut s: State, plain: bool) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } fails { Stop } {
+    if !make_users(mut s) { fail Stop.Broken }
+    if s.who.path != "" {
+        let wrong = load_users(mut s)
+        if wrong != "" { fail Stop.Wrong { why: "${if plain { "Aborting startup because of ACL errors" } else { "BC_USERS" }}: ${wrong}\n" } }
+    }
+    // Started with settings of Redis, this is left to protected-mode, as there.
+    if plain || !bcache.net.outside(s.f.bind) || !ajar(s.who) { return }
+    fail Stop.Wrong { why: if s.who.path == "" { "BC_BIND opens the cache to other machines, so it needs BC_PASSWORD or BC_USERS\n" } else { "BC_BIND opens the cache to other machines, and the default user in ${s.who.path} needs no password\n" } }
+}
+
+/// What the server listens on.
+priv fn opening(s: State, plain: bool) -> bcache.net.Opening {
+    let perm = 0u32
+    for c in std.bytes.of_str(knob_text(s, row_of("unixsocketperm"))) { perm = 8 * perm + (c - '0').to_u32() }
+    bcache.net.Opening { binds: s.f.bind.clone(), port: s.r.own, tls: knob(s, "tls-port"), backlog: knob(s, "tcp-backlog"), path: knob_text(s, row_of("unixsocket")), perm, most: s.most, plain }
+}
+
+/// Tells the open sockets the settings, and the settings what the system allowed.
+priv fn set_up_net(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } fails { Stop } {
+    if !begin_secure(s, mut net) { fail Stop.Broken }
+    bcache.net.allow(mut net, std.num.max(s.k.limit, 67108864))
+    guard_doors(s, mut net)
+    use_source(mut s, mut net)
+    s.most = bcache.net.most(net)
+    s.doors = bcache.net.doors_of(net)
+    s.snap.most = s.most + 1024 // where the files of this process end, which a copy of it closes
+    s.x.room = s.most
+}
+
+/// Opens the port for the other servers, and reads what is known of them.
+priv fn join_cluster(mut s: State, mut net: bcache.net.Net, file: str, plain: bool) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+    // Whoever reaches the port for servers can join the cluster and take its slots, and nothing here proves who a server is.
+    let shut = if plain { knob_text(s, row_of("cluster-bus-port-protected-mode")) } else { bcache.net.setting("BC_CLUSTER_PROTECTED", "yes") }
+    let sealed = says_yes(s, "tls-cluster")
+    match shut {
+        "yes" => if !sealed { fail Stop.Wrong { why: BUS_SHUT } },
+        "no" => {
+            keep_knob(mut s, row_of("cluster-bus-port-protected-mode"), "no")
+            if !sealed { bcache.net.say(BUS_OPEN) }
+        }
+        _ => fail Stop.Wrong { why: "BC_CLUSTER_PROTECTED must be yes or no\n" },
+    }
+    let bus = if plain { knob(s, "cluster-port") } else { std.text.parse_u64(bcache.net.setting("BC_CLUSTER_PORT", "0")) ?? 65536 }
+    if bus == 0 { bus = usual_bus(s) }
+    if bus > 65535 || bus == s.r.own || bus == knob(s, "tls-port") { fail Stop.Wrong { why: "BC_CLUSTER needs a second port for the other servers, BC_PORT and ${BUS_STEP}, or the one in BC_CLUSTER_PORT, and it must be at most 65535\n" } }
+    if !begin_cluster(mut s, file, bus, bcache.net.ms()) { fail Stop.Broken }
+    let kinds = s.c.loads
+    count_loads(mut s, kinds)
+    if !bcache.net.open_bus(mut net, s.f.bind, bus, knob(s, "tcp-backlog"), plain, s.c.nodes.len() + W_BUS) { fail Stop.Broken }
+}
+
+/// Loads the data, and serves those who ask for little meanwhile.
+priv fn load_data(mut s: State, mut net: bcache.net.Net, places: Places) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+    if places.log != "" {
+        let now = start_clock(mut s.k)
+        let good = begin_saving(mut s, places.log, now, |mut s: State, done: u64| -> bool { meanwhile(mut s, mut net, done) })
+        check_loaded(good, s, net)?
+        bcache.net.hold(mut net, true)
+    }
+    if s.aof.yes {
+        s.save.tag = "append-only files"
+        let now = start_clock(mut s.k)
+        let good = begin_files(mut s, now, |mut s: State, done: u64| -> bool { meanwhile(mut s, mut net, done) })
+        check_loaded(good, s, net)?
+        bcache.net.hold(mut net, true)
+    }
+    if places.snapshot == "" { return }
+    let now = tell_time(mut s.k)
+    // The log knows more than the last snapshot, so it goes first.
+    let logged = s.save.plain || (s.save.on && s.save.size > MAGIC.len())
+    let good = begin_snapshots(mut s, places.snapshot, places.times, logged, now, |mut s: State, done: u64| -> bool { meanwhile(mut s, mut net, done) })
+    check_loaded(good, s, net)?
+    if s.save.on && !s.save.plain {
+        let written = log_snapshot(mut s, now)
+        check_loaded(written, s, net)?
+    }
+}
+
+/// Loading ends early when the file cannot be used, or when the server was told to stop.
+priv fn check_loaded(good: bool, s: State, net: bcache.net.Net) needs { std.os.Libc } fails { Stop } {
+    if good { return }
+    tidy_up(s, net)
+    if s.z.ends_by.is_some() { fail Stop.Told }
+    fail Stop.Broken
+}
+
+/// Sets the dates by the time of day that was read last, and gives the moment that is now.
+priv fn start_clock(mut k: Keyspace) -> u64 needs { bcache.net.Mac } {
+    let now = bcache.net.ms()
+    k.base = bcache.net.rebase(k.base, (k.wall + 999) / 1000, now)
+    now
+}
+
+/// Makes the event loop look again at once, although nothing comes in.
+priv fn look_soon(mut net: bcache.net.Net) {
+    bcache.net.rounds(mut net, true)
+    bcache.net.alarm(mut net, 1)
+}

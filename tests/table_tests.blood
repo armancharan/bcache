@@ -1,0 +1,401 @@
+namespace bcache;
+
+// A row keeps the length of its name and the kind of its value in one number. Both must come back whole for the
+// longest name there may be, and a name too long for 16 bits must be found again.
+test "a row keeps long names and every kind apart" {
+    for kind in 0u8..7 {
+        for n in [0u64,1,65535,65536,16777216,536870911,536870912] {
+            let tag = tagged(n,kind)
+            assert head_of(tag) == n
+            assert kind_of(tag) == kind
+        }
+    }
+}
+test "names longer than 64 KB are found, changed, moved, and removed" {
+    provide { std.sys.Random.Live } {
+        let t = new_table(std.crypto.SipKey.random()?,0)
+        for n in [70000u64,65536,65535,4464,0] {
+            let name = std.Vec.filled<u8>(n,120)
+            let i = insert(mut t,name,std.Vec.filled<u8>(n+3,121),0,0,TEXT)
+            refill(mut t,i,std.Vec.filled<u8>(200000,122))
+        }
+        assert t.rows.len() == 5
+        for n in [70000u64,65536,65535,4464,0] {
+            let i = seek(t,std.Vec.filled<u8>(n,120))
+            assert i != NONE
+            assert name_of(t,i).len() == n
+            assert value_of(t,i).len() == 200000
+            assert value_of(t,i)[0] == 122
+            remove(mut t,i)
+            assert seek(t,std.Vec.filled<u8>(n,120)) == NONE
+        }
+    }
+}
+// Collections past the packed form keep a table or a ranking on the side. The memory count does not see one
+// that a removed key leaves behind, so this looks at the lists themselves.
+test "a removed collection hands back what it kept on the side" {
+    provide { std.sys.Random.Live } {
+        let s = new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        for round in 0u64..5 {
+            for (key,kind) in [("h",HASH),("z",ZSET)] {
+                let at = make_any(mut s.k,key,kind,1)
+                for i in 0u64..300 {
+                    if kind == HASH { let _ = put(mut s.k,At<Hashes> { at: at },"m${i}","v") } else { put_score(mut s.k,At<Zsets> { at: at },"m${i}",1.0) }
+                }
+                // Every other round cuts the sorted set down to ten members first. It keeps its ranking.
+                if kind == ZSET && round%2 == 1 { take_ranks(mut s.k,key,At<Zsets> { at: at },10,300); assert s.k.zsets[at].big != 0 && ranked_count(s.k,At<Zsets> { at: at }) == s.k.rankings[0].count }
+                drop(mut s.k,key)
+            }
+            assert s.k.used == 0
+            assert s.k.bigs.len() == 1 && s.k.idle.len() == 1 && s.k.bigs[0].table.rows.all.cap() == 0
+            assert s.k.rankings.len() == 1 && s.k.vacant.len() == 1 && s.k.rankings[0].count == 0
+        }
+    }
+}
+// A key that is replaced keeps its row, and what it held before is given back.
+test "a key replaced by a rename or a new set keeps its row and its count" {
+    provide { std.sys.Random.Live } {
+        let s = new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        for sort in [TEXT,HASH,SET,LIST,ZSET] {
+            for way in 0u64..2 {
+                if sort == TEXT { let _ = store(mut s.k,"to",std.Vec.filled<u8>(500,120),900000,1) }
+                else {
+                    let at = make_any(mut s.k,"to",sort,1)
+                    for i in 0u64..300 {
+                        if sort == ZSET { put_score(mut s.k,At<Zsets> { at: at },"m${i}",1.0) } else if sort != LIST { let _ = put(mut s.k,At<Hashes> { at: at },"m${i}","") }
+                    }
+                }
+                let _ = store(mut s.k,"last","v",0,1)
+                let _ = store(mut s.k,"from","text",700000,1)
+                let i = seek(s.k.cache,"to")
+                if way == 0 { move_key(mut s.k,"from","to",1) } else { let _ = put(mut s.k,remake_as(mut s.k,i,SET,1),"one",""); drop(mut s.k,"from") }
+                assert seek(s.k.cache,"to") == i
+                assert kind(s.k,i) == (if way == 0 { TEXT } else { SET })
+                assert expiry(s.k,i) == (if way == 0 { 700000 } else { 0 })
+                assert s.k.used == weight(s.k,0)+weight(s.k,1)
+                drop(mut s.k,"to")
+                drop(mut s.k,"last")
+                assert s.k.used == 0
+            }
+        }
+    }
+}
+
+test "slot migration is bounded through removal shortening and cluster chains" {
+    provide { std.sys.Random.Live } {
+        let t=new_table(std.crypto.SipKey.random()?,0)
+        chain_up(mut t)
+        for i in 0u64..1537 {
+            let _ = insert(mut t,"migration:{same}:${i}","v",0,0,TEXT)
+            if t.oldslots.len() > 8 { assert t.rows.len() < t.oldslots.len()-1 }
+        }
+        assert t.oldslots.len() > 0
+        let before=t.migrate_at
+        refill(mut t,0,"changed")
+        assert t.migrate_at == before+8
+        for i in 0u64..20 { let at=seek(t,"migration:{same}:${i}"); assert at != NONE; remove(mut t,at) }
+        for i in 1537u64..1557 { let _ = insert(mut t,"migration:{same}:${i}","new",0,0,TEXT) }
+        assert t.oldslots.len() > 0
+        shorten(mut t)
+        assert t.oldslots.len() == 0
+        for i in 0u64..20 { assert seek(t,"migration:{same}:${i}") == NONE }
+        for i in 20u64..1557 { assert seek(t,"migration:{same}:${i}") != NONE }
+        let home=slot_for(t.chain,"migration:{same}:0")
+        assert t.chain.counts[home].to_u64() == t.rows.len()
+        let seen=std.Vec.filled<bool>(t.rows.len(),false)
+        let next=t.chain.heads[home]
+        let previous=0u32
+        let count=0u64
+        while next != 0 {
+            let i=next.to_u64()-1
+            assert !seen[i]
+            seen[i]=true
+            assert t.chain.prev[i] == previous
+            assert slot_for(t.chain,name_of(t,i)) == home
+            previous=next
+            next=t.chain.next[i]
+            count=count+1
+        }
+        assert count == t.rows.len()
+    }
+}
+// Growing the table moves its slots a few at a time. Eviction takes rows out at random while names still sit in the old slots and the new.
+test "cache eviction keeps dense lookup valid during slot migration" {
+    provide { std.sys.Random.Live } {
+        let s=new_state(std.crypto.SipKey.random()?,NONE,true,move "")
+        let n=0u64
+        let during=0u64
+        while during < 200 && n < 120000 {
+            let _ = store(mut s.k,"key:${n}","v",0,1)
+            n=n+1
+            if s.k.cache.oldslots.len() > 0 {
+                // Two go every third time, so that the number of keys changes as well.
+                for _ in 0u64..(if n%3 == 0 { 2u64 } else { 1u64 }) { assert evict(mut s.k,1); during=during+1 }
+                for j in 0..s.k.cache.rows.len()/97 { let i=j*97+n%97; assert seek(s.k.cache,name_of(s.k.cache,i)) == i }
+            }
+        }
+        assert during >= 200
+        let found=0u64
+        for i in 0..n { if seek(s.k.cache,"key:${i}") != NONE { found=found+1 } }
+        assert found == s.k.cache.rows.len() && found == n-during
+        while s.k.cache.rows.len() > 0 { assert evict(mut s.k,1) }
+        assert s.k.used == 0
+    }
+}
+test "hash packing limits leave sets and rankings independent" {
+    provide { std.sys.Random.Live } {
+        let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        let h=make_any(mut s.k,"h",HASH,1)
+        let t=make_any(mut s.k,"t",SET,1)
+        let z=make_any(mut s.k,"z",ZSET,1)
+        assert HASH_PACK_MOST == 256 && PACK_MOST == 128
+        for i in 0u64..HASH_PACK_MOST+1 {
+            let _ = put_hash(mut s.k,At<Hashes> { at: h },"m${i}","v")
+            let _ = put(mut s.k,At<Hashes> { at: t },"m${i}","")
+            put_score(mut s.k,At<Zsets> { at: z },"m${i}",1.0)
+            assert (s.k.hashes[h].big != 0) == (i >= HASH_PACK_MOST)
+            assert (s.k.hashes[t].big != 0) == (i >= PACK_MOST)
+            assert (s.k.zsets[z].big != 0) == (i >= PACK_MOST)
+        }
+        // Few fields are packed again, and a long value takes them out of the packed form whatever their number.
+        for i in 10u64..HASH_PACK_MOST+1 { let _ = cut(mut s.k,At<Hashes> { at: h },"m${i}") }
+        tidy_hash(mut s.k,"h",At<Hashes> { at: h })
+        assert s.k.hashes[h].big == 0 && members(s.k,At<Hashes> { at: h }) == 10
+        let _ = put_hash(mut s.k,At<Hashes> { at: h },"m0",std.Vec.filled<u8>(HASH_PACK_BYTES+1,120))
+        assert s.k.hashes[h].big != 0
+        for key in ["h","t","z"] { drop(mut s.k,key) }
+        assert s.k.used == 0
+    }
+}
+
+test "keys remain readable at zero milliseconds remaining and lapse one millisecond later" {
+    provide { std.sys.Random.Live } {
+        let k = new_keyspace(std.crypto.SipKey.random()?, NONE, false)
+        store(mut k, b"key", b"value", 1001, 1000)
+        let row = live(mut k, b"key", 1000)
+        assert row != NONE
+        assert !past_due(k, row, 1001)
+        sweep(mut k, NONE, 1001)
+        assert live(mut k, b"key", 1001) == row
+        assert past_due(k, row, 1002)
+        sweep(mut k, NONE, 1002)
+        assert seek(k.cache, b"key") == NONE
+        store(mut k, b"key", b"value", 1003, 1002)
+        assert live(mut k, b"key", 1003) != NONE
+        assert live(mut k, b"key", 1004) == NONE
+    }
+}
+
+test "set members and hash fields survive their deadline through the last millisecond" {
+    provide { std.sys.Random.Live } {
+        for kind in [SET, HASH] {
+            let k = new_keyspace(std.crypto.SipKey.random()?, NONE, false)
+            let h = make_as(mut k, b"key", kind, 1000)
+            for name in ["first", "second"] {
+                let field = std.bytes.of_str(name)
+                if kind == SET { assert put(mut k, h, field, b"") }
+                else { assert put_hash(mut k, h, field, b"value") }
+                date_field(mut k, b"key", h, field, 1001)
+            }
+            fade_key(mut k, b"key", true, 1001)
+            fade(mut k, 1001)
+            assert seek(k.cache, b"key") != NONE
+            assert members(k, h) == 2
+            fade(mut k, 1002)
+            assert seek(k.cache, b"key") == NONE
+        }
+    }
+}
+// The last column of the command table is read word by word, so a misspelt word would be silently ignored.
+test "the command table uses only the words that are documented above it" {
+    let known=["turns","filling","now","gives","hands","unlogged","writes","scripts","hidden","inner"]
+    for (_,_,_,_,_,own) in COMMANDS {
+        for word in std.text.split(own," ") {
+            if word.len == 0 { continue }
+            let found=false
+            for x in known { if x == word { found=true } }
+            assert found
+        }
+    }
+}
+// Entries move between pages as others are removed, change size, or outgrow their page. This compares a table
+// with a plain list after every kind of change, and counts each page again from what stands on it.
+fn count_pages<T: Entered>(p: EntryPages, rows: std.Vec<T>) {
+    let found = 0u64
+    let shared = 0u64
+    for q in 0..p.all.len() {
+        let page = p.all[q]
+        if page.used == 0 {
+            assert page.live == 0
+            if q == p.tail { shared += page.data.len() }
+            continue
+        }
+        let at = 0u64
+        let live = 0u64
+        while at < page.used {
+            let size = std.bytes.load_u32_le(page.data,at).to_u64()
+            let row = size
+            if row_stands_at(rows,row,q,at) {
+                size = T.spot(rows[row]).room.to_u64()+PAGE_HEAD
+                live += size
+                found += 1
+            }
+            at += size
+        }
+        assert at == page.used && live == page.live && at <= page.data.len()
+        assert page.used-page.live <= page.data.len()/4
+        shared += page.data.len()
+    }
+    // Long ones have a page to themselves, and what is empty has none.
+    for x in rows { if T.spot(x).room == 0 || is_long(T.spot(x)) { found += 1 } }
+    assert found == rows.len()
+    assert p.bytes == shared
+}
+test "a table keeps every name and value while its pages are filled, emptied and reused" {
+    provide { std.sys.Random.Live } {
+        for (seed,most) in [(1u64,40u64),(2,600),(3,5000),(4,40000)] {
+            let r = std.rand.seeded(seed)
+            let t = new_table(std.crypto.SipKey.random()?,0)
+            let names = std.Vec.new<str>()
+            let values = std.Vec.new<std.Vec<u8>>()
+            for step in 0u64..6000 {
+                let grows = (step/1500)%2 == 0
+                let what = r.below(10)
+                if names.len() == 0 || (grows && what < 5) {
+                    let name = "${step}:${std.text.repeat("n",r.below(30))}"
+                    let value = std.Vec.filled<u8>(r.below(most),(step%251).to_u8())
+                    let _ = insert(mut t,name,value,0,0,TEXT)
+                    names.push(name)
+                    values.push(move value)
+                    continue
+                }
+                let j = r.below(names.len())
+                let i = seek(t,names[j])
+                assert i != NONE && value_of(t,i) == values[j]
+                if what < 7 {
+                    let value = std.Vec.filled<u8>(r.below(most),(step%251).to_u8())
+                    refill(mut t,i,value)
+                    values[j] = move value
+                } else if what < 9 {
+                    let from = r.below(values[j].len()+r.below(20)+1)
+                    let more = std.Vec.filled<u8>(1+r.below(most/4),(step%249).to_u8())
+                    patch(mut t,i,from,more)
+                    while values[j].len() < from+more.len() { values[j].push(0) }
+                    for k in 0..more.len() { values[j][from+k] = more[k] }
+                } else {
+                    remove(mut t,i)
+                    let _ = names.swap_remove(j) ?? ""
+                    let _ = values.swap_remove(j) ?? std.Vec.new<u8>()
+                    continue
+                }
+                assert value_of(t,seek(t,names[j])) == values[j]
+                if step%50 == 0 { count_pages(t.pages,t.rows) }
+            }
+            assert t.rows.len() == names.len()
+            for j in 0..names.len() { let i = seek(t,names[j]); assert i != NONE && value_of(t,i) == values[j] }
+            count_pages(t.pages,t.rows)
+            while t.rows.len() > 0 { remove(mut t,t.rows.len()/2) }
+            for page in t.pages.all { assert page.live == 0 }
+        }
+    }
+}
+test "a page left empty is given back when the next entry needs a larger one" {
+    provide { std.sys.Random.Live } {
+        let t = new_table(std.crypto.SipKey.random()?,0)
+        for round in 0u64..5 {
+            let i = insert(mut t,"small","v",0,0,TEXT)
+            remove(mut t,i)
+            count_pages(t.pages,t.rows)
+            let i = insert(mut t,"large",std.Vec.filled<u8>(2000+500*round,1),0,0,TEXT)
+            count_pages(t.pages,t.rows)
+            remove(mut t,i)
+        }
+        assert t.pages.all.len() <= 2
+    }
+}
+test "a packed sorted set keeps each score to the bit, whatever takes its place" {
+    provide { std.sys.Random.Live } {
+        let scores: [f64; 23] = [0.0,1.0,250.0,251.0,252.0,255.0,256.0,-1.0,32767.0,32768.0,-32768.0,-32769.0,2147483647.0,2147483648.0,
+            -2147483648.0,-2147483649.0,1.5,-0.25,0.1,1.0e300,5.0e-324,std.f64.from_bits(0x7ff0000000000000),std.f64.from_bits(0xfff0000000000000)]
+        assert score_width(255.0) == 1 && score_width(256.0) == 2 && score_width(-1.0) == 2 && score_width(32768.0) == 4 && score_width(-32769.0) == 4
+        assert score_width(2147483648.0) == 8 && score_width(1.5) == 8 && score_width(-0.0) == 8
+        let s = new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        let r = std.rand.seeded(11)
+        let h = At<Zsets> { at: make_any(mut s.k,"z",ZSET,1) }
+        let names = std.Vec.new<str>()
+        let held = std.Vec.new<f64>()
+        for _ in 0u64..20000 {
+            let x = scores[r.below(scores.len())]
+            let name = "m${r.below(60)}"
+            let j = 0u64
+            while j < names.len() && names[j] != name { j += 1 }
+            if j < names.len() && names.len() > 1 && r.below(3) == 0 {
+                assert strike(mut s.k,h,name)
+                let _ = names.swap_remove(j) ?? ""
+                let _ = held.swap_remove(j) ?? 0.0
+            } else {
+                put_score(mut s.k,h,name,x)
+                if j == names.len() { names.push(name); held.push(x) } else { held[j] = x }
+            }
+            assert s.k.zsets[h.at].big == 0 && ranked_count(s.k,h) == names.len()
+            let d = zset_flat(s.k,h)
+            let width=zset_width(s.k,h)
+            let at = 0u64
+            let last = 0u64
+            while at < d.len() {
+                let next = next_member(d,width,at)
+                assert next == d.len() || pair_under(packed_score(d,width,at),packed_name(d,width,at),packed_score(d,width,next),packed_name(d,width,next))
+                last = at
+                at = next
+            }
+            assert at == d.len() && last == s.k.zsets[h.at].tail.to_u64()
+        }
+        for j in 0..names.len() { assert (score_of(s.k,h,names[j]) ?? 0.5).to_bits() == held[j].to_bits() }
+        count_pages(s.k.zset_pages,s.k.zsets)
+        drop(mut s.k,"z")
+        assert s.k.used == 0
+    }
+}
+test "small lists and hashes share their pages, and each keeps its own items" {
+    provide { std.sys.Random.Live } {
+        for (seed,most) in [(5u64,12u64),(6,300),(7,1500)] {
+            let s = new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+            let r = std.rand.seeded(seed)
+            let lists = std.Vec.new<std.Vec<std.Vec<u8>>>()
+            let l = std.Vec.new<u64>()
+            let h = std.Vec.new<u64>()
+            for i in 0u64..40 {
+                l.push(make_any(mut s.k,"l${i}",LIST,1))
+                h.push(make_any(mut s.k,"h${i}",HASH,1))
+                lists.push(std.Vec.new<std.Vec<u8>>())
+            }
+            for step in 0u64..12000 {
+                let i = r.below(40)
+                let at = At<Lists> { at: l[i] }
+                let field = "f${r.below(8)}"
+                let value = std.Vec.filled<u8>(r.below(most),(step%251).to_u8())
+                let n = lists[i].len()
+                let what = r.below(6)
+                if what == 0 && n > 0 { shed(mut s.k,at,.Left); let _ = lists[i].remove(0) ?? std.Vec.new<u8>() }
+                else if what == 1 && n > 0 { shed(mut s.k,at,.Right); let _ = lists[i].remove(n-1) ?? std.Vec.new<u8>() }
+                else if what == 2 && n > 0 { let j = r.below(n); fill(mut s.k,at,j,value); lists[i][j] = move value }
+                else if what == 3 { let j = r.below(n+1); insert_item(mut s.k,at,j,value); lists[i].insert(j,move value) ?? () }
+                else {
+                    let _ = put_hash(mut s.k,At<Hashes> { at: h[i] },field,value)
+                    let place = find(s.k,At<Hashes> { at: h[i] },field)
+                    assert place != NONE && value_in(s.k,At<Hashes> { at: h[i] },place) == value
+                }
+                assert length(s.k,at) == lists[i].len()
+                if step%200 != 0 { continue }
+                for i in 0u64..40 {
+                    for j in 0..lists[i].len() { let digits=no_digits(); assert nth(s.k,At<Lists> { at: l[i] },j,mut digits) == lists[i][j] }
+                }
+                count_pages(s.k.list_pages,s.k.lists)
+                count_pages(s.k.hash_pages,s.k.hashes)
+            }
+            for i in 0u64..40 { drop(mut s.k,"l${i}"); drop(mut s.k,"h${i}") }
+            assert s.k.used == 0
+            for page in s.k.list_pages.all { assert page.live == 0 }
+        }
+    }
+}

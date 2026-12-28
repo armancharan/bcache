@@ -1,0 +1,6 @@
+Package {
+    name: "embedded"
+    src: "."
+    entry: "embedded.main"
+    deps: [Dep { name: "bcache", source: .Path { path: "../.." } }]
+}

@@ -1,0 +1,666 @@
+// What lapsed and nobody asked for yet, the words in which changes go to followers, the two forms of sorted sets, and what
+// servers say about themselves, each against a real Redis. The helpers are those of the tests of DEBUG.
+namespace bcache.debug;
+
+fn one_of(mut r: std.rand.Rng, list: [str]) -> str { list[r.below(list.len)].clone() }
+// Names in any order: what a set answers, and pairs of a hash.
+fn unordered(reply: str) -> str {
+    let v = std.Vec.new<str>()
+    for l in std.text.split(reply,"\r\n") { v.push(l.clone()) }
+    v.sort()
+    let out = ""
+    for l in v { out.push(l); out.push(" ") }
+    out
+}
+// How much of a reply has to be the same when the two servers are free to differ.
+enum Freedom { Pick, AnyOrder, Nothing }
+
+fn freedom(command: str) -> Freedom {
+    let first = std.text.split(command," ")[0].clone()
+    match first {
+        "SPOP" | "SRANDMEMBER" | "HRANDFIELD" => .Pick
+        "SINTER" | "SUNION" | "SDIFF" | "SSCAN" | "KEYS" | "HKEYS" | "HVALS" | "HGETALL" | "HSCAN" => .AnyOrder
+        _ => if std.text.contains(command,"MEMBERS") { .AnyOrder } else { .Nothing }
+    }
+}
+
+// The type byte and the number of lines, which every pick shares.
+fn outline(reply: str) -> str {
+    "${reply.byte(0)} ${std.text.split(reply,"\r\n").len()}"
+}
+
+fn alike(mut t: Two, place: str, command: str) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let got = bcache.client.ask(mut t.ours,command)?
+    let wanted = bcache.client.ask(mut t.theirs,command)?
+    match freedom(command) {
+        .Pick => {
+            got = outline(got)
+            wanted = outline(wanted)
+        }
+        .AnyOrder => {
+            got = unordered(got)
+            wanted = unordered(wanted)
+        }
+        .Nothing => {}
+    }
+    bcache.client.same("${place}${command}",got,wanted)
+}
+const LOOKS: [str; 56] = [
+    "HGET h f","HMGET h f g","HGETALL h","HKEYS h","HVALS h","HSCAN h 0 COUNT 2000","HRANDFIELD h","HRANDFIELD h 3","HLEN h","HEXISTS h f","HSTRLEN h f","HTTL h FIELDS 2 f g","HPERSIST h FIELDS 1 f","HEXPIRE h 100 FIELDS 1 f",
+    "HEXPIRE h 100 NX FIELDS 1 f","HPEXPIRE h 0 FIELDS 1 f","HINCRBY h f 2","HINCRBYFLOAT h f 1.5","HSETNX h f 9","HSET h f 8","HDEL h f","HGETDEL h FIELDS 2 f g","HGETEX h EX 9 FIELDS 1 f","HSETEX h FNX FIELDS 1 f 3","HSETEX h FXX FIELDS 1 f 3",
+    "HSETEX h EX 9 FIELDS 1 f 3","SISMEMBER s f","SMISMEMBER s f g","SREM s f","SADD s f","SADD s new","SMOVE s t f","SMOVE t s f","SMEMBERS s","SCARD s","SSCAN s 0 COUNT 2000","SINTER s t","SUNION s t","SDIFF t s","SINTERCARD 2 s t","SPOP s","SPOP s 9","SRANDMEMBER s 3",
+    "SUNIONSTORE u s t","SDIFFSTORE s t s","SPERSIST s MEMBERS 1 f","STTL s MEMBERS 2 f g","SEXPIRE s 100 MEMBERS 1 f","SPEXPIRE s 0 MEMBERS 1 f","SADDEX s EX 100 MEMBERS 1 f","SADDEX s MNX MEMBERS 1 f","SORT s ALPHA","EXISTS h s","TYPE h","COPY h j","DBSIZE"]
+test "what lapsed goes only when it is asked for, and only that, as in Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            let r = std.rand.seeded(seed)
+            tell(mut t,["DEBUG SET-ACTIVE-EXPIRE 0"])?
+            for round in 0u64..120 {
+                tell(mut t,["FLUSHALL"])?
+                let stays = r.below(3) > 0
+                if stays { tell(mut t,["HSET h g 1","SADD s g"])? }
+                if r.below(3) == 0 { let line = "SADD s"; let more = "HSET h"; for i in 0u64..600 { line.push(" b${i}"); more.push(" b${i} ${i}") }; tell(mut t,[line,more])? }
+                tell(mut t,["SADD t f1 k","SADD s f0 f1 f2","SPEXPIRE s 1 MEMBERS 3 f0 f1 f2","HSETEX h PX 1 FIELDS 3 f0 5 f1 6 f2 7"])?
+                sleep(4)
+                let done = ""
+                // The first ones in turn, so that each is asked of what has just lapsed.
+                for j in 0u64..4 {
+                    let line = std.text.replace(std.text.replace(if j == 0 { LOOKS[round%LOOKS.len()].clone() } else { one_of(mut r,LOOKS) }," f"," f${r.below(4)}")," g"," f${r.below(4)}")
+                    alike(mut t,done,line)?
+                    // What was picked at random differs from here on.
+                    if std.text.starts_with(line,"SPOP") { break }
+                    done.push("${line}; ")
+                    for look in ["HLEN h","SCARD s","SCARD t","EXISTS h s"] { alike(mut t,done,look)? }
+                }
+            }
+        })?
+    }
+}
+test "a follower does not show what lapsed, and leaves it for its leader to remove" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes --repl-diskless-sync-delay 0",|mut t: Two| -> () {
+            two("BC_REPLICAOF=127.0.0.1:${t.ports.0}","--replicaof 127.0.0.1 ${t.ports.1}",|mut near: Two| -> () {
+                tell(mut t,["DEBUG SET-ACTIVE-EXPIRE 0","SET here 1"])?
+                for _ in 0u64..300 { if bcache.client.ask(mut near.ours,"GET here")? == "$$1\r\n1\r\n" && bcache.client.ask(mut near.theirs,"GET here")? == "$$1\r\n1\r\n" { break }; sleep(20) }
+                tell(mut t,["HSET h a 1 b 2 c 3","SADD s a b c","SADD t a c k","HSET hh a 1","SADD ss a","HPEXPIRE h 30 FIELDS 2 a b","SPEXPIRE s 30 MEMBERS 2 a b","HPEXPIRE hh 30 FIELDS 1 a","SPEXPIRE ss 30 MEMBERS 1 a","WAIT 1 3000"])?
+                sleep(60)
+                for line in ["HGET h a","HMGET h a c","HGETALL h","HKEYS h","HVALS h","HLEN h","HEXISTS h a","HSTRLEN h a","HTTL h FIELDS 2 a c","HSCAN h 0","SISMEMBER s a","SMISMEMBER s a c","SMEMBERS s","SCARD s","SSCAN s 0","SINTER s t","SUNION s t","SDIFF t s","SINTERCARD 2 s t",
+                    "STTL s MEMBERS 2 a c","EXISTS h s hh ss","HGETALL hh","SMEMBERS ss","HGET hh a","SISMEMBER ss a","HLEN hh","SCARD ss","DBSIZE","SORT s ALPHA","HLEN h","SCARD s"] { alike(mut near,"on the follower: ",line)? }
+            })?
+        })?
+    }
+}
+
+// A connection that follows as an old replica does, past the snapshot.
+fn stream_of(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let x = bcache.client.connect(port)?
+    bcache.client.send(x,b"SYNC\r\n")?
+    loop {
+        bcache.client.more(mut x,15000)?
+        let s = bcache.client.show(x.buf.view_of())
+        let from = std.text.find(s,"$$") ?? { continue }
+        let rest = s[from..s.len].clone()
+        let to = std.text.find(rest,"\r\n") ?? { continue }
+        let head = from+to+2
+        let size = std.text.parse_u64(rest[1..to]) ?? 0
+        while x.buf.len() < head+size { bcache.client.more(mut x,15000)? }
+        x.at = head+size
+        break
+    }
+    x
+}
+// What came down the stream up to this word, one command after another. Times of this day are left out.
+fn heard(mut x: bcache.client.Client, last: str) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out = ""
+    loop {
+        let line = ""
+        let v = bcache.client.show(bcache.client.read(mut x)?.view_of())
+        for w in std.text.split(v,"\r\n") { if w.len > 0 && w.byte(0) != 36 && w.byte(0) != 42 { line.push(if w.len == 13 && w.byte(0) == 49 { "then" } else { w }); line.push(" ") } }
+        let low = std.text.lower(line)
+        if std.text.starts_with(low,"ping") || std.text.starts_with(low,"replconf") { continue }
+        if std.text.contains(low,last) { break }
+        out.push(low); out.push("| ")
+    }
+    out
+}
+const PASSED: [str; 74] = [
+    "HSET h a 1 b 2 c 3","HEXPIRE h 100 FIELDS 2 a zz","HPEXPIRE h 100000 NX FIELDS 2 a b","HPEXPIRE h 200000 GT FIELDS 3 a b c","HEXPIRE h 100 FIELDS 1 zz","HPERSIST h FIELDS 3 a zz c","HPERSIST h FIELDS 1 c","HEXPIREAT h 1 FIELDS 2 b zz",
+    "HGETEX h EX 100 FIELDS 2 a zz","HGETEX h FIELDS 1 a","HGETEX h PERSIST FIELDS 2 a c","HGETEX h PXAT 1 FIELDS 1 a","HSETEX h FIELDS 2 a 1 b 2","HSETEX h EX 100 FIELDS 2 a 1 b 2","HSETEX h KEEPTTL FIELDS 2 a 1 b 2","HSETEX h FNX EX 100 FIELDS 1 n 1",
+    "HSETEX h FXX PX 100000 FIELDS 1 n 1","HSETEX h FNX EX 100 FIELDS 1 n 1","HSETEX h PXAT 1 FIELDS 1 n 1","HSETEX h PXAT 1 FIELDS 2 a 1 b 2","HSETEX h FIELDS 1 a 1 EX 100","HINCRBYFLOAT h a 1","HGETDEL h FIELDS 2 a zz","HGETDEL h FIELDS 1 zz","HGETDEL h FIELDS 1 c",
+    "SADD s a b c","SEXPIRE s 100 MEMBERS 2 a b","SEXPIRE s 100 NX MEMBERS 1 c","SPERSIST s MEMBERS 2 a zz","SPERSIST s MEMBERS 1 zz","SEXPIRE s 100 MEMBERS 3 a zz b","SEXPIREAT s 1 MEMBERS 2 b c","SADDEX s EX 100 MEMBERS 2 x y","SADDEX s PXAT 4102444800000 MEMBERS 1 z",
+    "SADDEX s PXAT 4102444800000 MEMBERS 1 z","SADDEX s PXAT 1 MEMBERS 2 x zz","SADDEX s MNX MEMBERS 1 a","SADDEX s MEMBERS 2 a q","SADDEX s KEEPTTL MEMBERS 2 a r","SADDEX new PXAT 1 MEMBERS 1 a","SADDEX new EX 100 MEMBERS 1 a","SEXPIREAT new 1 MEMBERS 1 a",
+    "SPOP s 99","CONFIG SET lazyfree-lazy-server-del no","SADD s a b","SPOP s 2","ZADD z 1 a 2 b 3 c","ZMPOP 1 z MIN COUNT 10","ZADD z 1 a 2 b 3 c","BZMPOP 0 1 z MAX COUNT 2","RPUSH l a b c","LMPOP 1 l LEFT COUNT 2","BLMPOP 0 1 l RIGHT COUNT 7",
+    "FLUSHDB","FLUSHDB","FLUSHALL","FLUSHALL","SET a 1 PX 5~MGET a b","SET a 1 PX 5~INCR a","SET a 1 PX 5~APPEND a x","DEL a","SADD s a b c d","SPEXPIRE s 9 MEMBERS 1 c","SPEXPIRE s 4 MEMBERS 1 b~SADD s new","SPEXPIRE s 4 MEMBERS 2 a d~SMISMEMBER s a d",
+    "SPEXPIRE s 4 MEMBERS 1 new~SMEMBERS s","SREM s new","SADDEX s PX 4 MEMBERS 2 o p~SUNIONSTORE u s","HSET h a 1 b 2 c 3 d 4","HPEXPIRE h 4 FIELDS 2 a b~HMGET h a b","HPEXPIRE h 4 FIELDS 1 c~HINCRBY h c 5","HPEXPIRE h 4 FIELDS 1 c~HSETEX h EX 100 FIELDS 1 c 1",
+    "HPEXPIRE h 4 FIELDS 1 c~HGETALL h","RPUSH l 1"]
+test "changes go to followers in the words of Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes --repl-diskless-sync-delay 0",|mut t: Two| -> () {
+            let ours = stream_of(t.ports.0)?
+            let theirs = stream_of(t.ports.1)?
+            tell(mut t,["DEBUG SET-ACTIVE-EXPIRE 0"])?
+            for i in 0..PASSED.len() {
+                let first = true
+                for part in std.text.split(PASSED[i],"~") { if !first { sleep(15) }; first = false; let _ = bcache.client.ask(mut t.ours,part)?; let _ = bcache.client.ask(mut t.theirs,part)? }
+                tell(mut t,["SET mark ${i}"])?
+                let (got,wanted) = (heard(mut ours,"mark ${i} ")?,heard(mut theirs,"mark ${i} ")?)
+                bcache.client.same(PASSED[i],got,wanted)
+            }
+            bcache.client.close(ours)
+            bcache.client.close(theirs)
+        })?
+    }
+}
+test "a waiting client is not served with what lapsed meanwhile, and that stays until it is asked for" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes --repl-diskless-sync-delay 0",|mut t: Two| -> () {
+            let ours = stream_of(t.ports.0)?
+            let theirs = stream_of(t.ports.1)?
+            tell(mut t,["DEBUG SET-ACTIVE-EXPIRE 0","SELECT 1","RPUSH k hello","PEXPIRE k 60"])?
+            let (a,b) = (bcache.client.connect(t.ports.0)?,bcache.client.connect(t.ports.1)?)
+            for x in 0u64..2 { bcache.client.send(if x == 0 { a } else { b },bcache.client.frame("BRPOP k 1"))? }
+            sleep(90)
+            tell(mut t,["SWAPDB 0 1"])?
+            bcache.client.same("in vain",bcache.client.show(bcache.client.read(mut a)?.view_of()),bcache.client.show(bcache.client.read(mut b)?.view_of()))
+            tell(mut t,["SELECT 0","SET first 1","EXISTS k","SET mark end"])?
+            let (got,wanted) = (heard(mut ours,"mark end ")?,heard(mut theirs,"mark end ")?)
+            bcache.client.same("the stream",got,wanted)
+            for c in [ours,theirs,a,b] { bcache.client.close(c) }
+        })?
+    }
+}
+
+fn scored(mut r: std.rand.Rng, i: u64) -> str {
+    let (k,o) = ("z${r.below(4)}","z${r.below(4)}")
+    let name = if r.below(5) == 0 { "L${r.below(3)}${std.text.repeat("y",if r.below(2) == 0 { 5 } else { 40 })}" } else { "m${r.below(12)}" }
+    match r.below(14) {
+        0 | 1 | 2 | 3 => { let line = "ZADD ${k}${one_of(mut r,["",""," CH"," NX"," XX"])}"; for _ in 0..one_of(mut r,["1","2","5","12"]).len+r.below(9) { line.push(" ${one_of(mut r,["-0","0","-0","1","-1"])} ${if r.below(3) == 0 { name.clone() } else { "m${r.below(12)}" }}") }; line }
+        4 => "ZINCRBY ${k} ${one_of(mut r,["0","-0","1","-1"])} ${name}",
+        5 | 6 => "ZUNIONSTORE ${k} 2 ${o} z${r.below(4)}${one_of(mut r,[""," WEIGHTS -0 1"," WEIGHTS -1 -1"])}",
+        7 => "ZRANGESTORE ${k} ${o} 0 ${one_of(mut r,["-1","3"])}", 8 => "ZRANGESTORE ${k} ${o} -1 1 BYSCORE", 9 => "COPY ${k} ${o} REPLACE",
+        10 => "CONFIG SET zset-max-listpack-entries ${one_of(mut r,["0","3","8","128"])}", 11 => "ZREM ${k} ${name} m${r.below(12)}",
+        12 => one_of(mut r,["DEL ${k}","DEBUG RELOAD","ZDIFFSTORE ${k} 2 ${o} z0","ZINTERSTORE ${k} 2 ${o} z1"]),
+        _ => "ZMOVE ${k} ${o} ${one_of(mut r,["MIN","MAX"])} COUNT 3",
+    }
+}
+test "a score of -0 and the form of a sorted set are as in Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            let r = std.rand.seeded(seed)
+            tell(mut t,["CONFIG SET zset-max-listpack-value 30"])?
+            // The first name that goes over decides on the form, and MAX begins at the top.
+            tell(mut t,["ZADD z0 1 ${std.text.repeat("y",40)} -0 m 0 a","ZMOVE z0 z1 MAX COUNT 9","ZRANGE z1 0 -1 WITHSCORES","ZADD z0 1 ${std.text.repeat("y",40)} -0 m 0 a","ZMOVE z0 z2 MIN COUNT 9","ZRANGE z2 0 -1 WITHSCORES"])?
+            for i in 0u64..400 {
+                let line = scored(mut r,i)
+                let _ = both(mut t,line)?
+                for j in 0u64..4 { alike(mut t,"${line}; ","ZRANGE z${j} 0 -1 WITHSCORES")?; alike(mut t,"${line}; ","OBJECT ENCODING z${j}")? }
+            }
+        })?
+    }
+}
+// up, down or mixed: how the numbers that end these names run.
+fn runs(reply: str) -> str {
+    let (up,down,many,last) = (true,true,0u64,0u64)
+    for l in std.text.split(reply,"\r\n") {
+        if l.len < 2 || l.byte(0) != 109 { continue }
+        let v = std.text.parse_u64(l[1..l.len]) ?? 0
+        if many > 0 { if v < last { up = false } else { down = false } }
+        many = many+1
+        last = v
+    }
+    "${many} ${if up { "up" } else if down { "down" } else { "mixed" }}"
+}
+test "ZRANDMEMBER gives many members in the order of Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("","",|mut t: Two| -> () {
+            for n in [6u64,128,129,200,600] {
+                let line = "ZADD z"
+                // Not added in the order of their scores.
+                for i in 0..n { let v = i*7919%n+1000; line.push(" ${v} m${v}") }
+                tell(mut t,["DEL z",line])?
+                for k in [5u64,n/3,n/3+1,n-1,n,n+3] {
+                    // Few of a large one come in any order.
+                    if k < 5 || (n > 128 && 3*k <= n) { continue }
+                    for more in [""," WITHSCORES"] {
+                        let ask = "ZRANDMEMBER z ${k}${more}"
+                        bcache.client.same("${n}: ${ask}",runs(bcache.client.ask(mut t.ours,ask)?),runs(bcache.client.ask(mut t.theirs,ask)?))
+                    }
+                }
+            }
+        })?
+    }
+}
+test "a pattern with more than 1,000 stars finds nothing, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("","",|mut t: Two| -> () {
+            let name = std.text.repeat("a",3000)
+            tell(mut t,["SET ${name} 1","SET b 1","SADD s ${name}"])?
+            for (n,end) in [(999u64,""),(1000,""),(1001,""),(1002,""),(1000,"*"),(1001,"*"),(1002,"*")] {
+                let one = std.text.repeat("*a",n)
+                for p in ["${one}${end}","${std.text.repeat("**a",n)}${end}","a${one}${end}","[*]${one}${end}","*?${one}${end}"] { alike(mut t,"${n} ${end} ","KEYS ${p}")? }
+                alike(mut t,"${n} ","SSCAN s 0 MATCH ${one}${end}")?
+            }
+            alike(mut t,"","KEYS *")?
+            tell(mut t,["KEYS b*","KEYS ${std.text.repeat("*",5000)}b","KEYS ${std.text.repeat("*",5000)}c"])?
+        })?
+    }
+}
+test "the size of a stream's nodes decides what XADD and XTRIM may leave, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("","",|mut t: Two| -> () {
+            let r = std.rand.seeded(9)
+            for (entries,bytes) in [("100","4096"),("10","4096"),("1","0"),("0","300"),("3","120")] {
+                tell(mut t,["DEL x","CONFIG SET stream-node-max-entries ${entries} stream-node-max-bytes ${bytes}"])?
+                for i in 1u64..260 { tell(mut t,["XADD x ${i}-1 f ${std.text.repeat("v",r.below(40))}"])? }
+                for line in ["XTRIM x MAXLEN ~ 245","XLEN x","XTRIM x MAXLEN ~ 200 LIMIT 5","XLEN x","XTRIM x MAXLEN ~ 200 LIMIT 25","XTRIM x MINID ~ 120 LIMIT 40","XLEN x","XADD x MAXLEN ~ 100 LIMIT 12 900-1 f v","XLEN x","XADD x MAXLEN ~ 60 901-1 f v","XLEN x","XTRIM x MAXLEN ~ 0 LIMIT 0","XTRIM x MAXLEN = 0","XLEN x"] { alike(mut t,"${entries} ${bytes}: ",line)? }
+            }
+        })?
+    }
+}
+fn value_of(reply: str, name: str) -> i64 fails { bcache.client.Lost } {
+    bcache.client.number_in(reply, name)?.to_i64()
+}
+test "the time that slow commands lose to other processes is counted, and CONFIG RESETSTAT forgets it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            for x in 0u64..2 {
+                let name = if x == 0 { "bcache" } else { "Redis" }
+                let port = if x == 0 { t.ports.0 } else { t.ports.1 }
+                let c = bcache.client.connect(port)?
+                for line in ["CONFIG SET slowlog-log-slower-than 10000","CONFIG RESETSTAT","DEBUG SLEEP 0.03","DEBUG SLEEP 0.03"] { let _ = bcache.client.ask(mut c,line)? }
+                let one = bcache.client.ask(mut c,"INFO stats")?
+                assert "${name}: ${value_of(one,"slow_command_off_cpu_events")? >= 2} ${value_of(one,"eventloop_off_cpu_events")? >= 2}" == "${name}: true true"
+                let _ = bcache.client.ask(mut c,"CONFIG RESETSTAT")?
+                let two = bcache.client.ask(mut c,"INFO stats")?
+                assert "${name}: ${value_of(two,"slow_command_off_cpu_events")?}" == "${name}: 0"
+                bcache.client.close(c)
+            }
+        })?
+    }
+}
+// The names of each part, and how many keys there are.
+fn shape(reply: str) -> str {
+    let out = ""
+    let lines = std.text.split(reply,"\r\n")
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        if std.text.starts_with(l,"db.") && l.len < 5 { out.push("; ${l}") }
+        else if std.text.starts_with(l,"overhead.hashtable.") || std.text.starts_with(l,"overhead.db.") || std.text.starts_with(l,"db.dict.") || std.text.starts_with(l,"dataset.") || std.text.starts_with(l,"overhead.total") || std.text.starts_with(l,"keys.") {
+            let next = if i+1 < lines.len() { lines[i+1].clone() } else { "" }
+            out.push(" ${l}${if std.text.starts_with(l,"keys.count") { next } else { "" }}")
+        }
+    }
+    out
+}
+test "MEMORY STATS tells of each database as Redis does" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("","",|mut t: Two| -> () {
+            tell(mut t,["SET a 1 EX 100","SET b 2","HSET h a 1","SELECT 3","SET c 1","BLESS c","SELECT 0"])?
+            let got = shape(bcache.client.ask(mut t.ours,"MEMORY STATS")?)
+            let wanted = shape(bcache.client.ask(mut t.theirs,"MEMORY STATS")?)
+            bcache.client.same("MEMORY STATS",got,wanted)
+        })?
+    }
+}
+test "HOTKEYS sessions can be moved into the past, and quick commands count" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            tell(mut t,["DEBUG HOTKEYS-SHIFT-START 5","HOTKEYS START METRICS 1 CPU","DEBUG HOTKEYS-SHIFT-START 2160000000"])?
+            for i in 0u64..3000 { let _ = bcache.client.ask(mut t.ours,"SET k${i%5} 1")? }
+            for stop in ["PING","HOTKEYS STOP","DEBUG HOTKEYS-SHIFT-START 1000000"] {
+                tell(mut t,[stop.clone()])?
+                for x in 0u64..2 {
+                    let reply = if x == 0 { bcache.client.ask(mut t.ours,"HOTKEYS GET")? } else { bcache.client.ask(mut t.theirs,"HOTKEYS GET")? }
+                    let lines = std.text.split(reply,"\r\n")
+                    let took = 0u64
+                    let names = 0u64
+                    for i in 0..lines.len() {
+                        if lines[i] == "collection-duration-ms" { took = std.text.parse_u64(lines[i+1][1..lines[i+1].len]) ?? 0 }
+                        if lines[i].len == 2 && lines[i].byte(0) == 107 { names = names+1 }
+                    }
+                    assert "${stop} ${x}: ${took >= 2160000000 && took < 2160900000}" == "${stop} ${x}: true"
+                    if x == 0 { assert "${stop}: ${names}" == "${stop}: 5" }
+                }
+            }
+        })?
+    }
+}
+test "a setting makes each key take longer to save or load, and is shown only to those who know its name" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes BC_SNAPSHOT=$$(mktemp -d)/s","--enable-debug-command yes",|mut t: Two| -> () {
+            tell(mut t,["CONFIG GET rdb-key-save*","CONFIG GET RDB-key-save-delay","CONFIG SET rdb-key-save-delay x","CONFIG SET rdb-key-save-delay 5000","CONFIG GET rdb-key-save-delay"])?
+            for i in 0u64..60 { tell(mut t,["SET k${i} 1"])? }
+            for x in 0u64..2 {
+                let began = std.perf.now_ns()
+                let reply = if x == 0 { bcache.client.ask(mut t.ours,"SAVE")? } else { bcache.client.ask(mut t.theirs,"SAVE")? }
+                let took = (std.perf.now_ns()-began)/1000000
+                assert "${x} ${reply} ${took >= 300 && took < 5000}" == "${x} +OK\r\n true"
+            }
+            tell(mut t,["CONFIG SET rdb-key-save-delay 0","CONFIG SET key-load-delay 5000"])?
+            for x in 0u64..2 {
+                let began = std.perf.now_ns()
+                let reply = if x == 0 { bcache.client.ask(mut t.ours,"DEBUG RELOAD")? } else { bcache.client.ask(mut t.theirs,"DEBUG RELOAD")? }
+                let took = (std.perf.now_ns()-began)/1000000
+                assert "${x} ${reply} ${took >= 300 && took < 5000}" == "${x} +OK\r\n true"
+            }
+            for name in ["cluster-ping-interval","cluster-slot-migration-max-archived-tasks","cluster-slot-migration-sync-buffer-drain-timeout","loading-process-events-interval-bytes","prefetch-batch-max-size","watchdog-period","use-exit-on-panic","aof-disable-auto-gc","lazyexpire-nested-arbitrary-keys","lua-enable-deprecated-api","config-rewrite-source-aware","repl-rdb-channel"] {
+                tell(mut t,["CONFIG GET ${name}","CONFIG GET ${name}*","CONFIG SET ${name} -1","CONFIG SET ${name} 0","CONFIG SET ${name} x","CONFIG SET ${name} 2000","CONFIG SET ${name} yes","CONFIG GET ${name}"])?
+            }
+        })?
+    }
+}
+test "a command that has nothing to do with keys makes room as well" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for ask in ["PING","ECHO x","CLIENT ID","PING x"] {
+            two("","",|mut t: Two| -> () {
+                let (a,b) = (bcache.client.connect(t.ports.0)?,bcache.client.connect(t.ports.1)?)
+                let _ = bcache.client.ask(mut a,"SUBSCRIBE __keyevent@0__:evicted")?
+                let _ = bcache.client.ask(mut b,"SUBSCRIBE __keyevent@0__:evicted")?
+                // Too much is there, and nothing may go until the last command.
+                tell(mut t,["CONFIG SET notify-keyspace-events Ee","SET big ${std.text.repeat("x",3000000)}","BLESS SET big NO-EVICT","CONFIG SET maxmemory-policy allkeys-lru","CONFIG SET maxmemory 2500000","BLESS CLEAR big NO-EVICT"])?
+                let _ = bcache.client.ask(mut t.ours,ask)?
+                let _ = bcache.client.ask(mut t.theirs,ask)?
+                bcache.client.same(ask,bcache.client.show(bcache.client.read(mut a)?.view_of()),bcache.client.show(bcache.client.read(mut b)?.view_of()))
+                for c in [a,b] { bcache.client.close(c) }
+            })?
+        }
+    }
+}
+test "scripts and transactions leave the lapsed keys that they come across when lazyexpire-nested-arbitrary-keys is no" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            tell(mut t,["DEBUG SET-ACTIVE-EXPIRE 0","CONFIG GET lazyexpire-nested*","CONFIG SET lazyexpire-nested-arbitrary-keys x"])?
+            let looks = ["EVAL 'return #redis.call(\"SCAN\",0,\"COUNT\",100)[2]' 0","EVAL 'return redis.call(\"RANDOMKEY\")' 0","SCAN 0 COUNT 100","RANDOMKEY","EVAL 'return redis.call(\"GET\",\"a1\")' 0","EVAL 'return redis.call(\"EXISTS\",\"a1\",\"a2\")' 0","EVAL 'return #redis.call(\"KEYS\",\"*\")' 0","FCALL look 0"]
+            tell(mut t,["FUNCTION LOAD '#!lua name=l\nredis.register_function(\"look\",function() return #redis.call(\"SCAN\",0,\"COUNT\",100)[2] end)'"])?
+            for value in ["yes","no","yes"] {
+                tell(mut t,["CONFIG SET lazyexpire-nested-arbitrary-keys ${value}","CONFIG GET lazyexpire-nested-arbitrary-keys"])?
+                for whole in [false,true] { for j in 0..looks.len {
+                    let look = looks[j].clone()
+                    tell(mut t,["FLUSHALL","SET stays 1"])?
+                    for i in 0u64..6 { tell(mut t,["SET a${i} 1 PX 1"])? }
+                    sleep(4)
+                    if whole { tell(mut t,["MULTI",look.clone(),"EXEC"])? } else { tell(mut t,[look.clone()])? }
+                    // How many keys RANDOMKEY comes across is a matter of chance.
+                    if !std.text.contains(look,"RANDOMKEY") || (value == "no" && (whole || look != "RANDOMKEY")) { alike(mut t,"${value} ${whole} ${look}: ","DBSIZE")? } else { tell(mut t,["SCAN 0 COUNT 100","DBSIZE"])? }
+                } }
+            }
+            // When all have lapsed there is none to give. Redis looks for one forever.
+            let _ = bcache.client.ask(mut t.ours,"CONFIG SET lazyexpire-nested-arbitrary-keys no")?
+            let _ = bcache.client.ask(mut t.ours,"FLUSHALL")?
+            let _ = bcache.client.ask(mut t.ours,"SET a 1 PX 1")?
+            sleep(4)
+            bcache.client.same("none left",bcache.client.ask(mut t.ours,"EVAL 'return redis.call(\"RANDOMKEY\")' 0")?,"$$-1\r\n")
+        })?
+    }
+}
+
+fn expiry_listener(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let q=bcache.client.connect(port)?
+    let pattern=bcache.client.bulk("__keyevent@0__:*")
+    assert bcache.client.ask(mut q,"PSUBSCRIBE __keyevent@0__:*")? == "*3\r\n${bcache.client.bulk("psubscribe")}${pattern}:1\r\n"
+    q
+}
+
+fn expiry_events(mut q: bcache.client.Client, events: [(str,str)]) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    for (event,name) in events {
+        let channel=bcache.client.bulk("__keyevent@0__:${event}")
+        let got=bcache.client.show(bcache.client.read(mut q)?.view_of())
+        let want="*4\r\n${bcache.client.bulk("pmessage")}${bcache.client.bulk("__keyevent@0__:*")}${channel}${bcache.client.bulk(name)}"
+        bcache.client.same("notification ${event} ${name}",got,want)
+    }
+    // A pending extra event would arrive before the subscribed PING reply.
+    assert bcache.client.ask(mut q,"PING done")? == "*2\r\n$$4\r\npong\r\n$$4\r\ndone\r\n"
+}
+
+test "SETEX and PSETEX expire an overwritten lapsed key after validating the lifetime" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            for port in [t.ports.0,t.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("DEBUG SET-ACTIVE-EXPIRE 0","+OK\r\n"),
+                    ("CONFIG SET notify-keyspace-events EA","+OK\r\n")])?
+                for (command,lifetime) in [("SETEX",100u64),("PSETEX",100000)] {
+                    bcache.client.expect(mut c,[("SET old previous PX 10","+OK\r\n"),("CONFIG RESETSTAT","+OK\r\n")])?
+                    sleep(40)
+                    let q=expiry_listener(port)?
+                    defer bcache.client.close(q)
+                    assert std.text.starts_with(bcache.client.ask(mut c,"${command} old 0 replacement")?,"-ERR invalid expire time")
+                    assert bcache.client.told(mut c,"expired_keys")? == "0"
+                    bcache.client.expect(mut c,[("${command} old ${lifetime} replacement","+OK\r\n"),("GET old","$$11\r\nreplacement\r\n")])?
+                    assert bcache.client.told(mut c,"expired_keys")? == "1"
+                    expiry_events(mut q,[("expired","old"),("set","old"),("expire","old")])?
+                }
+            }
+        })?
+    }
+}
+
+test "MSET expires and writes each lapsed key in argument order" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            for port in [t.ports.0,t.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("DEBUG SET-ACTIVE-EXPIRE 0","+OK\r\n"),("CONFIG SET notify-keyspace-events EA","+OK\r\n"),
+                    ("SET a old PX 10","+OK\r\n"),("SET b old PX 10","+OK\r\n"),("CONFIG RESETSTAT","+OK\r\n")])?
+                sleep(40)
+                let q=expiry_listener(port)?
+                defer bcache.client.close(q)
+                assert bcache.client.told(mut c,"expired_keys")? == "0"
+                bcache.client.expect(mut c,[("MSET a 1 b 2 a 3","+OK\r\n"),("MGET a b","*2\r\n$$1\r\n3\r\n$$1\r\n2\r\n"),
+                    ("PTTL a",":-1\r\n"),("PTTL b",":-1\r\n")])?
+                assert bcache.client.told(mut c,"expired_keys")? == "2"
+                expiry_events(mut q,[("expired","a"),("set","a"),("expired","b"),("set","b"),("set","a")])?
+            }
+        })?
+    }
+}
+
+test "lazy membership checks report deletion without a final sexpired event" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            for port in [t.ports.0,t.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("DEBUG SET-ACTIVE-EXPIRE 0","+OK\r\n"),
+                    ("CONFIG SET notify-keyspace-events EA","+OK\r\n")])?
+                for (command,answer) in [("SISMEMBER s a",":0\r\n"),("SMISMEMBER s a absent","*2\r\n:0\r\n:0\r\n"),("SMOVE s t a",":0\r\n")] {
+                    bcache.client.expect(mut c,[("SADDEX s PX 10 MEMBERS 1 a",":1\r\n"),("CONFIG RESETSTAT","+OK\r\n")])?
+                    sleep(40)
+                    let q=expiry_listener(port)?
+                    defer bcache.client.close(q)
+                    assert bcache.client.told(mut c,"expired_subkeys")? == "0"
+                    bcache.client.expect(mut c,[(command.clone(),answer.clone()),("EXISTS s t",":0\r\n")])?
+                    assert bcache.client.told(mut c,"expired_subkeys")? == "1"
+                    expiry_events(mut q,[("del","s")])?
+                }
+                // A set with a surviving member still publishes the expiry of the one that went away.
+                bcache.client.expect(mut c,[("SADD s survivor",":1\r\n"),("SADDEX s PX 10 MEMBERS 1 a",":1\r\n")])?
+                sleep(40)
+                let q=expiry_listener(port)?
+                defer bcache.client.close(q)
+                bcache.client.expect(mut c,[("SISMEMBER s a",":0\r\n"),("SISMEMBER s survivor",":1\r\n")])?
+                expiry_events(mut q,[("sexpired","s")])?
+                bcache.client.expect(mut c,[("SADD src a",":1\r\n"),("SADDEX dst PX 10 MEMBERS 1 a",":1\r\n")])?
+                sleep(40)
+                let move_events=expiry_listener(port)?
+                defer bcache.client.close(move_events)
+                bcache.client.expect(mut c,[("SMOVE src dst a",":1\r\n"),("EXISTS src",":0\r\n"),("SISMEMBER dst a",":1\r\n")])?
+                expiry_events(mut move_events,[("del","dst"),("srem","src"),("del","src"),("sadd","dst")])?
+            }
+        })?
+    }
+}
+
+test "MSETEX expires each old destination just before writing its replacement" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            for port in [t.ports.0,t.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("DEBUG SET-ACTIVE-EXPIRE 0","+OK\r\n"),("CONFIG SET notify-keyspace-events EA","+OK\r\n")])?
+                for option in ["EX 100","KEEPTTL","NX"] {
+                    bcache.client.expect(mut c,[("SET a old PX 10","+OK\r\n"),("SET b old PX 10","+OK\r\n"),("CONFIG RESETSTAT","+OK\r\n")])?
+                    sleep(40)
+                    let q = expiry_listener(port)?
+                    defer bcache.client.close(q)
+                    assert std.text.starts_with(bcache.client.ask(mut c,"MSETEX 2 a v b w PX 0")?,"-ERR invalid expire time")
+                    assert bcache.client.told(mut c,"expired_keys")? == "0"
+                    bcache.client.expect(mut c,[("MSETEX 2 a v b w ${option}",":1\r\n"),("MGET a b","*2\r\n$$1\r\nv\r\n$$1\r\nw\r\n")])?
+                    assert bcache.client.told(mut c,"expired_keys")? == "2"
+                    if option == "NX" {
+                        expiry_events(mut q,[("expired","a"),("expired","b"),("set","a"),("set","b")])?
+                    } else if option == "KEEPTTL" {
+                        expiry_events(mut q,[("expired","a"),("set","a"),("expired","b"),("set","b")])?
+                    } else {
+                        expiry_events(mut q,[("expired","a"),("expire","a"),("set","a"),("expired","b"),("expire","b"),("set","b")])?
+                    }
+                }
+            }
+        })?
+    }
+}
+
+test "BITOP deletes an empty result and expires a lapsed destination before a write" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes","--enable-debug-command yes",|mut t: Two| -> () {
+            for port in [t.ports.0,t.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("DEBUG SET-ACTIVE-EXPIRE 0","+OK\r\n"),("CONFIG SET notify-keyspace-events EA","+OK\r\n"),("SET src val","+OK\r\n")])?
+                for source in ["src","missing"] {
+                    bcache.client.expect(mut c,[("SET dst old PX 10","+OK\r\n"),("CONFIG RESETSTAT","+OK\r\n")])?
+                    sleep(40)
+                    let q = expiry_listener(port)?
+                    defer bcache.client.close(q)
+                    if source == "src" {
+                        bcache.client.expect(mut c,[("BITOP OR dst src",":3\r\n"),("GET dst","$$3\r\nval\r\n")])?
+                        assert bcache.client.told(mut c,"expired_keys")? == "1"
+                        expiry_events(mut q,[("expired","dst"),("set","dst")])?
+                    } else {
+                        bcache.client.expect(mut c,[("BITOP OR dst missing",":0\r\n"),("EXISTS dst",":0\r\n")])?
+                        assert bcache.client.told(mut c,"expired_keys")? == "0"
+                        expiry_events(mut q,[("del","dst")])?
+                    }
+                }
+            }
+        })?
+    }
+}
+
+test "HMGET reports hidden fields once per read while writes are paused" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes", "--enable-debug-command yes", |mut t: Two| -> () {
+            for port in [t.ports.1, t.ports.0] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [
+                    ("DEBUG SET-ACTIVE-EXPIRE 0", "+OK\r\n"),
+                    ("CONFIG SET notify-keyspace-events EA", "+OK\r\n"),
+                    ("HSET h a 3 b 4 hold 1", ":3\r\n"),
+                    ("HPEXPIRE h 100 FIELDS 2 a b", "*2\r\n:1\r\n:1\r\n"),
+                    ("CLIENT PAUSE 5000 WRITE", "+OK\r\n")
+                ])?
+                sleep(160)
+                let q = expiry_listener(port)?
+                defer bcache.client.close(q)
+                assert bcache.client.ask(mut c, "HMGET h hold missing")? == "*2\r\n$$1\r\n1\r\n$$-1\r\n"
+                assert bcache.client.ask(mut q, "PING done")? == "*2\r\n$$4\r\npong\r\n$$4\r\ndone\r\n"
+                for _ in 0u64..2 {
+                    assert bcache.client.ask(mut c, "HMGET h a b hold a")? == "*4\r\n$$-1\r\n$$-1\r\n$$1\r\n1\r\n$$-1\r\n"
+                    // A missing event returns the PONG immediately instead of blocking the reader.
+                    let event = bcache.client.ask(mut q, "PING done")?
+                    let pattern = bcache.client.bulk("__keyevent@0__:*")
+                    let channel = bcache.client.bulk("__keyevent@0__:hexpired")
+                    assert event == "*4\r\n${bcache.client.bulk("pmessage")}${pattern}${channel}${bcache.client.bulk("h")}"
+                    assert bcache.client.show(bcache.client.read(mut q)?.view_of()) == "*2\r\n$$4\r\npong\r\n$$4\r\ndone\r\n"
+                }
+                assert bcache.client.ask(mut c, "HLEN h")? == ":3\r\n"
+                assert bcache.client.ask(mut c, "CLIENT UNPAUSE")? == "+OK\r\n"
+            }
+        })?
+    }
+}
+
+test "a field or member hidden while writes are paused is gone afterwards" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("", "", |mut t: Two| -> () {
+            for port in [t.ports.1, t.ports.0] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                // The only date that the server knows of, so that nothing else brings the lapsed one up.
+                for (add, date, all, one, none) in [
+                    ("HSET k a 1", "HPEXPIRE k 60 FIELDS 1 a", "HGETALL k", "HGET k a", "$$-1\r\n"),
+                    ("SADD k a", "SPEXPIRE k 60 MEMBERS 1 a", "SMEMBERS k", "SISMEMBER k a", ":0\r\n")
+                ] {
+                    bcache.client.expect(mut c, [
+                        (add.clone(), ":1\r\n"),
+                        (date.clone(), "*1\r\n:1\r\n"),
+                        ("CLIENT PAUSE 5000 WRITE", "+OK\r\n")
+                    ])?
+                    sleep(120)
+                    bcache.client.expect(mut c, [
+                        (all.clone(), "*0\r\n"),
+                        ("CLIENT UNPAUSE", "+OK\r\n"),
+                        (one.clone(), none.clone()),
+                        ("EXISTS k", ":0\r\n")
+                    ])?
+                }
+            }
+        })?
+    }
+}
+
+test "increments on a writable follower preserve hidden field deadlines" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes", "--enable-debug-command yes --repl-diskless-sync-delay 0", |mut leader: Two| -> () {
+            assert both(mut leader, "DEBUG SET-ACTIVE-EXPIRE 0")? == "+OK\r\n"
+            two("BC_REPLICAOF=127.0.0.1:${leader.ports.0}", "--replicaof 127.0.0.1 ${leader.ports.1}", |mut near: Two| -> () {
+                for port in [near.ports.0, near.ports.1] {
+                    bcache.cluster.until(port, "INFO replication", "master_link_status:up")?
+                }
+                assert both(mut near, "CONFIG SET replica-read-only no")? == "+OK\r\n"
+                assert both(mut leader, "HSET h a 3 b 4 hold 1")? == ":3\r\n"
+                assert both(mut leader, "HPEXPIRE h 100 FIELDS 2 a b")? == "*2\r\n:1\r\n:1\r\n"
+                assert both(mut leader, "WAIT 1 3000")? == ":1\r\n"
+                sleep(160)
+                assert both(mut near, "HMGET h a b hold")? == "*3\r\n$$-1\r\n$$-1\r\n$$1\r\n1\r\n"
+                assert both(mut near, "HINCRBY h a 5")? == ":5\r\n"
+                assert both(mut near, "HINCRBYFLOAT h b 5")? == "$$1\r\n5\r\n"
+                assert both(mut near, "HGET h a")? == "$$-1\r\n"
+                assert both(mut near, "HGET h b")? == "$$-1\r\n"
+                assert both(mut near, "HSET h a 9")? == ":0\r\n"
+                assert both(mut near, "HMGET h a b hold")? == "*3\r\n$$1\r\n9\r\n$$-1\r\n$$1\r\n1\r\n"
+            })?
+        })?
+    }
+}
+
+test "conditional hash writes on a follower distinguish KEEPTTL from replacement" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=yes", "--enable-debug-command yes --repl-diskless-sync-delay 0", |mut leader: Two| -> () {
+            assert both(mut leader, "DEBUG SET-ACTIVE-EXPIRE 0")? == "+OK\r\n"
+            two("BC_REPLICAOF=127.0.0.1:${leader.ports.0}", "--replicaof 127.0.0.1 ${leader.ports.1}", |mut near: Two| -> () {
+                for port in [near.ports.0, near.ports.1] {
+                    bcache.cluster.until(port, "INFO replication", "master_link_status:up")?
+                }
+                assert both(mut near, "CONFIG SET replica-read-only no")? == "+OK\r\n"
+                assert both(mut leader, "HSET h a 3 b 4 hold 1")? == ":3\r\n"
+                assert both(mut leader, "HPEXPIRE h 100 FIELDS 2 a b")? == "*2\r\n:1\r\n:1\r\n"
+                assert both(mut leader, "WAIT 1 3000")? == ":1\r\n"
+                sleep(160)
+                assert both(mut near, "HMGET h a b hold")? == "*3\r\n$$-1\r\n$$-1\r\n$$1\r\n1\r\n"
+                assert both(mut near, "HSETNX h a 9")? == ":1\r\n"
+                assert both(mut near, "HGET h a")? == "$$1\r\n9\r\n"
+                assert both(mut near, "HSETEX h FNX KEEPTTL FIELDS 1 b 9")? == ":1\r\n"
+                assert both(mut near, "HGET h b")? == "$$-1\r\n"
+                assert both(mut near, "HSETEX h FNX PXAT 1 FIELDS 1 b 9")? == ":1\r\n"
+                assert both(mut near, "HGET h b")? == "$$-1\r\n"
+                assert both(mut near, "HLEN h")? == ":3\r\n"
+                assert both(mut near, "HSETEX h FNX FIELDS 1 b 9")? == ":1\r\n"
+                assert both(mut near, "HGET h b")? == "$$1\r\n9\r\n"
+            })?
+        })?
+    }
+}

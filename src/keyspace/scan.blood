@@ -1,0 +1,312 @@
+namespace bcache;
+
+// Walking keys and members a few at a time.
+// A cursor counts the entries still to visit, and a walk goes down from the last to the first.
+// Removal moves the last entry into the gap, so an entry not yet visited can only move down:
+// an entry that stays from start to finish is never missed. One may be seen twice, as in Redis.
+
+priv const NOT_CURSOR: str = "-ERR invalid cursor\r\n"
+priv const ONLY_HSCAN: str = "-ERR NOVALUES option can only be used in HSCAN\r\n"
+// Hashes and sorted sets this small are returned whole, whatever the count.
+priv const WHOLE: u64 = 128
+// A step ends early when its reply reaches this size.
+priv const STEP_BYTES: u64 = 268435456
+
+// The byte order of patterns puts 128 to 255 before 0, as Redis does.
+priv fn ordered(c: u8) -> u8 { c^128 }
+@inline(always)
+priv fn same_glob_byte(a: u8, b: u8, folds: bool) -> bool {
+    a == b || (folds && lower(a) == lower(b))
+}
+priv fn within(c: u8, a: u8, b: u8, folds: bool) -> bool {
+    // Redis orders the original endpoints before folding. The folded range can be empty.
+    let (start,end)=if ordered(a) <= ordered(b) { (a,b) } else { (b,a) }
+    let x=ordered(if folds { lower(c) } else { c })
+    let low=ordered(if folds { lower(start) } else { start })
+    let high=ordered(if folds { lower(end) } else { end })
+    x >= low && x <= high
+}
+// Matches one byte against the pattern element at j. Returns where the next element starts, or NONE.
+@inline(always)
+priv fn element(p: [u8], j: u64, c: u8, folds: bool) -> u64 {
+    let end=p.len()
+    let first=p[j]
+    if first == 63 { return j+1 }
+    if first == 92 && j+1 < end { return if same_glob_byte(p[j+1],c,folds) { j+2 } else { NONE } }
+    if first != 91 { return if same_glob_byte(first,c,folds) { j+1 } else { NONE } }
+    let i=j+1
+    let inverted=i < end && p[i] == 94
+    if inverted { i += 1 }
+    let hit=false
+    while i < end && p[i] != 93 {
+        if p[i] == 92 && i+1 < end { if p[i+1] == c { hit=true }; i += 2 }
+        else if i+2 < end && p[i+1] == 45 { if within(c,p[i],p[i+2],folds) { hit=true }; i += 3 }
+        else { if same_glob_byte(p[i],c,folds) { hit=true }; i += 1 }
+    }
+    if hit == inverted { return NONE }
+    if i < end { i+1 } else { end }
+}
+// Matches a whole name. Only the latest star needs another try, so the work is bounded. passed: how many stars, those next to
+// each other as one. Redis gives up after 1,000 with something behind them, and so finds nothing.
+priv const MOST_STARS: u64 = 1000
+priv fn matches(p: [u8], name: [u8]) -> bool { matches_glob(p,name,false) }
+priv fn matches_glob(p: [u8], name: [u8], folds: bool) -> bool {
+    if p.len() == 1 && p[0] == 42 { return true }
+    if name.len() == 0 { return p.len() == 0 }
+    let i=0u64
+    let j=0u64
+    let star=NONE
+    let from=0u64
+    let passed=0u64
+    while i < name.len() {
+        if j < p.len() && p[j] == 42 {
+            if star == NONE || star+1 != j { passed += 1 }
+            star=j
+            from=i
+            j += 1
+            if j == p.len() { return passed <= MOST_STARS+1 }
+            continue
+        }
+        let next=if j < p.len() { element(p,j,name[i],folds) } else { NONE }
+        if next != NONE { i += 1; j=next; continue }
+        if star == NONE { return false }
+        from += 1
+        i=from
+        j=star+1
+    }
+    while j < p.len() && p[j] == 42 { j += 1 }
+    j == p.len() && passed <= MOST_STARS
+}
+
+
+// What a walk was asked for. `pattern` is the position of the word, or 0 for every name.
+// `kind` is 255 for every type and 254 for one that does not exist.
+priv struct Walk { step: u64, pattern: u64, kind: u8, names: bool }
+priv const EVERY: u8 = 255
+priv const UNKNOWN: u8 = 254
+priv fn walk(name: str, d: [u8], a: std.Vec<u64>, n: u64, from: u64, mut out: std.bytes.Bytes) -> Option<Walk> {
+    let w=Walk { step: 10, pattern: 0, kind: EVERY, names: false }
+    let j=from
+    while j < n {
+        let word=arg(d,a,j)
+        if eq(word,"novalues") {
+            if name != "hscan" { out.push_str(ONLY_HSCAN); return .None }
+            w.names=true
+            j += 1
+            continue
+        }
+        if j+1 == n { out.push_str(SYNTAX); return .None }
+        if eq(word,"count") {
+            let .Some(c) = int(arg(d,a,j+1)) else { out.push_str(NOT_INT); return .None }
+            if c < 1 { out.push_str(SYNTAX); return .None }
+            w.step=c.to_u64()
+        } else if eq(word,"match") { w.pattern=j+1 }
+        else if name == "scan" && eq(word,"type") {
+            let t=arg(d,a,j+1)
+            w.kind=if eq(t,"string") { TEXT } else if eq(t,"hash") { HASH } else if eq(t,"set") { SET }
+                else if eq(t,"list") { LIST } else if eq(t,"zset") { ZSET } else if eq(t,"stream") { STREAM } else if eq(t,"array") { ARRAY } else if eq(t,"vectorset") { VECTORS } else if eq(t,"bitmap") { BITMAP } else { UNKNOWN }
+        } else { out.push_str(SYNTAX); return .None }
+        j += 2
+    }
+    .Some(w)
+}
+priv fn chosen(w: Walk, d: [u8], a: std.Vec<u64>, name: [u8]) -> bool {
+    w.pattern == 0 || matches(arg(d,a,w.pattern),name)
+}
+/// The bulk strings one step of a walk replies with, and their number.
+priv struct Gathered { names: std.bytes.Bytes, found: u64 }
+priv fn gathered() -> Gathered { Gathered { names: std.bytes.Bytes.new(), found: 0 } }
+priv fn take_word(mut g: Gathered, word: [u8]) {
+    bulk(mut g.names, word)
+    g.found += 1
+}
+/// How many entries a walk has still to visit: all of them for a new cursor, or for one past the end.
+priv fn start_at(cursor: u64, len: u64) -> u64 { if cursor == 0 || cursor > len { len } else { cursor } }
+priv fn walked(mut out: std.bytes.Bytes, left: u64, found: u64, names: std.bytes.Bytes) {
+    let t=std.bytes.Bytes.with_capacity(20)
+    t.push_u64(left)
+    array(mut out,2)
+    bulk(mut out,t)
+    array(mut out,found)
+    out.push_bytes(names)
+}
+
+// spares: lapsed keys are passed over and stay.
+priv fn scan(d: [u8], a: std.Vec<u64>, n: u64, spares: bool, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(c) = unsigned_word(arg(d,a,1)) else { out.push_str(NOT_CURSOR); return }
+    let .Some(w) = walk("scan",d,a,n,2,mut out) else { return }
+    let i = start_at(c, s.cache.rows.len())
+    let g = gathered()
+    let seen = 0u64
+    while i > 0 && seen < w.step && g.names.len() < STEP_BYTES {
+        i -= 1
+        seen += 1
+        if !chosen(w,d,a,name_of(s.cache,i)) { continue }
+        if veiled(s,i) { continue }
+        // The row that takes its place was looked at before.
+        if past_due(s, i, now) && !s.shows { if s.decides && !s.applying && !spares { lapse(mut s,i) }; continue }
+        if w.kind != EVERY && kind(s,i) != w.kind { continue }
+        take_word(mut g, name_of(s.cache,i))
+    }
+    walked(mut out, i, g.found, g.names)
+}
+priv fn members_scan(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(c) = unsigned_word(arg(d,a,2)) else { out.push_str(NOT_CURSOR); return }
+    let want = match name { "hscan" => HASH, "sscan" => SET, _ => ZSET }
+    let .Some(place) = open_any(mut s,key(d,a,1),want,now,mut out) else { return }
+    let g = gathered()
+    if place == NONE { walked(mut out, 0, 0, g.names); return }
+    let .Some(w) = walk(name,d,a,n,3,mut out) else { return }
+    let left = if want == ZSET {
+        zset_step(s, At<Zsets> { at: place }, w, d, a, c, mut g)
+    } else if want == SET {
+        set_step(s, At<Hashes> { at: place }, w, d, a, c, mut g)
+    } else {
+        hash_step(s, At<Hashes> { at: place }, w, d, a, c, mut g)
+    }
+    walked(mut out, left, g.found, g.names)
+}
+// Each of these gathers one step and returns the cursor for the next.
+// Packed members all go in one step, whatever the cursor, since their key may have been a table when the walk began.
+priv fn hash_step(s: Keyspace, h: At<Hashes>, w: Walk, d: [u8], a: std.Vec<u64>, c: u64, mut g: Gathered) -> u64 {
+    let values = !w.names
+    if s.hashes[h.at].big == 0 {
+        packed_members(hash_flat(s, h), values, w, d, a, mut g)
+        return 0
+    }
+    let len = members(s, h)
+    let step = if len <= WHOLE { WHOLE } else { w.step }
+    table_members(s, h, values, w, d, a, start_at(c, len), step, mut g)
+}
+priv fn set_step(s: Keyspace, h: At<Hashes>, w: Walk, d: [u8], a: std.Vec<u64>, c: u64, mut g: Gathered) -> u64 {
+    let len = members(s, h)
+    if s.hashes[h.at].layout is .Paged { return table_members(s, h, false, w, d, a, start_at(c, len), w.step, mut g) }
+    if is_numeric(s, h) {
+        integer_members(s, h, w, d, a, mut g)
+        return 0
+    }
+    if s.hashes[h.at].big == 0 {
+        packed_members(hash_flat(s, h), false, w, d, a, mut g)
+        return 0
+    }
+    table_members(s, h, false, w, d, a, start_at(c, len), len, mut g)
+}
+priv fn zset_step(s: Keyspace, z: At<Zsets>, w: Walk, d: [u8], a: std.Vec<u64>, c: u64, mut g: Gathered) -> u64 {
+    if s.zsets[z.at].big == 0 {
+        packed_scores(zset_flat(s, z), zset_width(s, z), w, d, a, mut g)
+        return 0
+    }
+    ranking_members(s.rankings[s.zsets[z.at].big.to_u64()-1], w, d, a, start_at(c, HASH_END), mut g)
+}
+priv fn integer_members(s: Keyspace, h: At<Hashes>, w: Walk, d: [u8], a: std.Vec<u64>, mut g: Gathered) {
+    for i in 0..members(s, h) {
+        let digits = no_digits()
+        let member = member_in(s, h, i, mut digits)
+        if chosen(w, d, a, member) { take_word(mut g, member) }
+    }
+}
+// values: a hash gives each field with its value. A set has names only.
+priv fn packed_members(flat: [u8], values: bool, w: Walk, d: [u8], a: std.Vec<u64>, mut g: Gathered) {
+    let at = 0u64
+    while at < flat.len() {
+        let member = body(flat,at)
+        let value = past(flat,at)
+        if chosen(w,d,a,member) {
+            take_word(mut g, member)
+            if values { take_word(mut g, body(flat,value)) }
+        }
+        at = past(flat,value)
+    }
+}
+priv fn packed_scores(flat: [u8], width: u64, w: Walk, d: [u8], a: std.Vec<u64>, mut g: Gathered) {
+    let at = 0u64
+    while at < flat.len() {
+        let member = packed_name(flat,width,at)
+        if chosen(w,d,a,member) {
+            bulk(mut g.names, member)
+            bulk(mut g.names, score_text(packed_score(flat,width,at)))
+            g.found += 2
+        }
+        at = next_member(flat,width,at)
+    }
+}
+priv fn table_members(s: Keyspace, h: At<Hashes>, values: bool, w: Walk, d: [u8], a: std.Vec<u64>, from: u64, step: u64, mut g: Gathered) -> u64 {
+    // A logically paged set can still be stored packed. Only that bounded
+    // case needs a mapping from descending row numbers to byte positions.
+    let offsets = places(s, h)
+    let i = from
+    let seen = 0u64
+    while i > 0 && seen < step && g.names.len() < STEP_BYTES {
+        i -= 1
+        seen += 1
+        let row = spot(offsets, i)
+        let digits = no_digits()
+        let member = member_in(s,h,row,mut digits)
+        if !chosen(w,d,a,member) { continue }
+        take_word(mut g, member)
+        if values { take_word(mut g, value_in(s,h,row)) }
+    }
+    i
+}
+priv fn ranking_members(z: Ranking, w: Walk, d: [u8], a: std.Vec<u64>, from: u64, mut g: Gathered) -> u64 {
+    if z.count <= WHOLE {
+        for i in all_places(z) { take_scored(z, i, w, d, a, mut g) }
+        return 0
+    }
+    let below = from
+    let seen = 0u64
+    while below > 0 && seen < w.step && g.names.len() < STEP_BYTES {
+        let down = hash_below(z, below)
+        for i in hashed_places(z, below, down) { take_scored(z, i, w, d, a, mut g); seen += 1 }
+        below = down
+    }
+    below
+}
+@inline
+priv fn take_scored(z: Ranking, i: u64, w: Walk, d: [u8], a: std.Vec<u64>, mut g: Gathered) {
+    let member = place_name(z,i)
+    if !chosen(w,d,a,member) { return }
+    take_word(mut g, member)
+    take_word(mut g, score_text(place_score(z,i)))
+}
+
+priv fn every_key(d: [u8], a: std.Vec<u64>, s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let pattern = arg(d,a,1)
+    let g = gathered()
+    for i in 0..s.cache.rows.len() {
+        if (past_due(s, i, now) && !s.shows) || veiled(s,i) { continue }
+        let name = name_of(s.cache,i)
+        if !matches(pattern,name) { continue }
+        take_word(mut g, name)
+        if huge(mut g.names,0) { out.push_bytes(g.names); return }
+    }
+    array(mut out,g.found)
+    out.push_bytes(g.names)
+}
+priv fn random_key(mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let spares=s.tx.whole && s.x.spares
+    if !spares { reclaim(mut s.k,now) }
+    let len=s.k.cache.rows.len()
+    if len == 0 { nil(mut out,s.client.proto); return }
+    let i=dice(mut s.k,len)
+    // While nobody looks for lapsed keys, those that come up go now.
+    while !spares && s.k.naps && s.k.decides && !s.k.shows && past_due(s.k, i, now) {
+        lapse(mut s.k,i)
+        len=s.k.cache.rows.len()
+        if len == 0 { nil(mut out,s.client.proto); return }
+        i=dice(mut s.k,len)
+    }
+    // A follower may hold keys whose time is up. Like Redis it gives one of those only when it finds no other.
+    for _ in 0..100 { if !past_due(s.k, i, now) { break }; i=dice(mut s.k,len) }
+    if spares && s.k.decides && !s.k.shows {
+        for j in 0..len { if !past_due(s.k,i,now) { break }; i=j }
+        if past_due(s.k,i,now) { nil(mut out,s.client.proto); return }
+    }
+    if veiled(s.k,i) {
+        // Keys of slots that are on their way are not found, however many they are.
+        for _ in 0..100 { if !veiled(s.k,i) { break }; i=dice(mut s.k,len) }
+        for j in 0..len { if !veiled(s.k,i) { break }; i=j }
+        if veiled(s.k,i) { nil(mut out,s.client.proto); return }
+    }
+    bulk(mut out,name_of(s.k.cache,i))
+}

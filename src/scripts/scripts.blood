@@ -1,0 +1,733 @@
+namespace bcache;
+
+// Scripts in Lua. Lua itself is C, in lua/, and lua/glue.c joins it to this: a script that needs something stops, and the call
+// that started or resumed it returns with what it wants. A script that takes too long is set aside, and goes on a little in each
+// round while other clients are told that the server is busy.
+
+extern service Lua {
+    fn open(kind: i32, old: i32) -> i32 = "bc_lua_open";
+    fn close(id: i32) = "bc_lua_close";
+    fn compile(id: i32, code: [u8], kind: i32) -> i32 = "bc_lua_compile";
+    fn forget(id: i32, code: i32) = "bc_lua_forget";
+    fn word(id: i32, which: i32, v: [u8]) = "bc_lua_word";
+    fn start(id: i32, code: i32, kind: i32, loading: i32, proto: i32, name: [u8]) -> i32 = "bc_lua_start";
+    fn resume(id: i32, code: i32, answer: [u8]) -> i32 = "bc_lua_resume";
+    fn size(id: i32) -> u64 = "bc_lua_size";
+    fn words(id: i32) -> u64 = "bc_lua_words";
+    fn take(id: i32, mut text: [u8], mut ends: [u64]) = "bc_lua_take";
+    fn number(id: i32, which: i32) -> i64 = "bc_lua_number";
+    fn sha1(v: [u8], mut name: [u8]) = "bc_lua_sha1";
+    fn bits(id: i32, which: i32) -> u64 = "bc_lua_bits";
+    fn memory(id: i32) -> u64 = "bc_lua_memory";
+    fn tidy(id: i32) = "bc_lua_tidy";
+    fn nap(us: u32) -> i32 = "usleep";
+    fn debug(id: i32, on: i32) = "bc_lua_debug";
+    fn tell(fd: i32, v: [u8]) -> i64 = "bc_lua_tell";
+    fn hear(fd: i32, mut v: [u8]) -> i64 = "bc_lua_hear";
+    fn loud(level: i32) = "bc_lua_loud";
+    fn locale(name: [u8]) -> i32 = "bc_lua_locale";
+    fn collate(a: [u8], b: [u8]) -> i32 = "bc_lua_collate";
+}
+// What a script wants, as in glue.c.
+priv const L_DONE: i32 = 0
+priv const L_CALL: i32 = 1
+priv const L_LOOK: i32 = 2
+priv const L_CHECK: i32 = 3
+priv const L_NUMBER: i32 = 4
+priv const L_SHA1: i32 = 5
+priv const L_PROTO: i32 = 6
+priv const L_REPL: i32 = 7
+priv const L_REGISTER: i32 = 8
+priv const L_LINE: i32 = 9
+priv const L_SAY: i32 = 10
+priv const EVAL_KIND: i32 = 0
+priv const LIBRARY_KIND: i32 = 1
+
+priv const NO_WRITES: u64 = 1
+priv const ALLOW_OOM: u64 = 2
+priv const ALLOW_STALE: u64 = 4
+priv const NO_CLUSTER_FLAG: u64 = 8
+priv const ANY_SLOTS: u64 = 16
+priv const UNSAID: u64 = 32 // a script without a first line that says what it is
+priv const SCRIPT_FLAGS: [str; 5] = ["no-writes","allow-oom","allow-stale","no-cluster","allow-cross-slot-keys"]
+
+priv const KEPT_SCRIPTS: u64 = 500 // that came by EVAL
+priv const SLICE: u64 = 20 // ms that a script set aside gets in a round
+priv const LOAD_TIME: u64 = 500 // ms that a library may take to load
+priv const BUSY_SCRIPT: str = "-BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.\r\n"
+priv const BUSY_FUNCTION: str = "-BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.\r\n"
+priv const NO_SCRIPT: str = "-NOSCRIPT No matching script. Please use EVAL.\r\n"
+
+@derive(Copy)
+priv struct Known { priv code: i32, priv flags: u64, priv kept: bool, priv used: u64 }
+// What belongs to the client that is being served, to change to another one and back.
+priv struct Served {
+    priv db: u64,
+    priv id: u64, priv proto: u64, priv user: u64, priv entered: bool, priv subscribed: u64, priv from: bcache.net.At, priv door: u64, priv place: u64,
+    priv wrote: bool, priv whole: bool, priv room: u64, priv limit: u64, priv base: u64, priv wall: u64,
+}
+// on: a script runs, or is set aside. inside: one of its commands runs. busy: it is set aside, and others are being served.
+// late, took: one ended just now that took so many ms, so the time is to be read again. eval: it is no function. reads, loose, spread: it may not write; it may write when memory is full; its keys may be in several slots.
+// full: memory was full at its start. repl: what redis.set_repl chose. began: when it started, by the clock that never jumps.
+// whole, limit, home: what they were before it, and the database of its client. aimed: the database that the last effect in `tail` was for. at, id: the wait of its client. going: it has its time in a round.
+// me: its client while it is set aside, own: what that one is to hear after the reply. tail: effects of what it did so far. partial, rest: the reply to EXEC before it, and what comes after it.
+// forms: what HIMPORT PREPARE named in it, or outside it while `swapped`.
+priv struct Scripts {
+    priv lua: i32, priv known: std.SecureMap<std.Vec<u8>, Known>, priv recent: std.Vec<std.Vec<u8>>, priv uses: u64,
+    priv library: i32, priv libs: std.Vec<Library>, priv functions: std.SecureMap<std.Vec<u8>, Function>, priv loading: std.Vec<Function>,
+    priv slow: u64,
+    priv on: bool, priv inside: bool, priv busy: bool, priv killed: bool, priv dirty: bool, priv late: bool, priv took: u64, priv eval: bool, priv reads: bool, priv loose: bool, priv spread: bool,
+    priv full: bool, priv slot: u64, priv repl: i64, priv proto: u64, priv began: u64, priv now: u64, priv name: std.Vec<u8>, priv words: Words,
+    priv whole: bool, priv limit: u64, priv home: u64, priv aimed: u64, priv going: bool, priv at: u64, priv id: u64, priv me: Served, priv own: PendingNews, priv tail: std.bytes.Bytes, priv partial: std.bytes.Bytes, priv pending: std.Vec<Query>, priv rest: Option<Left>,
+    priv text: std.Vec<u8>, priv ends: std.Vec<u64>, priv forms: Forms, priv swapped: bool,
+}
+priv fn new_scripts(seed: std.crypto.SipKey) -> Scripts {
+    Scripts {
+        lua: -1, known: std.SecureMap.with_key<std.Vec<u8>, Known>(seed), recent: std.Vec.new<std.Vec<u8>>(), uses: 0,
+        library: -1, libs: std.Vec.new<Library>(), functions: std.SecureMap.with_key<std.Vec<u8>, Function>(seed), loading: std.Vec.new<Function>(),
+        slow: 5000,
+        on: false, inside: false, busy: false, killed: false, dirty: false, late: false, took: 0, eval: true, reads: false, loose: false, spread: false,
+        full: false, slot: NONE, repl: 3, proto: 2, began: 0, now: 0, name: std.Vec.new<u8>(), words: no_words(),
+        whole: false, limit: NONE, home: 0, aimed: NONE, going: false, at: NONE, id: 0, me: nobody(), own: no_news(), tail: std.bytes.Bytes.new(), partial: std.bytes.Bytes.new(), pending: std.Vec.new<Query>(), rest: .None,
+        text: std.Vec.new<u8>(), ends: std.Vec.new<u64>(), forms: no_forms(seed), swapped: false,
+    }
+}
+priv fn nobody() -> Served { Served { id: 0, db: 0, proto: 2, user: 0, entered: false, subscribed: 0, from: bcache.net.At.Local, door: 0, place: 0, wrote: false, whole: false, room: MAX_REPLY, limit: NONE, base: 0, wall: 0 } }
+priv fn ms_since(began: u64) -> u64 { let t=std.perf.now_ns(); if t > began { (t-began)/1000000 } else { 0 } }
+
+// ---- the client
+
+priv fn myself(s: State) -> Served {
+    Served {
+        id: s.client.id, db: s.client.db, proto: s.client.proto, user: s.client.user, entered: s.client.entered, subscribed: s.client.subscribed, from: s.o.from, door: s.o.door, place: s.b.place,
+        wrote: s.fx.wrote, whole: s.tx.whole, room: s.tx.room, limit: s.k.limit, base: s.k.base, wall: s.k.wall,
+    }
+}
+priv fn become(mut s: State, x: Served) {
+    s.client.id=x.id
+    s.client.db=x.db
+    s.client.proto=x.proto
+    s.client.subscribed=x.subscribed
+    s.o.from=x.from
+    s.o.door=x.door
+    s.b.place=x.place
+    s.fx.wrote=x.wrote
+    s.tx.whole=x.whole
+    s.tx.room=x.room
+    s.k.limit=x.limit
+    s.k.base=x.base
+    s.k.wall=x.wall
+    become_user(mut s,x.user,x.entered)
+}
+
+// ---- running
+
+// Runs compiled code whose keys and arguments are in place. False when it was set aside.
+priv fn run_script(engine: i32, k: Known, name: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool needs { Lua, Outside } {
+    s.l.on=true
+    s.l.killed=false
+    s.l.dirty=false
+    s.l.repl=3
+    s.l.proto=2
+    s.l.now=now
+    s.l.name=owned(name)
+    s.l.began=std.perf.now_ns()
+    // Nothing waits in a script, and memory is only looked at before it.
+    s.l.whole=s.tx.whole
+    s.l.limit=s.k.limit
+    s.l.home=s.client.db
+    s.tx.whole=true
+    s.k.limit=NONE
+    if s.dbg.session.fd >= 0 { Lua.debug(engine,1); s.dbg.session.began=s.l.began }
+    let e=Lua.start(engine,k.code,if s.l.eval { EVAL_KIND } else { LIBRARY_KIND },0,s.client.proto.to_i32(),name)
+    let until=if s.l.slow == 0 { NONE } else { s.l.began+s.l.slow*1000000 }
+    if drive(engine,e,until,mut s,mut out) { over(mut s); true } else { false }
+}
+// Does what the script wants until it ends. False when its time is up first.
+priv fn drive(engine: i32, first: i32, until: u64, mut s: State, mut out: std.bytes.Bytes) -> bool needs { Lua, Outside } {
+    let e=first
+    let answer=std.bytes.Bytes.new()
+    loop {
+        answer.clear()
+        if answer.cap() > 4*PIECE { answer=std.bytes.Bytes.new() }
+        match e {
+            L_DONE => {
+                if s.dbg.session.fd >= 0 { Lua.debug(engine,0) }
+                let n=take_text(engine,mut s)
+                out.push_bytes(s.l.text[0..n])
+                if s.l.text.len() > 4*PIECE { s.l.text=std.Vec.new<u8>() }
+                return true
+            }
+            L_CALL => { let good=inner(engine,mut s,mut answer); e=Lua.resume(engine,if good { 0 } else { 1 },answer.view_of()) }
+            L_LOOK => {
+                // Also when it is killed, as it may take a while to end.
+                if std.perf.now_ns() >= until { return false }
+                e=Lua.resume(engine,if s.l.killed { 1 } else { 0 },b"")
+            }
+            L_CHECK => { let code=may_run(engine,mut s); e=Lua.resume(engine,code,b"") }
+            L_NUMBER => { let shown=score_text(std.f64.from_bits(Lua.bits(engine,0))); e=Lua.resume(engine,0,shown.view_of()) }
+            L_SHA1 => { let n=take_text(engine,mut s); let name=sha_of(s.l.text[0..n]); e=Lua.resume(engine,0,name.view_of()) }
+            L_PROTO => { s.l.proto=Lua.number(engine,0).to_u64(); e=Lua.resume(engine,0,b"") }
+            L_REPL => { s.l.repl=Lua.number(engine,0); e=Lua.resume(engine,0,b"") }
+            L_LINE => { let what=at_line(engine,mut s,mut answer); e=Lua.resume(engine,what,answer.view_of()) }
+            L_SAY => { note_said(engine,mut s); e=Lua.resume(engine,0,b"") }
+            _ => { register(engine,mut s,mut answer); e=Lua.resume(engine,if answer.len() == 0 { 0 } else { 1 },answer.view_of()) }
+        }
+    }
+}
+// The script has ended, in this round or a later one.
+priv fn over(mut s: State) {
+    if s.l.swapped { let id=s.client.id; let _ = forget_forms(mut s,id); std.mem.swap(mut s.tx.forms,mut s.l.forms); s.l.swapped=false }
+    s.tx.whole=s.l.whole
+    s.k.limit=s.l.limit
+    // What it selected was for itself.
+    s.client.db=s.l.home
+    turn_to(mut s.k,s.l.home)
+    s.l.on=false
+    let took=ms_since(s.l.began)
+    if took > 0 { took_long(mut s,took) }
+}
+// So many ms went by in one command. Whoever waits is served by the time that it is then.
+priv fn took_long(mut s: State, ms: u64) { s.l.took += ms; s.l.late=true }
+// Reads what the script handed over into `text` and `ends`. The length of the text.
+priv fn take_text(engine: i32, mut s: State) -> u64 needs { Lua, Outside } {
+    let n=Lua.size(engine)
+    let m=2*Lua.words(engine)
+    if s.l.text.len() < n { s.l.text=std.Vec.zeroed_u8(if n < 4096 { 4096 } else { n+n/2 }) }
+    if s.l.ends.len() < m { s.l.ends=std.Vec.filled<u64>(if m < 64 { 64 } else { m+m/2 },0) }
+    Lua.take(engine,mut s.l.text[0..n],mut s.l.ends[0..m])
+    n
+}
+priv fn sha_of(v: [u8]) -> std.bytes.Bytes needs { Lua, Outside } {
+    let name=std.bytes.Bytes.zeroed(40)
+    Lua.sha1(v,mut name.slice_mut(0,40))
+    name
+}
+
+// Runs one command of a script. False, with the reason in `out`, when it may not run.
+priv fn inner(engine: i32, mut s: State, mut out: std.bytes.Bytes) -> bool needs { Lua, Outside } {
+    let len=take_text(engine,mut s)
+    let n=Lua.words(engine)
+    let text=std.Vec.new<u8>()
+    let ends=std.Vec.new<u64>()
+    std.mem.swap(mut text,mut s.l.text)
+    std.mem.swap(mut ends,mut s.l.ends)
+    if s.dbg.session.fd >= 0 && s.dbg.session.step { note_command(text[0..len],ends,n,mut s) }
+    let good=allowed_inside(text[0..len],ends,n,mut s,mut out)
+    if good {
+        let proto=s.client.proto
+        let last=s.client.last
+        s.client.proto=s.l.proto
+        s.l.inside=true
+        s.o.clock=0
+        pass_on(mut s)
+        let mark=s.fx.out.len()
+        let aimed=s.fx.db
+        if !s.l.swapped && eq(arg(text[0..len],ends,0),"himport") { std.mem.swap(mut s.tx.forms,mut s.l.forms); s.l.swapped=true }
+        let now=s.l.now
+        let _ = run(text[0..len],ends,n,mut s,mut out,now)
+        if s.l.repl != 3 && untold(s) { pass_on(mut s); s.fx.out.truncate(mark); s.fx.db=aimed }
+        s.l.inside=false
+        s.client.proto=proto
+        s.client.last=last
+    } else { add_barred(mut s,out.view_of(),text[0..len],ends,n) }
+    // One large value must not hold its memory for good.
+    if text.len() <= 4*PIECE { std.mem.swap(mut text,mut s.l.text) }
+    if ends.len() <= 65536 { std.mem.swap(mut ends,mut s.l.ends) }
+    good
+}
+// Whether redis.set_repl keeps changes from everyone who would hear of them.
+priv fn untold(s: State) -> bool { (s.l.repl&1 == 0 || !s.save.on) && (s.l.repl&2 == 0 || !s.r.feeding) }
+
+// Whether a command cannot be sent by a script, whatever its rights.
+priv fn never_inside(name: str, x: Spec, sub: [u8]) -> bool {
+    match name {
+        "client" | "config" | "latency" | "function" | "acl" | "script" | "backup" => !eq(sub,"help"),
+        "hotkeys" | "module" => !eq(sub,"help"),
+        "cluster" => eq(sub,"reset"),
+        _ => x.barred,
+    }
+}
+// Where RULES has these words. NONE: there is no such command. `counted` is false when their number is wrong.
+priv fn rule_for(s: State, x: Spec, d: [u8], a: std.Vec<u64>, n: u64) -> (u64,bool) {
+    if x.hidden { return (NONE,true) }
+    let at=s.who.places[x.id]
+    if at == NONE { return (NONE,true) }
+    let end=s.who.rules.ends[at]
+    if n > 1 && end > at+1 {
+        let sub=arg(d,a,1)
+        let whole=s.who.rules.all[at].0.len
+        let found=NONE
+        for i in at+1..end { let name=s.who.rules.all[i].0; if name.len == whole+1+sub.len() && eq(sub,name[whole+1..name.len]) && !server_only(name) && s.who.rules.all[i].4 { found=i } }
+        if found == NONE { return (NONE,true) }
+        at=found
+    }
+    let words=s.who.rules.all[at].3
+    (at,if words < 0 { n.to_i64() >= -words } else { n.to_i64() == words })
+}
+// The checks that come before a command of a script, in the order of Redis.
+priv fn allowed_inside(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut why: std.bytes.Bytes) -> bool {
+    let found=any_command(s.commands,arg(d,a,0))
+    if found is .Some(y) && y.inner { why.push_str("This Redis command is not allowed from script"); return false }
+    // Only one that lost its name can be another under that name.
+    if found is .Some(y) && y.gone { found=command(s.commands,arg(d,a,0)) }
+    let .Some(x) = found else { why.push_str("Unknown Redis command called from script"); return false }
+    let (at,counted)=rule_for(s,x,d,a,n)
+    if at == NONE { why.push_str("Unknown Redis command called from script"); return false }
+    if !counted { why.push_str("Wrong number of args calling Redis command from script"); return false }
+    let name=command_name(x)
+    if !s.dbg.lets_scripts && never_inside(name,x,if n > 1 { arg(d,a,1) } else { d[0..0] }) { why.push_str("This Redis command is not allowed from script"); return false }
+    if !s.client.free && denied_inside(name,x,d,a,n,mut s,mut why) { return false }
+    let writes=alters(x,name,d,a)
+    if s.l.reads && (writes || x.passes || name == "publish" || name == "spublish" || name == "pfcount") { why.push_str("Write commands are not allowed from read-only scripts."); return false }
+    if cut_off(s) && !runs_stale(name,x,d,a,n) { why.push_str("-ERR Can not execute the command on a stale replica\r\n"); return false }
+    if writes && !s.l.dirty {
+        // A write issued inside a script checks replica policy before disk errors.
+        if only_follows(s) { why.push_str(READONLY); return false }
+        try { check_durability(s)? } catch { Refused { reply } => { why.push_str(reply); return false } }
+    }
+    if s.l.full && !s.l.loose && !s.l.dirty && refused(x,d,a) { why.push_str(FULL); return false }
+    if writes { s.l.dirty=true }
+    if s.c.on && strays(name,x,at,d,a,n,mut s,mut why) { return false }
+    true
+}
+// Whether the rules of the user keep a script from this command, with the reason in `why` and in the log.
+priv fn denied_inside(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut why: std.bytes.Bytes) -> bool {
+    let who=user_at(s.who,s.client.user)
+    if who == NONE { why.push_str(NOAUTH); return true }
+    match verdict_on(s.who, s.who.users[who], name, x, d, a, n) {
+        .Allowed => return false,
+        // rule_for checks syntax first. Malformed commands never count as ACL denials.
+        .NoSubcommand => why.push_str("Unknown Redis command called from script"),
+        .WrongCount { .. } => why.push_str("Wrong number of args calling Redis command from script"),
+        .Denied { reason, rule } => {
+            why.push_str("ACL failure in script: ")
+            let t = denial_words(s.who, s.who.users[who], reason, rule)
+            why.push_bytes(t.view_of())
+            let user = s.who.users[who].name.clone()
+            s.l.inside = true
+            log_denial(mut s, reason, rule, d, a, user)
+            s.l.inside = false
+        }
+    }
+    true
+}
+// In a cluster, whether the keys are somewhere else.
+priv fn strays(name: str, x: Spec, at: u64, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut why: std.bytes.Bytes) -> bool {
+    let g=no_aim()
+    let now=s.l.now
+    aim_command(mut g,name,x,d,a,n,s,now)
+    let said=std.bytes.Bytes.new()
+    let asked=s.c.asked
+    if astray(g,mut s,mut said,x.writes,asked) {
+        let v=said.view_of()
+        let whole=shown_name(s.who.rules.all[at].0)
+        if g.mixed { why.push_str("Command '${whole}' in script attempted to access keys that don't hash to the same slot") }
+        else if g.slot != NONE && owner(s,g.slot) == NONE { why.push_str("Script attempted to access a slot not served") }
+        else if same(v,DOWN_READS) { why.push_str("Script attempted to execute a write command while the cluster is down and readonly") }
+        else if v.len() > 5 && same(v[0..5],"-CLUS") { why.push_str("Script attempted to execute a command while the cluster is down") }
+        else if same(v,TRIMMING_SLOT) { why.push_str("Script attempted to access a slot being trimmed") }
+        else if v.len() > 5 && same(v[0..5],"-TRYA") { why.push_str("Unable to execute command '${whole}' in script because undeclared keys were accessed during rehashing of the slot") }
+        else { why.push_str("Script attempted to access a non local key in a cluster node") }
+        return true
+    }
+    if g.slot != NONE && !s.l.spread {
+        if s.l.slot == NONE { s.l.slot=g.slot } else if s.l.slot != g.slot { why.push_str("Script attempted to access keys that do not hash to the same slot"); return true }
+    }
+    false
+}
+// redis.acl_check_cmd: 1 or 0, 2 when there is no such command, 3 when the number of words is wrong.
+priv fn may_run(engine: i32, mut s: State) -> i32 needs { Lua, Outside } {
+    let len=take_text(engine,mut s)
+    let n=Lua.words(engine)
+    let .Some(x) = command(s.commands,arg(s.l.text[0..len],s.l.ends,0)) else { return 2 }
+    let (at,counted)=rule_for(s,x,s.l.text[0..len],s.l.ends,n)
+    if at == NONE { return 2 }
+    if !counted { return 3 }
+    if s.client.free { return 1 }
+    let who=user_at(s.who,s.client.user)
+    if who == NONE { return 0 }
+    let v=verdict_on(s.who,s.who.users[who],command_name(x),x,s.l.text[0..len],s.l.ends,n)
+    if v is .Allowed { 1 } else { 0 }
+}
+
+// ---- EVAL, EVALSHA, FCALL
+
+// Where the keys end, or 0 with the reply written.
+priv fn key_count(d: [u8], a: std.Vec<u64>, n: u64, wrong: str, mut out: std.bytes.Bytes) -> u64 {
+    let .Some(c) = int(arg(d,a,2)) else { out.push_str(wrong); return 0 }
+    if c > (n-3).to_i64() { say_fault(mut out,"Number of keys can't be greater than number of args"); return 0 }
+    if c < 0 { say_fault(mut out,"Number of keys can't be negative"); return 0 }
+    3+c.to_u64()
+}
+/// Where the script of a command comes from: its text, the SHA of a text, or the name of a function.
+@derive(Copy, Eq)
+priv enum ScriptFrom { Text, Sha, Function }
+
+/// Where the script of a command comes from, and whether that form of the command only reads.
+priv fn script_from(name: str) -> (ScriptFrom, bool) {
+    match name {
+        "fcall" => (.Function, false),
+        "fcall_ro" => (.Function, true),
+        "evalsha" => (.Sha, false),
+        "evalsha_ro" => (.Sha, true),
+        "eval_ro" => (.Text, true),
+        _ => (.Text, false),
+    }
+}
+
+/// A script that is ready to run. end: where its keys end among the words.
+priv struct Ready { priv k: Known, priv label: std.bytes.Bytes, priv end: u64 }
+
+// The function that FCALL names. None with the reply written.
+priv fn find_function(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) -> Option<Ready> {
+    let .Some(f) = s.l.functions.get_cloned(small(arg(d,a,1))) else { say_fault(mut out,"Function not found"); return .None }
+    let end=key_count(d,a,n,"-ERR Bad number of keys provided\r\n",mut out)
+    if end == 0 { return .None }
+    let label=std.bytes.Bytes.new()
+    label.push_bytes(f.name)
+    .Some(Ready { k: Known { code: f.code, flags: f.flags, kept: true, used: 0 }, label, end })
+}
+
+// The script of EVAL or EVALSHA. None with the reply written, or with the command left to the debugger.
+priv fn find_script(sha: bool, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) -> Option<Ready> needs { Lua, Outside } {
+    if sha && arg(d,a,1).len() != 40 { out.push_str(NO_SCRIPT); return .None }
+    if s.dbg.watched.len() > 0 && leaves_to_debugger(sha,d,a,n,mut s,mut out) { return .None }
+    let end=key_count(d,a,n,NOT_INT,mut out)
+    if end == 0 { return .None }
+    let label=std.bytes.Bytes.new()
+    if sha { for c in arg(d,a,1) { label.push_byte(lower(c)) } } else { label=sha_of(arg(d,a,1)) }
+    let k=Known { code: -1, flags: 0, kept: false, used: 0 }
+    if s.l.known.get_cloned(owned(label.view_of())) is .Some(old) { k=old }
+    else if sha { out.push_str(NO_SCRIPT); return .None }
+    else { k=learn_script(arg(d,a,1),label.view_of(),false,mut s,mut out); if k.code < 0 { return .None } }
+    if !k.kept {
+        s.l.uses += 1
+        k.used=s.l.uses
+        let _ = s.l.known.put(owned(label.view_of()),k)
+    }
+    .Some(Ready { k, label, end })
+}
+
+// Sets up the run of a script with these flags. False with the reply written, when it may not start.
+priv fn prepare_run(flags: u64, ro: bool, calls: bool, end: u64, d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool needs { Lua, Outside } {
+    s.l.full=!s.k.applying && full(s.k) && (s.tx.whole || !make_room(mut s,now))
+    if !may_start(flags,ro,mut s,mut out) { return false }
+    s.l.eval=!calls
+    s.l.reads=ro || (flags&UNSAID == 0 && flags&NO_WRITES != 0)
+    s.l.loose=flags&UNSAID == 0 && flags&ALLOW_OOM != 0
+    s.l.spread=flags&(UNSAID|ANY_SLOTS) != 0
+    // As in Redis, a script that may touch any slot counts for none.
+    if s.l.spread { s.c.slot=NONE }
+    s.l.slot=if s.c.on && end > 3 { slot_for(s.k.cache.chain,arg(d,a,3)) } else { NONE }
+    true
+}
+
+// Answers a command that runs a script, unless the script is set aside.
+priv fn run_code(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    let (source,ro)=script_from(name)
+    let calls=source == .Function
+    s.f.passed.clear()
+    let found=if calls { find_function(d,a,n,mut s,mut out) } else { find_script(source == .Sha,d,a,n,mut s,mut out) }
+    let .Some(Ready { k, label, end }) = found else { return }
+    if !prepare_run(k.flags,ro,calls,end,d,a,mut s,mut out,now) { return }
+    let engine=if calls { s.l.library } else { s.l.lua }
+    for i in 3..end { Lua.word(engine,0,arg(d,a,i)) }
+    for i in end..n { Lua.word(engine,1,arg(d,a,i)) }
+    let mark=s.fx.out.len()
+    let aimed=s.fx.db
+    if run_script(engine,k,label.view_of(),mut s,mut out,now) {
+        Lua.tidy(engine)
+        if marks_groups(s) && !s.tx.whole && s.fx.out.len() > mark { together(mut s.fx.out,mark) }
+        return
+    }
+    s.l.words=no_words()
+    for i in 0..n { add_word(mut s.l.words,arg(d,a,i)) }
+    s.l.busy=true
+    // Inside EXEC the transaction sets itself aside.
+    if !s.l.whole { set_aside(mut s,mark,aimed,now) }
+}
+// The checks on what the script says of itself.
+priv fn may_start(flags: u64, ro: bool, mut s: State, mut out: std.bytes.Bytes) -> bool {
+    if flags&UNSAID != 0 { if cut_off(s) { out.push_str(CUT_OFF); return false }; return true }
+    if flags&NO_CLUSTER_FLAG != 0 && s.c.on { say_fault(mut out,"Can not run script on cluster, 'no-cluster' flag is set."); return false }
+    if flags&ALLOW_STALE == 0 && cut_off(s) { out.push_str("-MASTERDOWN Link with MASTER is down, replica-serve-stale-data is set to 'no' and 'allow-stale' flag is not set on the script.\r\n"); return false }
+    if flags&NO_WRITES == 0 {
+        if only_follows(s) { out.push_str("-READONLY Can not run script with write flag on readonly replica\r\n"); return false }
+        if s.snap.failed && unsafe_now(s) { out.push_str("-MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. Writable scripts are blocked. Use 'no-writes' flag for read only scripts.\r\n"); return false }
+        if s.save.error != 0 { out.push_str("-MISCONF Redis is configured to persist data to AOF, but it's currently unable to persist to disk. Writable scripts are blocked. Use 'no-writes' flag for read only scripts. AOF error: ${reason(s.save.error)}\r\n"); return false }
+        if ro { say_fault(mut out,"Can not execute a script with write flag using *_ro command."); return false }
+        if lonely(s) { out.push_str(LONELY_WRITE); return false }
+    }
+    if s.l.full && flags&(ALLOW_OOM|NO_WRITES) == 0 { out.push_str("-OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'\r\n"); return false }
+    true
+}
+// Whether scripts find newproxy, setfenv and getfenv.
+priv fn old_names(s: State) -> i32 { if says_yes(s,"lua-enable-deprecated-api") { 1 } else { 0 } }
+// Compiles a script and keeps it. The code is -1, with the reply written, when it does not compile.
+priv fn learn_script(body: [u8], sha: [u8], kept: bool, mut s: State, mut out: std.bytes.Bytes) -> Known needs { Lua, Outside } {
+    let none=Known { code: -1, flags: 0, kept, used: 0 }
+    let (from,flags,wrong)=script_head(body)
+    if wrong.len() > 0 { out.push_str("-ERR "); quote(mut out,wrong.view_of(),NONE); out.push_str("\r\n"); return none }
+    if s.l.lua < 0 { s.l.lua=Lua.open(EVAL_KIND,old_names(s)) }
+    if s.l.lua < 0 { say_fault(mut out,"Lua could not get memory"); return none }
+    let engine=s.l.lua
+    let code=Lua.compile(engine,body[from..body.len()],EVAL_KIND)
+    if code < 0 {
+        let n=take_text(engine,mut s)
+        out.push_str("-ERR Error compiling script (new function): "); quote(mut out,s.l.text[0..n],NONE); out.push_str("\r\n")
+        return none
+    }
+    s.l.uses += 1
+    let k=Known { code, flags, kept, used: s.l.uses }
+    let _ = s.l.known.put(owned(sha),k)
+    if s.dbg.allowed != 0 { let _ = s.dbg.texts.put(owned(sha),owned(body)) }
+    if kept { return k }
+    s.l.recent.push(owned(sha))
+    if s.l.recent.len() > KEPT_SCRIPTS { forget_oldest(engine,mut s) }
+    k
+}
+// Drops the script that was not used for longest, after the names that are gone or are kept by now.
+priv fn forget_oldest(engine: i32, mut s: State) needs { Lua } {
+    let none=Known { code: -1, flags: 0, kept: false, used: 0 }
+    let (at,least)=(NONE,NONE)
+    let i=0u64
+    while i < s.l.recent.len() {
+        let x=s.l.known.get_cloned(s.l.recent[i]) ?? none
+        if x.code < 0 || x.kept { let _ = s.l.recent.swap_remove(i) ?? std.Vec.new<u8>(); at=NONE; least=NONE; i=0; continue }
+        if x.used < least { least=x.used; at=i }
+        i += 1
+    }
+    if at != NONE && s.l.recent.len() > KEPT_SCRIPTS {
+        let name=s.l.recent.swap_remove(at) ?? std.Vec.new<u8>()
+        let x=s.l.known.get_cloned(name) ?? none
+        if x.code >= 0 { Lua.forget(engine,x.code) }
+        s.f.dropped += 1
+        let _ = s.l.known.remove(name)
+        let _ = s.dbg.texts.remove(name)
+    }
+}
+// What the first line of a script says: where the code starts, its flags, and what is wrong with it.
+priv fn script_head(body: [u8]) -> (u64,u64,std.bytes.Bytes) {
+    let wrong=std.bytes.Bytes.new()
+    if body.len() < 2 || body[0] != 35 || body[1] != 33 { return (0,UNSAID,wrong) }
+    let end=body.find_byte(0,body.len(),10)
+    if end >= body.len() { wrong.push_str("Invalid script shebang"); return (0,0,wrong) }
+    let .Some(parts) = shell_words(body[0..end]) else { wrong.push_str("Invalid engine in script shebang"); return (0,0,wrong) }
+    for p in parts { for c in p { if c == 13 || c == 10 { wrong.push_str("Invalid symbols in script shebang"); return (0,0,wrong) } } }
+    if !same(parts[0],"#!lua") { wrong.push_str("Unexpected engine in script shebang: "); wrong.push_bytes(parts[0]); return (0,0,wrong) }
+    let flags=0u64
+    for i in 1..parts.len() {
+        let p=parts[i].clone()
+        if p.len() < 6 || !same(p[0..6],"flags=") { wrong.push_str("Unknown lua shebang option: "); wrong.push_bytes(p); return (0,0,wrong) }
+        let at=6u64
+        while at < p.len() || (at == p.len() && p.len() > 6) {
+            let to=p[0..p.len()].find_byte(at,p.len(),44)
+            let found=NONE
+            for j in 0u64..5 { if same(p[at..to],SCRIPT_FLAGS[j]) { found=j } }
+            if found == NONE { wrong.push_str("Unexpected flag in script shebang: "); wrong.push_bytes(p[at..to]); return (0,0,wrong) }
+            flags=flags|(1<<found)
+            at=to+1
+        }
+    }
+    (end,flags,wrong)
+}
+// Splits a line into words as a shell would, with quotes and escapes. None when quotes are not closed, or when there is no word.
+priv fn shell_words(d: [u8]) -> Option<std.Vec<std.Vec<u8>>> {
+    let out=std.Vec.new<std.Vec<u8>>()
+    let i=0u64
+    loop {
+        while i < d.len() && (d[i] == 32 || (d[i] >= 9 && d[i] <= 13)) { i += 1 }
+        if i == d.len() || d[i] == 0 { return if out.len() == 0 { .None } else { .Some(out) } }
+        let w=std.Vec.new<u8>()
+        let mark=0u8
+        loop {
+            if i == d.len() || d[i] == 0 { if mark != 0 { return .None }; break }
+            let c=d[i]
+            if mark == 34 {
+                if c == 92 && i+3 < d.len() && d[i+1] == 120 && hex_pair(d[i+2],d[i+3]) is .Some(byte) { w.push(byte); i += 4; continue }
+                if c == 92 && i+1 < d.len() { w.push(match d[i+1] { 110 => 10, 114 => 13, 116 => 9, 98 => 8, 97 => 7, _ => d[i+1] }); i += 2; continue }
+                if c == 34 { if i+1 < d.len() && !gap(d[i+1]) { return .None }; mark=0; i += 1; break }
+            } else if mark == 39 {
+                if c == 92 && i+1 < d.len() && d[i+1] == 39 { w.push(39); i += 2; continue }
+                if c == 39 { if i+1 < d.len() && !gap(d[i+1]) { return .None }; mark=0; i += 1; break }
+            } else if gap(c) { break } else if c == 34 || c == 39 { mark=c; i += 1; continue }
+            w.push(c)
+            i += 1
+        }
+        out.push(move w)
+    }
+}
+priv fn gap(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 0 }
+
+// ---- a script that takes long
+
+// Parks the client, so that others are served. What the script did so far leaves the effects until it ends.
+// aimed: the database that the last effect before those of the script was for.
+priv fn set_aside(mut s: State, mark: u64, aimed: u64, now: u64) {
+    pass_on(mut s)
+    s.l.tail.clear()
+    s.l.aimed=NONE
+    if s.fx.out.len() > mark {
+        // Others may come before it now, for another database.
+        if !s.l.going && aimed != NONE { s.l.tail.push_bytes(words(["SELECT","${aimed}"]).view_of()) }
+        s.l.aimed=s.fx.db
+    }
+    if s.l.going { std.mem.swap(mut s.l.tail,mut s.fx.out) }
+    else { s.l.tail.push_bytes(s.fx.out.view_range(mark,s.fx.out.len())); s.fx.out.truncate(mark) }
+    s.fx.db=aimed
+    if s.l.swapped { std.mem.swap(mut s.tx.forms,mut s.l.forms) }
+    s.l.me=myself(s)
+    std.mem.swap(mut s.t.own,mut s.l.own)
+    s.l.busy=true
+    s.tx.whole=false
+    s.tx.room=MAX_REPLY
+    s.k.limit=s.l.limit
+    if s.l.going { return }
+    s.l.at=NONE
+    s.l.id=s.client.id
+    let _ = wait_for(mut s,.Server,false,1,0,0,now)
+}
+// Gives the script its time in this round, and answers its client when it ends.
+priv fn go_on(mut s: State, mut net: bcache.net.Net) needs { std.sys.Fs, Lua, Outside, Begin, std.sys.Dns, bcache.net.Mac, std.os.Libc, Disk, Drive, Twin, std.sys.Env, std.sys.ProcSys } {
+    let outer=myself(s)
+    let mine=std.mem.replace(mut s.l.me,nobody())
+    become(mut s,mine)
+    s.k.wall=outer.wall // TIME goes on for a script that was set aside, as in Redis, while dates stay as they were
+    std.mem.swap(mut s.t.own,mut s.l.own)
+    let others=std.bytes.Bytes.new()
+    std.mem.swap(mut others,mut s.fx.out)
+    std.mem.swap(mut s.fx.out,mut s.l.tail)
+    let aimed=s.fx.db
+    s.fx.db=s.l.aimed
+    if s.l.swapped { std.mem.swap(mut s.tx.forms,mut s.l.forms) }
+    s.o.clock=0
+    s.l.going=true
+    s.l.busy=false
+    let now=s.l.now
+    let engine=if s.l.eval { s.l.lua } else { s.l.library }
+    let out=std.bytes.Bytes.new()
+    let e=Lua.resume(engine,if s.l.killed { 1 } else { 0 },b"")
+    if drive(engine,e,std.perf.now_ns()+SLICE*1000000,mut s,mut out) {
+        over(mut s)
+        s.l.took=0 // others were served meanwhile, by a clock of their own
+        Lua.tidy(engine)
+        if std.mem.replace(mut s.l.rest,.None) is .Some(left) {
+            let said=std.bytes.Bytes.new()
+            std.mem.swap(mut said,mut s.l.partial)
+            said.push_bytes(out.view_of())
+            std.mem.swap(mut said,mut out)
+            std.mem.swap(mut s.asks, mut s.l.pending)
+            go_through(move left,mut s,mut out,now)
+            if !s.l.busy && s.asks.len() > 0 {
+                if answer_asks(mut s, mut net, mut out, now) {
+                    bcache.net.dismiss(mut net, s.b.place, s.client.id)
+                }
+            }
+        }
+    } else { set_aside(mut s,0,s.fx.db,now) }
+    let done=!s.l.busy
+    if done {
+        pass_on(mut s)
+        if marks_groups(s) && s.fx.out.len() > 0 { together(mut s.fx.out,0) }
+        others.push_bytes(s.fx.out.view_of())
+        if s.fx.out.len() > 0 { aimed=s.fx.db }
+        s.fx.messages=true // there may be some
+    }
+    std.mem.swap(mut others,mut s.fx.out)
+    s.fx.db=aimed
+    let doubt=s.fx.wrote
+    let own=if done { take_own(mut s) } else { no_news() }
+    let chosen=s.client.db
+    become(mut s,outer)
+    s.o.clock=0
+    s.l.going=false
+    if !done { return }
+    let at=s.l.at
+    if at != NONE && s.b.waits[at].id == s.l.id && waits_without_keys(s.b.waits[at].reason) { s.b.waits[at].db=chosen; answer_wait(mut s,at,doubt,move out) }
+    let who=s.l.id
+    tell_later(mut s,who,own)
+    s.l.words=no_words()
+}
+// The answer to those who come while a script is set aside.
+priv fn busy_with(s: State) -> str { if s.l.eval { BUSY_SCRIPT } else { BUSY_FUNCTION } }
+// SCRIPT KILL and FUNCTION KILL.
+priv fn kill_script(eval: bool, mut s: State, mut out: std.bytes.Bytes) {
+    if !s.l.on { out.push_str("-NOTBUSY No scripts in execution right now.\r\n"); return }
+    if s.l.dirty { out.push_str("-UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command.\r\n"); return }
+    if s.l.eval != eval { out.push_str(busy_with(s)); return }
+    s.l.killed=true
+    out.push_str("+OK\r\n")
+}
+
+// ---- SCRIPT
+
+priv fn script(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) needs { Lua, Outside } {
+    match lowered(arg(d,a,1)) {
+        "help" if n == 2 => say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","DEBUG (YES|SYNC|NO)","    Set the debug mode for subsequent scripts executed.",
+            "EXISTS <sha1> [<sha1> ...]","    Return information about the existence of the scripts in the script cache.",
+            "FLUSH [ASYNC|SYNC]","    Flush the Lua scripts cache. Very dangerous on replicas.","    When called without the optional mode argument, the behavior is determined by the",
+            "    lazyfree-lazy-user-flush configuration directive. Valid modes are:","    * ASYNC: Asynchronously flush the scripts cache.","    * SYNC: Synchronously flush the scripts cache.",
+            "KILL","    Kill the currently executing Lua script.","LOAD <script>","    Load a script into the scripts cache without executing it.","HELP","    Print this help."]),
+        "flush" => {
+            if n > 3 || (n == 3 && !eq(arg(d,a,2),"sync") && !eq(arg(d,a,2),"async")) { say_fault(mut out,"SCRIPT FLUSH only support SYNC|ASYNC option"); return }
+            if s.l.lua >= 0 { Lua.close(s.l.lua); s.l.lua=-1 }
+            s.l.known.clear()
+            s.dbg.texts.clear()
+            s.l.recent.clear()
+            out.push_str("+OK\r\n")
+        }
+        "exists" if n > 2 => { array(mut out,n-2); for i in 2..n { count(mut out,if s.l.known.get_cloned(small(arg(d,a,i))) is .Some(_) { 1 } else { 0 }) } }
+        "load" if n == 3 => {
+            let name=sha_of(arg(d,a,2))
+            // A cache hit keeps its existing eviction policy and position.
+            if s.l.known.get_cloned(owned(name.view_of())) is .None {
+                if learn_script(arg(d,a,2),name.view_of(),true,mut s,mut out).code < 0 { return }
+                Lua.tidy(s.l.lua)
+            }
+            bulk(mut out,name.view_of())
+        }
+        "kill" if n == 2 => kill_script(true,mut s,mut out),
+        "debug" if n == 3 => script_debug(arg(d,a,2),mut s,mut out),
+        "help" | "exists" | "load" | "kill" | "debug" => wrong_count(mut out,"script|${lowered(arg(d,a,1))}"),
+        _ => unknown_subcommand(mut out,arg(d,a,1),false,called(d,a)),
+    }
+}
+
+// Whether a script that comes while writes pause can go on, because it says that it only reads.
+priv fn reads_only(name: str, d: [u8], a: std.Vec<u64>, s: State) -> bool {
+    if script_from(name).1 { return true }
+    let flags=says(name,d,a,s)
+    flags&UNSAID == 0 && flags&NO_WRITES != 0
+}
+// The flags that the script of a command gives itself.
+priv fn says(name: str, d: [u8], a: std.Vec<u64>, s: State) -> u64 {
+    match script_from(name).0 {
+        .Function => if s.l.functions.get_view(small(arg(d,a,1))) is .Some(f) { f.flags } else { UNSAID },
+        .Text => { let (_,flags,wrong)=script_head(arg(d,a,1)); if wrong.len() > 0 { UNSAID } else { flags } }
+        .Sha => if s.l.known.get_view(small(arg(d,a,1))) is .Some(k) { k.flags } else { UNSAID },
+    }
+}
+// The part of INFO memory about scripts.
+priv fn script_names(s: State) -> u64 { s.l.known.len()*(40+std.mem.size_of<Known>()) }
+priv fn script_texts(s: State) -> u64 { let n=0u64; for x in s.l.libs { n=n+x.name.len()+x.code.len() }; n }
+priv fn script_info(s: State, mut t: std.bytes.Bytes) needs { Lua, Outside } {
+    let eval=if s.l.lua < 0 { 0u64 } else { Lua.memory(s.l.lua) }
+    let calls=if s.l.library < 0 { 0u64 } else { Lua.memory(s.l.library) }
+    line_of(mut t,"used_memory_vm_eval",eval)
+    line_of(mut t,"used_memory_lua",eval)
+    human(mut t,"used_memory_lua_human",eval)
+    // Outside the interpreters are only the names of scripts with what is known of each, and the texts of libraries.
+    let names=script_names(s)
+    let texts=script_texts(s)
+    line_of(mut t,"used_memory_scripts_eval",names)
+    line_of(mut t,"used_memory_functions",texts)
+    line_of(mut t,"used_memory_scripts",names+texts)
+    human(mut t,"used_memory_scripts_human",names+texts)
+    line_of(mut t,"number_of_cached_scripts",s.l.known.len())
+    line_of(mut t,"number_of_functions",s.l.functions.len())
+    line_of(mut t,"number_of_libraries",s.l.libs.len())
+    line_of(mut t,"used_memory_vm_functions",calls)
+    line_of(mut t,"used_memory_vm_total",eval+calls)
+    human(mut t,"used_memory_vm_total_human",eval+calls)
+}

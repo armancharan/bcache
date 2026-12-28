@@ -1,0 +1,419 @@
+namespace bcache;
+
+// Libraries of functions. Their code is kept as it came: it is what the log, snapshots and followers get.
+
+// code: where Lua keeps it. about: its description, when it has one. lib: the name of its library.
+priv struct Function { priv name: std.Vec<u8>, priv code: i32, priv flags: u64, priv about: Option<std.Vec<u8>>, priv lib: std.Vec<u8> }
+priv struct Library { priv name: std.Vec<u8>, priv code: std.Vec<u8>, priv names: std.Vec<std.Vec<u8>> }
+// A library that was read and is not in use yet.
+priv struct Loaded { priv lib: Library, priv functions: std.Vec<Function> }
+priv const BAD_NAMES: str = "names can only contain letters, numbers, or underscores(_) and must be at least one character long"
+
+// Functions are found whatever the case of their name.
+priv fn plain_name(v: [u8]) -> bool {
+    if v.len() == 0 { return false }
+    for c in v { if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95) { return false } }
+    true
+}
+priv fn library_at(s: State, name: [u8]) -> u64 { for i in 0..s.l.libs.len() { if s.l.libs[i].name.view_of() == name { return i } }; NONE }
+
+// ---- loading
+
+/// Why a library was not read or not put in use, as the reply says it.
+priv struct Rejected { priv why: std.bytes.Bytes }
+
+priv fn Rejected.saying(text: str) -> Rejected { Rejected.about(text, b"", "") }
+
+/// A reason that names something the client sent.
+priv fn Rejected.about(before: str, what: [u8], after: str) -> Rejected {
+    let why = std.bytes.Bytes.new()
+    why.push_str(before)
+    why.push_bytes(what)
+    why.push_str(after)
+    Rejected { why: move why }
+}
+
+/// The first line of a library: its name, and where the code starts.
+priv struct LibraryHead { priv name: std.Vec<u8>, priv start: u64 }
+
+priv fn library_head(code: [u8]) -> LibraryHead fails { Rejected } {
+    if code.len() < 2 || !same(code[0..2], "#!") { fail Rejected.saying("Missing library metadata") }
+    let end = code.find_byte(0, code.len(), 10)
+    if end >= code.len() || code.find_byte(0, end, 0) < end { fail Rejected.saying("Invalid library metadata") }
+    let .Some(parts) = shell_words(code[0..end]) else { fail Rejected.saying("Invalid library metadata") }
+    for p in parts {
+        for c in p {
+            if c == 13 || c == 10 { fail Rejected.saying("Invalid symbols in library metadata") }
+        }
+    }
+    let name = std.Vec.new<u8>()
+    let named = false
+    for i in 1..parts.len() {
+        let p = parts[i].clone()
+        if p.len() < 5 || !eq(p[0..5], "name=") { fail Rejected.about("Invalid metadata value given: ", p.view_of(), "") }
+        if named { fail Rejected.saying("Invalid metadata value, name argument was given multiple times") }
+        named = true
+        name = owned(p[5..p.len()])
+    }
+    if !named { fail Rejected.saying("Library name was not given") }
+    if !plain_name(name) { fail Rejected.about("Library ", b"", BAD_NAMES) }
+    let engine = parts[0].clone()
+    if !eq(engine[2..engine.len()], "lua") { fail Rejected.about("Engine '", engine[2..engine.len()], "' not found") }
+    LibraryHead { name: move name, start: end }
+}
+
+/// Runs the code of a library, which registers its functions. timed: it may not take long.
+priv fn read_library(head: LibraryHead, code: [u8], timed: bool, mut s: State) -> Loaded needs { Lua, Outside } fails { Rejected } {
+    if s.l.library < 0 { s.l.library = Lua.open(LIBRARY_KIND, old_names(s)) }
+    if s.l.library < 0 { fail Rejected.saying("Lua could not get memory") }
+    let engine = s.l.library
+    let main = Lua.compile(engine, code[head.start..code.len()], LIBRARY_KIND)
+    if main < 0 {
+        let n = take_text(engine, mut s)
+        fail Rejected.about("Error compiling function: ", s.l.text[0..n], "")
+    }
+    s.l.loading.clear()
+    let until = if timed { std.perf.now_ns() + LOAD_TIME * 1000000 } else { NONE }
+    s.l.killed = false
+    let e = Lua.start(engine, main, LIBRARY_KIND, 1, 2, head.name)
+    let said = std.bytes.Bytes.new()
+    while !drive(engine, e, until, mut s, mut said) {
+        until = NONE
+        e = Lua.resume(engine, 2, b"")
+    }
+    Lua.forget(engine, main)
+    Lua.tidy(engine)
+    let made = std.Vec.new<Function>()
+    std.mem.swap(mut made, mut s.l.loading)
+    if said.len() > 0 || made.len() == 0 {
+        for f in made { Lua.forget(engine, f.code) }
+        if said.len() > 0 { fail Rejected { why: move said } }
+        fail Rejected.saying("No functions registered")
+    }
+    let lib = Library { name: head.name.clone(), code: owned(code), names: std.Vec.new<std.Vec<u8>>() }
+    for f in made { lib.names.push(f.name.clone()) }
+    Loaded { lib: move lib, functions: move made }
+}
+// redis.register_function: the function is kept in Lua already. A reason in `why` refuses it.
+priv fn register(engine: i32, mut s: State, mut why: std.bytes.Bytes) needs { Lua, Outside } {
+    let _ = take_text(engine,mut s)
+    let name=owned(arg(s.l.text.view_of(),s.l.ends,0))
+    if !plain_name(name) { why.push_str("Library "); why.push_str(BAD_NAMES); return }
+    let about: Option<std.Vec<u8>> = if Lua.words(engine) > 1 { .Some(owned(arg(s.l.text.view_of(),s.l.ends,1))) } else { .None }
+    let f=Function { name: move name, code: Lua.number(engine,0).to_i32(), flags: Lua.number(engine,1).to_u64(), about: move about, lib: std.Vec.new<u8>() }
+    for i in 0..s.l.loading.len() {
+        let same_name=small(s.l.loading[i].name) == small(f.name)
+        if same_name { let old=s.l.loading[i].code; Lua.forget(engine,old); s.l.loading[i]=move f; return }
+    }
+    s.l.loading.push(move f)
+}
+// Takes one library away. Its functions go, and Lua forgets them.
+priv fn drop_library(mut s: State, at: u64) needs { Lua, Outside } {
+    let .Some(lib) = s.l.libs.try_remove(at) else { return }
+    for w in lib.names {
+        if s.l.functions.get_view(small(w)) is .Some(f) { Lua.forget(s.l.library,f.code) }
+        let _ = s.l.functions.remove(small(w))
+    }
+}
+priv fn drop_libraries(mut s: State) needs { Lua, Outside } {
+    if s.l.library >= 0 { Lua.close(s.l.library); s.l.library=-1 }
+    s.l.libs.clear()
+    s.l.functions.clear()
+}
+// True when installing the batch will vacate this library's function names.
+priv fn replaces_library(fresh: std.Vec<Loaded>, name: [u8]) -> bool {
+    for library in fresh {
+        if library.lib.name.view_of() == name { return true }
+    }
+    false
+}
+
+/// Fails on the first name that is taken, with library names checked before function names.
+priv fn check_library_names(fresh: std.Vec<Loaded>, replace: bool, s: State) fails { Rejected } {
+    if !replace {
+        for x in fresh {
+            if library_at(s, x.lib.name) == NONE { continue }
+            fail Rejected.about("Library ", x.lib.name.view_of(), " already exists")
+        }
+    }
+    for x in fresh {
+        for name in x.lib.names {
+            let .Some(f) = s.l.functions.get_view(small(name)) else { continue }
+            if replaces_library(fresh, f.lib) { continue }
+            fail Rejected.about("Function ", name.view_of(), " already exists")
+        }
+    }
+}
+
+// Two libraries can exchange function names. Vacate both before installing either.
+priv fn vacate_libraries(fresh: std.Vec<Loaded>, mut s: State) needs { Lua, Outside } {
+    for x in fresh {
+        let at = library_at(s, x.lib.name)
+        if at == NONE { continue }
+        if fresh.len() > 1 {
+            let removed = std.bytes.Bytes.new()
+            array(mut removed, 3)
+            word(mut removed, "FUNCTION")
+            word(mut removed, "DELETE")
+            bulk(mut removed, x.lib.name)
+            tell_library(mut s, removed)
+        }
+        drop_library(mut s, at)
+    }
+}
+
+// Records and installs one library after the entire batch has been checked.
+priv fn install_library(x: Loaded, mut s: State) {
+    let note = std.bytes.Bytes.new()
+    put_library(mut note, x.lib.code)
+    tell_library(mut s, note)
+    for f in x.functions {
+        let g = f.clone()
+        g.lib = x.lib.name.clone()
+        let _ = s.l.functions.put(small(f.name), move g)
+    }
+    s.l.libs.push(x.lib.clone())
+}
+
+/// Puts read libraries in use, all or none.
+priv fn join_libraries(move fresh: std.Vec<Loaded>, replace: bool, mut s: State) needs { Lua, Outside } fails { Rejected } {
+    try { check_library_names(fresh, replace, s)? } catch {
+        Rejected { why } => {
+            let engine = s.l.library
+            for x in fresh { forget_functions(engine, x) }
+            fail Rejected { why: move why }
+        }
+    }
+    vacate_libraries(fresh, mut s)
+    for x in fresh { install_library(x, mut s) }
+}
+/// For a library that was read and will not be used.
+priv fn forget_functions(engine: i32, x: Loaded) needs { Lua, Outside } {
+    for f in x.functions { Lua.forget(engine, f.code) }
+}
+// What a log, or a follower, gets for a library.
+priv fn put_library(mut out: std.bytes.Bytes, code: [u8]) { array(mut out,4); word(mut out,"FUNCTION"); word(mut out,"LOAD"); word(mut out,"REPLACE"); bulk(mut out,code) }
+priv fn put_libraries(mut out: std.bytes.Bytes, s: State) { for x in s.l.libs { put_library(mut out,x.code) } }
+priv fn tell_library(mut s: State, note: std.bytes.Bytes) {
+    pass_on(mut s)
+    s.k.dirty += 1
+    if s.fx.on { s.fx.out.push_bytes(note.view_of()); s.fx.wrote=true }
+    if s.copy.busy { s.copy.twin.push_bytes(note.view_of()) }
+}
+// All of them go: before a first copy from a leader, or by FUNCTION FLUSH.
+priv fn flush_libraries(mut s: State) needs { Lua, Outside } {
+    drop_libraries(mut s)
+    let note=std.bytes.Bytes.new()
+    array(mut note,2); word(mut note,"FUNCTION"); word(mut note,"FLUSH")
+    tell_library(mut s,note)
+}
+// Reads one library from a snapshot or a dump, beside those in `among`.
+priv fn library_from(code: [u8], among: std.Vec<Loaded>, mut s: State) -> Loaded needs { Lua, Outside } fails { Rejected } {
+    let head = library_head(code)?
+    for x in among {
+        if x.lib.name.view_of() == head.name.view_of() { fail Rejected.about("Library '", head.name.view_of(), "' already exists") }
+    }
+    let x = read_library(head, code, false, mut s)?
+    for y in among {
+        for w in y.lib.names {
+            for v in x.lib.names {
+                if small(v).view_of() != small(w).view_of() { continue }
+                forget_functions(s.l.library, x)
+                fail Rejected.about("Function ", w.view_of(), " already exists")
+            }
+        }
+    }
+    x
+}
+
+// ---- FUNCTION
+
+// Whether libraries cannot be changed now, with the reason written.
+priv fn libraries_fixed(mut s: State, mut out: std.bytes.Bytes) -> bool {
+    if s.k.applying || s.fx.replaying { return false }
+    try { check_writable(s)?; false } catch { Refused { reply } => { out.push_str(reply); true } }
+}
+// The same for what adds libraries, which needs room.
+priv fn no_room_for_libraries(mut s: State, mut out: std.bytes.Bytes) -> bool {
+    if libraries_fixed(mut s,mut out) { return true }
+    if s.k.applying || s.fx.replaying || !full(s.k) { return false }
+    out.push_str(FULL)
+    true
+}
+priv fn function(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) needs { Lua, Outside } {
+    let sub=lowered(arg(d,a,1))
+    match sub {
+        "help" if n == 2 => say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "LOAD [REPLACE] <FUNCTION CODE>","    Create a new library with the given library name and code.","DELETE <LIBRARY NAME>","    Delete the given library.",
+            "LIST [LIBRARYNAME PATTERN] [WITHCODE]","    Return general information on all the libraries:","    * Library name","    * The engine used to run the Library","    * Functions list",
+            "    * Library code (if WITHCODE is given)","    It also possible to get only function that matches a pattern using LIBRARYNAME argument.",
+            "STATS","    Return information about the current function running:","    * Function name","    * Command used to run the function","    * Duration in MS that the function is running",
+            "    If no function is running, return nil","    In addition, returns a list of available engines.","KILL","    Kill the current running function.",
+            "FLUSH [ASYNC|SYNC]","    Delete all the libraries.","    When called without the optional mode argument, the behavior is determined by the",
+            "    lazyfree-lazy-user-flush configuration directive. Valid modes are:","    * ASYNC: Asynchronously flush the libraries.","    * SYNC: Synchronously flush the libraries.",
+            "DUMP","    Return a serialized payload representing the current libraries, can be restored using FUNCTION RESTORE command",
+            "RESTORE <PAYLOAD> [FLUSH|APPEND|REPLACE]","    Restore the libraries represented by the given payload, it is possible to give a restore policy to",
+            "    control how to handle existing libraries (default APPEND):","    * FLUSH: delete all existing libraries.",
+            "    * APPEND: appends the restored libraries to the existing libraries. On collision, abort.",
+            "    * REPLACE: appends the restored libraries to the existing libraries, On collision, replace the old",
+            "      libraries with the new libraries (notice that even on this option there is a chance of failure","      in case of functions name collision with another library).",
+            "HELP","    Print this help."]),
+        "load" if n > 2 => load_function(d,a,n,mut s,mut out),
+        "delete" if n == 3 => {
+            if libraries_fixed(mut s,mut out) { return }
+            let at=library_at(s,arg(d,a,2))
+            if at == NONE { say_fault(mut out,"Library not found"); return }
+            drop_library(mut s,at)
+            let note=std.bytes.Bytes.new()
+            array(mut note,3); word(mut note,"FUNCTION"); word(mut note,"DELETE"); bulk(mut note,arg(d,a,2))
+            tell_library(mut s,note)
+            out.push_str("+OK\r\n")
+        }
+        "flush" => {
+            if n > 3 { unknown_subcommand(mut out,arg(d,a,1),true,called(d,a)); return }
+            if libraries_fixed(mut s,mut out) { return }
+            if n == 3 && !eq(arg(d,a,2),"sync") && !eq(arg(d,a,2),"async") { say_fault(mut out,"FUNCTION FLUSH only supports SYNC|ASYNC option"); return }
+            flush_libraries(mut s)
+            out.push_str("+OK\r\n")
+        }
+        "list" => list_libraries(d,a,n,s,mut out),
+        "stats" if n == 2 => function_stats(s,mut out),
+        "kill" if n == 2 => kill_script(false,mut s,mut out),
+        "dump" if n == 2 => {
+            let v=std.bytes.Bytes.new()
+            pack_libraries(mut v,s)
+            bulk(mut out,v.view_of())
+        }
+        "restore" if n > 2 => restore_functions(d,a,n,mut s,mut out),
+        "help" | "load" | "delete" | "stats" | "kill" | "dump" | "restore" => wrong_count(mut out,"function|${sub}"),
+        _ => unknown_subcommand(mut out,arg(d,a,1),false,called(d,a)),
+    }
+}
+priv fn load_function(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) needs { Lua, Outside } {
+    if no_room_for_libraries(mut s,mut out) { return }
+    let replace=false
+    for i in 2..n-1 { if eq(arg(d,a,i),"replace") { replace=true } else { out.push_str("-ERR Unknown option given: "); quote(mut out,arg(d,a,i),NONE); out.push_str("\r\n"); return } }
+    try {
+        let name = load_library(arg(d,a,n-1), replace, mut s)?
+        bulk(mut out, name)
+    } catch { Rejected { why } => fault_text(mut out, why) }
+}
+/// Reads one library that a client sent and puts it in use. The answer is its name.
+priv fn load_library(code: [u8], replace: bool, mut s: State) -> std.Vec<u8> needs { Lua, Outside } fails { Rejected } {
+    let head = library_head(code)?
+    if !replace && library_at(s, head.name) != NONE { fail Rejected.about("Library '", head.name.view_of(), "' already exists") }
+    let name = head.name.clone()
+    let timed = !s.k.applying && !s.fx.replaying
+    let fresh = std.Vec.new<Loaded>()
+    fresh.push(read_library(head, code, timed, mut s)?)
+    join_libraries(move fresh, replace, mut s)?
+    name
+}
+priv fn fault_text(mut out: std.bytes.Bytes, why: std.bytes.Bytes) { out.push_str("-ERR "); quote(mut out,why.view_of(),NONE); out.push_str("\r\n") }
+priv fn pack_libraries(mut v: std.bytes.Bytes, s: State) {
+    for x in s.l.libs { v.push_byte(245); put_text(mut v,x.code) }
+    v.push_byte(OLDEST_VERSION.to_u8()); v.push_byte(0)
+    let sum=crc64(s.snap.crc,0,v.view_of())
+    v.push_u64_le(sum)
+}
+priv fn restore_functions(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) needs { Lua, Outside } {
+    if n > 4 { unknown_subcommand(mut out,arg(d,a,1),true,called(d,a)); return }
+    if no_room_for_libraries(mut s,mut out) { return }
+    let how=if n == 4 { lowered(arg(d,a,3)) } else { "append" }
+    if how != "append" && how != "replace" && how != "flush" { say_fault(mut out,"Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE."); return }
+    let v=arg(d,a,2)
+    let end=if v.len() < 10 { 0 } else { v.len()-10 }
+    let ver=if v.len() < 10 { NONE } else { little(v,end,2) }
+    let sum=if v.len() < 10 { 0 } else { little(v,end+2,8) }
+    if ver > SNAP_VERSION || (sum != 0 && !s.dbg.trusts && sum != crc64(s.snap.crc,0,v[0..end+2])) { out.push_str(BAD_DUMP); return }
+    let fresh=std.Vec.new<Loaded>()
+    try { read_dump(v[0..end], ver, mut fresh, mut s)? } catch {
+        Rejected { why } => {
+            for x in fresh { forget_functions(s.l.library, x) }
+            fault_text(mut out, why)
+            return
+        }
+    }
+    if how == "flush" {
+        while s.l.libs.len() > 0 { drop_library(mut s,s.l.libs.len()-1) }
+        let note=std.bytes.Bytes.new()
+        array(mut note,2); word(mut note,"FUNCTION"); word(mut note,"FLUSH")
+        tell_library(mut s,note)
+    }
+    try {
+        join_libraries(move fresh, how == "replace", mut s)?
+        out.push_str("+OK\r\n")
+    } catch { Rejected { why } => fault_text(mut out, why) }
+}
+/// Reads every library in the body of a dump, into `fresh`.
+priv fn read_dump(body: [u8], ver: u64, mut fresh: std.Vec<Loaded>, mut s: State) needs { Lua, Outside } fails { Rejected } {
+    let c = new_cur(ver)
+    while c.at < body.len() {
+        let what = one(body, mut c)
+        if what == 246 { fail Rejected.saying("Pre-GA function format not supported") }
+        if what != 245 { fail Rejected.saying("given type is not a function") }
+        let code = text_of(body, mut c)
+        if stopped(c) { fail Rejected.saying("Failed loading library payload") }
+        let x = library_from(code, fresh, mut s)?
+        fresh.push(move x)
+    }
+}
+priv fn list_libraries(d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    let codes=false
+    let pattern=0u64
+    let i=2u64
+    while i < n {
+        let o=arg(d,a,i)
+        if !codes && eq(o,"withcode") { codes=true }
+        else if pattern == 0 && eq(o,"libraryname") {
+            if i+1 >= n { say_fault(mut out,"library name argument was not given"); return }
+            i += 1
+            pattern=i
+        } else { out.push_str("-ERR Unknown argument "); quote(mut out,o,NONE); out.push_str("\r\n"); return }
+        i += 1
+    }
+    let shown=std.Vec.new<u64>()
+    let want=std.Vec.new<u8>()
+    if pattern != 0 { for c in arg(d,a,pattern) { want.push(lower(c)) } }
+    for j in 0..s.l.libs.len() {
+        let name=std.Vec.new<u8>()
+        for c in s.l.libs[j].name { name.push(lower(c)) }
+        if pattern == 0 || matches(want,name) { shown.push(j) }
+    }
+    let proto=s.client.proto
+    array(mut out,shown.len())
+    for j in shown {
+        pairs(mut out,proto,if codes { 4 } else { 3 })
+        text(mut out,"library_name"); bulk(mut out,s.l.libs[j].name)
+        text(mut out,"engine"); text(mut out,"LUA")
+        text(mut out,"functions"); array(mut out,s.l.libs[j].names.len())
+        for w in s.l.libs[j].names {
+            let .Some(f) = s.l.functions.get_view(small(w)) else { continue }
+            pairs(mut out,proto,3)
+            text(mut out,"name"); bulk(mut out,w)
+            text(mut out,"description"); if f.about is .Some(v) { bulk(mut out,v) } else { nil(mut out,proto) }
+            text(mut out,"flags")
+            let c=0u64
+            for b in 0u64..5 { if f.flags>>b&1 != 0 { c += 1 } }
+            unordered(mut out,proto,c)
+            for b in 0u64..5 { if f.flags>>b&1 != 0 { out.push_str("+"); out.push_str(SCRIPT_FLAGS[b]); out.push_str("\r\n") } }
+        }
+        if codes { text(mut out,"library_code"); bulk(mut out,s.l.libs[j].code) }
+    }
+}
+priv fn function_stats(s: State, mut out: std.bytes.Bytes) {
+    if s.l.on && s.l.eval { out.push_str(BUSY_SCRIPT); return }
+    let proto=s.client.proto
+    pairs(mut out,proto,2)
+    text(mut out,"running_script")
+    if !s.l.on { nil(mut out,proto) } else {
+        pairs(mut out,proto,3)
+        text(mut out,"name"); bulk(mut out,s.l.name)
+        text(mut out,"command"); array(mut out,count_words(s.l.words)); for i in 0..count_words(s.l.words) { bulk(mut out,word_at(s.l.words,i)) }
+        text(mut out,"duration_ms"); count(mut out,ms_since(s.l.began))
+    }
+    text(mut out,"engines"); pairs(mut out,proto,1)
+    text(mut out,"LUA"); pairs(mut out,proto,2)
+    text(mut out,"libraries_count"); count(mut out,s.l.libs.len())
+    text(mut out,"functions_count"); count(mut out,s.l.functions.len())
+}

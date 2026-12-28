@@ -1,0 +1,237 @@
+// The debugger for scripts, against a real Redis: whole sessions, by hand and through redis-cli.
+namespace bcache.debugger;
+
+const LONG: str = "local a = 1\\x0alocal t = {1,2,{x=1,[5]=\"q\\x5cn\\xff\"}}\\x0alocal f = function(z) local inner = z*2; return inner end\\x0aredis.call(\"set\",KEYS[1],ARGV[1])\\x0alocal g = redis.call(\"get\",KEYS[1])\\x0aredis.debug(\"hello\",a,t,nil,true,1.5)\\x0alocal h = f(21)\\x0aredis.breakpoint()\\x0alocal u = redis.pcall(\"incr\",KEYS[1])\\x0afor i=1,3 do\\x0a  a = a + i\\x0aend\\x0areturn {a,g,h}\\x0a\\x0a"
+
+// Addresses differ from run to run.
+fn plain(r: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = r
+    let i = 0u64
+    while i < d.len {
+        out.push_byte(d[i])
+        i += 1
+        if i+2 < d.len && d[i-1] == '@' && d[i] == '0' && d[i+1] == 'x' { while i < d.len && d[i] != '"' { i += 1 } }
+    }
+    out.into_str_lossy()
+}
+// Everything that a session says: SCRIPT DEBUG, an EVAL, orders until the server ends it, and what is left in the databases.
+fn session(port: u64, mode: str, script: str, orders: std.Vec<str>) -> std.Vec<str> needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let said: std.Vec<str> = std.Vec.new()
+    let c = bcache.client.connect(port)?
+    let _ = bcache.client.ask(mut c,"FLUSHALL")?
+    let _ = bcache.client.ask(mut c,"HSET h a b")?
+    let _ = bcache.client.ask(mut c,"SADD s 1 2")?
+    said.push(bcache.client.ask(mut c,"SCRIPT DEBUG ${mode}")?)
+    said.push(plain(bcache.client.ask(mut c,script)?))
+    let open = !std.text.contains(said[1],"<endsession>") && std.text.starts_with(said[1],"*")
+    for o in orders {
+        if !open { break }
+        let r = try { bcache.client.ask(mut c,o)? } catch { _ => "nothing" }
+        open=r != "nothing" && !std.text.contains(r,"<endsession>")
+        said.push("${o} -> ${plain(r)}")
+    }
+    // EVALSHA is rejected before a debugging session starts. The client
+    // can still issue commands. A completed EVAL session closes instead.
+    if std.text.starts_with(script,"EVALSHA ") {
+        bcache.client.expect(mut c,[("PING","+PONG\r\n")])?
+    } else if !open {
+        said.push(match bcache.client.ending(mut c,500)? {
+            .Closed { said } => plain(said),
+            .Reset => "cut",
+            .Open => { fail bcache.client.Lost.Slow },
+        })
+    }
+    bcache.client.close(c)
+    let d = bcache.client.connect(port)?
+    for q in ["DEBUG DIGEST","PING"] { said.push(bcache.client.ask(mut d,q)?) }
+    bcache.client.close(d)
+    said
+}
+fn compare(ports: (u64,u64), mode: str, script: str, orders: std.Vec<str>) -> std.Vec<str> needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let ours = session(ports.0,mode,script,orders)?
+    let theirs = session(ports.1,mode,script,orders)?
+    assert ours.len() == theirs.len()
+    for i in 0..theirs.len() { if i < ours.len() { bcache.client.same("${mode} ${bcache.client.short(script)}",ours[i],theirs[i]) } }
+    theirs
+}
+fn split(orders: str) -> std.Vec<str> { let v: std.Vec<str> = std.Vec.new(); for o in std.text.split(orders,"|") { v.push(o.clone()) }; v }
+fn two(settings: str, options: str, body: |(u64,u64)| -> () fails E) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost, E } {
+    let redis = bcache.client.launch_redis("--enable-debug-command yes ${options}")?
+    defer bcache.client.stop(move redis)
+    bcache.client.ready(redis.port)?
+    let theirs = redis.port
+    bcache.client.served_with("BC_DEBUG_COMMAND=yes ${settings}",|port: u64| -> () { body((port,theirs))? })?
+}
+
+test "a script is debugged as in Redis, in a copy and in the server" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("","",|ports: (u64,u64)| -> () {
+            for mode in ["YES","sync"] {
+                for (script,orders) in [
+                    ("EVAL '${LONG}' 1 k v","s|s|s|s|s|n|next|step|s|s|s|s|s|s|s|s|s|s|s|s|s|s|s|s|s"),
+                    ("EVAL '${LONG}' 1 k v","c|continue|c|c"),
+                    ("EVAL '${LONG}' 1 k v","h|HELP|l|list 3|list 3 1|list 0 2|list -4 2|list 99|l 2 -1|w|whole|p|p a|n|p|p a|p KEYS|p ARGV|print redis|s|p t|s|p f|p|t|b|b 4 x 7 400 0|b -3 4 7 -4 7|b|w|c|c|s|t|trace|p|p z|p a a|m|m 10|maxlen 0|m 100 2|m -5|c|c|c"),
+                    ("EVAL '${LONG}' 1 k v","s|e 1+1|e KEYS|eval x = 3|e return|e 'return 1,2'|e 'a b'|e 'error(\"x\")'|e 'error({err=\"y\"})'|e 'redis.call(\"nosuch\")'|e 'redis.call(\"get\",\"k\")'|e 'redis.debug(1)'|e 'redis.breakpoint()'|e|r set foo bar|r get foo|r get none|r mget foo bar|r nosuch|r lpush foo x|r|redis echo 'two words'|r del foo|r hset o 1 2 3 4 5 6 7 8 9 10 11 12|r hgetall o|r smembers h|zz|s 1|c|c|c"),
+                    ("EVAL '${LONG}' 1 k v","s|s|s|s|a"),("EVAL '${LONG}' 1 k v","ABORT"),
+                    ("EVAL 'return (' 0","s"),("EVAL 'return 1' 2 a","s"),("EVAL 'return 1' x a","s"),("EVAL '' 0","s|s"),("EVAL '\\x0a\\x0a' 0","s|s"),
+                    ("EVAL 'return 1\\x0d\\x0a\\x0d\\x0a' 0","w|l|p|p x|s"),("EVAL 'local a=1\\x0d\\x0areturn a' 0","w|s|s"),
+                    ("EVAL_RO 'redis.call(\"set\",\"a\",\"b\") return 1' 0","w|s|s"),
+                    ("EVALSHA aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0","s"),("EVALSHA a 0","s"),
+                    ("EVAL '#!lua flags=no-writes\\x0alocal x=1\\x0aredis.call(\"set\",\"k\",\"v\")\\x0areturn x' 0","w|s|s|s"),("EVAL '#!luax\\x0areturn 1' 0","s"),
+                    ("EVAL 'local x=1\\x0aredis.call(\"lpush\",\"q\",\"a\")\\x0aredis.call(\"get\",\"q\")\\x0areturn 2' 0","s|s|s|s"),
+                    ("EVAL 'redis.setresp(3)\\x0alocal x=redis.call(\"hgetall\",\"h\")\\x0ax=redis.call(\"smembers\",\"s\")\\x0ax=redis.call(\"get\",\"none\")\\x0areturn 1' 0","s|s|s|s|s"),
+                    ("EVAL 'local t={} local x=t\\x0afor i=1,14 do local n={} x[1]=n x=n end\\x0alocal m={a=t}\\x0areturn 1' 0","s|b 4|c|p t|p m|e m|p|c"),
+                    ("EVAL 'local t=string.rep(\"x\",500)\\x0aredis.debug(t)\\x0areturn t' 0","s|p t|p t|p|m 70|p t|m 0|p t|c"),
+                    ("EVAL 'local function a(x)\\x0a local q=x\\x0a return q+nil\\x0aend\\x0alocal function b(y)\\x0a return 1+a(y)\\x0aend\\x0alocal ok,e=pcall(b,3)\\x0areturn b(4)' 0","b 2 3|c|t|p|p y|p ok|c|t|c|c|c"),
+                    ("EVAL '${LONG}' 1 k v","''"),
+                    // The lowest number has no positive one to stand for it.
+                    ("EVAL '${LONG}' 1 k v","b 4|b -9223372036854775808|b -99999999999999999999|b|c|c"),
+                ] { let _ = compare(ports,mode,script,split(orders))? }
+            }
+        })?
+    }
+}
+
+test "any orders in any order leave the same as in Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("","",|ports: (u64,u64)| -> () {
+            let r = std.rand.seeded(seed)
+            for _ in 0u64..6 {
+                let orders: std.Vec<str> = std.Vec.new()
+                for _ in 0u64..60 {
+                    let n = r.below(16)
+                    orders.push(["s","n","s","c","l ${n}","l ${n} ${r.below(4)}","w","p","p a","p g","p i","t","b ${n}","b -${n}","b ${n} ${r.below(16)}","b","e a","e a=${n}","r incr c","r append k ${n}","r get k","m ${n*20}","r lrange k 0 1","zz"][r.below(24)].clone())
+                }
+                for _ in 0u64..70 { orders.push("s") }
+                let said = compare(ports,["yes","sync"][r.below(2)],"EVAL '${LONG}' 1 k ${r.below(9)}",orders)?
+                assert said.len() > 10 && std.text.contains(said[1],"Stopped at 1")
+            }
+        })?
+    }
+}
+
+test "SCRIPT DEBUG and the functions for scripts answer as in Redis when nobody debugs" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("","",|ports: (u64,u64)| -> () {
+            let ours = bcache.client.connect(ports.0)?
+            let theirs = bcache.client.connect(ports.1)?
+            for q in ["SCRIPT DEBUG","SCRIPT DEBUG x","SCRIPT DEBUG yes no","SCRIPT DEBUG yes","SCRIPT DEBUG no","EVAL 'return {redis.breakpoint(),1}' 0","EVAL 'return redis.debug(1)' 0","EVAL 'return redis.call(\"script\",\"debug\",\"yes\")' 0","MULTI","SCRIPT DEBUG yes","EXEC","EVAL 'return 5' 0","SCRIPT DEBUG yes","FCALL x 0","SCRIPT DEBUG no","EVAL 'return 6' 0"] {
+                bcache.client.same(q,bcache.client.ask(mut ours,q)?,bcache.client.ask(mut theirs,q)?)
+            }
+            // In a pipeline there is an answer waiting already.
+            let sent = bcache.client.frames(["PING","SCRIPT DEBUG YES","EVAL 'return 7' 0"])
+            bcache.client.send(ours,sent.view_of())?
+            bcache.client.send(theirs,sent.view_of())?
+            for _ in 0..3 { bcache.client.same("pipeline",bcache.client.show(bcache.client.read(mut ours)?.view_of()),bcache.client.show(bcache.client.read(mut theirs)?.view_of())) }
+            bcache.client.close(ours)
+            bcache.client.close(theirs)
+        })?
+    }
+}
+
+test "others are served while a copy debugs, and it goes when its client or the server does" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.text.trim_view(bcache.client.run("mktemp -d"))
+        defer { let _ = bcache.client.run("rm -r \"${dir}\"") }
+        let s = bcache.client.launch("BC_SAVE=${dir}/log ${bcache.client.BCACHE}")?
+        let pid = s.pid
+        let port = s.port
+        defer bcache.client.stop(move s)
+        bcache.client.ready(port)?
+        let copies = "pgrep -P ${pid} | wc -l"
+        let c = bcache.client.connect(port)?
+        let d = bcache.client.connect(port)?
+        let _ = bcache.client.ask(mut c,"SCRIPT DEBUG YES")?
+        let _ = bcache.client.ask(mut c,"EVAL 'redis.call(\"set\",\"thrown\",1)\\x0alocal a=1\\x0awhile true do a=a+1 end' 0")?
+        bcache.client.expect(mut d,[("CONFIG SET busy-reply-threshold 300","+OK\r\n"),("SET mine 1","+OK\r\n"),("EXISTS thrown",":0\r\n")])?
+        assert std.text.trim_view(bcache.client.run(copies)) == "1"
+        bcache.client.send(c,bcache.client.frame("c").view_of())?
+        // A script without an end stops where it is after a while, and dies with the connection.
+        assert std.text.contains(bcache.client.show(bcache.client.read(mut c)?.view_of()),"timeout reached, infinite loop?")
+        bcache.client.close(c)
+        for _ in 0..200 { if std.text.trim_view(bcache.client.run(copies)) == "0" { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+        assert std.text.trim_view(bcache.client.run(copies)) == "0"
+        // One that waits for orders when the server ends.
+        let e = bcache.client.connect(port)?
+        let _ = bcache.client.ask(mut e,"SCRIPT DEBUG YES")?
+        let _ = bcache.client.ask(mut e,"EVAL 'redis.call(\"set\",\"thrown\",1)' 0")?
+        let child = std.text.trim_view(bcache.client.run("pgrep -P ${pid}")).clone()
+        bcache.client.say(d,bcache.client.frame("SHUTDOWN").view_of())
+        let _ = bcache.client.rest(mut d,5000)?
+        assert bcache.client.rest(mut e,5000)?.len() == 0
+        assert child != "" && std.text.trim_view(bcache.client.run("kill -0 ${child} 2>/dev/null && echo there || echo gone")) == "gone"
+        bcache.client.close(d)
+        bcache.client.close(e)
+        // What a session in the server changes is logged, and what a copy changed is not.
+        let t = bcache.client.launch("BC_SAVE=${dir}/log ${bcache.client.BCACHE}")?
+        let again = t.port
+        defer bcache.client.stop(move t)
+        bcache.client.ready(again)?
+        let f = bcache.client.connect(again)?
+        bcache.client.expect(mut f,[("DBSIZE",":1\r\n"),("SCRIPT DEBUG SYNC","+OK\r\n")])?
+        let _ = bcache.client.ask(mut f,"EVAL 'redis.call(\"set\",\"kept\",1)' 0")?
+        bcache.client.send(f,bcache.client.frame("c").view_of())?
+        let _ = bcache.client.rest(mut f,5000)?
+        bcache.client.close(f)
+        let _ = bcache.client.run("sleep 1.2")
+        assert std.text.contains(bcache.client.run("strings \"${dir}/log\""),"kept")
+        assert !std.text.contains(bcache.client.run("strings \"${dir}/log\""),"thrown")
+    }
+}
+
+// What a person sees who types these orders.
+fn typed(port: u64, dir: str, how: str, orders: str) -> str {
+    "cli=\"$$(dirname \"$$(command -v \"$${REDIS_SERVER:-redis-server}\")\")/redis-cli\"; printf '${orders}' | HOME=\"${dir}\" \"$$cli\" -p ${port} ${how} --eval \"${dir}/s.lua\" key , 'val ue' 2>&1 | sed 's/${port}/PORT/g'; \"$$cli\" -p ${port} KEYS '*' | sort; \"$$cli\" -p ${port} FLUSHALL"
+}
+test "redis-cli debugs as with Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.text.trim_view(bcache.client.run("mktemp -d"))
+        defer { let _ = bcache.client.run("rm -r \"${dir}\"") }
+        let _ = bcache.client.run("printf 'local a=1\\nredis.call(\"set\",KEYS[1],ARGV[1])\\nlocal t={1,2}\\nfor i=1,2 do a=a+i end\\nredis.breakpoint()\\nreturn redis.call(\"get\",KEYS[1])\\n' >\"${dir}/s.lua\"")
+        two("","",|ports: (u64,u64)| -> () {
+            for how in ["--ldb","--ldb-sync-mode"] {
+                for orders in ["s\\np\\nl\\nw\\nb 3 5\\nc\\nt\\np t\\ne 1+2\\nr set other 1\\nmaxlen 0\\nzz\\nn\\nrestart\\ns\\nb\\na\\nquit\\n","c\\nc\\nquit\\n","quit\\n","s\\nabort\\n","h\\nexit\\n"] {
+                    let ours = bcache.client.run(typed(ports.0,dir,how,orders))
+                    assert std.text.contains(ours,"Lua debugging session started")
+                    bcache.client.same("${how} ${orders}",ours,bcache.client.run(typed(ports.1,dir,how,orders)))
+                }
+            }
+        })?
+    }
+}
+
+// What a session says when these bytes come instead of orders.
+fn raw(port: u64, sent: [std.bytes.Bytes]) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    let _ = bcache.client.ask(mut c,"SCRIPT DEBUG YES")?
+    let _ = bcache.client.ask(mut c,"EVAL 'local a=1\\x0alocal b=2\\x0areturn 7' 0")?
+    for part in sent { bcache.client.say(c,part.view_of()); std.sys.Clock.sleep(std.time.millis(20)) }
+    let r = try { let r = bcache.client.rest(mut c,400)?; bcache.client.show(r.view_of()) } catch { _ => "still open: ${bcache.client.show(c.buf.view_range(c.at,c.buf.len()))}" }
+    bcache.client.close(c)
+    r
+}
+fn text(s: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(s); b }
+
+test "orders that are damaged, cut in pieces or too long end as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("","",|ports: (u64,u64)| -> () {
+            for sent in [["garbage"],["s\r\n"],["*0\r\n"],["*1025\r\n"],["*1\r\n$$0\r\n\r\n"],["*1\r\nx"],["*1\r\n$$1\r\nsxx"],["x*1\r\n$$1\r\nc\r\n"]] {
+                bcache.client.same(bcache.client.show(text(sent[0]).view_of()),raw(ports.0,[text(sent[0])])?,raw(ports.1,[text(sent[0])])?)
+            }
+            let pieces = ["*","1\r","\n$$","4\r\nst","ep","\r","\n"]
+            let cut: std.Vec<std.bytes.Bytes> = std.Vec.new()
+            for p in pieces { cut.push(text(p)) }
+            assert std.text.contains(raw(ports.0,cut)?,"Stopped at 2")
+            assert std.text.contains(raw(ports.1,cut)?,"Stopped at 2")
+            // Only the first of several orders that come at once counts.
+            let once = text("*1\r\n$$1\r\ns\r\n*1\r\n$$1\r\nc\r\n")
+            bcache.client.same("two at once",raw(ports.0,[once.clone()])?,raw(ports.1,[once.clone()])?)
+            let much = text("*1024\r\n")
+            for _ in 0..1023 { much.push_str("$$1024\r\n${std.text.repeat("x",1024)}\r\n") }
+            let ends = raw(ports.1,[much.clone()])?
+            assert std.text.contains(ends,"max client buffer reached")
+            bcache.client.same("too much",raw(ports.0,[much.clone()])?,ends)
+        })?
+    }
+}

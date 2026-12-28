@@ -1,0 +1,188 @@
+// What the log does when the disk refuses to sync, with a drive that fails on purpose. These tests
+// share the server's own namespace, so they call its parts without a server or a client.
+namespace bcache;
+
+layer Drive.Broken: Drive {
+    fn sync(fd: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+priv fn state_on(path: str, sync: Sync) -> State needs { Lua, Outside, std.os.Libc, Disk, bcache.net.Mac, std.sys.Random } fails { std.os.Errno } {
+    let s = new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+    s.save.sync=sync
+    s.save.least=NONE
+    assert begin_saving(mut s,path,1000,|mut _s: State, _done: u64| -> bool { true })
+    s
+}
+priv fn scratch() -> str needs { std.sys.Process } { std.text.trim_view(bcache.client.run("mktemp -d")).clone() }
+
+test "what a start finds in the log is synced, though nothing was written since" {
+    provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live, Drive.Broken } {
+        let dir=scratch()
+        let s=state_on("${dir}/a",Sync.Always)?
+        put_down(mut s,1000)
+        assert s.save.error == std.os.EIO
+        let t=state_on("${dir}/b",Sync.Second)?
+        put_down(mut t,1000)
+        assert t.save.error == 0
+        put_down(mut t,2000)
+        assert t.save.error == std.os.EIO
+    }
+}
+test "after a failed sync only a whole new log is trusted" {
+    provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir=scratch()
+        let s=state_on("${dir}/log",Sync.Second)?
+        s.save.dirty=true
+        provide { Drive.Broken } { put_down(mut s,2000) }
+        assert s.save.error == std.os.EIO
+        provide { Drive.Live } {
+            // The system may have dropped what it could not write, and a second sync would not say so.
+            put_down(mut s,3000)
+            assert s.save.error == std.os.EIO
+        }
+        // A new log that cannot be synced either changes nothing, and is tried again a second later.
+        provide { Drive.Broken } {
+            for _ in 0..4 { rewriting(mut s,3000) }
+            assert !s.copy.busy
+            assert s.copy.failures == 1
+            assert s.save.error == std.os.EIO
+            assert s.copy.count == 0
+        }
+        provide { Drive.Live } {
+            rewriting(mut s,3999)
+            assert !s.copy.busy
+            for _ in 0..4 { rewriting(mut s,4000); put_down(mut s,4000) }
+            assert s.copy.count == 1
+            assert s.save.error == 0
+            assert !s.save.dirty
+        }
+    }
+}
+test "after a failed write the log goes on once it can be written and synced" {
+    provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live, Drive.Live } {
+        let dir=scratch()
+        let s=state_on("${dir}/log",Sync.Second)?
+        s.save.dirty=true
+        failing(mut s,std.os.ENOSPC,"write",1000)
+        put_down(mut s,2000)
+        assert s.save.error == 0
+        rewriting(mut s,2000)
+        assert !s.copy.busy
+    }
+}
+test "a file is synced before the next one takes over, whatever appendfsync says" {
+    provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live } {
+        let s=state_on("${scratch()}/log",Sync.No)?
+        s.save.dirty=true
+        provide { Drive.Broken } { put_down(mut s,2000); assert s.save.error == 0; assert settle_file(mut s,2000) == std.os.EIO }
+    }
+}
+
+// A healthy incremental file cannot vouch for an older file that failed to sync.
+test "rotating a failed AOF keeps writes blocked until its replacement is installed" {
+    provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live, Drive.Live } {
+        let s = new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        s.aof.folder = scratch()
+        s.aof.yes = true
+        s.aof.stand = .On
+        s.save.sync = .Second
+        s.save.plain = true
+        s.save.on = true
+        s.f.process = std.sys.Process.pid().to_u64()
+        s.save.fd = -1
+        assert open_next(mut s,1000)
+        store(mut s.k,b"a",b"1",0,1000)
+        s.save.records = 1
+        s.save.held = words(["SET","a","1"])
+        provide { Drive.Broken } { put_down(mut s,2000) }
+        assert s.save.suspect && s.save.error == std.os.EIO
+        assert !is_safe(s,1)
+        // A second failure while rotating must not discard unwritten records.
+        store(mut s.k,b"b",b"2",0,2500)
+        s.save.records = 2
+        s.save.held = words(["SET","b","2"])
+        let pending = s.save.held.len()
+        s.dbg.broken = true
+        assert !next_row(mut s,2500)
+        assert !failed_rewrite(mut s,true)
+        assert s.save.held.len() == pending
+        assert !is_safe(s,2)
+        s.dbg.broken = false
+        assert next_row(mut s,3000)
+        assert s.save.held.len() == 0
+        put_down(mut s,3000)
+        assert !is_safe(s,1)
+        assert s.save.error == std.os.EIO
+        assert !failed_rewrite(mut s,true)
+        put_down(mut s,4000)
+        assert s.save.suspect && s.save.error == std.os.EIO
+        assert !is_safe(s,1)
+        assert next_row(mut s,5000)
+        put_down(mut s,5000)
+        assert !is_safe(s,1)
+        assert write_base(mut s,raw_base(s),5000) == 0
+        end_rewrite(mut s,"",5000)
+        put_down(mut s,5000)
+        assert s.copy.ok && s.save.error == 0
+        assert is_safe(s,2)
+        drop_file(mut s)
+    }
+}
+
+test "failed appendonly activation releases its directory lock" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live, bcache.net.Mac } {
+        for exe in ["\"$${REDIS_SERVER:-redis-server}\"",bcache.client.BCACHE.clone()] {
+            let dir = scratch()
+            let folder = "${dir}/appendonlydir"
+            let obstacle = "${folder}/temp-appendonly.aof.incr"
+            assert bcache.client.run("mkdir -p '${obstacle}' && echo ready") == "ready\n"
+            let owner = bcache.client.launch("${exe} --bind 127.0.0.1 --port $$BC_PORT --dir '${dir}' --appendonly no --save ''")?
+            defer bcache.client.stop(move owner)
+            bcache.client.ready(owner.port)?
+            let c = bcache.client.connect(owner.port)?
+            defer bcache.client.close(c)
+            let refused = bcache.client.ask(mut c,"CONFIG SET appendonly yes")?
+            assert std.text.starts_with(refused,"-ERR CONFIG SET failed")
+            bcache.client.expect(mut c,[("CONFIG GET appendonly","*2\r\n$$10\r\nappendonly\r\n$$2\r\nno\r\n")])?
+            let fd = std.os.Libc.open(folder,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)?
+            let free = try { std.os.Libc.flock(fd,ALONE)?; true } catch { std.os.Errno { code: _ } => false }
+            let _ = bcache.net.Mac.close(fd)
+            assert free
+            assert bcache.client.run("mv '${obstacle}' '${folder}/unused' && echo ready") == "ready\n"
+            bcache.client.expect(mut c,[("CONFIG SET appendonly yes","+OK\r\n"),("SET k v","+OK\r\n")])?
+        }
+    }
+}
+
+test "manifest failure leaves no temporary file and preserves the previous destination" {
+    provide { std.os.Libc, bcache.net.Mac, std.sys.SystemProcess, Drive.Live } {
+        let dir = scratch()
+        let name = "current"
+        assert bcache.client.run("mkdir '${dir}/current' && echo ready") == "ready\n"
+        assert put_listing(dir, name, no_listing()) != 0
+        assert bcache.client.run("test -d '${dir}/current' && test ! -e '${dir}/temp-current' && echo clean") == "clean\n"
+        assert bcache.client.run("mv '${dir}/current' '${dir}/former' && echo ready") == "ready\n"
+        provide { Drive.Broken } { assert put_listing(dir, name, no_listing()) == std.os.EIO }
+        assert bcache.client.run("test ! -e '${dir}/temp-current' && echo clean") == "clean\n"
+        assert put_listing(dir, name, no_listing()) == 0
+    }
+}
+
+test "a failed AOF seek releases the file descriptor" {
+    provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live } {
+        let s = new_state(std.crypto.SipKey.random()?, NONE, false, move "")
+        let path = "${scratch()}/unseekable"
+        assert bcache.client.run("mkfifo '${path}' && echo ready") == "ready\n"
+        let flags = std.os.O_RDWR | std.os.O_CLOEXEC
+        let first = std.os.Libc.open(path, flags, 0u32)?
+        let seekable = try { let _ = Disk.lseek(first, 0, 2)?; true } catch { std.os.Errno { code: _ } => false }
+        bcache.net.shut(first)
+        assert !seekable
+        // The manifest preflight also measures files. Call the loader directly
+        // to exercise a failure on its own descriptor after a successful open.
+        let loaded = load_file(mut s, path, true, |mut _s: State, _done: u64| -> bool { true })
+        assert !loaded
+        let next = std.os.Libc.open(path, flags, 0u32)?
+        defer bcache.net.shut(next)
+        assert next == first
+    }
+}

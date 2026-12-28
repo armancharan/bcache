@@ -1,0 +1,68 @@
+namespace bcache;
+
+// Dates of fields and members against a plain list, while their hash grows, shrinks and changes its form.
+
+priv struct Dated1 { priv name: std.Vec<u8>, priv date: u64 }
+
+priv fn agrees(s: Keyspace, h: At<Hashes>, all: std.Vec<Dated1>) {
+    let live=0u64
+    for x in all { assert field_date(s,h,x.name) == x.date; if x.date != 0 { live += 1 } }
+    assert members(s,h) == all.len() && s.dates.live == live
+    assert is_dated(s,h) == (live > 0)
+    let i=0u64
+    for j in 0..members(s,h) {
+        let name=owned(name_in(s,h,i))
+        assert number_of(s,h,i) == j && date_at(s,h,j) == field_date(s,h,name)
+        i=after(s,h,i)
+    }
+}
+
+test "dates stay with their fields whatever moves them" (seed: u64) {
+    provide { std.sys.Random.Live } {
+        let r=std.rand.seeded(seed)
+        for (kind,most) in [(HASH,20u64),(HASH,900),(SET,60),(SET,900)] {
+            let s=new_keyspace(std.crypto.SipKey.random()?,NONE,false)
+            let key=b"key"
+            let h=make_as(mut s,key,kind,1)
+            let _ = put(mut s,h,b"kept",b"")
+            let all=std.Vec.new<Dated1>()
+            all.push(Dated1 { name: owned(b"kept"), date: 0 })
+            for step in 0..6000 {
+                let grows=(step/1500)%2 == 0
+                let roll=r.below(10)
+                if roll < (if grows { 5 } else { 1 }) && all.len() < most {
+                    let name=std.bytes.Bytes.new()
+                    name.push_str("n"); name.push_u64(step)
+                    if kind == SET { assert put(mut s,h,name.view_of(),b"") } else { assert put_hash(mut s,h,name.view_of(),b"value") }
+                    all.push(Dated1 { name: owned(name.view_of()), date: 0 })
+                } else if roll < (if grows { 6 } else { 5 }) && all.len() > 1 {
+                    let at=1+r.below(all.len()-1)
+                    assert cut(mut s,h,all[at].name)
+                    let _ = all.swap_remove(at)?
+                    if kind == SET { tidy(mut s,key,h) } else { tidy_hash(mut s,key,h) }
+                } else if roll < 8 {
+                    let at=r.below(all.len())
+                    let date=1000+r.below(50)
+                    date_field(mut s,key,h,all[at].name,date)
+                    all[at].date=date
+                } else {
+                    let at=r.below(all.len())
+                    assert undate(mut s,h,all[at].name) == (all[at].date != 0)
+                    all[at].date=0
+                }
+                if step%97 == 0 { agrees(s,h,all) }
+            }
+            agrees(s,h,all)
+            // They go in the order of their dates.
+            for now in 1000u64..1052 {
+                fade(mut s,now)
+                let left=std.Vec.new<Dated1>()
+                for x in all { if x.date == 0 || x.date >= now { left.push(Dated1 { name: x.name.clone(), date: x.date }) } }
+                all=move left
+                if all.len() == 0 { assert seek(s.cache,key) == NONE; break }
+                agrees(s,h,all)
+            }
+            assert s.dates.live == 0 && s.dates.soonest == NONE
+        }
+    }
+}

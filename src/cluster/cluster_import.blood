@@ -1,0 +1,284 @@
+namespace bcache;
+
+// The new owner of a move: what it asks of the old one, and what it does with what comes back. cluster_tasks.blood tells the whole.
+
+priv fn dial_source(s: State, mut net: bcache.net.Net) -> Option<bcache.net.Call> needs { std.sys.Dns, std.os.Libc, bcache.net.Mac } {
+    let i=node_at(s,s.c.tasks[0].from)
+    if i == NONE { return .None }
+    let .Some(at)=whereabouts(s.c.nodes[i].addr.ip) else { return .None }
+    bcache.net.reach_task(mut net,at,copy_port(s,i),words(["AUTH",INNER,s.c.secret.clone()]).view_of())
+}
+priv fn step_taking(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.sys.Dns, Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    let stage=s.c.tasks[0].stage
+    if stage == .Failed {
+        if now < s.c.tasks[0].next || (s.r.quorum > 0 && lonely(s)) { return }
+        let t=new_task(s.c.tasks[0].id,same_ranges(s.c.tasks[0].ranges),s.c.tasks[0].from,s.c.tasks[0].to,true,s.k)
+        t.retries=s.c.tasks[0].retries+1; t.created=s.c.tasks[0].created; t.started=s.c.tasks[0].started; t.error=s.c.tasks[0].error.clone()
+        s.c.tasks[0]=move t
+        start_taking(mut s,mut net,now)
+    }
+    else if stage == .Idle { start_taking(mut s,mut net,now) }
+    else if stage == .Take {
+        // The keys must be in the log before the slots are taken.
+        if !s.c.tasks[0].inbox.armed { s.c.tasks[0].inbox.armed=true; s.c.eager=true; return }
+        take_slots(mut s)
+    }
+    else if !stage.at_least(.Ready) {
+        if now > s.c.tasks[0].heard+s.r.silence { fail_task(mut s,if stage == .Gather { "RDB channel - Connection timeout" } else { "Main channel - Connection timeout" }); return }
+        if stage == .Ask && now >= s.c.tasks[0].next { ask_slots(mut s,mut net) }
+    }
+    else {
+        apply_changes(mut s,now)
+        if s.c.tasks.len() == 0 || s.c.tasks[0].stage != .Almost { return }
+        if now > s.c.tasks[0].heard+s.r.silence { fail_task(mut s,"Main channel - Connection timeout"); return }
+        if now >= s.c.tasks[0].next { say_got(mut s,mut net,now) }
+    }
+}
+priv fn say_got(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    let c=s.c.tasks[0].main
+    s.c.tasks[0].next=now+TICK
+    let _ = bcache.net.post(mut net,c.place,c.id,words(["CLUSTER","SYNCSLOTS","ACK",s.c.tasks[0].stage.name(),"${s.c.tasks[0].got}"]).view_of())
+}
+priv fn ask_slots(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac } {
+    let b=std.bytes.Bytes.new()
+    array(mut b,4+2*s.c.tasks[0].ranges.len())
+    word(mut b,"CLUSTER"); word(mut b,"SYNCSLOTS"); word(mut b,"SYNC"); word(mut b,s.c.tasks[0].id)
+    for r in s.c.tasks[0].ranges { word(mut b,"${r.from}"); word(mut b,"${r.to}") }
+    let c=s.c.tasks[0].main
+    let _ = bcache.net.post(mut net,c.place,c.id,b.view_of())
+    s.c.tasks[0].stage=.Asked
+}
+priv fn start_taking(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.sys.Dns, std.os.Libc, bcache.net.Mac } {
+    let v=same_ranges(s.c.tasks[0].ranges)
+    trim_strays(mut s,v)
+    // A server that lets its clients wait must not change anything.
+    if s.z.paused || s.c.frozen != 0 || trims_any(s,v) { return }
+    let why=""
+    let from=source_of(s,v,true,mut why)
+    if from == NONE { let _ = cancel_task(mut s,why); return }
+    if from == 0 { let _ = cancel_task(mut s,"slots owned by myself now"); return }
+    s.c.tasks[0].from=s.c.nodes[from].id.clone()
+    s.c.tasks[0].stage=.Connecting
+    s.c.tasks[0].started=(s.k.wall/1000).to_i64()
+    s.c.tasks[0].heard=now
+    tell_task(mut s)
+    s.c.veiled=true
+    let .Some(c)=dial_source(s,mut net) else { fail_task(mut s,"Main channel - Failed to connect to source node: no connection could be made"); return }
+    s.c.tasks[0].main=c
+}
+// Who has these slots, or NONE and why they cannot be moved. again: for the task that is there already.
+priv fn source_of(s: State, v: std.Vec<Range>, again: bool, mut why: str) -> u64 {
+    if !leading(s) { why="slot migration not allowed on replica."; return NONE }
+    if s.c.moving > 0 { why="all slot states must be STABLE to start a slot migration task."; return NONE }
+    let source=NONE
+    for r in v {
+        if !again && importing(s) { for o in s.c.tasks[0].ranges { if o.from <= r.to && r.from <= o.to { why="overlapping import exists for slot range: ${r.from}-${r.to}"; return NONE } } }
+        for j in r.from..r.to+1 {
+            let o=owner(s,j)
+            if o == NONE { why="slot has no owner: ${j}"; return NONE }
+            if source == NONE { source=o } else if source != o { why="slots belong to different source nodes"; return NONE }
+        }
+    }
+    source
+}
+// The file must say who has the slots before anybody hears of it.
+priv fn take_slots(mut s: State) needs { std.os.Libc, bcache.net.Mac } {
+    let v=same_ranges(s.c.tasks[0].ranges)
+    let from=node_at(s,s.c.tasks[0].from)
+    for r in v { for j in r.from..r.to+1 { if owner(s,j) != from { let _ = cancel_task(mut s,"slots configuration updated"); return } } }
+    if most_epoch(s) >= EPOCH_MOST { fail_task(mut s,"Cluster epoch exhausted"); return }
+    // This guard measures only the time since STREAM-EOF reached us.
+    if s.c.pause > 0 && bcache.net.ms() > s.c.tasks[0].stopped+s.c.pause { fail_task(mut s,"Main channel - The slots could not be taken in time"); return }
+    for r in v { for j in r.from..r.to+1 { give_slot(mut s,j,0) } }
+    let _ = raise_epoch(mut s)
+    s.c.tell=true
+    finish_task(mut s)
+}
+
+// ---- what the old owner sends
+
+priv fn eat_all(mut net: bcache.net.Net) { let n=bcache.net.input(net).len(); bcache.net.eaten(mut net,n,0) }
+priv fn hear_task(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.sys.Dns, Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    let id=bcache.net.id(net)
+    if s.c.veiled { draw_veil(mut s) }
+    if s.c.tasks.len() == 0 || !s.c.tasks[0].takes || (s.c.tasks[0].main.id != id && s.c.tasks[0].side.id != id) { eat_all(mut net); return }
+    s.c.tasks[0].heard=now
+    if s.c.tasks[0].side.id == id { hear_keys(mut s,mut net,now); return }
+    if (s.c.tasks[0].stage == .Gather || s.c.tasks[0].stage == .CatchUp) && breaks(s,IN_MAIN,s.c.tasks[0].stage) { bcache.net.eaten(mut net,0,bcache.net.input(net).len()+1); let c=s.c.tasks[0].main; snap(mut s,c); return }
+    if !s.c.tasks[0].stage.at_least(.Side) { hear_answers(mut s,mut net,now); return }
+    let n=bcache.net.input(net).len()
+    s.c.tasks[0].inbox.buf.push_bytes(bcache.net.input(net))
+    s.c.tasks[0].sent += n
+    bcache.net.eaten(mut net,n,0)
+    let waits=s.c.tasks[0].inbox.buf.len()-s.c.tasks[0].inbox.at
+    if waits > s.c.tasks[0].inbox.peak { s.c.tasks[0].inbox.peak=waits }
+    let room=copies_room(s).hard
+    if room > 0 && waits > room { fail_task(mut s,"Main channel - More changes came than there is room for"); return }
+    if s.c.tasks[0].stage == .Almost && !s.l.busy { apply_changes(mut s,now); if s.c.tasks.len() > 0 && s.c.tasks[0].stage == .Almost { say_got(mut s,mut net,now) } }
+}
+// The first line that came, without its end. Its length with that, or 0 when it is not all there.
+priv fn line_in(net: bcache.net.Net, mut line: str) -> u64 {
+    let v=bcache.net.input(net)
+    let e=v.find_byte(0,v.len(),10)
+    if e >= v.len() { return 0 }
+    let end=if e > 0 && v[e-1] == 13 { e-1 } else { e }
+    line=v[0..end].to_str() ?? "?"
+    e+1
+}
+priv fn hear_answers(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.sys.Dns, std.os.Libc, bcache.net.Mac } {
+    let line=""
+    let n=line_in(net,mut line)
+    if n == 0 { if bcache.net.input(net).len() > LINE { fail_task(mut s,"Main channel - Failed to sync with source node: the answer makes no sense") } else { bcache.net.eaten(mut net,0,0) }; return }
+    bcache.net.eaten(mut net,n,0)
+    if line == "" { return }
+    let c=s.c.tasks[0].main
+    if breaks(s,IN_MAIN,s.c.tasks[0].stage) { snap(mut s,c); return }
+    if s.c.tasks[0].stage == .Connecting { s.c.tasks[0].stage=.Auth; if breaks(s,IN_MAIN,.Auth) { snap(mut s,c); return } }
+    let stage=s.c.tasks[0].stage
+    let bad="Main channel - Failed to sync with source node: Error reply to"
+    if stage == .Auth {
+        if line != "+OK" { fail_task(mut s,"${bad} AUTH from the source: ${line}"); return }
+        let _ = bcache.net.post(mut net,c.place,c.id,words(["CLUSTER","SYNCSLOTS","CONF","NODE-ID",s.c.nodes[0].id.clone()]).view_of())
+        s.c.tasks[0].stage=.Named
+    } else if stage == .Named {
+        if line != "+OK" { fail_task(mut s,"${bad} CLUSTER SYNCSLOTS CONF from the source: ${line}"); return }
+        ask_slots(mut s,mut net)
+    } else if stage == .Asked {
+        if std.text.starts_with(line,"-NOTREADY") { s.c.tasks[0].stage=.Ask; s.c.tasks[0].next=now+1000; return }
+        if !std.text.starts_with(line,"+RDBCHANNELSYNCSLOTS") { fail_task(mut s,"${bad} CLUSTER SYNCSLOTS SYNC from the source: ${line}"); return }
+        let .Some(x)=dial_source(s,mut net) else { fail_task(mut s,"RDB channel - Failed to sync with the source node: no connection could be made"); return }
+        s.c.tasks[0].side=x
+        s.c.tasks[0].stage=.Side
+        s.c.tasks[0].beside=.Connecting
+    }
+}
+priv fn hear_keys(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    // A script that reads here must not see the data change. The bytes stay with the task until it ends.
+    let c=s.c.tasks[0].side
+    while s.c.tasks[0].beside != .SideOpen {
+        let line=""
+        let n=line_in(net,mut line)
+        if n == 0 { if bcache.net.input(net).len() > LINE { fail_task(mut s,"RDB channel - Failed to sync with the source node: the answer makes no sense") } else { bcache.net.eaten(mut net,0,0) }; return }
+        if breaks(s,IN_SIDE,s.c.tasks[0].beside) { snap(mut s,c); return }
+        if s.c.tasks[0].beside == .Connecting { s.c.tasks[0].beside=.Auth; if breaks(s,IN_SIDE,.Auth) { snap(mut s,c); return } }
+        if s.c.tasks[0].beside == .Auth {
+            bcache.net.eaten(mut net,n,0)
+            if line == "" { return }
+            if line != "+OK" { fail_task(mut s,"RDB channel - Failed to sync with the source node: Error reply to AUTH from source: ${line}"); return }
+            let _ = bcache.net.post(mut net,c.place,c.id,words(["CLUSTER","SYNCSLOTS","RDBCHANNEL",s.c.tasks[0].id.clone()]).view_of())
+            s.c.tasks[0].beside=.SideReply
+            return
+        }
+        if line == "" { bcache.net.eaten(mut net,n,0); return }
+        if !std.text.starts_with(line,"+SLOTSSNAPSHOT") { fail_task(mut s,"RDB channel - Failed to sync with the source node: Error reply to CLUSTER SYNCSLOTS RDBCHANNEL from the source: ${line}"); return }
+        s.c.tasks[0].beside=.SideOpen
+        s.c.tasks[0].stage=.Gather
+        bcache.net.eaten(mut net,n,0)
+        if bcache.net.input(net).len() == 0 { return }
+        break
+    }
+    // The old owner may have nothing to say on the main connection yet.
+    if breaks(s,IN_MAIN,.Gather) { let m=s.c.tasks[0].main; snap(mut s,m); return }
+    if s.l.busy { bcache.net.eaten(mut net,0,bcache.net.input(net).len()+1); return }
+    let d=std.bytes.Bytes.new()
+    d.push_bytes(bcache.net.input(net))
+    let v=d.view_of()
+    let a=std.Vec.new<u64>()
+    let at=0u64
+    let need=0u64
+    while at < v.len() {
+        let end=match framed(v,at,mut a) {
+            .Whole { end } => end,
+            .Short { need: enough } => { need=enough; break }
+            .Broken => { fail_task(mut s,"RDB channel - The source sent something that is not a command"); return }
+        }
+        if !take_order(v,a,mut s,true,now) { return }
+        at=end
+        if s.c.tasks[0].beside != .SideOpen { return }
+    }
+    bcache.net.eaten(mut net,at,if need > at { need-at } else { 0 })
+}
+// Applies what came over the main connection, for a while.
+priv fn apply_changes(mut s: State, now: u64) needs { Lua, Outside, bcache.net.Mac } {
+    if s.c.tasks[0].stage == .Ready { s.c.tasks[0].stage=.CatchUp; if breaks(s,IN_MAIN,.CatchUp) { let c=s.c.tasks[0].main; snap(mut s,c); return } }
+    if s.dbg.loads > 0 && std.perf.now_ns() < s.c.tasks[0].rests { return }
+    let d=std.mem.replace(mut s.c.tasks[0].inbox.buf,std.bytes.Bytes.new())
+    let at=s.c.tasks[0].inbox.at
+    let from=at
+    let limit=std.perf.now_ns()+STINT
+    let a=std.Vec.new<u64>()
+    let more=false
+    while at < d.len() && !s.c.tasks[0].inbox.over {
+        let end=match framed(d.view_of(),at,mut a) {
+            .Whole { end } => end,
+            .Short { .. } => break,
+            .Broken => { fail_task(mut s,"Main channel - Failed to stream into the DB"); return }
+        }
+        if !take_order(d.view_of(),a,mut s,false,now) { return }
+        s.c.tasks[0].got=s.c.tasks[0].got+end-at
+        at=end
+        if std.perf.now_ns() > limit { more=true; break }
+        // Redis waits after each block of what it kept.
+        if s.dbg.loads > 0 && at-from >= PIECE_KEPT { s.c.tasks[0].rests=std.perf.now_ns()+s.dbg.loads.to_u64()*1000; more=true; break }
+    }
+    // The slots stay where they are, so that the old owner waits in vain.
+    if s.c.tasks[0].inbox.over && breaks(s,IN_MAIN,.Take) { s.c.tasks[0].inbox.over=false; s.c.tasks[0].inbox.buf=std.bytes.Bytes.new(); s.c.tasks[0].inbox.at=0; s.c.tasks[0].stage=.Almost; return }
+    if s.c.tasks[0].inbox.over {
+        cut_call(mut s,s.c.tasks[0].main)
+        s.c.tasks[0].main=no_call()
+        s.c.tasks[0].stage=.Take
+        s.c.tasks[0].stopped=bcache.net.ms()
+        s.c.eager=true
+        return
+    }
+    if at == d.len() { d.clear(); at=0 } else if at > d.len()/2 { d.consume(at); at=0 }
+    s.c.tasks[0].inbox.buf=move d
+    s.c.tasks[0].inbox.at=at
+    if more { s.c.eager=true; return }
+    s.c.tasks[0].stage=.Almost
+    if breaks(s,IN_MAIN,.Almost) { let c=s.c.tasks[0].main; snap(mut s,c) }
+}
+// One command of the old owner. False when the task ended over it.
+priv fn take_order(d: [u8], a: std.Vec<u64>, mut s: State, beside: bool, now: u64) -> bool needs { Lua, Outside } {
+    let n=a.len()/2
+    let name=lowered(arg(d,a,0))
+    if name == "ping" || name == "multi" || name == "exec" { return true }
+    if name == "select" { if n == 2 && arg(d,a,1) == b"0" { return true }; fail_task(mut s,"the source sent keys of another database"); return false }
+    if name == "cluster" && n > 2 && eq(arg(d,a,1),"syncslots") {
+        let what=lowered(arg(d,a,2))
+        if what == "snapshot-eof" && beside {
+            if breaks(s,IN_SIDE,.SideOpen) { let c=s.c.tasks[0].side; snap(mut s,c); return false }
+            cut_call(mut s,s.c.tasks[0].side)
+            s.c.tasks[0].side=no_call()
+            s.c.tasks[0].beside=.Completed
+            s.c.tasks[0].stage=.Ready
+            s.c.tasks[0].late=true
+            s.c.eager=true
+        } else if what == "stream-eof" && !beside { s.c.tasks[0].inbox.over=true }
+        else if what == "conf" && n > 4 && eq(arg(d,a,3),"snapshot-info") {
+            let part=arg(d,a,4)
+            let keys=int(part[0..part.find_byte(0,part.len(),58)]) ?? -1
+            if keys < 0 { fail_task(mut s,"the source did not say how many keys it sends"); return false }
+            s.c.tasks[0].total=keys.to_u64()
+        }
+        return true
+    }
+    let out=std.bytes.Bytes.new()
+    let .Some(x)=any_command(s.commands,arg(d,a,0)) else { fail_task(mut s,"Slot migration import failed, the source node sent a command that is not known here"); return false }
+    if x.keys {
+        let g=no_aim()
+        aim_at(mut g,name,d,a,n,x.step,s,now)
+        if g.mixed || (g.slot != NONE && !holds_slot(s.c.tasks[0].ranges,g.slot)) { fail_task(mut s,"Slot migration import failed, the source node sent a key that was not asked for"); return false }
+    }
+    s.client.id=0; s.client.db=0; s.client.proto=2; s.client.subscribed=0
+    s.k.applying=true
+    run_inside(d,a,n,mut s,mut out,now)
+    s.k.applying=false
+    pass_on(mut s)
+    if out.len() > 0 && out.view_of()[0] == 45 {
+        let r=out.view_of().to_str() ?? "-ERR\r\n"
+        fail_task(mut s,"Slot migration import failed, the command '${name}' received from the source node was rejected: ${r[0..r.len()-2]}")
+        return false
+    }
+    true
+}

@@ -1,0 +1,561 @@
+namespace bcache;
+// Starting as redis-server is started: a file of settings, settings on the command line, or both.
+//
+// What says a setting wins in this order: the command line, the standard input, the file, the environment (BC_*), and the
+// value that Redis starts with. Each line is put to work as soon as it is read, so a later line wins over an earlier
+// one, and `dir` changes where the files of later lines are looked for. Without a file and without settings on the
+// command line only the environment counts, and what it leaves out is as bcache has it on its own.
+
+extern service Begin {
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
+    fn setsid() -> i32 = "setsid";
+    fn dup2(from: i32, to: i32) -> i32 = "dup2";
+    fn umask(mask: u32) -> u32 = "umask";
+}
+/// What the start was told, and what is left of it for the server that runs.
+priv struct Given {
+    /// Started as redis-server is, with words on the command line.
+    priv on: bool,
+    /// The file of settings as CONFIG REWRITE is to write it, or "" for none.
+    priv file: str,
+    /// The folder that the server started in.
+    priv root: str,
+    priv lines: LineReading,
+    priv said: SaidSoFar,
+    /// The settings that a variable of the environment decides when no line does.
+    priv by_env: std.Vec<str>,
+    /// Whom the server is to follow once it has its data.
+    priv leader: Option<Endpoint>,
+    priv users: std.Vec<GivenUser>,
+    /// The lines that name no setting, as the refusal to start shows them.
+    priv unknown: str,
+    /// Keep strangers out while there is no password: `protected-mode`.
+    priv guarded: bool,
+    /// `bind-source-addr` is yet to be put to work.
+    priv source: bool,
+    /// When the file of `logfile` is to be opened again, if there is one.
+    priv looked: Option<u64>,
+    /// The settings that the command line gave.
+    priv by_line: std.Vec<str>,
+}
+
+/// Where the reading of the lines stands.
+priv struct LineReading {
+    /// The lines of a start are being read, so settings that are fixed afterwards can still be set.
+    priv active: bool,
+    /// A file that was included could not be taken, and the reason has been said.
+    priv stop: bool,
+    /// The lines come one after another, so lines of `save` add up. It ends with the last line.
+    priv adds: bool,
+    /// How many of the first lines are from the file. Those that follow are from the command line or the standard input.
+    priv options: u64,
+    priv origin: Origin,
+}
+
+/// What a line or a variable has said already, which decides what the next one or a default does.
+priv struct SaidSoFar {
+    /// A line of `save` has been read.
+    priv save: bool,
+    /// A line said `dir`.
+    priv folder: bool,
+    /// A line said `dbfilename`.
+    priv name: bool,
+    /// BC_SNAPSHOT as a whole path, or "".
+    priv snapshot: str,
+    priv logs: Said,
+    priv cluster: Said,
+}
+
+/// A `user` line: the name and the rules.
+priv struct GivenUser {
+    priv words: std.Vec<std.Vec<u8>>,
+    /// An included file or the command line has it, so CONFIG REWRITE leaves it out when it minds where settings are from.
+    priv far: bool,
+}
+
+@derive(Copy, Eq)
+priv enum Origin { Main, Included, Line }
+@derive(Copy, Eq)
+priv enum Said { Nothing, Yes, No }
+priv fn not_given() -> Given {
+    Given {
+        on: false,
+        file: "",
+        root: "",
+        lines: LineReading { active: false, stop: false, adds: false, options: 0, origin: Origin.Main },
+        said: SaidSoFar { save: false, folder: false, name: false, snapshot: "", logs: Said.Nothing, cluster: Said.Nothing },
+        by_env: std.Vec.new<str>(),
+        leader: .None,
+        users: std.Vec.new<GivenUser>(),
+        unknown: "",
+        guarded: true,
+        source: false,
+        looked: .None,
+        by_line: std.Vec.new<str>(),
+    }
+}
+priv const REDIS_PORT: u64 = 6379
+priv const REDIS_BIND: str = "* -::*"
+priv const DEEPEST: u64 = 64 // files that name each other
+// Settings whose value may be several words.
+priv const LISTS: [str; 11] = ["bind","save","client-output-buffer-limit","oom-score-adj-values","latency-tracking-info-percentiles","replicaof","slaveof","shutdown-on-sigint","shutdown-on-sigterm","io-threads-client-types","cluster-slot-stats-enabled"]
+// Settings that did something once. Redis takes them and forgets them.
+priv const PAST: [str; 4] = ["list-max-ziplist-entries","list-max-ziplist-value","lua-replicate-commands","io-threads-do-reads"]
+// Those with code of their own, as SETTINGS has the rest: the other name, the kind, and the value that Redis starts with.
+priv const OTHERS: [(str,str,str,str); 33] = [
+    ("maxmemory","","size","0"),("maxmemory-policy","","word","noeviction"),("appendonly","","word","no"),("appendfsync","","word","everysec"),("auto-aof-rewrite-min-size","","size","67108864"),
+    ("save","","save",SNAP_TIMES),("stop-writes-on-bgsave-error","","word","yes"),("stream-idmp-duration","","word","100"),("stream-idmp-maxsize","","word","100"),("notify-keyspace-events","","text",""),
+    ("busy-reply-threshold","lua-time-limit","word","5000"),("databases","","word","16"),("slowlog-log-slower-than","","word","10000"),("slowlog-max-len","","word","128"),("tracking-table-max-keys","","word","1000000"),
+    ("replica-serve-stale-data","slave-serve-stale-data","word","yes"),("min-replicas-to-write","min-slaves-to-write","word","0"),("min-replicas-max-lag","min-slaves-max-lag","word","10"),
+    ("slowlog-entry-max-argc","","word","32"),("slowlog-entry-max-string-len","","word","128"),("latency-monitor-threshold","","word","0"),("shutdown-timeout","","word","10"),("latency-tracking","","word","yes"),
+    ("off-cpu-tracking","","word","yes"),("aclfile","","text",""),("requirepass","","text",""),("masteruser","","text",""),("masterauth","","text",""),("port","","word","6379"),("maxclients","","word","10000"),
+    ("repl-backlog-size","","size","1048576"),("cluster-enabled","","word","no"),("cluster-node-timeout","","word","15000")
+]
+priv fn other_row(name: str) -> u64 { for i in 0..OTHERS.len() { if OTHERS[i].0 == name || (OTHERS[i].1 != "" && OTHERS[i].1 == name) { return i } }; NONE }
+priv fn is_setting(name: str) -> bool { row_of(name) != NONE || other_row(name) != NONE }
+
+// ---- the command line
+
+priv const USAGE: str = "Usage: ./bcache [/path/to/redis.conf] [options] [-]\n       ./bcache - (read config from stdin)\n       ./bcache -v or --version\n       ./bcache -h or --help\n       ./bcache --check-system\n\nExamples:\n       ./bcache (run the server on port 16380, with settings from the environment)\n       echo 'maxmemory 128mb' | ./bcache -\n       ./bcache /etc/redis/6379.conf\n       ./bcache --port 7777\n       ./bcache --port 7777 --replicaof 127.0.0.1 8888\n       ./bcache /etc/myredis.conf --loglevel notice -\n"
+priv enum StartupAction { Start, Print { text: str }, Refuse { text: str }, CheckSystem }
+
+priv fn asked_at_start(words: std.Vec<std.bytes.Bytes>) -> StartupAction {
+    if words.len() == 0 { return .Start }
+    let v=words[0].view_of()
+    if v == b"-v" || v == b"--version" { return .Print { text: "bcache server v=${VERSION} redis=${REDIS_VERSION} bits=64\n" } }
+    if v == b"-h" || v == b"--help" { return .Print { text: USAGE } }
+    if v == b"--test-memory" { return .Refuse { text: "bcache has no test of the memory.\n" } }
+    for w in words { if eq(w.view_of(),"--sentinel") { return .Refuse { text: "bcache cannot run as a Sentinel. Redis Sentinel can watch over bcache servers.\n" } } }
+    if v == b"--check-system" { return .CheckSystem }
+    .Start
+}
+// What the system is set to that harms this server, a line for each. On Linux only: the others have no such settings.
+priv fn system_faults(overcommit: str, pages: str, backlog: str) -> str {
+    let t=""
+    if std.text.trim(overcommit) == "0" { t.push("[overcommit]...WARNING: memory overcommit is off, so a snapshot can fail when little memory is free. Set vm.overcommit_memory to 1.\n") }
+    if std.text.contains(pages,"[always]") { t.push("[THP]...WARNING: huge pages are always used, which costs memory and time during a snapshot. Set transparent_hugepage/enabled to madvise.\n") }
+    if (std.text.parse_u64(std.text.trim(backlog)) ?? 511) < 511 { t.push("[backlog]...WARNING: net.core.somaxconn is lower than tcp-backlog, 511.\n") }
+    t
+}
+priv fn check_system() -> bool needs { std.os.Libc, bcache.net.Mac } {
+    if !std.os.linux() { return true }
+    let t=system_faults(small_file("/proc/sys/vm/overcommit_memory"),small_file("/sys/kernel/mm/transparent_hugepage/enabled"),small_file("/proc/sys/net/core/somaxconn"))
+    if t != "" { bcache.net.say(t) }
+    t == ""
+}
+priv fn small_file(path: str) -> str needs { std.os.Libc, bcache.net.Mac } { let b=std.bytes.Bytes.new(); if read_all(path,mut b) != 0 { return "" }; b.into_str_lossy() }
+// Reads to the end, also from what has no size, such as the standard input. The error, or 0.
+priv fn read_all(path: str, mut to: std.bytes.Bytes) -> i32 needs { std.os.Libc, bcache.net.Mac } {
+    let fd=if path == "-" { 0 } else { try { std.os.Libc.open(path,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)? } catch { std.os.Errno { code } => return code } }
+    let part=std.bytes.Bytes.zeroed(4096)
+    let bad=0i32
+    loop {
+        let n=try { std.os.Libc.read(fd,mut part.slice_mut(0,4096))? } catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; bad=code; 0i64 } }
+        if n <= 0 { break }
+        to.push_bytes(part.view_range(0,n.to_u64()))
+    }
+    if fd != 0 { let _ = bcache.net.Mac.close(fd) }
+    bad
+}
+// The options as lines of a file. "--port 7000 --bind a b" is two lines, and so are "--port 7000" and "--bind a b" as one word each.
+priv fn options_text(words: std.Vec<std.bytes.Bytes>, from: u64) -> (std.bytes.Bytes,bool) {
+    let t=std.bytes.Bytes.new()
+    let piped=false
+    let done=true // the last name has its value
+    let n=words.len()
+    for j in from..n {
+        let w=words[j].view_of()
+        let dashes=w.len() >= 2 && w[0] == 45 && w[1] == 45
+        if w == b"-" && (j == 0 || j == n-1) { piped=true; continue }
+        if !done || !dashes { quoted(mut t,w); t.push_str(" "); done=true; continue }
+        if t.len() > 0 { t.push_str("\n") }
+        t.push_bytes(w[2..w.len()])
+        t.push_str(" ")
+        let said=std.bytes.Bytes.new()
+        let ends=std.Vec.new<u64>()
+        let _ = split_typed(w,mut said,mut ends)
+        done=ends.len() != 2
+        // An empty list of times is written with nothing after it.
+        if eq(w,"--save") && (j == n-1 || words[j+1].view_of().starts_with("--")) { t.push_str("\"\""); done=j != n-1 }
+    }
+    (move t,piped)
+}
+// Reads all that the command line names, and puts it to work. False, with the reason said, when the server must not start.
+priv fn read_given(mut s: State, words: std.Vec<std.bytes.Bytes>, now: u64) -> bool needs { Lua, std.sys.Fs, std.os.Libc, Disk, Begin, bcache.net.Mac } {
+    let text=std.bytes.Bytes.new()
+    let from=0u64
+    s.g.lines.active=true
+    if words[0].len() == 0 || words[0].view_of()[0] != 45 {
+        from=1
+        let name=std.text.from_utf8_lossy(words[0].view_of())
+        s.g.file=if name.len > 0 && name.byte(0) == 47 { name.clone() } else { "${s.g.root}/${name}" }
+        if !read_named(s.g.file,mut text) { return false }
+    }
+    let (options,piped)=options_text(words,from)
+    if text.len() > 0 && text.view_of()[text.len()-1] != 10 { text.push_str("\n") }
+    for b in text.view_of() { if b == 10 { s.g.lines.options += 1 } }
+    if piped { let _ = read_all("-",mut text) }
+    text.push_str("\n")
+    text.push_bytes(options.view_of())
+    if !take_lines(mut s,text.view_of(),0,now) { return false }
+    s.g.lines.active=false
+    true
+}
+priv fn on_disk(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.stat(path)?; true } catch { _ => false } }
+// Whether a name stands for several files.
+priv fn wild(v: str) -> bool { std.text.contains(v,"*") || std.text.contains(v,"?") || std.text.contains(v,"[") }
+// Adds the contents of a file, or of all that a pattern fits. No file has to fit.
+priv fn read_named(name: str, mut text: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.os.Libc, bcache.net.Mac } {
+    let names=if wild(name) { files_like("",name) } else { std.Vec.from_fn<str>(1,|_i: u64| -> str { name.clone() }) }
+    for each in names {
+        if text.len() > 0 && text.view_of()[text.len()-1] != 10 { text.push_byte(10) }
+        let bad=read_all(each,mut text)
+        if bad != 0 { bcache.net.say("Fatal error, can't open config file '${each}': ${reason(bad)}\n"); return false }
+    }
+    true
+}
+// The files that a pattern fits, in order. folder: where a name that does not start with a slash is looked for. A star does not reach over a slash, nor to a dot at the start of a name.
+priv fn files_like(folder: str, pattern: str) -> std.Vec<str> needs { std.sys.Fs } {
+    let found=std.Vec.new<str>()
+    found.push(if pattern.len > 0 && pattern.byte(0) == 47 { "/" } else if folder == "" { "" } else { "${folder}/" })
+    let parts=std.text.split(pattern,"/")
+    for i in 0..parts.len() {
+        if parts[i] == "" { continue }
+        let next=std.Vec.new<str>()
+        for base in found {
+            let last=i+1 == parts.len()
+            if !wild(parts[i]) {
+                let path="${base}${std.text.replace(parts[i],"\\","")}"
+                let there=on_disk(path)
+                if there { next.push(if last { path } else { "${path}/" }) }
+                continue
+            }
+            let inside=try { std.sys.Fs.list(if base == "" { "." } else { base.clone() })? } catch { _ => std.Vec.new<std.sys.DirEntry>() }
+            let names=std.Vec.new<str>()
+            for e in inside { if (e.name.byte(0) != 46 || parts[i].byte(0) == 46) && matches(std.bytes.of_str(parts[i]),std.bytes.of_str(e.name)) { names.push(e.name.clone()) } }
+            names.sort()
+            for name in names { next.push(if last { "${base}${name}" } else { "${base}${name}/" }) }
+        }
+        found=move next
+    }
+    found
+}
+
+// ---- lines
+
+priv const OPEN_BUS: str = "cluster-bus-port-protected-mode is enabled but tls-cluster is disabled, which leaves the cluster bus port of this node unauthenticated: any host able to reach the port can join the cluster and speak the cluster protocol, and threaten the whole cluster. Either set 'tls-cluster yes', which makes every cluster bus peer present a certificate verified against your CA, or set 'cluster-bus-port-protected-mode no' to acknowledge that the cluster bus port is reachable by trusted hosts only, for instance because a firewall blocks it."
+
+priv fn fatal(at: u64, line: [u8], why: str) -> bool needs { std.os.Libc } {
+    bcache.net.say("\n*** FATAL CONFIG FILE ERROR (bcache ${VERSION}) ***\n${if at > 0 { "Reading the configuration file, at line ${at}\n>>> '${std.text.from_utf8_lossy(line)}'\n" } else { "" }}${why}\n")
+    false
+}
+/// The next line of a text of settings, without the blanks around it. from: where it starts, and then where the one after it does.
+priv fn cut_line(text: [u8], mut from: u64) -> [u8] {
+    let end = text.find_byte(from, text.len(), 10)
+    let line = trimmed(text[from..end])
+    from = end + 1
+    line
+}
+/// Puts the lines to work, one after another. False, with the reason said, when the server must not start.
+priv fn take_lines(mut s: State, text: [u8], depth: u64, now: u64) -> bool needs { Lua, std.sys.Fs, std.os.Libc, Disk, Begin, bcache.net.Mac } {
+    let at = 0u64
+    let from = 0u64
+    let said = std.bytes.Bytes.new()
+    let a = std.Vec.new<u64>()
+    // What a file of the command line says is of the command line too.
+    let inside = if s.g.lines.origin == Origin.Line { Origin.Line } else { Origin.Included }
+    s.g.lines.adds = true
+    while from <= text.len() {
+        let line = cut_line(text, mut from)
+        at += 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        if !split_typed(line, mut said, mut a) { return fatal(at, line, "Unbalanced quotes in configuration line") }
+        if a.len() == 0 { continue }
+        s.g.lines.origin = if depth > 0 { inside } else if at > s.g.lines.options { Origin.Line } else { Origin.Main }
+        let why = take_line(mut s, said.view_of(), a, a.len() / 2, depth, now)
+        if s.g.lines.stop { return false }
+        if why != "" { return fatal(at, line, why) }
+    }
+    s.g.lines.adds = false
+    if depth == 0 {
+        let why = stay_with_snapshot(mut s)
+        if why != "" { return fatal(0, text[0..0], why) }
+    }
+    // What only shows once all is read.
+    let log = knob_text(s, row_of("logfile"))
+    if log != "" {
+        let bad = try {
+            let _ = bcache.net.Mac.close(std.os.Libc.open(log, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC, 420u32)?)
+            0i32
+        } catch { std.os.Errno { code } => code }
+        if bad != 0 { return fatal(0, text[0..0], "Can't open the log file: ${reason(bad)}") }
+    }
+    let clustered = s.g.said.cluster == Said.Yes
+    if clustered && s.g.leader is .Some(_) { return fatal(0, text[0..0], "replicaof directive not allowed in cluster mode") }
+    if depth == 0 && clustered && says_yes(s, "cluster-bus-port-protected-mode") && !says_yes(s, "tls-cluster") { return fatal(0, text[0..0], OPEN_BUS) }
+    true
+}
+/// The words of a line from the given one on. d and a are the line split into words.
+priv fn words_from(d: [u8], a: std.Vec<u64>, first: u64, n: u64) -> std.Vec<std.Vec<u8>> {
+    let words = std.Vec.new<std.Vec<u8>>()
+    for i in first..n { words.push(owned(arg(d, a, i))) }
+    words
+}
+/// The words of the value of a setting. Where a value may be several words, they may also come as one word, in quotes. None when
+/// the quotes in that one do not balance.
+priv fn value_words(name: str, d: [u8], a: std.Vec<u64>, n: u64) -> Option<std.Vec<std.Vec<u8>>> {
+    let words = words_from(d, a, 1, n)
+    let list = false
+    for x in LISTS { if x == name { list = true } }
+    if !list || n != 2 || words[0].len() == 0 { return .Some(words) }
+    let said = std.bytes.Bytes.new()
+    let ends = std.Vec.new<u64>()
+    if !split_typed(words[0].view_of(), mut said, mut ends) { return .None }
+    .Some(words_from(said.view_of(), ends, 0, ends.len() / 2))
+}
+/// The words with a space between them.
+priv fn spaced(words: std.Vec<std.Vec<u8>>) -> std.bytes.Bytes {
+    let all = std.bytes.Bytes.new()
+    for i in 0..words.len() {
+        if i > 0 { all.push_str(" ") }
+        all.push_bytes(words[i].view_of())
+    }
+    all
+}
+// Why a line cannot be taken, or "".
+priv fn take_line(mut s: State, d: [u8], a: std.Vec<u64>, n: u64, depth: u64, now: u64) -> str needs { Lua, std.sys.Fs, std.os.Libc, Disk, Begin, bcache.net.Mac } {
+    let name=setting_name(arg(d,a,0))
+    if is_setting(name) {
+        if s.g.lines.origin == Origin.Line { s.g.by_line.push(first_name(name)) }
+        let list=false
+        for x in LISTS { if x == name { list=true } }
+        if !list && n != 2 { return "wrong number of arguments" }
+        let .Some(words) = value_words(name,d,a,n) else { return "wrong number of arguments" }
+        return start_setting(mut s,name,spaced(words).view_of(),words.len(),now)
+    }
+    for x in PAST { if x == name && n == 2 { return "" } }
+    if name == "include" && n == 2 {
+        if depth >= DEEPEST { return "The files include each other without an end" }
+        let text=std.bytes.Bytes.new()
+        if !read_named(std.text.from_utf8_lossy(arg(d,a,1)),mut text) || !take_lines(mut s,text.view_of(),depth+1,now) { s.g.lines.stop=true }
+        return ""
+    }
+    if name == "rename-command" && n == 3 { return rename_command(mut s.commands,arg(d,a,1),arg(d,a,2)) }
+    if name == "user" && n >= 2 { return note_user(mut s,d,a,n) }
+    if name == "loadmodule" && n >= 2 { return "bcache cannot load modules, since they are compiled for the inside of Redis. Take this line out to start without the module" }
+    if name == "sentinel" { return if n == 1 { "" } else { "sentinel directive while not in sentinel mode" } }
+    if n < 2 { return "Bad directive or wrong number of arguments" }
+    s.g.unknown.push(">>> '${name}")
+    for i in 1..n { s.g.unknown.push(" "); s.g.unknown.push(std.text.from_utf8_lossy(arg(d,a,i))) }
+    s.g.unknown.push("'\n")
+    ""
+}
+priv fn note_user(mut s: State, d: [u8], a: std.Vec<u64>, n: u64) -> str {
+    for u in s.g.users { if u.words[0].view_of() == arg(d,a,1) { return "Error in user declaration '${std.text.from_utf8_lossy(arg(d,a,1))}': Duplicate user found. A user can only be defined once in config files" } }
+    let (rules,open)=join_brackets(words_from(d,a,2,n))
+    // Redis counts from the first rule here too, and has no words for what is wrong.
+    if open != NONE { return "Error in user declaration '${std.text.from_utf8_lossy(arg(d,a,open))}': Wrong format" }
+    let trial=fresh_user(arg(d,a,1),s.who.lent)
+    for j in 0..rules.len() {
+        let why=alter(mut trial,s.who.rules,s.who.lent,rules[j].view_of())
+        // The word that Redis names is at the place of the rule among the rules, but counted from the start of the line.
+        if why != "" && why != NOT_KNOWN { return "Error in user declaration '${std.text.from_utf8_lossy(arg(d,a,j))}': ${why}" }
+    }
+    let kept=std.Vec.new<std.Vec<u8>>()
+    kept.push(owned(arg(d,a,1)))
+    for r in rules { kept.push(r.clone()) }
+    s.g.users.push(GivenUser { words: move kept, far: s.g.lines.origin != Origin.Main })
+    ""
+}
+// Makes the users that the lines named. False, with the reason said, when one of them cannot be made.
+priv fn make_users(mut s: State) -> bool needs { std.os.Libc } {
+    if s.g.users.len() == 0 { return true }
+    if s.who.path != "" { bcache.net.say("Configuring Redis with users defined in redis.conf and at the same setting an ACL file path is invalid. This setup is very likely to lead to configuration errors and security holes, please define either an ACL file or declare users directly in your redis.conf, but not both.\n"); return false }
+    for user in std.mem.replace(mut s.g.users,std.Vec.new<GivenUser>()) {
+        let name=user.words[0].view_of()
+        if has_blank(name) { bcache.net.say("Spaces not allowed in ACL usernames\nCritical error while loading ACLs. Exiting.\n"); return false }
+        let u=fresh_user(name,s.who.lent)
+        u.far=user.far
+        for i in 1..user.words.len() {
+            let why=alter(mut u,s.who.rules,s.who.lent,user.words[i].view_of())
+            if why != "" { bcache.net.say("Error loading ACL rule '${std.text.from_utf8_lossy(user.words[i].view_of())}' for the user named '${std.text.from_utf8_lossy(name)}': ${why}\nCritical error while loading ACLs. Exiting.\n"); return false }
+        }
+        if name == b"default" { u.id=DEFAULT_USER; s.who.users[0]=move u } else { s.who.serial += 1; u.id=s.who.serial; s.who.users.push(move u) }
+    }
+    true
+}
+
+// ---- settings that a start decides
+
+priv fn base_name(v: str) -> bool { !std.text.contains(v,"/") && !std.text.contains(v,"\\") }
+// Why a text cannot be the value of a setting, or "".
+priv fn text_amiss(s: State, name: str, v: str) -> str {
+    match name {
+        "dbfilename" => if base_name(v) { "" } else { "dbfilename can't be a path, just a filename" },
+        "appendfilename" => if v == "" { "appendfilename can't be empty" } else if base_name(v) { "" } else { "appendfilename can't be a path, just a filename" },
+        "appenddirname" | "backupdirname" => if v == "" { "${name} can't be empty" } else if base_name(v) { "" } else { "${name} can't be a path, just a dirname" },
+        "preload-file" => preload_amiss(v),
+        "proc-title-template" => if title_fits(s,v) { "" } else { "template format is invalid or contains unknown variables" },
+        _ => "",
+    }
+}
+priv fn preload_amiss(v: str) -> str {
+    if v == "" { return "" }
+    if !std.text.starts_with(v,"aof:/") && !std.text.starts_with(v,"rdb:/") { return "argument must be in the format '[aof|rdb]:[filename]'" }
+    let parts=std.text.split(v[5..v.len].clone(),"/")
+    for p in parts { if p == "" || p == "." || p == ".." { return "preload-file path must be a normalized absolute file path" } }
+    let last=parts[parts.len()-1].clone()
+    let dot=0u64 // after the last one
+    for i in 0..last.len { if last.byte(i) == 46 { dot=i+1 } }
+    if dot == 0 || dot == last.len { "preload-file must end with an extension" } else { "" }
+}
+// Whether each pair of brackets holds a word that Redis knows for the title of its process, and the title would not be empty.
+priv fn title_fits(s: State, v: str) -> bool {
+    let full=false
+    let i=0u64
+    while i < v.len {
+        if v.byte(i) != 123 { if v.byte(i) != 32 { full=true }; i += 1; continue }
+        if i+1 < v.len && v.byte(i+1) == 123 { full=true; i += 2; continue } // a plain bracket
+        let e=i+1
+        while e < v.len && v.byte(e) != 125 { e += 1 }
+        if e == v.len { return false }
+        let there=false
+        for known in ["title","listen-addr","server-mode","port","tls-port","unixsocket","config-file"] { if v[i+1..e] == known { there=true } }
+        if !there { return false }
+        // The title itself is not known yet when Redis looks.
+        if match v[i+1..e] { "title" => false, "server-mode" => s.c.on || s.g.said.cluster == Said.Yes, "unixsocket" => knob_text(s,row_of("unixsocket")) != "", _ => true } { full=true }
+        i=e+1
+    }
+    full
+}
+priv fn port_amiss(v: [u8]) -> str { match int(v) { .Some(x) => if x < 0 || x > 65535 { "argument must be between 0 and 65535 inclusive" } else { "" }, .None => NOT_NUMERIC } }
+priv fn words_in(v: [u8]) -> u64 { let n=0u64; for w in setting_words(v) { if w != "" { n += 1 } }; n }
+// Whom to follow: a host and a port, or nobody. Why it cannot be, or "".
+priv fn set_leader(mut s: State, v: [u8], count: u64) -> str {
+    if count != 2 { return "wrong number of arguments" }
+    let l=setting_words(v)
+    s.g.leader=.None
+    if eq(std.bytes.of_str(l[0]),"no") && eq(std.bytes.of_str(l[1]),"one") { return "" }
+    let port=int(std.bytes.of_str(l[1])) ?? -1
+    if port < 0 || port > 65535 { return "Invalid master port" }
+    s.g.leader=.Some(Endpoint { host: l[0].clone(), port: port.to_u64() })
+    ""
+}
+// The settings that CONFIG SET does not take, or takes in another way. count: how many words the value was.
+priv fn start_setting(mut s: State, name: str, v: [u8], count: u64, now: u64) -> str needs { Lua, std.os.Libc, Disk, Begin } {
+    match name {
+        "port" => { let why=port_amiss(v); if why != "" { return why }; s.r.own=(int(v) ?? 0).to_u64() }
+        "bind" => { if count > 16 { return "Too many bind addresses specified." }; s.f.bind=std.text.from_utf8_lossy(v) }
+        "databases" => {
+            let .Some(x) = int(v) else { return NOT_NUMERIC }
+            if x < 1 || x > 2147483647 { return "argument must be between 1 and 2147483647 inclusive" }
+            if x.to_u64() > MOST_DATABASES { return "bcache has at most ${MOST_DATABASES} databases" }
+            s.k.databases=x.to_u64()
+        }
+        "aclfile" => { s.who.path=std.text.from_utf8_lossy(v) }
+        "cluster-enabled" => { if !eq(v,"yes") && !eq(v,"no") { return NOT_YES }; s.g.said.cluster=if eq(v,"yes") { Said.Yes } else { Said.No } }
+        "appendonly" => { if !eq(v,"yes") && !eq(v,"no") { return NOT_YES }; s.aof.yes=eq(v,"yes"); s.g.said.logs=if s.aof.yes { Said.Yes } else { Said.No } }
+
+        "enable-debug-command" => {
+            let why=set_setting(mut s,name,v,true,now)
+            if why != "" { return why }
+            for c in DEBUG_CHOICES { if eq(v,c) { let _ = allow_debug(mut s,c) } }
+        }
+        "dir" => { s.g.said.folder=true; return go_to(mut s,std.text.from_utf8_lossy(v)) }
+        "dbfilename" => { s.g.said.name=true; return set_knob(mut s,name,v,true) }
+        "appendfilename" | "appenddirname" | "backupdirname" => return take_aof_setting(mut s,name,std.text.from_utf8_lossy(v)),
+        "replicaof" | "slaveof" => return set_leader(mut s,v,count),
+        "maxclients" => {
+            let .Some(x) = int(v) else { return NOT_NUMERIC }
+            if x < 1 || x > 4294967295 { return "argument must be between 1 and 4294967295 inclusive" }
+            s.most=x.to_u64()
+        }
+        // Each line adds times. The first takes the place of those that Redis starts with, and an empty one takes all away.
+        // After an `include` each line takes the place of all before it, as in Redis.
+        "save" => {
+            let .Some(t) = snapshot_times(v) else { return "Invalid save parameters" }
+            if !s.g.said.save || !s.g.lines.adds || (count == 1 && v.len() == 0) { s.snap.times.clear() }
+            s.g.said.save=true
+            for x in t { s.snap.times.push(x) }
+        }
+        _ => return set_setting(mut s,name,v,true,now),
+    }
+    ""
+}
+// Variables that decide a setting when no line does, and the settings.
+priv const FROM_ENV: [(str,str); 23] = [
+    ("BC_MEMORY","maxmemory"),("BC_EVICTION","maxmemory-policy"),("BC_PASSWORD","requirepass"),("BC_PASSWORD","masterauth"),("BC_LINK_USER","masteruser"),("BC_LINK_PASSWORD","masterauth"),("BC_USERS","aclfile"),
+    ("BC_BIND","bind"),("BC_PORT","port"),("BC_DATABASES","databases"),("BC_NOTIFY","notify-keyspace-events"),("BC_CLIENTS","maxclients"),("BC_BACKLOG","repl-backlog-size"),("BC_REPLICAOF","replicaof"),
+    ("BC_CLUSTER","cluster-enabled"),("BC_CLUSTER_TIMEOUT","cluster-node-timeout"),("BC_CLUSTER_PROTECTED","cluster-bus-port-protected-mode"),("BC_CLUSTER_PORT","cluster-port"),
+    ("BC_SAVE","appendonly"),("BC_SYNC","appendfsync"),("BC_REWRITE","auto-aof-rewrite-min-size"),("BC_SNAPSHOT","dbfilename"),("BC_SNAPSHOT_TIMES","save")
+]
+priv fn note_environment(mut s: State) needs { std.sys.Env } {
+    for (from,name) in FROM_ENV { if bcache.net.is_set(from) { s.g.by_env.push(name.clone()) } }
+    for (from,name) in AOF_VARIABLES { if bcache.net.is_set(from) { s.g.by_env.push(name.clone()) } }
+}
+// A name in the environment counts from the folder that the server started in, wherever `dir` takes it.
+priv fn whole_name(s: State, v: str) -> str { if v == "" || v.byte(0) == 47 { v.clone() } else { "${if s.g.root == "/" { "" } else { s.g.root.clone() }}/${v}" } }
+// BC_SNAPSHOT is `dir` and `dbfilename` in one: each counts where no line said so. Why that cannot be, or "".
+priv fn stay_with_snapshot(mut s: State) -> str needs { Lua, Disk, Begin } {
+    let path = s.g.said.snapshot.clone()
+    if path == "" { return "" }
+    let at = last_slash(path)
+    if !s.g.said.folder {
+        let why = go_to(mut s, if at == 1 { "/" } else { path[0..at - 1].clone() })
+        if why != "" { return "BC_SNAPSHOT: ${path}: ${why}" }
+    }
+    if s.g.said.name { "" } else { set_knob(mut s, "dbfilename", std.bytes.of_str(path[at..path.len].clone()), true) }
+}
+// Makes another folder the one that names of files start from.
+priv fn go_to(mut s: State, path: str) -> str needs { Disk, Begin } {
+    let bad=provide { std.mem.Arena } { try { Begin.chdir(std.ffi.CStr.from_str(path)?)?; 0i32 } catch { std.os.Errno { code } => code, std.Malformed { .. } => std.os.ENOENT } }
+    if bad != 0 { return reason(bad) }
+    s.f.folder=here()
+    // The snapshot goes there from now on.
+    if s.snap.on { s.snap.path="${if s.f.folder == "/" { "" } else { s.f.folder.clone() }}/${s.snap.path[last_slash(s.snap.path)..s.snap.path.len()]}" }
+    ""
+}
+
+// ---- the process
+
+// Leaves the terminal: the server goes on in a copy of this process, and this one ends. False in the one that must end.
+priv fn go_away() -> bool needs { std.os.Libc, Begin, Twin, bcache.net.Mac } {
+    let pid=Twin.fork()
+    if pid < 0 { bcache.net.say("daemonize: the system could not make a copy of the process\n"); return false }
+    if pid > 0 { return false }
+    let _ = Begin.setsid()
+    let fd=try { std.os.Libc.open("/dev/null",std.os.O_RDWR,0u32)? } catch { std.os.Errno { code: _ } => return true }
+    for to in [0i32,1,2] { let _ = Begin.dup2(fd,to) }
+    if fd > 2 { let _ = bcache.net.Mac.close(fd) }
+    true
+}
+// Has messages go to the file that `logfile` names. It is opened again now and then, since a tool may have moved it away.
+priv fn write_to_log(mut s: State, now: u64) needs { std.os.Libc, Begin, bcache.net.Mac } {
+    let path=knob_text(s,row_of("logfile"))
+    if path == "" { s.g.looked=.None; return }
+    s.g.looked=.Some(now+1000)
+    let append=if std.os.linux() { LINUX_APPEND } else { APPEND }
+    let fd=try { std.os.Libc.open(path,std.os.O_WRONLY|std.os.O_CREAT|append,420u32)? } catch { std.os.Errno { code: _ } => return }
+    for to in [1i32,2] { let _ = Begin.dup2(fd,to) }
+    if fd > 2 { let _ = bcache.net.Mac.close(fd) }
+}
+priv fn pid_file(s: State) -> str { let v=knob_text(s,row_of("pidfile")); if v == "" && says_yes(s,"daemonize") { "/var/run/redis.pid" } else { v } }
+priv fn write_pid(mut s: State) needs { std.os.Libc, bcache.net.Mac } {
+    let path=pid_file(s)
+    if path == "" { return }
+    let bad=try {
+        let fd=std.os.Libc.open(path,std.os.O_WRONLY|std.os.O_CREAT|std.os.O_TRUNC|std.os.O_CLOEXEC,420u32)?
+        let (_,e)=pour(fd,letters("${s.f.process}\n").view_of())
+        let _ = bcache.net.Mac.close(fd)
+        e
+    } catch { std.os.Errno { code } => code }
+    // A later CONFIG SET dir must not redirect shutdown cleanup.
+    if bad == 0 { s.f.pid_path = if std.text.starts_with(path, "/") { path } else { "${s.f.folder}/${path}" } }
+    if bad != 0 { bcache.net.say("Failed to write PID file: ${reason(bad)}\n") }
+}
+// What a server leaves behind in the file system goes when it ends.
+priv fn tidy_up(s: State, net: bcache.net.Net) needs { std.os.Libc } {
+    bcache.net.close_up(net)
+    let path=s.f.pid_path
+    if path != "" { try { std.os.Libc.unlink(path)?; () } catch { std.os.Errno { code: _ } => () } }
+}

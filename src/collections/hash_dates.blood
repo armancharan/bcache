@@ -1,0 +1,496 @@
+namespace bcache;
+
+// Dates of single fields in hashes, and of members in sets, which are hashes with empty values. They are kept beside the hashes, and a hash says where,
+// so one without them takes no more memory and no more time.
+// A hash with dates has a column of them: one for each member, by its number. Members of a packed hash are numbered in their
+// order, and those of a table are by row, so what moves a member moves its date (see `drop_stamp`).
+// Fields whose time has come are removed before a command runs: `fade` takes the earliest ones of all hashes, a bounded
+// number at a time, and `fade_key` all of those in a hash that a command is about to use. So commands never meet them.
+
+priv const DATES_COST: u64 = 160 // what a hash with dates takes for them, without its key's name and the column
+priv const QUEUED_COST: u64 = 24 // what a date takes in the queue, with some room to grow
+priv const FADES: u64 = 1000 // the most fields removed before a batch
+priv const COLUMN_CHUNK: u64 = 4095 // dates in PAGE_MOST bytes
+
+// A stamp is a date in its high bits and, in the low ones, a number that goes up with each date given: of members with one date
+// it says which came first, unless there were very many. 0 stands for no date. All dates are below 2^48 ms.
+priv const TURNS: u64 = 65536
+priv fn date_in(stamp: u64) -> u64 { stamp/TURNS }
+
+// all: the stamps, by a member's number. What is beyond a chunk's end has none.
+priv struct Column { priv all: std.Vec<std.Vec<u64>>, priv bytes: u64 }
+priv fn no_column() -> Column { Column { all: std.Vec.new<std.Vec<u64>>(), bytes: 0 } }
+@inline
+priv fn date_stamp(c: Column, i: u64) -> u64 {
+    let k=i/COLUMN_CHUNK
+    let j=i%COLUMN_CHUNK
+    if k < c.all.len() && j < c.all[k].len() { c.all[k][j] } else { 0 }
+}
+priv fn set_stamp(mut c: Column, i: u64, stamp: u64) {
+    let k=i/COLUMN_CHUNK
+    let j=i%COLUMN_CHUNK
+    if k >= c.all.len() || j >= c.all[k].len() {
+        if stamp == 0 { return }
+        let had=block(c.all.cap()*24)
+        while c.all.len() <= k { c.all.push(std.Vec.new<u64>()) }
+        c.bytes += block(c.all.cap()*24)-had
+        let cap=c.all[k].cap()
+        if j >= cap {
+            let wide=std.Vec.with_capacity<u64>(std.num.min(COLUMN_CHUNK,std.num.max(j+1,cap+cap/2+2)))
+            wide.append_copy(c.all[k])
+            c.bytes += block(wide.cap()*8)-block(cap*8)
+            c.all[k]=move wide
+        }
+        while c.all[k].len() <= j { c.all[k].push(0) }
+    }
+    c.all[k][j]=stamp
+}
+// The number of the first member from `from` on that has a stamp, or NONE. Chunks without any are empty or soon passed.
+priv fn next_dated(c: Column, from: u64) -> u64 {
+    let j=from%COLUMN_CHUNK
+    for k in from/COLUMN_CHUNK..c.all.len() {
+        while j < c.all[k].len() {
+            if c.all[k][j] != 0 { return k*COLUMN_CHUNK+j }
+            j += 1
+        }
+        j=0
+    }
+    NONE
+}
+
+// hash: whose they are, or NONE. first: none of its fields has an earlier date. many: its fields with a date.
+priv struct HashDates { priv hash: u64, priv key: std.Vec<u8>, priv column: Column, priv many: u64, priv first: u64 }
+// A field in the queue: its stamp, then its hash and the mark of its name.
+@derive(Copy)
+priv struct Due { stamp: u64, hash: u32, mark: u32 }
+// held: the dates of each hash, at the place that it names, of which `idle` are unused. queue: the earliest on top, turned round because the
+// heap has its greatest there; one whose stamp the field no longer has is left over. live: the fields with a date.
+// hidden: hashes and names of fields that a command is not shown, but whose dates it may ask for or change. soonest: no field
+// has an earlier date.
+priv struct Dates {
+    priv held: std.Vec<HashDates>, priv idle: std.Vec<u64>,
+    priv queue: std.BinaryHeap<(u64,u64)>, priv live: u64, priv turn: u64, priv hidden: std.Vec<(u64,std.Vec<u8>,u64)>, priv soonest: u64,
+}
+priv fn new_dates() -> Dates {
+    Dates {
+        held: std.Vec.new<HashDates>(), idle: std.Vec.new<u64>(),
+        queue: std.BinaryHeap.new<(u64,u64)>(), live: 0, turn: 0, hidden: std.Vec.new<(u64,std.Vec<u8>,u64)>(), soonest: NONE,
+    }
+}
+priv fn no_dates(hash: u64, key: [u8]) -> HashDates { HashDates { hash, key: owned(key), column: no_column(), many: 0, first: NONE } }
+priv fn queued(x: Due) -> (u64,u64) { (NONE-x.stamp,NONE-((x.hash.to_u64()<<32)|x.mark.to_u64())) }
+priv fn unqueued(x: (u64,u64)) -> Due { let rest=NONE-x.1; Due { stamp: NONE-x.0, hash: (rest>>32).to_u32(), mark: (rest&4294967295).to_u32() } }
+
+priv fn is_dated(s: Keyspace, h: At<Hashes>) -> bool { s.hashes[h.at].dates != 0 }
+/// How many hashes have dates.
+priv fn dated_hashes(d: Dates) -> u64 { d.held.len()-d.idle.len() }
+priv fn dates_held(s: Keyspace, q: u64) -> u64 { DATES_COST+block(s.dates.held[q].key.len())+s.dates.held[q].column.bytes+QUEUED_COST*s.dates.held[q].many }
+priv fn dates_bytes(s: Keyspace, h: At<Hashes>) -> u64 { if is_dated(s,h) { dates_held(s,s.hashes[h.at].dates.to_u64()-1) } else { 0 } }
+/// Where the dates of a hash are, or NONE.
+priv fn dates_of(s: Keyspace, h: At<Hashes>) -> u64 { if lacks(h) || !is_dated(s,h) { NONE } else { s.hashes[h.at].dates.to_u64()-1 } }
+
+/// The number of the member at a place.
+priv fn number_of(s: Keyspace, h: At<Hashes>, i: u64) -> u64 {
+    if s.hashes[h.at].big != 0 || is_numeric(s,h) { return i }
+    let n=0u64
+    let at=0u64
+    while at < i { at=after(s,h,at); n += 1 }
+    n
+}
+/// The place of member number `to`, when member number j stands at i before it. NONE stays NONE.
+priv fn place_from(s: Keyspace, h: At<Hashes>, i: u64, j: u64, to: u64) -> u64 {
+    if to == NONE || s.hashes[h.at].big != 0 || is_numeric(s,h) { return to }
+    let at=i
+    for _ in j..to { at=after(s,h,at) }
+    at
+}
+/// The date of a member, or 0. j: its number.
+priv fn date_at(s: Keyspace, h: At<Hashes>, j: u64) -> u64 { let q=dates_of(s,h); if q == NONE { 0 } else { date_in(date_stamp(s.dates.held[q].column,j)) } }
+/// The date of a field, or 0, also while the field is hidden.
+priv fn field_date(s: Keyspace, h: At<Hashes>, name: [u8]) -> u64 {
+    if lacks(h) || (!is_dated(s,h) && s.dates.hidden.len() == 0) { return 0 }
+    let i=find(s,h,name)
+    let date=if i == NONE { 0 } else { date_at(s,h,number_of(s,h,i)) }
+    if date != 0 { return date }
+    let j=hidden_at(s,h,name)
+    if j == NONE { 0 } else { date_in(s.dates.hidden[j].2) }
+}
+priv fn hidden_at(s: Keyspace, h: At<Hashes>, name: [u8]) -> u64 {
+    for j in 0..s.dates.hidden.len() { if s.dates.hidden[j].0 == h.at && same_bytes(s.dates.hidden[j].1,name) { return j } }
+    NONE
+}
+priv fn unhide(mut s: Keyspace, h: At<Hashes>, name: [u8]) -> bool {
+    let j=hidden_at(s,h,name)
+    if j == NONE { return false }
+    let _ = s.dates.hidden.remove(j) ?? (0,std.Vec.new<u8>(),0)
+    true
+}
+
+/// Makes room for the dates of a hash the first time that a field gets one.
+priv fn start_dates(mut s: Keyspace, key: [u8], h: At<Hashes>) -> u64 {
+    // Integer sets cannot hold member deadlines. Redis converts them
+    // to dated listpacks only if a signed integer is guaranteed to fit.
+    if s.hashes[h.at].layout is .Integers || s.hashes[h.at].layout is .Packed {
+        let fits = members(s, h) <= s.set_limits.packed && (s.hashes[h.at].layout is .Packed || s.set_limits.bytes >= 20)
+        let layout = if fits { SetLayout.Packed } else { SetLayout.Paged }
+        if s.hashes[h.at].layout is .Integers { spell_out(mut s, h, move layout) } else { s.hashes[h.at].layout = move layout }
+    }
+    let fresh = no_dates(h.at, key)
+    let at = match s.dates.idle.try_pop() {
+        .Some(i) => { s.dates.held[i] = move fresh; i },
+        .None => { s.dates.held.push(move fresh); s.dates.held.len() - 1 },
+    }
+    s.hashes[h.at].dates = (at + 1).to_u32()
+    at
+}
+
+/// Dates an existing field.
+priv fn date_field(mut s: Keyspace, key: [u8], h: At<Hashes>, name: [u8], date: u64) {
+    let i=find(s,h,name)
+    if i != NONE { let j=number_of(s,h,i); date_member(mut s,key,h,name,j,date) }
+}
+/// The same for a field that was found. j: its number.
+priv fn date_member(mut s: Keyspace, key: [u8], h: At<Hashes>, name: [u8], j: u64, date: u64) {
+    s.dates.turn=(s.dates.turn+1)%TURNS
+    let stamp=std.num.min(date,NONE/TURNS)*TURNS+s.dates.turn
+    let q=stamp_member(mut s,key,h,j,stamp)
+    queue_stamp(mut s,h,q,name,stamp)
+}
+// Notes when a member goes. A second entry for one stamp does no harm. q: where the hash has its dates.
+priv fn queue_stamp(mut s: Keyspace, h: At<Hashes>, q: u64, name: [u8], stamp: u64) {
+    let date=date_in(stamp)
+    s.dates.queue.push(queued(Due { stamp, hash: h.at.to_u32(), mark: mark_of(s.seed,name) }))
+    if date < s.dates.soonest { s.dates.soonest=date }
+    if date < s.dates.held[q].first { s.dates.held[q].first=date }
+    // Dates that changed or went leave entries behind. Bound what they cost before building the queue again.
+    if s.dates.queue.len() > 64+2*s.dates.live { queue_dates(mut s) }
+}
+// Gives a member a stamp, and tells where the hash has its dates. j: the member's number.
+priv fn stamp_member(mut s: Keyspace, key: [u8], h: At<Hashes>, j: u64, stamp: u64) -> u64 {
+    let before=dates_bytes(s,h)
+    let known=dates_of(s,h)
+    let q=if known != NONE { known } else { start_dates(mut s,key,h) }
+    if date_stamp(s.dates.held[q].column,j) == 0 { s.dates.held[q].many += 1; s.dates.live += 1 }
+    set_stamp(mut s.dates.held[q].column,j,stamp)
+    let after=dates_held(s,q)
+    hash_edit(mut s,h,before,after)
+    q
+}
+
+priv fn queue_dates(mut s: Keyspace) {
+    let v=std.Vec.with_capacity<(u64,u64)>(s.dates.live+s.dates.live/4)
+    for q in 0..s.dates.held.len() {
+        let h=At<Hashes> { at: s.dates.held[q].hash }
+        if lacks(h) { continue }
+        let j=next_dated(s.dates.held[q].column,0)
+        let i=place_from(s,h,0,0,j)
+        while j != NONE {
+            let stamp=date_stamp(s.dates.held[q].column,j)
+            v.push(queued(Due { stamp, hash: h.at.to_u32(), mark: mark_of(s.seed,name_in(s,h,i)) }))
+            let next=next_dated(s.dates.held[q].column,j+1)
+            i=place_from(s,h,i,j,next)
+            j=next
+        }
+    }
+    s.dates.queue=std.BinaryHeap.from_vec<(u64,u64)>(move v)
+}
+// After a log was read, in which dates are times of day.
+priv fn localize_dates(mut s: Keyspace, base: u64) {
+    s.dates.soonest=NONE
+    for held in mut s.dates.held {
+        held.first=0
+        for chunk in mut held.column.all {
+            for j in 0..chunk.len() {
+                if chunk[j] == 0 { continue }
+                let at=date_in(chunk[j])
+                let date=if at <= base { 1 } else { at-base }
+                chunk[j]=date*TURNS+chunk[j]%TURNS
+                if date < s.dates.soonest { s.dates.soonest=date }
+            }
+        }
+    }
+    queue_dates(mut s)
+}
+// Takes a field's date away. False when it had none.
+priv fn undate(mut s: Keyspace, h: At<Hashes>, name: [u8]) -> bool {
+    let was_hidden=s.dates.hidden.len() > 0 && unhide(mut s,h,name)
+    let q=dates_of(s,h)
+    if q == NONE { return was_hidden }
+    let i=find(s,h,name)
+    if i == NONE { return was_hidden }
+    let j=number_of(s,h,i)
+    if date_stamp(s.dates.held[q].column,j) == 0 { return was_hidden }
+    let before=hash_bytes(s,h)
+    set_stamp(mut s.dates.held[q].column,j,0)
+    one_less(mut s,h,q)
+    hash_changed(mut s,h,before)
+    true
+}
+priv fn one_less(mut s: Keyspace, h: At<Hashes>, q: u64) {
+    s.dates.held[q].many -= 1
+    s.dates.live -= 1
+    if s.dates.held[q].many == 0 { undate_all(mut s,h) }
+}
+/// Lets the date of a member go that is about to be removed, and moves the others as their members will move. The caller counts
+/// the bytes.
+priv fn drop_stamp(mut s: Keyspace, h: At<Hashes>, i: u64) {
+    let q=dates_of(s,h)
+    if q == NONE { return }
+    let j=number_of(s,h,i)
+    let had=date_stamp(s.dates.held[q].column,j) != 0
+    if s.hashes[h.at].big == 0 {
+        // The first chunk has room for all that can be packed.
+        if s.dates.held[q].column.all.len() > 0 && j < s.dates.held[q].column.all[0].len() { let _ = s.dates.held[q].column.all[0].remove(j) ?? 0 }
+    } else {
+        // The last row takes the number of the one that goes.
+        let end=members(s,h)-1
+        let last=date_stamp(s.dates.held[q].column,end)
+        set_stamp(mut s.dates.held[q].column,j,last)
+        set_stamp(mut s.dates.held[q].column,end,0)
+    }
+    if had { one_less(mut s,h,q) }
+}
+// All dates of a hash that goes away. The caller counts its bytes.
+priv fn undate_all(mut s: Keyspace, h: At<Hashes>) {
+    if !is_dated(s,h) { return }
+    let q=dates_of(s,h)
+    s.dates.live -= s.dates.held[q].many
+    s.dates.held[q]=no_dates(NONE,"")
+    s.dates.idle.push(q)
+    s.hashes[h.at].dates=0
+    if s.dates.live == 0 { s.dates.queue=std.BinaryHeap.new<(u64,u64)>(); s.dates.soonest=NONE }
+}
+/// The place of the field that a queue entry is for, or NONE when it has gone or has another date now.
+priv fn due_place(s: Keyspace, x: Due) -> u64 {
+    let h=At<Hashes> { at: x.hash.to_u64() }
+    if h.at >= s.hashes.len() { return NONE }
+    let q=dates_of(s,h)
+    // Another database may have the hash by now.
+    if q >= s.dates.held.len() || s.dates.held[q].hash != h.at { return NONE }
+    let b=s.hashes[h.at].big.to_u64()
+    if b != 0 {
+        for i in marked_rows(s.bigs[b-1].table,x.mark) { if date_stamp(s.dates.held[q].column,i) == x.stamp { return i } }
+        return NONE
+    }
+    let i=0u64
+    for j in 0..members(s,h) { if date_stamp(s.dates.held[q].column,j) == x.stamp { return i }; i=after(s,h,i) }
+    NONE
+}
+// Removes a field whose time has come, and its key with the last one.
+priv fn fade_field(mut s: Keyspace, h: At<Hashes>, name: [u8]) {
+    let q=dates_of(s,h)
+    if q == NONE { return }
+    s.tallies.fields += 1
+    let key=s.dates.held[q].key.clone()
+    let i=seek(s.cache,key)
+    let set=i != NONE && kind(s,i) == SET
+    if s.tells { s.faded.push((s.db,key.clone(),owned(name),set)) }
+    if s.hears != 0 { tell_faded(mut s,set,key,name) }
+    let had=s.moved.len()
+    mark(mut s,key)
+    let _ = cut(mut s,h,name)
+    tidy_dated(mut s,if set { .Members } else { .Fields },key,h)
+    not_by_command(mut s,had)
+    if s.hears != 0 && seek(s.cache,key) == NONE { tell(mut s,TELL_GENERIC,"del",key) }
+}
+priv fn fade(mut s: Keyspace, now: u64) {
+    if s.dates.soonest >= now || !s.decides || s.applying || s.naps { return }
+    let start=std.perf.now_ns()
+    fade_some(mut s,now)
+    searched(mut s.tallies,0,0,s.dates.soonest < now,start)
+}
+priv fn fade_some(mut s: Keyspace, now: u64) {
+    let left=FADES
+    while left > 0 {
+        let .Some(top) = s.dates.queue.peek_cloned() else { s.dates.soonest=NONE; return }
+        let x=unqueued(top)
+        s.dates.soonest=date_in(x.stamp)
+        if date_in(x.stamp) >= now { return }
+        let _ = s.dates.queue.pop()
+        let i=due_place(s,x)
+        if i == NONE { continue }
+        left -= 1
+        let h=At<Hashes> { at: x.hash.to_u64() }
+        let name=owned(name_in(s,h,i))
+        s.tallies.fields_unasked += 1
+        fade_field(mut s,h,name)
+    }
+}
+// These individual lookups report deletion alone if the last field or member lapses.
+priv fn looks_at_field(name: str) -> bool {
+    match name {
+        "hget" | "hmget" | "hexists" | "hstrlen" | "hincrby" | "hincrbyfloat" | "hsetnx"
+        | "sismember" | "smismember" | "smove" => true,
+        _ => false,
+    }
+}
+
+/// HSETEX reads old fields only for FNX and FXX. Conditions may follow the
+/// field/value pairs, and either word can itself be a field or a value.
+priv fn conditional_fields(d: [u8], a: std.Vec<u64>, n: u64) -> Option<(u64,u64,u64)> {
+    let first = n
+    let end = n
+    let conditional = false
+    let i: u64 = 2
+    while i < n {
+        let word = arg(d, a, i)
+        if eq(word, "fields") {
+            if i + 1 >= n { return .Some((n,n,2)) }
+            let count = int(arg(d, a, i + 1)) ?? 0
+            first = i + 2
+            if count <= 0 || count.to_u64() > (n - first) / 2 { return .Some((n,n,2)) }
+            end = first + 2 * count.to_u64()
+            i = end
+        } else {
+            if eq(word, "fnx") || eq(word, "fxx") { conditional = true }
+            i += 1
+        }
+    }
+    if conditional { .Some((first,end,2)) } else { .Some((n,n,2)) }
+}
+
+// While what lapsed waits to be asked for (naps), a command that names fields ends only those. Gives the first of them, where they end
+// and their distance, or nothing for a command that looks at the whole hash.
+priv fn fields_named(name: str, d: [u8], a: std.Vec<u64>, n: u64) -> Option<(u64,u64,u64)> {
+    match name {
+        "hget" | "hexists" | "hstrlen" | "hincrby" | "hincrbyfloat" | "hsetnx" | "sismember" if n > 2 => .Some((2,3,1)),
+        "smove" if n > 3 => .Some((3,4,1)),
+        "hmget" | "smismember" => .Some((2,n,1)),
+        "hsetex" => conditional_fields(d,a,n),
+        "hgetdel" | "hgetex" => {
+            for i in 2..n { if eq(arg(d,a,i),"fields") { return .Some((i+2,n,1)) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+// Those that end all that lapsed in what they draw from. The rest leave it where it is.
+priv fn fades_all(name: str) -> bool { match name { "hrandfield" | "sadd" | "saddex" | "spop" | "srandmember" | "sinterstore" | "sunionstore" | "sdiffstore" => true, _ => false } }
+// Those that pass over what lapsed.
+priv fn passes_over(name: str) -> bool {
+    match name { "hgetall" | "hkeys" | "hvals" | "hscan" | "smembers" | "sscan" | "sinter" | "sunion" | "sdiff" | "sintercard" | "sunioncard" | "sdiffcard" | "sort" | "sort_ro" => true, _ => false }
+}
+// The hash or set at a key, when some of its fields have dates.
+priv fn dated_at(s: Keyspace, key: [u8]) -> Option<At<Hashes>> {
+    let i=seek(s.cache,key)
+    if i == NONE || (kind(s,i) != HASH && kind(s,i) != SET) || !is_dated(s,slot(s,i)) { .None } else { .Some(slot<Hashes>(s,i)) }
+}
+priv struct Aside { key: std.Vec<u8>, h: At<Hashes>, name: std.Vec<u8>, value: std.Vec<u8>, stamp: u64 }
+
+/// Hides lapsed fields and members from one command. HMGET still reports such a field, and an increment keeps its date, on
+/// followers that are written to.
+priv fn lift_lapsed(mut s: Keyspace, key: [u8], now: u64, mut v: std.Vec<Aside>) {
+    if s.applying || s.shows { return }
+    let .Some(h) = dated_at(s, key) else { return }
+    let set = kind(s, seek(s.cache, key)) == SET
+    let from = v.len()
+    for (_, stamp, name) in lapsed_fields(s, h, now) {
+        let value = owned(value_in(s, h, find(s, h, name)))
+        v.push(Aside { key: owned(key), h, name: move name, value: move value, stamp })
+    }
+    let dirty = s.dirty
+    let edits = s.edits
+    for j in from..v.len() {
+        let name = v[j].name.clone()
+        if !set { s.dates.hidden.push((h.at, name.clone(), v[j].stamp)) }
+        let at = find(s, h, name)
+        cut_value(mut s, h, at)
+    }
+    s.dirty = dirty
+    s.edits = edits
+}
+
+/// Restores what the command did not replace.
+priv fn put_back(mut s: Keyspace, v: std.Vec<Aside>) {
+    let dirty = s.dirty
+    let edits = s.edits
+    for x in v {
+        let i = seek(s.cache, x.key)
+        if i == NONE || (kind(s, i) != HASH && kind(s, i) != SET) || slot<Hashes>(s, i) != x.h { continue }
+        let set = kind(s, i) == SET
+        let at = find(s, x.h, x.name)
+        // A field that the command wrote keeps its old date, unless the command gave it one or took it away.
+        if at != NONE && (set || hidden_at(s, x.h, x.name) == NONE || date_at(s, x.h, number_of(s, x.h, at)) != 0) { continue }
+        if at == NONE {
+            if set { let _ = put(mut s, x.h, x.name, x.value) } else { let _ = put_hash(mut s, x.h, x.name, x.value) }
+            at = find(s, x.h, x.name)
+        }
+        let j = number_of(s, x.h, at)
+        let q = stamp_member(mut s, x.key, x.h, j, x.stamp)
+        // The queue may have been emptied or built again while the member was away.
+        queue_stamp(mut s, x.h, q, x.name, x.stamp)
+    }
+    s.dates.hidden.clear()
+    s.dirty = dirty
+    s.edits = edits
+}
+
+/// The date, the stamp and the name of each member whose time has come, in the order in which they stand.
+priv fn lapsed_fields(s: Keyspace, h: At<Hashes>, now: u64) -> std.Vec<(u64,u64,std.Vec<u8>)> {
+    let v = std.Vec.new<(u64,u64,std.Vec<u8>)>()
+    let q = dates_of(s, h)
+    if q == NONE { return v }
+    let j = next_dated(s.dates.held[q].column, 0)
+    let i = place_from(s, h, 0, 0, j)
+    while j != NONE {
+        let stamp = date_stamp(s.dates.held[q].column, j)
+        if date_in(stamp) < now { v.push((date_in(stamp), stamp, owned(name_in(s, h, i)))) }
+        let next = next_dated(s.dates.held[q].column, j + 1)
+        i = place_from(s, h, i, j, next)
+        j = next
+    }
+    v
+}
+
+priv fn fade_named(mut s: Keyspace, key: [u8], d: [u8], a: std.Vec<u64>, w: (u64,u64,u64), last: bool, now: u64) {
+    if !s.decides || s.applying || s.shows { return }
+    let (j,end,step)=w
+    while j < end {
+        let .Some(h) = dated_at(s,key) else { return }
+        let date=field_date(s,h,arg(d,a,j))
+        if date != 0 && date < now {
+            // Individual set lookups include both the source and destination of SMOVE.
+            let announce = last && kind(s,seek(s.cache,key)) != SET
+            fade_looked_at(mut s,h,arg(d,a,j),announce)
+        }
+        j += step
+    }
+}
+priv fn fade_key(mut s: Keyspace, key: [u8], last: bool, now: u64) {
+    if !s.decides || s.applying || s.shows { return }
+    let .Some(h) = dated_at(s,key) else { return }
+    let q=dates_of(s,h)
+    if s.dates.held[q].first >= now { return }
+    let due=lapsed_fields(s,h,now)
+    s.dates.held[q].first=first_after(s,q,now)
+    // The one that lapsed first goes first, and of those with one date the one that got it last.
+    due.sort_by(|x: (u64,u64,std.Vec<u8>), y: (u64,u64,std.Vec<u8>)| -> std.Ordering {
+        if x.0 != y.0 { if x.0 < y.0 { .Less } else { .Greater } } else if x.1 == y.1 { .Equal } else if x.1 > y.1 { .Less } else { .Greater }
+    })
+    for (_,_,name) in due { fade_looked_at(mut s,h,name,last) }
+}
+// The earliest date in a hash that is not before `now`, or NONE.
+priv fn first_after(s: Keyspace, q: u64, now: u64) -> u64 {
+    let next=NONE
+    let j=next_dated(s.dates.held[q].column,0)
+    while j != NONE {
+        let date=date_in(date_stamp(s.dates.held[q].column,j))
+        if date >= now && date < next { next=date }
+        j=next_dated(s.dates.held[q].column,j+1)
+    }
+    next
+}
+// Suppress only the field or member event, so deletion and propagation still follow the usual path.
+priv fn fade_looked_at(mut s: Keyspace, h: At<Hashes>, name: [u8], last: bool) {
+    if last || members(s,h) != 1 { fade_field(mut s,h,name); return }
+    let hears=s.hears
+    s.hears=hears&~(TELL_HASH|TELL_SET)
+    fade_field(mut s,h,name)
+    s.hears=hears
+}
+// After RENAME: what a hash's dates know of its key.
+priv fn rename_dates(mut s: Keyspace, q: u64, to: [u8]) {
+    let before=dates_held(s,q)
+    s.dates.held[q].key=owned(to)
+    reweigh(mut s,before,dates_held(s,q))
+}

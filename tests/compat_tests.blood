@@ -1,0 +1,374 @@
+// Sends the same commands to bcache and to a real Redis, and compares every reply byte for byte.
+// REDIS_SERVER names the Redis to compare with; without it, `redis-server` is used.
+namespace bcache.compat;
+
+// Two connections that get the same commands, and what differed so far.
+struct Pair { ports: (u64,u64), ours: bcache.client.Client, theirs: bcache.client.Client, compared: u64, differ: std.Vec<str> }
+
+fn both(protocol: u64, body: |mut Pair| -> () fails E)
+    needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost, E } {
+    let redis = bcache.client.launch_redis("")?
+    defer bcache.client.stop(move redis)
+    let redis_is = try { bcache.client.ready(redis.port)?; "running" } catch { _ => "not running: install it, or set REDIS_SERVER to the path of redis-server" }
+    assert redis_is == "running"
+    if redis_is != "running" { return }
+    bcache.client.served(|port: u64| -> () {
+        let p = Pair { ports: (port,redis.port), ours: bcache.client.connect(port)?, theirs: bcache.client.connect(redis.port)?, compared: 0, differ: std.Vec.new() }
+        if protocol == 3 {
+            let _ = bcache.client.ask(mut p.ours,"HELLO 3")?
+            let _ = bcache.client.ask(mut p.theirs,"HELLO 3")?
+        }
+        body(mut p)?
+        bcache.client.close(p.ours)
+        bcache.client.close(p.theirs)
+        let found = if p.differ.len() == 0 { "no differences" } else { "${p.differ.len()} of ${p.compared} replies differ, the first ${p.differ[0]}" }
+        assert found == "no differences"
+        assert p.compared > 0
+    })?
+}
+
+// Clocks tick between the two servers, so only remaining times get slack.
+fn same(command: str, a: [u8], b: [u8]) -> bool {
+    if a == b { return true }
+    let name = std.text.ascii_upper_str(command)
+    if alike(name,a,b) { return true }
+    let slack = if std.text.starts_with(name,"TTL ") { 1 } else if std.text.starts_with(name,"PTTL ") { 1500 } else { return false }
+    let x = left(a)
+    let y = left(b)
+    x > 0 && y > 0 && x-y <= slack && y-x <= slack
+}
+
+fn left(reply: [u8]) -> i64 {
+    let s = bcache.client.show(reply)
+    if !std.text.starts_with(s,":") { return -1 }
+    try { std.text.parse_i64(std.text.trim_view(s[1..s.len()]))? } catch { _ => -1 }
+}
+
+/// Sends `commands` to both servers one at a time, for their effect; the replies are not compared.
+pub fn tell(mut p: Pair, commands: [str]) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    for c in commands {
+        let _ = bcache.client.ask(mut p.ours,c)?
+        let _ = bcache.client.ask(mut p.theirs,c)?
+    }
+}
+
+/// Tells one story to each server, by its port, and compares what the two answered as one reply.
+pub fn told_alike(mut p: Pair, what: str, story: |u64| -> str fails E) needs { std.test.Asserts } fails { E } {
+    let ours = story(p.ports.0)?
+    let theirs = story(p.ports.1)?
+    p.compared += 1
+    bcache.client.same(what,ours,theirs)
+}
+
+/// Sends `commands` to both servers and records every reply that differs.
+fn compare(mut p: Pair, place: str, commands: [str]) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    compare_but(mut p,place,commands,"")?
+}
+
+/// `compare`, but leaves the replies to `skipped` out; "" leaves none out.
+fn compare_but(mut p: Pair, place: str, commands: [str], skipped: str) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let data = bcache.client.frames(commands)
+    bcache.client.send(p.ours,data)?
+    bcache.client.send(p.theirs,data)?
+    for command in commands {
+        let a = bcache.client.read(mut p.ours)?
+        let b = bcache.client.read(mut p.theirs)?
+        if command == skipped { continue }
+        p.compared += 1
+        if !same(command,a.view_of(),b.view_of()) {
+            let x = bcache.client.show(a.view_of())
+            let y = bcache.client.show(b.view_of())
+            p.differ.push("${place}: ${bcache.client.short(command)}\n bcache ${bcache.client.short(x)}\n redis  ${bcache.client.short(y)}")
+        }
+    }
+}
+
+// ---- Every command, with awkward arguments, on a key in each of these states ----
+
+// EXPIRE's GT and LT compare deadlines to the millisecond, and the two servers run a command at
+// slightly different times, so no GT or LT below uses a lifetime the key may already have.
+const STATES: [str; 10] = ["","SET k hello","SET k 10","SET k 10 EX 150","SET k 9223372036854775807","SET k -9223372036854775808","SET k ''","SET k 007","SET k ' 5'","SET k v PX 1"]
+const AFTER: [str; 7] = ["GET k","PTTL k","TTL k","STRLEN k","EXISTS k j","GET j","DBSIZE"]
+
+fn edges() -> std.Vec<str> {
+    let e: std.Vec<str> = std.Vec.new()
+    let x200 = std.text.repeat("x",200)
+    let n200 = std.text.repeat("N",200)
+    let many = std.text.repeat(" ab",60)
+    for c in ["PING","PING hi","PING a b","ping","ECHO x","ECHO","ECHO a b","SELECT 0","SELECT abc","SELECT","SELECT -1","SELECT 999",
+        "NOSUCH","NOSUCH a 'b\\x0d\\x0ac'","nosuch ${x200} y","${n200} a","NOSUCH${many}","''","AUTH x","AUTH default x","AUTH nobody x","AUTH a b c",
+        "DBSIZE","DBSIZE x","FLUSHALL","FLUSHALL ASYNC","FLUSHDB SYNC","FLUSHDB x","FLUSHALL SYNC x","CONFIG GET nosuchparameter"] { e.push(c.clone()) }
+    for c in ["GET","SET","DEL","UNLINK","EXISTS","TOUCH","TYPE","STRLEN","APPEND","INCR","DECR","INCRBY","DECRBY","GETSET","SETNX","SETEX","PSETEX","GETDEL","GETEX",
+        "GETRANGE","SETRANGE","MGET","MSET","MSETNX","EXPIRE","PEXPIRE","TTL","PTTL","PERSIST"] {
+            for rest in [""," k"," k 1"," k 1 2"," k 1 2 3"," k 1 2 3 4"] { e.push("${c}${rest}") }
+            let small = std.text.ascii_lower_str(c)
+            e.push("${small} k 1")
+        }
+    let nines = std.text.repeat("9",25)
+    for n in ["0","1","-1","10","100","007","+5","-0","''","' 1'","'1 '","abc","3.0","9223372036854775807","-9223372036854775808","9223372036854775808",
+        "-9223372036854775809",nines.clone(),"9223372036854775","9223372036854776"] {
+            for c in ["INCRBY","DECRBY","EXPIRE","PEXPIRE"] { e.push("${c} k ${n}") }
+            for o in ["EX","PX"] { e.push("SET k v ${o} ${n}"); e.push("GETEX k ${o} ${n}") }
+            for c in ["SETEX","PSETEX"] { e.push("${c} k ${n} v") }
+            e.push("GETRANGE k ${n} 3"); e.push("GETRANGE k 1 ${n}"); e.push("GETRANGE k -3 ${n}")
+            // Redis would try to make a value this long.
+            if n != "9223372036854775807" && n != "9223372036854775" && n != "9223372036854776" { e.push("SETRANGE k ${n} zz"); e.push("SETRANGE k ${n} ''") }
+            for o in ["NX","XX","GT","LT"] { e.push("EXPIRE k ${n} ${o}") }
+        }
+    let options = ["NX","XX","GET","KEEPTTL","EX","PX","100","bogus"]
+    for a in options {
+        e.push("SET k n ${a}"); e.push("EXPIRE k 50 ${a}"); e.push("GETEX k ${a}"); e.push("GETEX k ${a} 100")
+        for b in options {
+            e.push("SET k n ${a} ${b}"); e.push("EXPIRE k 50 ${a} ${b}"); e.push("SET k n ${a} ${b} 100"); e.push("SET k n ${a} 100 ${b}"); e.push("GETEX k EX 100 ${a} ${b}")
+        }
+    }
+    let every = ""
+    for b in 0u64..256 { std.text.push(mut every,escaped(b)) }
+    let long = std.text.repeat("x",50000)
+    for c in ["SET k n nx get ex 100","GETEX k PERSIST","GETEX k persist EX 1","EXPIRE k 200 GT","EXPIRE k 200 LT","EXPIRE k 50 XX GT","MGET k k no k","DEL k k no",
+        "EXISTS k k no","MSET k 1 k 2 j 3","MSET k 1 j","MSETNX j 1 k 2","MSETNX j 1 j 2","SET k ${every}","APPEND k '\\x00\\x0d\\x0a'","SET k ${long}"] { e.push(c.clone()) }
+    e
+}
+
+fn escaped(b: u64) -> str {
+    let digits = "0123456789abcdef"
+    "\\x${digits[b/16..b/16+1]}${digits[b%16..b%16+1]}"
+}
+
+// Whether a command sets a lifetime of 1 or 10 ms. A pause in either server could end it between two
+// replies, so the replies after it are compared once it has passed on both.
+fn brief(command: str) -> bool {
+    let words = std.text.split_whitespace(std.text.ascii_upper_str(command))
+    for i in 1..words.len() {
+        if words[i] != "1" && words[i] != "10" { continue }
+        if words[i-1] == "PX" { return true }
+        if i == 2 && (words[0] == "PEXPIRE" || words[0] == "PSETEX") { return true }
+    }
+    false
+}
+
+fn every_edge(protocol: u64, from: u64, to: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p: Pair| -> () {
+        let list = edges()
+        for i in from..to {
+            let state = STATES[i]
+            // Redis counts expired keys until its cleaner finds them; bcache never does.
+            let skipped = if std.text.contains(state," PX ") { "DBSIZE" } else { "" }
+            for e in list {
+                let start: std.Vec<str> = std.Vec.new()
+                start.push("FLUSHALL")
+                if state != "" { start.push(state.clone()) }
+                compare(mut p,"before",start)?
+                if skipped != "" { std.sys.Clock.sleep(std.time.millis(2)) }
+                let place = "on a key made by '${state}', after ${bcache.client.short(e)}"
+                if brief(e) {
+                    compare_but(mut p,place,[e.clone()],skipped)?
+                    std.sys.Clock.sleep(std.time.millis(13))
+                    compare_but(mut p,place,AFTER,skipped)?
+                } else {
+                    let all: std.Vec<str> = std.Vec.new()
+                    all.push(e.clone())
+                    for a in AFTER { all.push(a.clone()) }
+                    compare_but(mut p,place,all,skipped)?
+                }
+            }
+        }
+    })?
+}
+
+test "edge cases match Redis, first half, RESP2" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { every_edge(2,0,5)? }
+}
+
+test "edge cases match Redis, second half, RESP2" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { every_edge(2,5,10)? }
+}
+
+test "edge cases match Redis, first half, RESP3" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { every_edge(3,0,5)? }
+}
+
+test "edge cases match Redis, second half, RESP3" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { every_edge(3,5,10)? }
+}
+
+// ---- Long random mixes of commands, sent one, seven or sixty at a time ----
+
+pub fn pick(mut r: std.rand.Rng, from: [str]) -> str { from[r.below(from.len())].clone() }
+
+/// The shape with each of its words replaced, a capital by a random word of its kind.
+pub fn filled(mut r: std.rand.Rng, shape: str, word: |mut std.rand.Rng, str| -> str) -> str {
+    let words = std.Vec.new<str>()
+    for w in std.text.split(shape," ") {
+        words.push(word(mut r,w.clone()))
+    }
+    std.text.join(words," ")
+}
+
+fn key(mut r: std.rand.Rng) -> str { pick(mut r,["k0","k1","k2","k3","k4","k5","k6","k7","é","\\xff\\xfe"]) }
+
+fn keys(mut r: std.rand.Rng, most: u64) -> str {
+    let s = ""
+    for _ in 0..1+r.below(most) { std.text.push(mut s," ${key(mut r)}") }
+    s
+}
+
+fn value(mut r: std.rand.Rng) -> str {
+    match r.below(6) {
+        0 => "${r.range_i64(-50,51)}"
+        1 => "hello"
+        2 => "''"
+        3 => std.text.repeat("x",1+r.below(3000))
+        4 => { let s = ""; for _ in 0..9 { std.text.push(mut s,escaped(r.below(256))) }; s }
+        _ => "9223372036854775806"
+    }
+}
+
+fn cased(mut r: std.rand.Rng, name: str) -> str {
+    match r.below(3) {
+        0 => name.clone()
+        1 => std.text.ascii_lower_str(name)
+        _ => {
+            let rest = name[1..name.len()].clone()
+            "${name[0..1]}${std.text.ascii_lower_str(rest)}"
+        }
+    }
+}
+
+// The `at`th command of a mix. No two of the EXPIRE commands with a condition share a deadline.
+fn command(mut r: std.rand.Rng, at: u64) -> str {
+    let kind = r.below(28)
+    let k = key(mut r)
+    let v = value(mut r)
+    let (name,rest) = match kind {
+        0 => ("GET"," ${k}")
+        1 => ("SET"," ${k} ${v}")
+        2 => ("SET"," ${k} ${v} ${cased(mut r,pick(mut r,["EX","PX"]))} ${pick(mut r,["90000","60000"])}")
+        3 => {
+            let options = ["NX","XX","GET","KEEPTTL"]
+            r.shuffle(mut options)
+            let s = " ${k} ${v}"
+            for i in 0..1+r.below(3) { std.text.push(mut s," ${options[i]}") }
+            ("SET",s)
+        }
+        4 => ("DEL",keys(mut r,4))
+        5 => ("EXISTS",keys(mut r,4))
+        6 => ("MGET",keys(mut r,12))
+        7 => {
+            let s = ""
+            for _ in 0..1+r.below(5) { std.text.push(mut s," ${key(mut r)} ${value(mut r)}") }
+            ("MSET",s)
+        }
+        8 => (pick(mut r,["INCR","DECR"])," ${k}")
+        9 => (pick(mut r,["INCRBY","DECRBY"])," ${k} ${pick(mut r,["1","-7","9223372036854775807","-9223372036854775808","x"])}")
+        10 => ("APPEND"," ${k} ${v}")
+        11 => ("STRLEN"," ${k}")
+        12 => ("EXPIRE"," ${k} ${pick(mut r,["100","5000","0","-1"])}")
+        13 => ("EXPIRE"," ${k} ${501+at} ${pick(mut r,["NX","XX","GT","LT"])}")
+        14 => ("TTL"," ${k}")
+        15 => ("PTTL"," ${k}")
+        16 => ("PERSIST"," ${k}")
+        17 => ("GETSET"," ${k} ${v}")
+        18 => ("GETDEL"," ${k}")
+        19 => ("GETEX"," ${k}${pick(mut r,[""," PERSIST"," EX 500"])}")
+        20 => ("SETNX"," ${k} ${v}")
+        21 => ("TYPE"," ${k}")
+        22 => ("GETRANGE"," ${k} ${r.range_i64(-9,10)} ${r.range_i64(-9,10)}")
+        23 => (pick(mut r,["RENAME","RENAMENX","COPY","COPY"])," ${k} ${key(mut r)}${pick(mut r,[""," REPLACE"])}")
+        24 => ("INCRBYFLOAT"," ${k} ${pick(mut r,["1","-0.1","3.75","1e15","-2e-7","0x1p4","x"])}")
+        25 => (pick(mut r,["EXPIREAT","PEXPIREAT"])," ${k} ${pick(mut r,["1","0","-9","9223372036854775"])}${pick(mut r,[""," NX"," XX"," GT"," LT"])}")
+        26 => (pick(mut r,["EXPIRETIME","PEXPIRETIME"])," no")
+        _ => match r.below(4) {
+            0 => ("DBSIZE","")
+            1 => ("MSETNX"," ${k} ${v} ${key(mut r)} ${value(mut r)}")
+            2 => ("SETRANGE"," ${k} ${r.below(41)} ${v}")
+            _ => ("FLUSHALL","")
+        }
+    }
+    "${cased(mut r,name)}${rest}"
+}
+
+fn mixes(protocol: u64, seed: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p: Pair| -> () {
+        let r = std.rand.seeded(seed)
+        for round in 0u64..5 {
+            compare(mut p,"start",["FLUSHALL"])?
+            let at = 0u64
+            while at < 1500 {
+                let part: std.Vec<str> = std.Vec.new()
+                for _ in 0..[1u64,7,60][r.below(3)] { part.push(command(mut r,at)); at += 1 }
+                compare(mut p,"seed ${seed}, mix ${round}",part)?
+            }
+        }
+    })?
+}
+
+test "random mixes match Redis, RESP2" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { mixes(2,seed)? }
+}
+
+test "random mixes match Redis, RESP3" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { mixes(3,1000+seed)? }
+}
+
+// ---- Large values, long commands, and input that is not a command ----
+
+fn large(protocol: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p: Pair| -> () {
+        for size in [65535u64,65536,1048577,20000000] {
+            let v = std.text.repeat("v",size-1)
+            // One at a time, so that neither server waits for its replies to be read.
+            for c in ["FLUSHALL","SET k ${v}1","STRLEN k","GET k","GETRANGE k -3 -1","GETRANGE k 65530 65540","APPEND k tail","GETRANGE k -6 -1",
+                "SETRANGE k ${size+9} end","GETRANGE k -9 -1","STRLEN k","INCR k","MGET k no k","GETSET k ${v}2","LPUSH l ${v} b ${v}","LRANGE l 0 -1",
+                "LINDEX l -1","LREM l 1 ${v}","LLEN l","HSET h f ${v} ${v} g","HGET h f","HSTRLEN h f","HGET h ${v}","HGETALL h","SADD s ${v} b",
+                "SISMEMBER s ${v}","SREM s ${v}","SCARD s","ZADD z 1 ${v} 2 b","ZSCORE z ${v}","ZRANGE z 0 -1","ZRANK z b","MSET ${v} a b ${v}","GET ${v}",
+                "RENAME ${v} c","GET c","EXISTS ${v} b c","MULTI","SET t ${v}","GET t","ECHO ${v}","EXEC","GETDEL t","PING ${v}","SET k ${v} NX",
+                "SET k 1 ${v}","DEL k l h s z b c","DBSIZE"] { compare(mut p,"${size} bytes",[c.clone()])? }
+        }
+        let keys = std.text.repeat(" a b c d",50000)
+        for c in ["SET a 1","EXISTS${keys}","MGET${keys}","MSET${keys}","MSET${keys} e","DEL${keys}","RPUSH l${keys}","LLEN l","LRANGE l 0 -1",
+            "SADD s${keys}","HSET h${keys}","HGETALL h","DBSIZE"] { compare(mut p,"200,000 words",[c.clone()])? }
+    })?
+}
+
+test "large values and long commands match Redis, RESP2" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { large(2)? }
+}
+
+test "large values and long commands match Redis, RESP3" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { large(3)? }
+}
+
+test "input that is not a command is refused as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let ping = "*1\r\n$4\r\nPING\r\n"
+            let ones = std.text.repeat("1",70000)
+            for bad in ["*x\r\n","*1x\r\n","*+1\r\n","* 1\r\n","*01\r\n","*2147483648\r\n","*99999999999999999999\r\n","*1\r\n$$x\r\n","*1\r\n$-1\r\n",
+                "*1\r\n$+4\r\n","*1\r\n$04\r\n","*1\r\n$536870913\r\n","*1\r\n$99999999999999999999\r\n","*1\r\n:4\r\n","*1\r\nPING\r\n","*1\r\n\r\n","*1\r\n\nx\r\n",
+                "*1\r\n$\r\n","*2\r\n$4\r\nPING\r\n+x\r\n","*${ones}","*1\r\n$$${ones}","*0\r\n*-1\r\n*-9\r\n*x\r\n","\r\n\n \r\n${ping}\r\nPING\r\n*x\r\n"] {
+                    let data = "${ping}${bad}"
+                    let ours = bcache.client.talk(p.ports.0,data)?
+                    let theirs = bcache.client.talk(p.ports.1,data)?
+                    p.compared += 1
+                    if ours != theirs { p.differ.push("${bcache.client.short(bcache.client.show(data))}\n bcache ${ours}\n redis  ${theirs}") }
+                }
+        })?
+    }
+}
+
+test "array indexes use the text before a zero byte" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            compare(mut p,"index",["ARSET a 5 target","ARGET a 5","ARGET a 5\\x00x","ARGET a 5x","ARGET a \\x005","ARMGET a 5\\x00 6"])?
+        })?
+    }
+}
+
+test "lex infinity markers stop at zero while member bounds stay binary" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            compare(mut p,"lex",["ZADD z 0 a 0 a\\x00x 0 b","ZRANGEBYLEX z - +\\x00x","ZLEXCOUNT z -\\x00x +","ZRANGEBYLEX z - [a\\x00x","ZRANGEBYLEX z - +x"])?
+        })?
+    }
+}

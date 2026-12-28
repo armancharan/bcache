@@ -1,0 +1,10 @@
+/// Repeatable numbers for tests that try many cases.
+namespace tls
+
+/// The next number of a xorshift sequence whose state is never zero.
+priv fn test_draw(mut state: u64) -> u64 requires state != 0 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}

@@ -1,0 +1,261 @@
+// SORT, arrays, HyperLogLog and the geo commands answer as Redis does.
+// Groups that repeat and may be empty, or have a part that may, are left out, and so are characters given by number beside
+// other choices, and choices after an opening \b of the patterns: there the library in Redis misses some matches.
+namespace bcache.compat;
+
+const PLACED: [str; 4] = ["PING","GEOADD k 13.361389 38.115556 Palermo 15.087269 37.502669 Catania 2.349014 48.864716 Paris; ZADD out 1 old; PEXPIRE out 100000","SET k x; GEOADD out 1 2 a","ZADD k -5 a inf b -inf c 0 d 0.5 e 4503599627370495 f 4503599627370496 g 1e300 h"]
+fn geo_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for rest in [" k 0 9223372036854775807 b"," k 99999999999999999999 1 b"," k -0 4095 b"," k 0 -1e300 b"," k 9007199254740993 0 b"," k 1e15 0.3 b",""," k"," k 1 2"," k 1 2 a"," k 1 2 a 3"," k NX 1 2 a"," k XX 1 2 a"," k CH 1 2 Palermo"," k NX XX 1 2 a"," k nx ch 3 4 Palermo 5 6 new"," k NX NX NX"," k 181 2 a"," k 180 85.05112878 a -180 -85.05112878 b"," k 0 85.06 a"," k x 2 a"," k 1 x a"," k 1 2 a 200.123456789 90.5 b"," k inf 2 a"," k nan 2 a"," k 0 0 zero -0 -0 minus"," k 1e-300 1 a"] { out.push("GEOADD${rest}") }
+    for rest in [""," k"," k Palermo Catania none"," k a b c d e f g h"," none"," none a"] { out.push("GEOPOS${rest}"); out.push("GEOHASH${rest}") }
+    for rest in [""," k Palermo"," k Palermo Catania"," k Palermo Catania km"," k Palermo Catania MI"," k Palermo Catania ft"," k Palermo Catania yd"," k Palermo Catania m x"," k Palermo Palermo"," k Palermo none"," none a b"," none a b yd"," k a b"," k f g"] { out.push("GEODIST${rest}") }
+    for rest in [""," k FROMLONLAT 15 37"," k FROMLONLAT 15 37 BYRADIUS 200 km"," k FROMLONLAT 15 37 BYRADIUS 200 km ASC"," k FROMLONLAT 15 37 BYRADIUS 200 km DESC WITHDIST WITHHASH WITHCOORD"," k FROMLONLAT 15 37 BYBOX 400 400 km ASC WITHCOORD WITHDIST"," k FROMMEMBER Palermo BYRADIUS 200 km WITHDIST ASC"," k FROMMEMBER none BYRADIUS 200 km",
+        " k FROMMEMBER Palermo BYBOX 1 400 km ASC"," k FROMMEMBER Palermo FROMLONLAT 1 2 BYRADIUS 1 km"," k BYRADIUS 1 km BYBOX 1 1 km FROMLONLAT 1 1"," k FROMLONLAT 15 37 ASC DESC COUNT 5"," k BYRADIUS 200 km ASC DESC COUNT 5"," k FROMLONLAT 15 37 BYRADIUS -1 km"," k FROMLONLAT 15 37 BYRADIUS x km"," k FROMLONLAT 15 37 BYRADIUS 1 yd"," k FROMLONLAT 15 37 BYBOX -1 1 km"," k FROMLONLAT 15 37 BYBOX x 1 km"," k FROMLONLAT 15 37 BYBOX 1 x km",
+        " k FROMLONLAT 15 37 BYRADIUS 9000 km COUNT 1"," k FROMLONLAT 15 37 BYRADIUS 9000 km COUNT 2 DESC"," k FROMLONLAT 15 37 BYRADIUS 9000 km COUNT 0"," k FROMLONLAT 15 37 BYRADIUS 9000 km COUNT x"," k FROMLONLAT 15 37 BYRADIUS 9000 km COUNT"," k FROMLONLAT 15 37 BYRADIUS 9000 km ANY"," k FROMLONLAT 15 37 BYRADIUS 9000 km COUNT 1 ANY"," k FROMLONLAT 15 37 BYRADIUS 9000 km ASC STOREDIST",
+        " k FROMLONLAT 15 37 BYRADIUS inf km ASC"," k FROMLONLAT 15 37 BYRADIUS 0 km ASC"," k FROMMEMBER Palermo BYRADIUS 0 km"," k FROMLONLAT 190 37 BYRADIUS 1 km ASC"," k FROMLONLAT 0 0 BYRADIUS 30000 km ASC WITHHASH"," k FROMLONLAT 180 85 BYRADIUS 5000 km ASC"," none FROMMEMBER x BYRADIUS 200 km"," none FROMLONLAT 1 1 BYRADIUS 200 yd"," none FROMLONLAT 1 1 BYBOX 200 1 km"] { out.push("GEOSEARCH${rest}") }
+    for rest in [""," out k FROMLONLAT 15 37 BYRADIUS 200 km"," out k FROMLONLAT 15 37 BYRADIUS 200 km STOREDIST"," out k FROMLONLAT 15 37 BYBOX 900 400 mi STOREDIST COUNT 1"," out k FROMLONLAT 15 37 BYRADIUS 200 km WITHDIST"," out k FROMLONLAT 150 37 BYRADIUS 2 km"," k k FROMLONLAT 15 37 BYRADIUS 200 km"," out none FROMLONLAT 15 37 BYRADIUS 200 km"," out k BYRADIUS 200 km ASC DESC ASC"] { out.push("GEOSEARCHSTORE${rest}") }
+    for any in ["","_RO"] {
+        for rest in [""," k 15 37 200 km"," k 15 37 200 km ASC WITHDIST WITHCOORD WITHHASH"," k 15 37 200 km COUNT 1 DESC"," k 15 37 200 km STORE out"," k 15 37 200 km STOREDIST out"," k 15 37 200 km STORE a STOREDIST out"," k 15 37 200 km STORE out WITHDIST"," k 15 37 200 km STORE"," k 15 37 -1 km"," k 15 37 x km"," k 15 370 1 km"," none 15 37 200 km"," none 15 37 200 km STORE out"," k 15 37 200 km FROMMEMBER a"," k 15 37 1 yd"] { out.push("GEORADIUS${any}${rest}") }
+        for rest in [""," k Palermo 200 km ASC"," k Palermo 200 km WITHDIST DESC"," k none 200 km"," none Palermo 200 yd"," k Palermo x km"," k Palermo 200 km STORE out"," k Palermo 200 km STOREDIST k"," none a 1 km STORE out"] { out.push("GEORADIUSBYMEMBER${any}${rest}") }
+    }
+    for one in ["GEOADD k 1 2 a","GEOSEARCHSTORE out k FROMLONLAT 15 37 BYRADIUS 200 km","GEORADIUS k 1 2 3 km STORE a STOREDIST b","GEORADIUS k 1 2 3 km","GEORADIUS_RO k 1 2 3 km STORE a","SORT k","SORT k GET STORE BY STORE LIMIT STORE x STORE y STORE z","SORT_RO k STORE x","SORT k STORE"] { out.push("COMMAND GETKEYS ${one}") }
+    move out
+}
+fn place(mut r: std.rand.Rng) -> str {
+    match r.below(5) {
+        0 => "${r.range_i64(-179,179)}.${r.below(999999)} ${r.range_i64(-84,84)}.${r.below(999999)}",
+        1 => "${pick(mut r,["179","-179","178","-178"])}.${r.below(999999)} ${pick(mut r,["84","-84","0","-0","67"])}.${r.below(999999)}",
+        _ => "${10+r.below(4)}.${r.below(999999)} ${45+r.below(3)}.${r.below(999999)}",
+    }
+}
+fn searched(mut r: std.rand.Rng) -> str {
+    let from = if r.below(4) == 0 { "FROMMEMBER m${r.below(20)}" } else { "FROMLONLAT ${place(mut r)}" }
+    let unit = pick(mut r,["m","km","ft","mi"])
+    let size = pick(mut r,["1","10","100","1000","20000","0.5","1e5"])
+    let by = if r.below(2) == 0 { "BYRADIUS ${size}.${r.below(99)} ${unit}" } else { "BYBOX ${size} ${pick(mut r,["1","50","400","9000","1e6"])} ${unit}" }
+    if std.text.contains(size,"e") { by = "BYRADIUS ${size} ${unit}" }
+    "${from} ${by}"
+}
+fn placing(mut r: std.rand.Rng) -> str {
+    let k = pick(mut r,["k0","k1"])
+    match r.below(16) {
+        0 | 1 | 2 | 3 => { let out = "GEOADD ${k}${pick(mut r,[""," CH"," NX"," XX"])}"; for _ in 0..1+r.below(40) { out.push(" ${place(mut r)} m${r.below(300)}") }; move out },
+        4 => "GEOPOS ${k} m1 m${r.below(300)} m${r.below(300)}",
+        5 => "GEOHASH ${k} m1 m${r.below(300)} m${r.below(300)}",
+        6 | 7 => "GEODIST ${k} m${r.below(60)} m${r.below(60)} ${pick(mut r,["m","km","ft","mi"])}",
+        8 => "GEOSEARCHSTORE k2 ${k} ${searched(mut r)}${pick(mut r,[""," STOREDIST"," COUNT 5"," COUNT 3 STOREDIST DESC"])}",
+        9 => pick(mut r,["ZRANGE k2 0 -1 WITHSCORES","ZRANGE k0 0 -1 WITHSCORES","ZREM k1 m1 m2 m3","DEL k1"]),
+        10 => "GEORADIUS ${k} ${place(mut r)} ${1+r.below(3000)} km ASC${pick(mut r,[""," STORE k2"," STOREDIST k2"," WITHDIST"])}",
+        // Without an order, members come square by square.
+        11 => "GEOSEARCH ${k} ${searched(mut r)}",
+        12 => "GEOSEARCH ${k} ${searched(mut r)} COUNT ${1+r.below(9)} ANY",
+        _ => "GEOSEARCH ${k} ${searched(mut r)} ${pick(mut r,["ASC","DESC"])}${pick(mut r,[""," COUNT 5"," COUNT 1"])} WITHDIST WITHCOORD WITHHASH",
+    }
+}
+test "geo commands match Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,PLACED,geo_edges(),["TYPE out","ZRANGE out 0 -1 WITHSCORES","TTL out","ZRANGE k 0 -1 WITHSCORES","TYPE k","DBSIZE"])? }
+}
+test "geo commands match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,placing)? }
+}
+
+const SORTED: [str; 7] = ["PING","RPUSH k 3 1 2 10 -5 1; MSET w1 9 w2 8 w3 7 w10 6 w-5 5; RPUSH out old; PEXPIRE out 100000","SADD k 3 1 2 10; MSET w1 b w2 a w3 d w10 c; HSET h1 f 4 g x; HSET h2 f 3; HSET h3 f 2; HSET h10 f 1; SET out x","ZADD k 1 3 2 1 3 2; SET w1 x; SET w2 y; SET w3 z; HSET h1 f 1","RPUSH k b a c B A 10 9 '' ' '","SET k x","RPUSH k 1 2 3; RPUSH w1 x; SET h1 x; SET w2 5; HSET h2 f 5; HSET h3 f 3 g 1; HPEXPIRE h3 1 FIELDS 1 f; WAIT 1 5"]
+fn sort_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for rest in [""," k"," none"," k DESC"," k ALPHA"," k ALPHA DESC"," k ASC DESC ASC"," k LIMIT 0 2"," k LIMIT 1 2 DESC"," k LIMIT -5 2"," k LIMIT 2 -1"," k LIMIT 2 -9"," k LIMIT 100 1"," k LIMIT 0 0"," k LIMIT 9223372036854775807 9223372036854775807"," k LIMIT 1"," k LIMIT x 1"," k LIMIT 1 x",
+        " k BY w*"," k BY w* DESC"," k BY w* LIMIT 1 2"," k BY h*->f"," k BY h*->"," k BY h*->none"," k BY *"," k BY w"," k BY"," k GET #"," k GET # GET w*"," k GET w* GET h*->f GET none* GET fixed"," k GET"," k GET h*->"," k BY h*->f GET h*->f GET h*->g DESC"," k ALPHA BY h*->f GET #"," k OTHER"," k STORE"," k BY w*->f"," k ALPHA GET #*"," k GET ''"," k BY ''"] { out.push("SORT${rest}"); out.push("SORT_RO${rest}") }
+    for rest in [" k STORE out"," k STORE k"," k DESC LIMIT 0 2 STORE out"," k BY nosort STORE out"," k BY nosort DESC LIMIT 1 2 STORE out"," k BY w* GET # GET none* STORE out"," none STORE out"," k LIMIT 5 0 STORE out"," k STORE a STORE out"," k ALPHA STORE out"," k ALPHA BY none GET # STORE out"] { out.push("SORT${rest}"); out.push("SORT_RO${rest}") }
+    move out
+}
+fn sorting(mut r: std.rand.Rng) -> str {
+    let k = pick(mut r,["l","s","z","big"])
+    let one = "${r.below(400)}"
+    match r.below(14) {
+        0 => "RPUSH l ${one} ${r.below(50)} -${r.below(9)} ${r.below(9)}.5",
+        1 => "SADD s ${one} ${r.below(50)} ${r.below(9)}.25",
+        2 => { let out = "ZADD ${pick(mut r,["z","big"])}"; for _ in 0..40 { out.push(" ${r.below(50)} ${r.below(400)}") }; move out },
+        3 | 4 => { let i = r.below(400); "MSET w${i} ${r.below(30)} v${i} text${r.below(30)}" },
+        5 => "HSET h${r.below(400)} f ${r.below(30)} g ${one}",
+        6 => "SORT ${k} STORE to${pick(mut r,[""," DESC"," ALPHA"," BY w*"," GET v* GET h*->g"])} LIMIT ${r.below(20)} ${r.below(30)}",
+        7 => "LRANGE to 0 -1",
+        8 => "SORT ${pick(mut r,["l","z","big"])} BY nosort${pick(mut r,[""," DESC"])} LIMIT ${r.below(20)} ${r.below(30)} GET # GET v*",
+        9 => pick(mut r,["DEL l","DEL s","SREM s 1 2 3 4 5 6","LTRIM l 0 30","ZREMRANGEBYRANK z 0 5"]),
+        _ => "SORT ${k}${pick(mut r,[""," BY w*"," BY h*->f"," ALPHA"])}${pick(mut r,[""," DESC"])}${pick(mut r,[""," LIMIT 3 10"])}${pick(mut r,[""," GET #"," GET # GET v* GET h*->g"])}",
+    }
+}
+test "SORT matches Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,SORTED,sort_edges(),["TYPE out","LRANGE out 0 -1","TTL out","TYPE k","LLEN k","EXISTS w1 h1 h3","DBSIZE"])? }
+}
+test "SORT matches Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,sorting)? }
+}
+
+const LOGGED: [str; 5] = ["PING","PFADD k a b c; SET out x; PFADD j b c d; EXPIRE k 1000","SET k x; SET j HYLL","RPUSH k x; PFADD j a","SET k 'HYLL\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x80\\x7f'; SET j 'HYLL\\x01\\x00\\x00\\x00\\x05\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x7f\\xff'"]
+fn log_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for one in ["PFADD","PFADD k","PFADD k a","PFADD k ''","PFADD k z y x a","PFADD j","PFADD none a a a","PFCOUNT","PFCOUNT k","PFCOUNT j","PFCOUNT none","PFCOUNT k j","PFCOUNT none none","PFCOUNT j k none","PFMERGE","PFMERGE k","PFMERGE out k","PFMERGE new k j","PFMERGE new none","PFMERGE k j","PFMERGE j k","PFMERGE new new","COMMAND GETKEYS PFMERGE a b c","COMMAND GETKEYS PFCOUNT a b"] { out.push(one.clone()) }
+    move out
+}
+// Every byte of the text is compared, in each of its forms.
+fn logging(mut r: std.rand.Rng) -> str {
+    let k = pick(mut r,["k0","k1","k2"])
+    match r.below(12) {
+        0 | 1 | 2 | 3 => { let out = "PFADD ${k}"; for _ in 0..r.below(9) { out.push(" ${r.below(3000)}") }; move out },
+        4 | 5 => { let out = "PFADD ${k}"; for _ in 0..200 { out.push(" long-member-${r.below(9000000)}") }; move out },
+        6 => "PFCOUNT ${k}",
+        7 => "PFCOUNT k0 k1 k2",
+        8 => "PFMERGE ${k} ${pick(mut r,["k0","k1","k2","k3","k0 k1"])}",
+        9 => pick(mut r,["DEL k0","DEL k1","DEL k3","PFADD k3 one two","PFMERGE k3 k0 k1","PFMERGE k3 k3"]),
+        _ => "GET ${pick(mut r,["k0","k1","k2","k3"])}",
+    }
+}
+test "HyperLogLog matches Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,LOGGED,log_edges(),["TYPE out","GET k","GET j","GET out","GET new","GET none","TTL k","PFCOUNT k","GET k","DBSIZE"])? }
+}
+test "HyperLogLog matches Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,logging)? }
+}
+
+const LINED: [str; 6] = ["PING","ARSET k 0 a b c; ARSET k 10 7; ARSET k 18446744073709551614 last; PEXPIRE k 100000","ARINSERT k 1 2.5 -3 x 0x10 1e3 1.0 '' 9223372036854775807; ARSEEK k 3","SET k x","ARRING k 4 a b c d e f; ARDEL k 1","ARSET k 5 x; ARSEEK k 18446744073709551615"]
+fn array_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for name in ["ARGET","ARMGET","ARDEL"] { for rest in [""," k"," k 0"," k 1"," k 10"," k 18446744073709551614"," k 18446744073709551615"," k 18446744073709551616"," k -1"," k -0"," k +1"," k 01"," k -02"," k -01"," k ' 1'"," k '1 '"," k x"," k ''"," k 0 1 2 3 0"," k 0 x"," none 0"," none x"," none 0 1"] { out.push("${name}${rest}") } }
+    for rest in [""," k"," k 0"," k 0 v"," k 1 v w"," k 3 v w"," k 18446744073709551614 v"," k 18446744073709551614 v w"," k 18446744073709551613 v w"," k 18446744073709551612 v w x"," k 18446744073709551615 v"," k x v"," k 100 ''"," new 7 a b"] { out.push("ARSET${rest}") }
+    for rest in [""," k"," k 0"," k 0 v"," k 0 v 1"," k 0 v 0 w"," k 5 v x w"," k 5 v 5 w 6 x"," new 9 a 3 b"] { out.push("ARMSET${rest}") }
+    for rest in [""," k 0"," k 0 1"," k 1 0"," k 0 1 2"," k 0 18446744073709551614"," k 0 1 10 20"," k x 1"," k 0 1 x 2"," k 3 9"," none 0 1"," none x 1"] { out.push("ARDELRANGE${rest}") }
+    for rest in [""," k 0"," k 0 5"," k 5 0"," k 9 12"," k 0 1000000"," k 18446744073709551610 18446744073709551614"," k 0 18446744073709551614"," k x 1"," k 1 x"," none 0 2"," none 0 x"] { out.push("ARGETRANGE${rest}") }
+    for rest in [""," k 0"," k 0 5"," k 5 0"," k 0 18446744073709551614"," k 18446744073709551614 0"," k 0 100 LIMIT 2"," k 100 0 limit 2"," k 0 100 LIMIT 0"," k 0 100 LIMIT -1"," k 0 100 LIMIT x"," k 0 100 LIMIT"," k 0 100 COUNT 2"," k 0 100 LIMIT 1 2"," none 0 1"," k x 1"] { out.push("ARSCAN${rest}") }
+    for what in ["SUM","min","MAX","AND","OR","XOR","USED","MATCH","MATCH a","MATCH 7","MATCH a b","SUM a","AVG",""] { for range in ["k 0 100","k 100 0","none 0 1","k 0 18446744073709551614"] { out.push("AROP ${range} ${what}") } }
+    for rest in [""," k"," k v"," k v w x"," new a b"] { out.push("ARINSERT${rest}") }
+    for rest in [""," k 3"," k 3 v"," k 3 v w x y"," k 0 v"," k -1 v"," k x v"," k 100 v"," k 5 v"," k 2 a b c"," k 4 a"," k 9 a"," new 2 a b c"] { out.push("ARRING${rest}") }
+    for rest in [""," k"," k 0"," k 5"," k 18446744073709551615"," k 18446744073709551614"," k 18446744073709551616"," k x"," none 5"," none x"] { out.push("ARSEEK${rest}") }
+    for rest in [""," k"," k 0"," k 2"," k 3 REV"," k 100"," k 100 rev"," k -1"," k x"," k 2 x"," k 2 REV x"," none 2"," none x"," k 0 x"," k 1000001"] { out.push("ARLASTITEMS${rest}") }
+    for name in ["ARLEN","ARCOUNT","ARNEXT"] { for rest in [""," k"," none"," k x"] { out.push("${name}${rest}") } }
+    for one in ["ARINFO","ARINFO none","ARINFO k x","ARINFO none x","ARINFO k FULL x"] { out.push(one.clone()) }
+    for rest in [" k - + GLOB *"," k - + GLOB **"," k - + GLOB ''"," k - + GLOB ?",""," k - +"," k - + EXACT a"," k + - EXACT a WITHVALUES"," k 0 10 MATCH ''"," k 0 10 MATCH A NOCASE"," k - + GLOB '[a-b]*'"," k - + GLOB '[A-B]*' NOCASE"," k - + RE '^[a-b]$'"," k - + RE '^[A-B]$' NOCASE WITHVALUES LIMIT 1"," k - + RE '[0-9]' MATCH 5 AND"," k - + RE '[0-9]' MATCH 5 AND OR"," k - + RE ''"," k - + RE"," k - + LIMIT 0 EXACT a"," k - + LIMIT x EXACT a"," k - + LIMIT"," k - + WITHVALUES"," k x + EXACT a"," k - x EXACT a"," none - + EXACT a"," none - + RE '('"," k - + FOO a"," k 18446744073709551615 + EXACT a"] { out.push("ARGREP${rest}") }
+    for one in ["COPY k new","RENAME k new","OBJECT ENCODING k","SCAN 0 TYPE array","APPEND k x","GET k","LPUSH k x","SORT k"] { out.push(one.clone()) }
+    move out
+}
+const TEXTS: [str; 12] = ["''","a","ab","abc","'foo bar'","'x.y_z-1'","'line\\x0abreak'","ABC","'  '","'a+b*c'","'\\xff\\x80'","12345"]
+fn piece(mut r: std.rand.Rng, deep: u64) -> str {
+    let atom = if deep < 3 && r.below(4) == 0 { let more = ""; for i in 0..1+r.below(3) { if i > 0 && r.below(2) == 0 { more.push("|") }; more.push(piece(mut r,deep+1)) }; return "(${pick(mut r,["","","?:"])}${more})" }
+        else { pick(mut r,["a","b","c","A","1",".","x","\\x5cw","\\x5cW","\\x5cd","\\x5cD","\\x5cs","\\x5cS","[abc]","[^abc]","[a-c0-3]","[[:alpha:]]","[^[:digit:]]","[[:punct:]x]","\\x5c.","\\x5c+","\\x5cn","[]a]","[a-]","_"," ","o","f"]) }
+    if deep > 0 { return "${atom}${pick(mut r,["","","","+","{2}"])}" }
+    let often = pick(mut r,["","","","","","*","+","?","{2}","{1,2}","{0,1}","{,2}","{1,}"])
+    "${atom}${often}"
+}
+fn expression(mut r: std.rand.Rng) -> str {
+    if r.below(12) == 0 { return pick(mut r,["(","a)","[","[a","a**","a+*","a{","a{1","a{}","a{x}","a{2,1}","a{256}","a{1,256}","a{300,1}","\\x5c","(?","(?x)a","(?i)ab|C","(?i:A)b","(?-i)a","a|*b","|a","a|","()","(|a)","\\x5c1","(a)\\x5c1","(a)\\x5c2","[b-a]","[[.a.]]","[[=a=]]","[[:foo:]]","[[:alpha]","[a-c-e]","\\x5cx{zz}","\\x5cx{41","\\x5cQa+b\\x5cE","\\x5cba","a\\x5cb","\\x5c<b","r\\x5c>","\\x5cBo","^$","$$a","(?#note)a","a+?b","x*?c","(?:a|b)??c","\\x5cx41","\\x5cx{62}c","x\\x5cx41","((((((a))))))","(ab|c)+","(a[0-9])*x","(?:ab){2}","(a|b){1,3}c","([a-c][0-9]?)+$$"]) }
+    let either = r.below(3) == 0
+    let s = if either { "" } else { pick(mut r,["","","","^","\\x5cb","\\x5c<"]) }
+    for i in 0..1+r.below(4) { if i > 0 && either && r.below(2) == 0 { s.push("|") }; s.push(piece(mut r,0)) }
+    s.push(pick(mut r,["","","","$","\\x5cb","\\x5c>"]))
+    move s
+}
+fn grepping(mut r: std.rand.Rng) -> str {
+    if r.below(10) == 0 { return "ARSET k0 ${r.below(20)} ${pick(mut r,TEXTS)} ${pick(mut r,TEXTS)} ${pick(mut r,TEXTS)}" }
+    "ARGREP k0 - + RE '${expression(mut r)}'${pick(mut r,[""," NOCASE"," WITHVALUES"])}"
+}
+fn spot_for(mut r: std.rand.Rng) -> str {
+    match r.below(12) { 0 => "${r.below(1000000)}", 1 => "${18446744073709551614-r.below(50)}", 2 | 3 => "${r.below(6)*4096+r.below(9)}", 4 => "${r.below(3000)}", _ => "${r.below(60)}" }
+}
+fn thing(mut r: std.rand.Rng) -> str {
+    match r.below(9) { 0 => pick(mut r,["''","1.5","-0.25","3.0","1e5","nan","inf","0x1F","9223372036854775807","-9223372036854775808","12345678901234567890","007","'a b'","\\xff\\x00"]), 1 => { let s = ""; for _ in 0..r.below(400) { s.push("y") }; "z${s}" }, 2 => "word-${r.below(50)}", _ => "${r.range_i64(-500,500)}" }
+}
+fn lining(mut r: std.rand.Rng) -> str {
+    let k = pick(mut r,["k0","k1"])
+    let a = spot_for(mut r)
+    let b = spot_for(mut r)
+    match r.below(30) {
+        0 | 1 | 2 => { let s = "ARSET ${k} ${r.below(3000)}"; for _ in 0..1+r.below(80) { s.push(" ${thing(mut r)}") }; move s },
+        3 | 4 => { let s = "ARMSET ${k}"; for _ in 0..1+r.below(30) { s.push(" ${spot_for(mut r)} ${thing(mut r)}") }; move s },
+        5 | 6 => { let s = "ARINSERT ${k}"; for _ in 0..1+r.below(30) { s.push(" ${thing(mut r)}") }; move s },
+        7 | 8 => { let s = "ARRING ${k} ${1+r.below(50)}"; for _ in 0..1+r.below(20) { s.push(" ${thing(mut r)}") }; move s },
+        9 => "ARDEL ${k} ${a} ${b} ${spot_for(mut r)}",
+        10 => "ARDELRANGE ${k} ${a} ${b}",
+        11 => "ARDELRANGE ${k} ${r.below(100)} ${r.below(100)} ${r.below(3000)} ${r.below(3000)}",
+        12 => "ARSEEK ${k} ${a}",
+        13 => pick(mut r,["DEL k0","DEL k1","COPY k0 k1 REPLACE","COPY k1 k0 REPLACE","RENAME k0 k1","EXPIRE k0 1000"]),
+        14 | 15 => "ARGETRANGE ${k} ${r.below(3000)} ${r.below(3000)}",
+        16 | 17 => "ARSCAN ${k} ${a} ${b}${pick(mut r,[""," LIMIT 3"," LIMIT 100"])}",
+        18 => "ARSCAN ${k} 0 18446744073709551614",
+        19 => "ARSCAN ${k} 18446744073709551614 0 LIMIT ${1+r.below(300)}",
+        20 | 21 => "AROP ${k} ${a} ${b} ${pick(mut r,["AND","OR","XOR","USED","MIN","MAX","MATCH 7","SUM"])}",
+        22 => "ARMGET ${k} ${a} ${b} ${spot_for(mut r)}",
+        23 => "ARLASTITEMS ${k} ${r.below(200)}${pick(mut r,[""," REV"])}",
+        24 => "ARGREP ${k} - + ${pick(mut r,["EXACT 7","MATCH 4","GLOB '*-3*'","RE '^[0-9]+$'","MATCH 1 MATCH 2 AND","RE 5 EXACT 6"])} WITHVALUES",
+        25 => "ARLEN ${k}", 26 => "ARCOUNT ${k}", 27 => "ARNEXT ${k}",
+        _ => "ARGET ${k} ${a}",
+    }
+}
+test "arrays match Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,LINED,array_edges(),["TYPE k","ARSCAN k 0 18446744073709551614","ARLEN k","ARCOUNT k","ARNEXT k","TTL k","ARSCAN new 0 100","ARNEXT new","DBSIZE"])? }
+}
+test "arrays match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,lining)? }
+}
+test "the regular expressions of ARGREP match those of Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,grepping)? }
+}
+
+test "PFCOUNT changes a watched key only when caching the estimate" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            compare(mut p,"estimate",["PFADD h a b","WATCH h","PFCOUNT h","MULTI","PING","EXEC","WATCH h","PFCOUNT h","MULTI","PING","EXEC"])?
+        })?
+    }
+}
+
+test "ARGREP GLOB NOCASE orders original range endpoints and preserves bracket escapes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [
+                    ("ARSET ranges 0 m", ":1\r\n"),
+                    ("ARGREP ranges - + GLOB '[Z-a]' NOCASE", "*0\r\n"),
+                    ("ARGREP ranges - + GLOB '[A-Z]' NOCASE", "*1\r\n:0\r\n"),
+                    ("ARGREP ranges - + GLOB '[A-Z]'", "*0\r\n"),
+                    ("ARSET escaped 0 a A", ":2\r\n"),
+                    ("ARGREP escaped - + GLOB '[\\x5cA]' NOCASE", "*1\r\n:1\r\n"),
+                    ("ARGREP escaped 0 0 GLOB '[\\x5cA]' NOCASE", "*0\r\n"),
+                    ("ARGREP escaped - + GLOB '[A]' NOCASE", "*2\r\n:0\r\n:1\r\n"),
+                    ("ARGREP escaped - + GLOB '\\x5cA' NOCASE", "*2\r\n:0\r\n:1\r\n"),
+                    ("ARGREP escaped - + GLOB '[\\x5cA]' EXACT a NOCASE AND", "*1\r\n:1\r\n")
+                ])?
+            }
+            compare(mut p, "input retained", ["ARGET ranges 0", "ARGET escaped 1"])?
+        })?
+    }
+}
+
+test "SORT ALPHA counts each lookup of a repeated weight key" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[
+                    ("CONFIG SET notify-keyspace-events ''","+OK\r\n"),
+                    ("RPUSH repeated a a a",":3\r\n"),("SET w_a 1","+OK\r\n"),
+                    ("CONFIG RESETSTAT","+OK\r\n"),
+                    ("SORT repeated BY w_* ALPHA","*3\r\n$$1\r\na\r\n$$1\r\na\r\n$$1\r\na\r\n")
+                ])?
+                let stats = bcache.client.ask(mut c,"INFO stats")?
+                assert bcache.client.number_in(stats,"keyspace_hits")? == 4
+                assert bcache.client.number_in(stats,"keyspace_misses")? == 0
+                bcache.client.expect(mut c,[
+                    ("RPUSH mixed a a m m f f w w",":8\r\n"),
+                    ("HSET h_a weight one",":1\r\n"),("HSET h_f other one",":1\r\n"),("SET h_w one","+OK\r\n"),
+                    ("CONFIG RESETSTAT","+OK\r\n"),
+                    ("SORT_RO mixed BY h_*->weight ALPHA","*8\r\n")
+                ])?
+                let mixed = bcache.client.ask(mut c,"INFO stats")?
+                assert bcache.client.number_in(mixed,"keyspace_hits")? == 7
+                assert bcache.client.number_in(mixed,"keyspace_misses")? == 2
+            }
+            compare(mut p,"sorted weights",["SORT_RO repeated BY w_* ALPHA"])?
+        })?
+    }
+}

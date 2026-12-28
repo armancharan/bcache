@@ -1,0 +1,192 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+///
+/// Private keys in PKCS#8 that a password protects (RFC 5958 §3), as `openssl genpkey -aes256` and `openssl pkcs8 -topk8`
+/// write them: PBES2 (RFC 8018 §6.2) of PBKDF2 with HMAC-SHA-256, 384 or 512 and AES-CBC. Nothing older: no DES, no SHA-1,
+/// no MD5, no `Proc-Type` headers. A wrong password and a damaged file cannot be told apart, and both are `EncryptedKey`.
+/// Tests: key_unlock_tests.blood.
+namespace tls
+
+priv const UNLOCK_PBES2: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d]
+priv const UNLOCK_PBKDF2: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c]
+/// hmacWithSHA256, 384 and 512 are this and 9, 10 or 11.
+priv const UNLOCK_HMAC: [u8; 7] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02]
+/// aes128-CBC, 192 and 256 are this and 2, 22 or 42.
+priv const UNLOCK_AES: [u8; 8] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01]
+/// A file that asks for more is refused, so that it cannot keep a server from starting.
+priv const UNLOCK_MOST: u64 = 10_000_000
+
+/// PBKDF2 (RFC 8018 §5.2).
+priv fn pbkdf2_into(hash: HashAlg, password: [u8], salt: [u8], rounds: u64, mut out: [u8]) requires rounds > 0 {
+    let n: u64 = hash.len()
+    let at: u64 = 0
+    let index: u32 = 1
+    while at < out.len {
+        let first = std.bytes.Bytes.new()
+        first.push_bytes(salt)
+        push_be16(mut first, (index >> 16).to_u16())
+        push_be16(mut first, (index & 0xffff).to_u16())
+        let u: [u8; 64] = [0; 64]
+        let sum: [u8; 64] = [0; 64]
+        let next: [u8; 64] = [0; 64]
+        defer { zeroize_bytes(mut u); zeroize_bytes(mut sum); zeroize_bytes(mut next) }
+        hmac_into(hash, password, first.view_of(), mut u[0..n])
+        for i in 0..n { sum[i] = u[i] }
+        for _ in 1..rounds {
+            hmac_into(hash, password, u[0..n], mut next[0..n])
+            for i in 0..n { u[i] = next[i]; sum[i] = sum[i] ^ next[i] }
+        }
+        let len: u64 = if out.len - at < n { out.len - at } else { n }
+        for i in 0..len { out[at + i] = sum[i] }
+        at += len
+        index += 1
+    }
+}
+
+/// Twice `a` in AES's field.
+priv fn aes_double(a: u8) -> u8 { ((a.to_u32() << 1) ^ ((a >> 7).to_u32() * 0x11b)).to_u8() }
+priv fn aes_times(a: u8, by: u8) -> u8 {
+    let (r, x): (u8, u8) = (0, a)
+    for i in 0..4u32 {
+        if (by.to_u32() >> i) & 1 == 1 { r = r ^ x }
+        x = aes_double(x)
+    }
+    r
+}
+/// The substitution of AES and its inverse (FIPS 197 §5.1.1), worked out: 3 generates the field, so its powers and those of
+/// its inverse run through all pairs that multiply to one.
+priv fn aes_tables(mut forth: [u8; 256], mut back: [u8; 256]) {
+    let (p, q): (u8, u8) = (1, 1)
+    for _ in 0..255u64 {
+        p = p ^ aes_double(p)
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        if q & 0x80 != 0 { q = q ^ 0x09 }
+        let s: u8 = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4)) ^ 0x63
+        forth[p.to_u64()] = s
+        back[s.to_u64()] = p
+    }
+    forth[0] = 0x63
+    back[0x63] = 0
+}
+
+/// AES-CBC backwards (FIPS 197 §5.3, SP 800-38A §6.2) without its padding (RFC 8018 §6.1.1): None when there is none that is right.
+/// It looks things up by secret bytes, which other programs on the machine might time: it runs once for each reading of a file.
+priv fn aes_cbc_open(key: [u8], iv: [u8], sealed: [u8]) -> Option<Vec<u8>>
+    requires (key.len == 16 || key.len == 24 || key.len == 32) && iv.len == 16 {
+    if sealed.len == 0 || sealed.len % 16 != 0 { return .None }
+    let forth: [u8; 256] = [0; 256]
+    let back: [u8; 256] = [0; 256]
+    aes_tables(mut forth, mut back)
+    let turns: u64 = key.len / 4 + 6
+    let words: [u8; 240] = [0; 240]
+    defer zeroize_bytes(mut words)
+    for i in 0..key.len { words[i] = key[i] }
+    let round: u8 = 1
+    let at: u64 = key.len
+    while at < 16 * (turns + 1) {
+        let t: [u8; 4] = [words[at - 4], words[at - 3], words[at - 2], words[at - 1]]
+        if at % key.len == 0 {
+            t = [forth[t[1].to_u64()] ^ round, forth[t[2].to_u64()], forth[t[3].to_u64()], forth[t[0].to_u64()]]
+            round = aes_double(round)
+        } else if key.len == 32 && at % 32 == 16 {
+            t = [forth[t[0].to_u64()], forth[t[1].to_u64()], forth[t[2].to_u64()], forth[t[3].to_u64()]]
+        }
+        for i in 0..4u64 { words[at + i] = words[at + i - key.len] ^ t[i] }
+        at += 4
+    }
+    let out = Vec.with_capacity<u8>(sealed.len)
+    let from: u64 = 0
+    while from < sealed.len {
+        let s: [u8; 16] = [0; 16]
+        for i in 0..16u64 { s[i] = sealed[from + i] ^ words[16 * turns + i] }
+        let turn: u64 = turns
+        while turn > 0 {
+            turn -= 1
+            let m: [u8; 16] = [0; 16]
+            for c in 0..4u64 { for r in 0..4u64 { m[4 * ((c + r) % 4) + r] = back[s[4 * c + r].to_u64()] } }
+            for i in 0..16u64 { m[i] = m[i] ^ words[16 * turn + i] }
+            if turn > 0 {
+                for c in 0..4u64 {
+                    let a: [u8; 4] = [m[4 * c], m[4 * c + 1], m[4 * c + 2], m[4 * c + 3]]
+                    for r in 0..4u64 {
+                        m[4 * c + r] = aes_times(a[r], 14) ^ aes_times(a[(r + 1) % 4], 11) ^ aes_times(a[(r + 2) % 4], 13) ^ aes_times(a[(r + 3) % 4], 9)
+                    }
+                }
+            }
+            s = m
+            zeroize_bytes(mut m)
+        }
+        for i in 0..16u64 { out.push(s[i] ^ (if from == 0 { iv[i] } else { sealed[from - 16 + i] })) }
+        zeroize_bytes(mut s)
+        from += 16
+    }
+    let pad: u64 = out[out.len() - 1].to_u64()
+    let good: bool = pad >= 1 && pad <= 16
+    if good { for i in 0..pad { if out[out.len() - 1 - i].to_u64() != pad { good = false } } }
+    if !good { std.crypto.Wipe.wipe_in_place(mut out); return .None }
+    for i in 0..pad { out[out.len() - 1] = 0; let _ = out.try_pop() }
+    .Some(out)
+}
+
+/// The PKCS#8 key inside an EncryptedPrivateKeyInfo, not yet looked at.
+priv fn key_unlock(der: [u8], password: [u8]) -> Vec<u8> fails { ServerConfigError } {
+    try {
+        let r: DerReader = DerReader.new(der)
+        let all: DerReader = r.enter(r.expect(der, DER_SEQUENCE)?)?
+        r.finish()?
+        let how: DerReader = all.enter(all.expect(der, DER_SEQUENCE)?)?
+        let sealed: [u8] = span_bytes(der, all.expect(der, DER_OCTET_STRING)?.body)
+        all.finish()?
+        if !unlock_is(der, how.expect(der, DER_OID)?, UNLOCK_PBES2, .None) { fail ServerConfigError.UnsupportedKey }
+        let two: DerReader = how.enter(how.expect(der, DER_SEQUENCE)?)?
+        how.finish()?
+        let derive: DerReader = two.enter(two.expect(der, DER_SEQUENCE)?)?
+        let cipher: DerReader = two.enter(two.expect(der, DER_SEQUENCE)?)?
+        two.finish()?
+        if !unlock_is(der, derive.expect(der, DER_OID)?, UNLOCK_PBKDF2, .None) { fail ServerConfigError.UnsupportedKey }
+        let p: DerReader = derive.enter(derive.expect(der, DER_SEQUENCE)?)?
+        derive.finish()?
+        let salt: [u8] = span_bytes(der, p.expect(der, DER_OCTET_STRING)?.body)
+        let rounds: u64 = der_u64(der, p.expect(der, DER_INTEGER)?)?
+        let said: u64 = if p.peek(der) == .Some(DER_INTEGER) { der_u64(der, p.expect(der, DER_INTEGER)?)? } else { 0 }
+        // Without a name it would be SHA-1.
+        if p.done() { fail ServerConfigError.UnsupportedKey }
+        let prf: DerReader = p.enter(p.expect(der, DER_SEQUENCE)?)?
+        p.finish()?
+        let named: DerItem = prf.expect(der, DER_OID)?
+        der_null(der, prf.expect(der, DER_NULL)?)?
+        prf.finish()?
+        let hash: HashAlg = if unlock_is(der, named, UNLOCK_HMAC, .Some(9)) { HashAlg.Sha256 } else if unlock_is(der, named, UNLOCK_HMAC, .Some(10)) { HashAlg.Sha384 } else if unlock_is(der, named, UNLOCK_HMAC, .Some(11)) { HashAlg.Sha512 } else { fail ServerConfigError.UnsupportedKey }
+        let aes: DerItem = cipher.expect(der, DER_OID)?
+        let iv: [u8] = span_bytes(der, cipher.expect(der, DER_OCTET_STRING)?.body)
+        cipher.finish()?
+        let n: u64 = if unlock_is(der, aes, UNLOCK_AES, .Some(2)) { 16 } else if unlock_is(der, aes, UNLOCK_AES, .Some(22)) { 24 } else if unlock_is(der, aes, UNLOCK_AES, .Some(42)) { 32 } else { fail ServerConfigError.UnsupportedKey }
+        if iv.len != 16 || (said != 0 && said != n) { fail cfg_bad_pem() }
+        if rounds == 0 || rounds > UNLOCK_MOST { fail ServerConfigError.UnsupportedKey }
+        let key: [u8; 32] = [0; 32]
+        defer zeroize_bytes(mut key)
+        pbkdf2_into(hash, password, salt, rounds, mut key[0..n])
+        aes_cbc_open(key[0..n], iv, sealed) ?? fail ServerConfigError.EncryptedKey
+    } catch {
+        BadDer { .. } => fail cfg_bad_pem()
+        err => fail err
+    }
+}
+/// Whether an object identifier is `want`, with one more byte when `last` is there.
+priv fn unlock_is(der: [u8], item: DerItem, want: [u8], last: Option<u8>) -> bool {
+    let have: [u8] = span_bytes(der, item.body)
+    if last is .Some(b) { have.len == want.len + 1 && have[0..want.len].eq(want) && have[want.len] == b } else { have.eq(want) }
+}
+
+/// `ServerKey.from_pem` for a key that may be encrypted with `password`. A key in the clear is read as well.
+pub fn ServerKey.from_locked_pem(pem: [u8], password: [u8]) -> ServerKey fails { ServerConfigError } {
+    let parsed = cfg_key_pem_any(pem, password.len > 0)?
+    defer std.crypto.Wipe.wipe_in_place(mut parsed.0)
+    if !(parsed.1 is CfgKeyFormat.Locked) { return cfg_key_of(parsed.0.view_of(), parsed.1)? }
+    let inner: Vec<u8> = key_unlock(parsed.0.view_of(), password)?
+    defer std.crypto.Wipe.wipe_in_place(mut inner)
+    // One wrong password in 256 leaves padding that looks right, and then no key behind it.
+    if inner.len() < 2 || inner[0] != DER_SEQUENCE { fail ServerConfigError.EncryptedKey }
+    try { cfg_pkcs8(inner.view_of())? } catch { ServerConfigError.BadPem => fail ServerConfigError.EncryptedKey, err => fail err }
+}

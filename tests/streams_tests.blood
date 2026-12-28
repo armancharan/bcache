@@ -1,0 +1,701 @@
+// Streams against a real Redis: every option and error, long random mixes, and the memory they count for.
+// Each side reads its own clock, so ids are spelled out and times get some slack.
+namespace bcache.streams;
+
+const SLACK: i64 = 4000;
+
+fn whole(s: str) -> Option<i64> {
+    if s.len < 2 || std.text.byte(s,0) != 58 { return .None }
+    try { .Some(std.text.parse_i64(s[1..s.len()])?) } catch { _ => .None }
+}
+
+enum NodeCounts { Same, AllowFewerAfterDeletes }
+
+// Two replies are alike when only the times in them differ, and those by little.
+// Redis does not always join its index nodes again after removals, so it may count more nodes than we do.
+fn alike(command: str, a: str, b: str, nodes: NodeCounts) -> bool {
+    if a == b { return true }
+    let name = std.text.ascii_upper_str(command)
+    // What a reader claims comes with how long it waited, before how often it was handed out.
+    let pending = std.text.starts_with(name,"XPENDING ") || (std.text.starts_with(name,"XREADGROUP ") && std.text.contains(name," CLAIM "))
+    if !pending && !std.text.starts_with(name,"XINFO ") { return false }
+    let x: std.Vec<str> = std.Vec.new()
+    let y: std.Vec<str> = std.Vec.new()
+    for s in std.text.split(a,"\r\n") { x.push(s.clone()) }
+    for s in std.text.split(b,"\r\n") { y.push(s.clone()) }
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i] == y[i] { continue }
+        let .Some(m) = whole(x[i]) else { return false }
+        let .Some(n) = whole(y[i]) else { return false }
+        if nodes is .AllowFewerAfterDeletes && i > 1 && x[i-1] == "radix-tree-nodes" && 0 < m && m < n { continue }
+        let timed = if pending { i > 1 && !std.text.starts_with(x[i-1],":") && !std.text.starts_with(x[i-1],"*") }
+            else { (m > 1000000000000 && n > 1000000000000) || (i > 0 && (x[i-1] == "idle" || x[i-1] == "inactive")) }
+        if !timed || m < 0 || n < 0 || m-n > SLACK || n-m > SLACK { return false }
+    }
+    true
+}
+
+fn compare(mut p: bcache.compat.Pair, place: str, nodes: NodeCounts, commands: [str]) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let data = bcache.client.frames(commands)
+    bcache.client.send(p.ours,data)?
+    bcache.client.send(p.theirs,data)?
+    for c in commands {
+        let a = bcache.client.read(mut p.ours)?
+        let b = bcache.client.read(mut p.theirs)?
+        p.compared += 1
+        if a.view_of() == b.view_of() { continue }
+        let x = bcache.client.show(a.view_of())
+        let y = bcache.client.show(b.view_of())
+        if alike(c,x,y,nodes) || bcache.compat.same(c,a.view_of(),b.view_of()) { continue }
+        let at = 0u64
+        while at < x.len && at < y.len && std.text.byte(x,at) == std.text.byte(y,at) { at += 1 }
+        let from = if at > 40 { at-40 } else { 0 }
+        let mine = x[from..if x.len() > from+60 { from+60 } else { x.len() }].clone()
+        let other = y[from..if y.len() > from+60 { from+60 } else { y.len() }].clone()
+        p.differ.push("${if place.len() > 90 { place[0..90].clone() } else { place.clone() }}: ${bcache.client.short(c)}\n bcache ${mine}\n redis  ${other}")
+    }
+}
+
+const STATES: [str; 9] = [
+    "PING",
+    "SET k text",
+    "XADD k 5-5 a 1",
+    "XADD k 1-1 a 1; XADD k 1-2 b 2 c 3; XADD k 2-0 a 1; XADD k 7-7 '' ''; XADD k 300-1 a 9",
+    "XADD k 1-1 a 1; XDEL k 1-1",
+    "XADD k 18446744073709551615-18446744073709551615 a 1",
+    "XGROUP CREATE k g 0 MKSTREAM; XGROUP CREATECONSUMER k g c",
+    "XADD k 1-1 a 1; XADD k 1-2 b 2; XADD k 2-0 a 3; XADD k 7-7 d 4; XGROUP CREATE k g 0; XGROUP CREATE k h 0; XREADGROUP GROUP g c COUNT 3 STREAMS k >; XREADGROUP GROUP h c COUNT 2 STREAMS k >; XCLAIM k g d 0 1-2; XCLAIM k g c 0 2-0 IDLE 100000",
+    "XADD k 1-1 a 1; XADD k 1-2 b 2; XADD k 2-0 a 3; XADD k 7-7 d 4; XGROUP CREATE k g 0; XREADGROUP GROUP g c STREAMS k >; XACK k g 1-1; XDEL k 1-2 7-7; EXPIRE k 1000",
+]
+
+const LOOKS: [str; 13] = ["TYPE k","XLEN k","XRANGE k - +","XINFO STREAM k","XINFO STREAM k FULL","XINFO GROUPS k","XINFO CONSUMERS k g","XPENDING k g","XPENDING k g - + 10","TTL k","TYPE j","XRANGE j - +","DBSIZE"]
+
+const IDS: [str; 24] = ["-","+","$$",">","*","0","0-0","0-1","1","1-1","1-2","1-*","2-0","5-5","7-7","300-1","18446744073709551615","18446744073709551615-18446744073709551615","18446744073709551616","1-","-1","1-1-1","(1-1","''"]
+
+fn joined(mut out: std.Vec<str>, start: str, ends: [str]) { for e in ends { out.push("${start}${e}") } }
+
+fn add_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for i in IDS { if i != "*" { out.push("XADD k ${i} f v") } }
+    joined(mut out,"XADD k ",["NOMKSTREAM 400-0 f v","nomkstream 400-0 f v","400-0 f","400-0","400-0 f v g","NOMKSTREAM","MAXLEN","MAXLEN 2","MAXLEN 2 400-0","MAXLEN 2 400-0 f v","maxlen = 2 400-0 f v","MAXLEN ~ 2 400-0 f v",
+        "MAXLEN = 400-0 f v","MAXLEN ~ 400-0 f v","MAXLEN 0 400-0 f v","MAXLEN -1 400-0 f v","MAXLEN x 400-0 f v","MAXLEN 99999999999999999999 400-0 f v","MAXLEN ~ 2 LIMIT 1 400-0 f v","MAXLEN ~ 0 LIMIT 0 400-0 f v","MAXLEN 2 LIMIT 1 400-0 f v","MAXLEN = 2 LIMIT 1 400-0 f v",
+        "MAXLEN ~ 2 LIMIT -1 400-0 f v","MAXLEN ~ 2 LIMIT x 400-0 f v","MAXLEN ~ 2 LIMIT 400-0 f v","LIMIT 5 400-0 f v","MINID 2 400-0 f v","MINID = 2-0 400-0 f v","MINID ~ 2-0 400-0 f v","MINID ~ 2 LIMIT 1 400-0 f v","MINID x 400-0 f v","MINID - 400-0 f v","MINID + 400-0 f v","MINID 1-* 400-0 f v",
+        "MINID 500 400-0 f v","MAXLEN 2 MINID 2 400-0 f v","MINID 2 MAXLEN 2 400-0 f v","MAXLEN 1 MAXLEN 2 400-0 f v","MAXLEN 1 NOMKSTREAM 400-0 f v","KEEPREF MAXLEN 1 400-0 f v","DELREF MAXLEN 1 400-0 f v","ACKED MAXLEN 1 400-0 f v","MAXLEN 1 DELREF 400-0 f v","MAXLEN 1 ACKED 400-0 f v","MAXLEN 1 KEEPREF DELREF 400-0 f v","DELREF 400-0 f v","KEEPREF 400-0 f v",
+        "400-0 f v f v '' '' f w","1-* f v","300-* f v","400-* f v","18446744073709551615-* f v","MAXLEN 1 0-0 f v","MAXLEN 1 1-1 f v","BOGUS 400-0 f v","5 NOMKSTREAM v","400-0 MAXLEN 2","400-00 f v","0400-0 f v"])
+    joined(mut out,"XTRIM k ",["","MAXLEN","MAXLEN 2","MAXLEN 0","maxlen 1","MAXLEN = 2","MAXLEN ~ 2","MAXLEN ~ 0","MAXLEN ~ 0 LIMIT 1","MAXLEN ~ 0 LIMIT 0","MAXLEN ~ 0 LIMIT 1000","MAXLEN 2 LIMIT 1","MAXLEN = 2 LIMIT 1","MAXLEN ~ 2 LIMIT","MAXLEN ~ 2 LIMIT -1","MAXLEN ~ 2 LIMIT x","MAXLEN -1","MAXLEN x","MAXLEN 100","MAXLEN =","MAXLEN ~",
+        "MINID 2","MINID 2-0","MINID = 1-2","MINID ~ 1-2","MINID ~ 500","MINID 500","MINID 0","MINID -","MINID +","MINID *","MINID x","MINID $$","MINID 18446744073709551615-18446744073709551615","BOGUS 1","NOMKSTREAM MAXLEN 1","MAXLEN 1 NOMKSTREAM","MAXLEN 1 MINID 1","LIMIT 1","KEEPREF MAXLEN 1","MAXLEN 1 KEEPREF","MAXLEN 1 DELREF","MAXLEN 0 ACKED","MAXLEN 1 ACKED","MINID 7 DELREF","MINID 7 ACKED","MAXLEN 1 BOGUS","MAXLEN 1 DELREF ACKED","MAXLEN ~ 0 DELREF","MAXLEN ~ 0 ACKED"])
+    out.push("XADD k"); out.push("XADD"); out.push("XTRIM"); out.push("XTRIM k")
+    out
+}
+
+fn read_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for i in IDS {
+        out.push("XRANGE k ${i} +"); out.push("XRANGE k - ${i}"); out.push("XREVRANGE k ${i} -"); out.push("XREVRANGE k + ${i}")
+        if i != "''" { out.push("XRANGE k (${i} +"); out.push("XRANGE k - (${i}"); out.push("XREVRANGE k (${i} (0") }
+        out.push("XREAD STREAMS k ${i}"); out.push("XDEL k ${i}"); out.push("XDEL k ${i} 1-1 1-1"); out.push("XSETID k ${i}")
+    }
+    joined(mut out,"XRANGE k - + ",["","COUNT","COUNT 0","COUNT 1","count 2","COUNT -1","COUNT x","COUNT 99999999999999999999","COUNT 9223372036854775807","COUNT 1 COUNT 2","BOGUS","COUNT 1 x","WITHSCORES 1"])
+    joined(mut out,"XREVRANGE k + - ",["COUNT 1","COUNT 0","COUNT 3","COUNT -1","COUNT x","COUNT","BOGUS 1"])
+    joined(mut out,"XREAD ",["","STREAMS","STREAMS k","STREAMS k k 0","STREAMS k 0","streams k 0","STREAMS k k 0 1-1","STREAMS k none 0 0","STREAMS none 0","STREAMS none k $$ +","STREAMS none +","COUNT 1 STREAMS k 0","COUNT 0 STREAMS k 0","COUNT -1 STREAMS k 0","COUNT x STREAMS k 0","COUNT STREAMS k 0","COUNT 1 COUNT 2 STREAMS k 0",
+        "MAXCOUNT 1 STREAMS k 0","MAXCOUNT 3 COUNT 2 STREAMS k k 0 0","MAXCOUNT 1 COUNT 2 STREAMS k 0","MAXCOUNT 0 STREAMS k 0","MAXCOUNT x STREAMS k 0","MAXCOUNT","BLOCK 1 STREAMS k $$","BLOCK 1 STREAMS k 0","BLOCK 1 STREAMS none 0","BLOCK 1 STREAMS k 18446744073709551615","BLOCK -1 STREAMS k 0","BLOCK x STREAMS k 0","BLOCK 99999999999999999999 STREAMS k 0","BLOCK STREAMS k 0","COUNT 2 BLOCK 1 STREAMS k 1","BLOCK 1 COUNT 2 STREAMS k 1","NOACK STREAMS k 0","GROUP g c STREAMS k 0","BOGUS STREAMS k 0","COUNT 1 k 0","CLAIM 1 STREAMS k 0"])
+    joined(mut out,"XSETID k ",["400-0 ENTRIESADDED 10","400-0 ENTRIESADDED 0","400-0 ENTRIESADDED 1","400-0 ENTRIESADDED -1","400-0 ENTRIESADDED x","400-0 ENTRIESADDED","400-0 MAXDELETEDID 3-0","400-0 MAXDELETEDID 400-0","400-0 MAXDELETEDID 401-0","400-0 MAXDELETEDID x","400-0 MAXDELETEDID","400-0 ENTRIESADDED 10 MAXDELETEDID 3-0","400-0 maxdeletedid 3-0 entriesadded 10","400-0 BOGUS","400-0 BOGUS 1","1-0 ENTRIESADDED 9 MAXDELETEDID 0-0"])
+    for refs in [""," KEEPREF"," DELREF"," ACKED"," BOGUS"] {
+        joined(mut out,"XDELEX k${refs} IDS ",["1 1-1","2 1-1 7-7","1 1-1 1-2","2 1-1","0","0 1-1","-1 1-1","x 1-1","3 1-1 1-1 9-9","1 x","1 1","1 18446744073709551615"])
+        joined(mut out,"XACKDEL k g${refs} IDS ",["1 1-1","2 1-1 7-7","1 1-1 1-2","2 1-1","0","x 1-1","3 1-1 1-1 9-9","1 x","4 1-1 1-2 2-0 7-7"])
+    }
+    joined(mut out,"",["XDELEX k","XDELEX k IDS","XDELEX k 1-1","XDELEX k 1 1-1 KEEPREF","XDELEX k IDS 1 1-1 DELREF","XDELEX k KEEPREF DELREF IDS 1 1-1","XACKDEL k","XACKDEL k g","XACKDEL k none IDS 1 1-1","XACKDEL k g IDS 1 1-1 ACKED","XLEN","XLEN k k","XLEN none","XRANGE","XRANGE k","XRANGE k -","XREVRANGE k +","XDEL","XDEL k","XDEL none 1-1","XDEL none x","XDEL k 1-1 x","XDEL k 1-1 1-2 2-0 7-7 300-1 5-5","XSETID","XSETID k","XSETID none 1-1","XSETID none x"])
+    out
+}
+
+fn group_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for i in IDS {
+        joined(mut out,"",["XGROUP CREATE k n ${i}","XGROUP SETID k g ${i}","XREADGROUP GROUP g c STREAMS k ${i}","XACK k g ${i}","XPENDING k g ${i} + 10","XPENDING k g - ${i} 10","XCLAIM k g z 0 ${i}","XAUTOCLAIM k g z 0 ${i}","XCLAIM k g z 0 1-1 LASTID ${i}"])
+        if i != "''" { out.push("XPENDING k g (${i} (7 10"); out.push("XAUTOCLAIM k g z 0 (${i}") }
+    }
+    joined(mut out,"XGROUP ",["","HELP","help","HELP x","BOGUS","BOGUS k g","CREATE","CREATE k","CREATE k g","CREATE k g 0","CREATE k n $$","create k n 1-1","CREATE k n 0 MKSTREAM","CREATE j n 0 MKSTREAM","CREATE j n 0","CREATE k n 0 BOGUS","CREATE j n 0 MKSTREAM MKSTREAM","CREATE j n 0 MKSTREAM MKSTREAM ENTRIESREAD 1","CREATE k n 0 ENTRIESREAD 1 ENTRIESREAD 1","CREATE j n 0 ENTRIESREAD 1 ENTRIESREAD 1","CREATE k n x MKSTREAM MKSTREAM MKSTREAM MKSTREAM","SETID k g 0 ENTRIESREAD 1 ENTRIESREAD 1","SETID k zz 0 ENTRIESREAD 1 ENTRIESREAD 1","CREATE k n 0 ENTRIESREAD","CREATE k n 0 ENTRIESREAD 2","CREATE k n 0 ENTRIESREAD -1","CREATE k n 0 ENTRIESREAD -2","CREATE k n 0 ENTRIESREAD x","CREATE k n 0 ENTRIESREAD 100","CREATE j n x MKSTREAM","CREATE j n $$ MKSTREAM ENTRIESREAD 0","CREATE k '' 0",
+        "SETID","SETID k g","SETID k g 0","SETID k g $$","SETID k none 0","SETID none g 0","SETID k g 0 ENTRIESREAD 1","SETID k g 0 ENTRIESREAD -1","SETID k g 0 ENTRIESREAD -7","SETID k g 0 ENTRIESREAD x","SETID k g 0 MKSTREAM","SETID k g 0 BOGUS 1","SETID k g 1-1 ENTRIESREAD 999",
+        "DESTROY","DESTROY k","DESTROY k g","DESTROY k none","DESTROY none g","DESTROY k g x","CREATECONSUMER k g","CREATECONSUMER k g c","CREATECONSUMER k g new","CREATECONSUMER k none c","CREATECONSUMER none g c","CREATECONSUMER k g ''","DELCONSUMER k g","DELCONSUMER k g c","DELCONSUMER k g d","DELCONSUMER k g none","DELCONSUMER k none c","DELCONSUMER none g c"])
+    joined(mut out,"XREADGROUP ",["","GROUP g c","GROUP g c STREAMS k","GROUP g c STREAMS k >","group g new streams k >","GROUP g c COUNT 1 STREAMS k >","GROUP g c COUNT 0 STREAMS k >","GROUP g c COUNT -5 STREAMS k >","GROUP g c COUNT x STREAMS k >","GROUP g c NOACK STREAMS k >","GROUP g new NOACK COUNT 1 STREAMS k >","GROUP g c NOACK STREAMS k 0","GROUP g c BLOCK 1 STREAMS k >","GROUP g c BLOCK 1 STREAMS k 0","GROUP g c BLOCK -1 STREAMS k >","GROUP none c STREAMS k >","GROUP g c STREAMS none >","GROUP g c STREAMS k none > >","GROUP g c STREAMS k k > >","GROUP g c STREAMS k k > 0","GROUP g c STREAMS k k 0 >","GROUP g c STREAMS k","GROUP g c STREAMS k k >",
+        "COUNT 1 STREAMS k > x x","STREAMS k > a b c","COUNT 1 GROUP g c STREAMS k >","GROUP g STREAMS k >","GROUP g d STREAMS k 0","GROUP g d STREAMS k 1-2","GROUP g c COUNT 1 STREAMS k 0","GROUP g c COUNT 1 STREAMS k 1-1","GROUP g c MAXCOUNT 1 STREAMS k k > 0","GROUP g c MAXCOUNT 2 STREAMS k k 0 0","GROUP g c BOGUS STREAMS k >","GROUP g c GROUP h c STREAMS k >","GROUP g '' STREAMS k >"])
+    joined(mut out,"XACK ",["","k","k g","k g 1-1","k g 1-1 1-1 1-2","k g 1-1 x","k none 1-1","none g 1-1","none g x","k g 9-9","k g 1-1 1-2 2-0 7-7"])
+    joined(mut out,"XPENDING ",["","k","k none","none g","k g -","k g - +","k g - + 0","k g - + -1","k g - + 1","k g - + x","k g - + 10 c","k g - + 10 none","k g - + 1 c","k g - + 10 c x","k g IDLE","k g IDLE 0","k g IDLE 0 - + 10","k g IDLE 50000 - + 10","k g IDLE 50000 - + 10 c","k g IDLE 999999999 - + 10","k g IDLE x - + 10","k g IDLE -5 - + 10","k g BOGUS 1 - + 10","k g idle 0 - + 1 d","k g IDLE 0 - + 10 c x","none g - + 10","k none - + 10","k g + - 10","k g 1-2 2 10","k g (1-1 (2-0 10","k g (18446744073709551615-18446744073709551615 + 10","k g - (0 10","k g (- + 10"])
+    joined(mut out,"XCLAIM ",["","k g z 0","k g z 0 1-1","k g new 0 1-1 1-2 2-0 9-9","k g z 50000 1-1 1-2 2-0","k g z 999999999 1-1","k g z -1 1-1","k g z x 1-1","k none z 0 1-1","none g z 0 1-1","none g z 0 x","k g z 0 1-1 JUSTID","k g z 0 1-1 justid 1-2","k g z 0 1-1 x","k g z 0 1-1 IDLE 100000","k g z 0 1-1 IDLE -1","k g z 0 1-1 IDLE x","k g z 0 1-1 IDLE","k g z 0 1-1 TIME 1000","k g z 0 1-1 TIME x","k g z 0 1-1 TIME -5","k g z 0 1-1 TIME 99999999999999","k g z 0 1-1 RETRYCOUNT 7","k g z 0 1-1 RETRYCOUNT -1","k g z 0 1-1 RETRYCOUNT x","k g z 0 1-1 RETRYCOUNT",
+        "k g z 0 7-7 FORCE","k g z 0 7-7 FORCE JUSTID","k g z 0 9-9 FORCE","k g z 0 1-1 7-7 FORCE RETRYCOUNT 3 IDLE 100000 JUSTID","k g z 0 1-1 LASTID 9-9","k g z 0 1-1 LASTID 1-0","k g z 0 1-1 LASTID","k g z 0 1-1 BOGUS","k g c 0 1-1","k g d 0 1-2 1-2","k g z 0 1-1 IDLE 5 TIME 5 FORCE LASTID 3-3 RETRYCOUNT 0"])
+    joined(mut out,"XAUTOCLAIM ",["","k g z 0","k g z 0 0","k g z 0 0 COUNT 1","k g z 0 0 COUNT 2","k g z 0 0 COUNT 0","k g z 0 0 COUNT -1","k g z 0 0 COUNT x","k g z 0 0 COUNT","k g z 0 0 COUNT 99999999999999999999","k g z 0 0 COUNT 1000000000000000000","k g z 0 0 JUSTID","k g z 0 0 JUSTID COUNT 1","k g z 0 0 BOGUS","k g z 50000 0","k g z 999999999 0","k g z 999999999 0 COUNT 1","k g z x 0","k g z -1 0","k none z 0 0","none g z 0 0","k g z 0 1-2","k g z 0 (1-2","k g z 0 9-9","k g c 0 0","k g new 0 - COUNT 100"])
+    joined(mut out,"XINFO ",["","HELP","HELP x","BOGUS","BOGUS k","STREAM","STREAM k","stream k","STREAM none","STREAM k BOGUS","STREAM k FULL","STREAM k FULL COUNT","STREAM k FULL COUNT 1","STREAM k FULL COUNT 0","STREAM k FULL COUNT -1","STREAM k FULL COUNT x","STREAM k FULL BOGUS 1","STREAM k FULL COUNT 1 x","STREAM none FULL","GROUPS","GROUPS k","GROUPS none","GROUPS k x","CONSUMERS","CONSUMERS k","CONSUMERS k g","CONSUMERS k none","CONSUMERS none g","CONSUMERS k g x"])
+    out
+}
+
+// Commands of other kinds on a stream, and stream commands inside transactions.
+fn key_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    joined(mut out,"",["GET k","APPEND k x","INCR k","GETRANGE k 0 1","SETRANGE k 0 x","STRLEN k","MGET k k","SET k x GET","SET k x NX","SET k x XX","SET k x","GETSET k x","GETDEL k","GETEX k PERSIST","HSET k a 1","HGETALL k","SADD k a","SMEMBERS k","LPUSH k a","LRANGE k 0 -1","ZADD k 1 a","ZRANGE k 0 -1","SUNIONSTORE j k",
+        "RENAME k j","RENAMENX k j","RENAME k k","TYPE k","EXPIRE k 0","EXPIRE k 100","PEXPIRE k 100000","PERSIST k","DEL k","DEL k k j","UNLINK k","TOUCH k","EXISTS k k","KEYS *","SCAN 0","SCAN 0 TYPE stream","SCAN 0 TYPE STREAM","SCAN 0 TYPE string","RANDOMKEY","FLUSHALL","FLUSHDB","OBJECT ENCODING none","OBJECT","OBJECT ENCODING","OBJECT ENCODING k k"])
+    out
+}
+
+// Shows several differences, where the check in bcache.compat shows only the first.
+fn first_few(p: bcache.compat.Pair) needs { std.test.Asserts } {
+    for i in 0..p.differ.len() { if i < 12 { bcache.client.same("difference",p.differ[i],"") } }
+}
+
+fn edges_on(protocol: u64, before: str, commands: [str], after: [str]) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.compat.both(protocol,|mut p: bcache.compat.Pair| -> () {
+        for state in STATES {
+            for e in commands {
+                let all: std.Vec<str> = std.Vec.new()
+                all.push("FLUSHALL")
+                for one in std.text.split(state,"; ") { all.push(one.clone()) }
+                if before != "" { for one in std.text.split(before,"; ") { all.push(one.clone()) } }
+                all.push(e.clone())
+                for a in after { all.push(a.clone()) }
+                compare(mut p,"${bcache.client.short(e)}, on ${state}",.Same,all)?
+            }
+        }
+        first_few(p)
+    })?
+}
+
+test "adding and trimming match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,"",add_edges(),LOOKS)? }
+}
+
+test "reading and deleting match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,"",read_edges(),LOOKS)? }
+}
+
+test "groups match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,"",group_edges(),LOOKS)? }
+}
+
+test "other commands on streams match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,"",key_edges(),LOOKS)? }
+}
+
+test "transactions notice changes to a stream as Redis does" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let all: std.Vec<str> = std.Vec.new()
+        for e in ["XNACK k g FAIL IDS 1 1-1","XNACK k g FAIL IDS 1 9-9","XNACK k g FATAL FORCE IDS 1 1-1","XNACK k g SILENT IDS 1 1-2","XCFGSET k IDMP-MAXSIZE 5","XCFGSET k IDMP-MAXSIZE 100","XIDMPRECORD k p i 1-1","XIDMPRECORD k p i 5-5",
+            "XREADGROUP GROUP g c CLAIM 0 STREAMS k >","XREADGROUP GROUP g c CLAIM 1000000 STREAMS k >","XREADGROUP GROUP g new CLAIM 0 COUNT 1 STREAMS k >"] { all.push(e.clone()) }
+        // XGROUP and XINFO HELP are long and say nothing new here.
+        for list in [add_edges(),read_edges(),group_edges(),key_edges()] {
+            for e in list { if !std.text.contains(std.text.ascii_upper_str(e)," HELP") { all.push(e.clone()) } }
+        }
+        // The first EXEC depends on the watch alone; the second is refused for a wrong command.
+        edges_on(2+seed%2,"WATCH k",all,["MULTI","XADD k 500-1 a 1","XLEN k","XREAD COUNT 1 STREAMS k 0","XRANGE k + -","EXEC","WATCH k","MULTI","XADD k 501-1 a 1","XADD k 1","EXEC","XLEN k"])?
+    }
+}
+
+// ---- Long random mixes ----
+
+fn stream_key(mut r: std.rand.Rng) -> str { bcache.compat.pick(mut r,["k0","k0","k0","k1","k1","k2"]) }
+fn group_name(mut r: std.rand.Rng) -> str { bcache.compat.pick(mut r,["g","g","g","h","none"]) }
+fn user_name(mut r: std.rand.Rng) -> str { bcache.compat.pick(mut r,["a","a","b","c"]) }
+fn refs(mut r: std.rand.Rng) -> str { bcache.compat.pick(mut r,[""," KEEPREF"," DELREF"," ACKED"]) }
+
+// An ID near the ones in use by command number `at`, often a recent one.
+fn near(mut r: std.rand.Rng, at: u64) -> str {
+    let back = if r.below(3) == 0 { r.below(at+2) } else { r.below(60) }
+    let ms = if back > at { at+3 } else { at-back }
+    match r.below(4) { 0 => "${ms}", 1 => "${ms}-${r.below(3)}", _ => "${ms}-0" }
+}
+fn several(mut r: std.rand.Rng, at: u64, most: u64) -> str {
+    let s = ""
+    for _ in 0..1+r.below(most) { std.text.push(mut s," ${near(mut r,at)}") }
+    s
+}
+fn count(mut r: std.rand.Rng) -> str { if r.below(8) == 0 { "" } else { " COUNT ${r.below(30)}" } }
+fn bound(mut r: std.rand.Rng, at: u64, open: str) -> str {
+    match r.below(5) { 0 | 1 => open.clone(), 2 => "(${near(mut r,at)}", _ => near(mut r,at) }
+}
+fn trimming(mut r: std.rand.Rng, at: u64) -> str {
+    let by = if r.below(2) == 0 { "MAXLEN" } else { "MINID" }
+    let to = if by == "MAXLEN" { "${r.below(500)}" } else { near(mut r,if at > 200 { at-200 } else { 0 }) }
+    let how = match r.below(4) { 0 => "", 1 => "=", 2 => "~", _ => "~~" }
+    if how == "~~" { "${by} ~ ${to} LIMIT ${r.below(400)}" } else { "${by} ${how} ${to}" }
+}
+
+fn stream_command(mut r: std.rand.Rng, at: u64) -> str {
+    let k = stream_key(mut r)
+    let g = group_name(mut r)
+    let u = user_name(mut r)
+    match r.below(40) {
+        n if n <= 12 => {
+            let s = "${bcache.compat.cased(mut r,"XADD")} ${k}"
+            if r.below(12) == 0 { std.text.push(mut s," NOMKSTREAM") }
+            if r.below(12) == 0 { std.text.push(mut s," ${trimming(mut r,at)}${refs(mut r)}") }
+            std.text.push(mut s,match r.below(12) { 0 => " ${at}-*", 1 => " ${near(mut r,at)}", 2 => " ${at}-${r.below(300)}", _ => " ${at}-0" })
+            if r.below(3) > 0 { std.text.push(mut s," name value${at} size ${r.range_i64(-3,300)}") }
+            else { for _ in 0..1+r.below(5) { std.text.push(mut s," ${bcache.compat.field(mut r)} ${bcache.compat.field(mut r)}") } }
+            if r.below(40) == 0 { std.text.push(mut s," long ${std.text.repeat("x",r.below(6000))}") }
+            s
+        }
+        13 => "XTRIM ${k} ${trimming(mut r,at)}${refs(mut r)}"
+        14 => "XDEL ${k}${several(mut r,at,6)}"
+        15 => { let n = 1+r.below(4); let s = "XDELEX ${k}${refs(mut r)} IDS ${n}"; for _ in 0..n { std.text.push(mut s," ${near(mut r,at)}") }; s }
+        16 => { let n = 1+r.below(4); let s = "XACKDEL ${k} ${g}${refs(mut r)} IDS ${n}"; for _ in 0..n { std.text.push(mut s," ${near(mut r,at)}") }; s }
+        17 | 18 => "XRANGE ${k} ${bound(mut r,at,"-")} ${bound(mut r,at,"+")}${count(mut r)}"
+        19 => "XREVRANGE ${k} ${bound(mut r,at,"+")} ${bound(mut r,at,"-")}${count(mut r)}"
+        20 => "XREAD${count(mut r)} STREAMS ${k} ${stream_key(mut r)} ${near(mut r,at)} ${bcache.compat.pick(mut r,["0","+","$$"])}"
+        21 => "XLEN ${k}"
+        22 => if r.below(4) == 0 { "XSETID ${k} ${near(mut r,at)} ENTRIESADDED ${r.below(20000)} MAXDELETEDID ${near(mut r,at)}" } else { "XSETID ${k} ${near(mut r,at)}" }
+        23 | 24 => match r.below(12) {
+            0 => "XGROUP DESTROY ${k} ${g}"
+            1 => "XGROUP DELCONSUMER ${k} ${g} ${u}"
+            2 | 3 => "XGROUP CREATECONSUMER ${k} ${g} ${u}"
+            4 => "XGROUP SETID ${k} ${g} ${near(mut r,at)}"
+            5 => "XGROUP SETID ${k} ${g} ${near(mut r,at)} ENTRIESREAD ${r.below(2000)}"
+            6 => "XGROUP CREATE ${k} g $$ MKSTREAM"
+            7 => "XGROUP CREATE ${k} h ${near(mut r,at)}"
+            _ => "XGROUP CREATE ${k} ${bcache.compat.pick(mut r,["g","h"])} 0 MKSTREAM"
+        }
+        25 | 26 | 27 | 28 => "XREADGROUP GROUP ${g} ${u}${count(mut r)}${if r.below(9) == 0 { " NOACK" } else { "" }} STREAMS ${k} >"
+        29 => "XREADGROUP GROUP ${g} ${u}${count(mut r)} STREAMS ${k} ${near(mut r,at)}"
+        30 | 31 => "XACK ${k} ${g}${several(mut r,at,8)}"
+        32 => "XPENDING ${k} ${g}"
+        33 => "XPENDING ${k} ${g}${if r.below(2) == 0 { " IDLE 50000" } else { "" }} ${bound(mut r,at,"-")} ${bound(mut r,at,"+")} ${r.below(20)}${if r.below(2) == 0 { " ${u}" } else { "" }}"
+        34 | 35 => "XCLAIM ${k} ${g} ${u} ${bcache.compat.pick(mut r,["0","50000"])}${several(mut r,at,6)}${bcache.compat.pick(mut r,[""," IDLE 100000"," FORCE"," JUSTID"," FORCE IDLE 100000 RETRYCOUNT 4"," LASTID ${near(mut r,at)}"])}"
+        36 => "XAUTOCLAIM ${k} ${g} ${u} ${bcache.compat.pick(mut r,["0","50000"])} ${bound(mut r,at,"-")}${if r.below(2) == 0 { " COUNT ${1+r.below(20)}" } else { "" }}${if r.below(3) == 0 { " JUSTID" } else { "" }}"
+        37 => "XINFO STREAM ${k}${if r.below(3) == 0 { " FULL COUNT ${r.below(12)}" } else { "" }}"
+        38 => bcache.compat.pick(mut r,["XINFO GROUPS ${k}","XINFO CONSUMERS ${k} ${g}"])
+        _ => match r.below(30) {
+            0 => "DEL ${k}"
+            1 => if r.below(2) == 0 { "RENAME ${k} ${stream_key(mut r)}" } else { "COPY ${k} ${stream_key(mut r)} REPLACE" }
+            2 => "EXPIRE ${k} 1000"
+            3 => "PERSIST ${k}"
+            4 => "SCAN 0 TYPE stream MATCH ${k} COUNT 1000"
+            _ => "TYPE ${k}"
+        }
+    }
+}
+
+const LONG: u64 = 16000;
+
+// Eight seeds of 16,000 commands each.
+test "long random stream mixes match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2+seed%2,|mut p: bcache.compat.Pair| -> () {
+            let r = std.rand.seeded(seed)
+            compare(mut p,"start",.Same,["FLUSHALL"])?
+            let at = 0u64
+            while at < LONG {
+                let part: std.Vec<str> = std.Vec.new()
+                for _ in 0..[1u64,7,60][r.below(3)] {
+                    part.push(if r.below(60) == 0 { bcache.compat.command(mut r,at) } else { stream_command(mut r,at) })
+                    at += 1
+                }
+                if r.below(20) == 0 { for k in ["k0","k1","k2"] {
+                    for c in ["XINFO STREAM ${k} FULL COUNT 0","XRANGE ${k} - +","XREVRANGE ${k} + -","XPENDING ${k} g - + 100000","XPENDING ${k} h - + 100000","XINFO CONSUMERS ${k} g"] { part.push(c.clone()) }
+                } }
+                compare(mut p,"seed ${seed}, by command ${at}",.AllowFewerAfterDeletes,part)?
+                if p.differ.len() > 0 { break }
+            }
+            first_few(p)
+            assert p.compared > LONG
+        })?
+    }
+}
+
+test "a stream gives its memory back as entries, pending notes, consumers and groups go" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("XGROUP CREATE k g 0 MKSTREAM","+OK\r\n")])?
+            let empty = bcache.client.used_memory(mut c)?
+            assert empty > 0
+            for i in 0..5000 {
+                assert bcache.client.ask(mut c,"XADD k ${i+1}-0 name value${i}")? == "$$${"${i+1}-0".len()}\r\n${i+1}-0\r\n"
+            }
+            let full = bcache.client.used_memory(mut c)?
+            assert full > empty+5000*10 && full < empty+5000*80
+
+            // Reading into a group costs notes, and acknowledging gives them back but for the consumer.
+            let _ = bcache.client.ask(mut c,"XREADGROUP GROUP g u COUNT 1 STREAMS k >")?
+            bcache.client.expect(mut c,[("XACK k g 1-0",":1\r\n")])?
+            let named = bcache.client.used_memory(mut c)?
+            assert named > full
+            let _ = bcache.client.ask(mut c,"XREADGROUP GROUP g u COUNT 5000 STREAMS k >")?
+            let pending = bcache.client.used_memory(mut c)?
+            assert pending > named+4999*32
+            assert bcache.memory.many(mut c,2,5001,"XACK k g #-0")? == 4999
+            assert bcache.client.used_memory(mut c)? == named
+            bcache.client.expect(mut c,[("XGROUP DELCONSUMER k g u",":0\r\n")])?
+            assert bcache.client.used_memory(mut c)? == full
+
+            // The same by way of a second consumer and a destroyed group.
+            bcache.client.expect(mut c,[("XGROUP CREATE k h 0","+OK\r\n")])?
+            let _ = bcache.client.ask(mut c,"XREADGROUP GROUP h u COUNT 5000 STREAMS k >")?
+            let _ = bcache.client.ask(mut c,"XAUTOCLAIM k h w 0 - COUNT 3000 JUSTID")?
+            bcache.client.expect(mut c,[("XGROUP DESTROY k h",":1\r\n")])?
+            assert bcache.client.used_memory(mut c)? == full
+
+            // Half by XDEL, a quarter by trimming, then the rest.
+            assert bcache.memory.many(mut c,1,2501,"XDEL k #-0")? == 2500
+            let half = bcache.client.used_memory(mut c)?
+            assert half < empty+(full-empty)*6/10
+            bcache.client.expect(mut c,[("XTRIM k MAXLEN 1250",":1250\r\n")])?
+            assert bcache.client.used_memory(mut c)? < empty+(full-empty)*35/100
+            bcache.client.expect(mut c,[("XTRIM k MAXLEN 0",":1250\r\n")])?
+            assert bcache.client.used_memory(mut c)? == empty
+            bcache.client.expect(mut c,[
+                ("XADD k 9000-0 ${std.text.repeat("f",20000)} ${std.text.repeat("v",40000)}","$$6\r\n9000-0\r\n"),
+                ("DEL k",":1\r\n"),
+            ])?
+            assert bcache.client.used_memory(mut c)? == 0
+        })?
+    }
+}
+
+test "a stream stops growing at the memory limit and works again after a trim" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=1mb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let at = 1u64
+            while std.text.starts_with(bcache.client.ask(mut c,"XADD k ${at}-0 name ${std.text.repeat("v",100)}")?,"$$") { at += 1; if at > 20000 { break } }
+            assert at > 5000 && at < 12000
+            assert bcache.client.used_memory(mut c)? < 1048576+5000
+            bcache.client.expect(mut c,[
+                ("XADD k 90000-0 a 1","-OOM"),
+                ("XLEN k",":${at-1}\r\n"),
+                ("XTRIM k MAXLEN 100",":${at-101}\r\n"),
+                ("XADD k 90000-0 a 1","$$7\r\n90000-0\r\n"),
+            ])?
+        })?
+    }
+}
+
+test "entries of many fields and of large values come back whole" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(3,|mut p: bcache.compat.Pair| -> () {
+            let wide = "XADD k 1-0"
+            for i in 0..2000 { std.text.push(mut wide," f${i} ${i*7919}") }
+            let all: std.Vec<str> = ["FLUSHALL".clone(),wide]
+            for n in [63u64,64,127,128,129,16383,16384,4000,4096,4097,32000] { all.push("XADD k ${all.len()}-0 a ${std.text.repeat("y",n)} ${std.text.repeat("z",n)} b") }
+            for c in ["XLEN k","XRANGE k - + COUNT 4","XRANGE k 5-0 8-0","XREVRANGE k + - COUNT 1","XDEL k 3-0 9-0","XRANGE k - (12-0 COUNT 9","XINFO STREAM k","XTRIM k MAXLEN 2","XREAD STREAMS k 0"] { all.push(c.clone()) }
+            compare(mut p,"large entries",.Same,all)?
+            first_few(p)
+        })?
+    }
+}
+
+test "a full cache refuses new groups and consumers, and still moves and removes them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=1mb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let other = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[
+                ("XADD s 1-0 a 1","$$3\r\n1-0\r\n"),
+                ("XGROUP CREATE s g 0","+OK\r\n"),
+                ("XGROUP CREATECONSUMER s g a",":1\r\n"),
+                ("MULTI","+OK\r\n"),
+                ("XGROUP CREATE s early 0","+QUEUED\r\n"),
+            ])?
+            bcache.client.expect(mut other,[
+                ("MULTI","+OK\r\n"),
+                ("XGROUP CREATECONSUMER s g early","+QUEUED\r\n"),
+                ("SETRANGE fill 1500000 x","+QUEUED\r\n"),
+                ("DISCARD","+OK\r\n"),
+                ("MULTI","+OK\r\n"),
+                ("XGROUP CREATECONSUMER s g early","+QUEUED\r\n"),
+            ])?
+            let third = bcache.client.connect(port)?
+            bcache.client.expect(mut third,[("SETRANGE fill 1500000 x",":1500001\r\n")])?
+            bcache.client.expect(mut c,[("EXEC","-EXECABORT")])?
+            bcache.client.expect(mut other,[("EXEC","-EXECABORT")])?
+            bcache.client.expect(mut c,[
+                ("XGROUP CREATE s h 0","-OOM"),
+                ("XGROUP create new h 0 MKSTREAM","-OOM"),
+                ("XGROUP CreateConsumer s g b","-OOM"),
+                ("XGROUP CREATE s","-ERR wrong number of arguments for 'xgroup|create' command\r\n"),
+                ("XGROUP CREATED s h 0","-ERR unknown subcommand 'CREATED'. Try XGROUP HELP.\r\n"),
+                ("EXISTS new",":0\r\n"),
+                ("XGROUP SETID s g 1-0","+OK\r\n"),
+                ("XGROUP DELCONSUMER s g a",":0\r\n"),
+                ("XGROUP DESTROY s g",":1\r\n"),
+                ("XINFO GROUPS s","*0\r\n"),
+                ("DEL fill",":1\r\n"),
+                ("XGROUP CREATE s h 0","+OK\r\n"),
+                ("XGROUP CREATECONSUMER s h b",":1\r\n"),
+            ])?
+        })?
+    }
+}
+
+test "past 1 GB of replies a transaction still changes groups, and hands out no entries it cannot show" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let long = std.text.repeat("v",400)
+            bcache.client.expect(mut c,[
+                ("SETRANGE most 536870911 x",":536870912\r\n"),
+                ("XADD p 1-0 f ${long}","$$3\r\n1-0\r\n"),
+                ("XADD p 2-0 f ${long}","$$3\r\n2-0\r\n"),
+                ("XADD p 3-0 f ${long}","$$3\r\n3-0\r\n"),
+                ("XGROUP CREATE p h 0","+OK\r\n"),
+                ("MULTI","+OK\r\n"),
+            ])?
+            let rows: std.Vec<(str,str)> = [
+                // 84 bytes are left here, so this reply goes past the limit. It is the only word of what was handed out.
+                ("XREADGROUP GROUP h a COUNT 1 STREAMS p >","*1\r\n*2\r\n$$1\r\np\r\n*1\r\n*2\r\n$$3\r\n1-0\r\n*2\r\n$$1\r\nf\r\n$$400\r\n${long}\r\n"),
+                ("XREADGROUP GROUP h a COUNT 1 STREAMS p >","-ERR reply exceeds 1 GB\r\n"),
+                ("XCLAIM p h b 0 1-0","-ERR reply exceeds 1 GB\r\n"),
+                ("XAUTOCLAIM p h b 0 -","-ERR reply exceeds 1 GB\r\n"),
+                ("XRANGE p - + COUNT 1","-ERR reply exceeds 1 GB\r\n"),
+                ("XGROUP CREATE p g 0","+OK\r\n"),
+                ("XGROUP CREATE new g 0 MKSTREAM","+OK\r\n"),
+                ("XGROUP CREATECONSUMER p g c",":1\r\n"),
+                ("XGROUP SETID p g 1-0","+OK\r\n"),
+                ("XADD p 4-0 f v","$$3\r\n4-0\r\n"),
+            ]
+            bcache.client.expect(mut c,[("GET most","+QUEUED\r\n"),("GETRANGE most 0 536870799","+QUEUED\r\n")])?
+            for (command,_wanted) in rows { bcache.client.expect(mut c,[(command.clone(),"+QUEUED\r\n")])? }
+            bcache.client.send(c,bcache.client.frame("EXEC"))?
+            bcache.client.skip(mut c,5+536870926+536870814)?
+            for (command,wanted) in rows { bcache.client.same(command,bcache.client.show(bcache.client.read(mut c)?.view_of()),wanted) }
+            bcache.client.expect(mut c,[
+                ("EXISTS new",":1\r\n"),
+                ("XPENDING p h","*4\r\n:1\r\n$$3\r\n1-0\r\n$$3\r\n1-0\r\n*1\r\n*2\r\n$$1\r\na\r\n$$1\r\n1\r\n"),
+                ("XPENDING p h - + 9 b","*0\r\n"),
+                ("XREADGROUP GROUP h a COUNT 1 STREAMS p >","*1\r\n*2\r\n$$1\r\np\r\n*1\r\n*2\r\n$$3\r\n2-0\r\n"),
+                ("XREADGROUP GROUP g c STREAMS p >","*1\r\n*2\r\n$$1\r\np\r\n*3\r\n*2\r\n$$3\r\n2-0\r\n"),
+            ])?
+        })?
+    }
+}
+
+test "a transaction refuses a wrong subcommand as soon as it is queued" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            compare(mut p,"queued",.Same,["XADD k 1-1 a 1"])?
+            for c in ["XGROUP CREATE","XGROUP CREATE k g","XGROUP BOGUS x","XGROUP setid k g","XGROUP DESTROY k","XGROUP DESTROY k g x","XGROUP CREATECONSUMER k g","XGROUP DELCONSUMER k g c x","XGROUP HELP x",
+                "XINFO BOGUS k","XINFO STREAM","XINFO GROUPS k x","XINFO CONSUMERS k","XINFO HELP x","OBJECT ENCODING","OBJECT ENCODING k x","OBJECT BOGUS k","OBJECT HELP x",
+                "XGROUP CREATE k g 0 BAD","XGROUP CREATE k g 0 MKSTREAM","XGROUP SETID k g 0 BAD","XGROUP CREATECONSUMER k g c","XGROUP DELCONSUMER k g c","XGROUP DESTROY k g","XGROUP HELP",
+                "XINFO STREAM k BAD","XINFO STREAM k FULL","XINFO GROUPS k","XINFO CONSUMERS k g","XINFO HELP","OBJECT ENCODING k"] {
+                    compare(mut p,"queued",.Same,["MULTI",c.clone(),"XLEN k","EXEC",c.clone()])?
+                }
+            first_few(p)
+        })?
+    }
+}
+
+// ---- Large streams ----
+
+// Microseconds to answer all the commands, sent in parts of 500.
+fn timed(mut c: bcache.client.Client, commands: [str]) -> u64 needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let start = std.sys.Clock.now()
+    let i = 0u64
+    while i < commands.len() {
+        let to = if i+500 < commands.len() { i+500 } else { commands.len() }
+        bcache.client.send(c,bcache.client.frames(commands[i..to]))?
+        for _ in i..to { let _ = bcache.client.read(mut c)? }
+        i = to
+    }
+    (std.sys.Clock.now()-start)/1000
+}
+
+// Four times the work may take nine times as long and a tenth of a second more; the best of two runs counts.
+fn grows_evenly(label: str, small: u64, fill: |u64| -> std.Vec<str>, work: |u64| -> std.Vec<str>)
+    needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.client.served(|port: u64| -> () {
+        let c = bcache.client.connect(port)?
+        let took: std.Vec<u64> = std.Vec.new()
+        for n in [small,small*4] {
+            let best = 1000000000u64
+            for _ in 0..2 {
+                let _ = bcache.client.ask(mut c,"FLUSHALL")?
+                let _ = timed(mut c,fill(n))?
+                let t = timed(mut c,work(n))?
+                if t < best { best = t }
+            }
+            took.push(best)
+        }
+        let fair = took[1] <= took[0]*9+100000
+        bcache.client.same(label,if fair { "in line" } else { "${took[0]} us, and ${took[1]} us for four times as much" },"in line")
+    })?
+}
+
+// Entries this long fill a block each.
+fn wide(n: u64) -> std.Vec<str> {
+    let v = std.text.repeat("x",4100)
+    let all: std.Vec<str> = std.Vec.new()
+    for i in 1..n+1 { all.push("XADD s ${i}-1 f ${v}") }
+    all
+}
+fn named(start: str, n: u64, down: bool, end: str) -> std.Vec<str> {
+    let all: std.Vec<str> = std.Vec.new()
+    for i in 0..n { all.push("${start}${1000000+(if down { n-i } else { i })}${end}") }
+    all
+}
+
+test "blocks emptied in the middle of a stream take time in line with their number" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        grows_evenly("XTRIM ACKED past a pending entry",10000,|n: u64| -> std.Vec<str> {
+            let all = wide(n)
+            for c in ["XGROUP CREATE s g 0","XREADGROUP GROUP g u COUNT 1 STREAMS s >","XGROUP SETID s g $$"] { all.push(c.clone()) }
+            all
+        },|_n: u64| -> std.Vec<str> { let all: std.Vec<str> = std.Vec.new(); all.push("XTRIM s MAXLEN 0 ACKED"); all })?
+        grows_evenly("one XDEL",10000,|n: u64| -> std.Vec<str> { wide(n) },|n: u64| -> std.Vec<str> {
+            let s = "XDEL s"
+            for i in 2..n { std.text.push(mut s," ${i}-1") }
+            let all: std.Vec<str> = std.Vec.new()
+            all.push(s)
+            all
+        })?
+        grows_evenly("XDEL and XRANGE by turns",10000,|n: u64| -> std.Vec<str> { wide(n) },|n: u64| -> std.Vec<str> {
+            let all: std.Vec<str> = std.Vec.new()
+            for i in 2..n { all.push("XDEL s ${i}-1"); all.push("XRANGE s (1-1 + COUNT 1") }
+            all
+        })?
+    }
+}
+
+test "groups and consumers take time in line with their number, in any order of names" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for down in [true,false] {
+            grows_evenly("groups created, descending ${down}",10000,|_n: u64| -> std.Vec<str> { wide(1) },|n: u64| -> std.Vec<str> { named("XGROUP CREATE s g",n,down," 0") })?
+            grows_evenly("groups destroyed, descending ${down}",10000,|n: u64| -> std.Vec<str> { let all = wide(1); for c in named("XGROUP CREATE s g",n,false," 0") { all.push(c.clone()) }; all },
+                |n: u64| -> std.Vec<str> { named("XGROUP DESTROY s g",n,down,"") })?
+        }
+        grows_evenly("consumers created",50000,|_n: u64| -> std.Vec<str> { let all = wide(1); all.push("XGROUP CREATE s g 0"); all },
+            |n: u64| -> std.Vec<str> { named("XGROUP CREATECONSUMER s g c",n,true,"") })?
+    }
+}
+
+fn hole_command(mut r: std.rand.Rng, at: u64, wide: str) -> str {
+    let id = 1+r.below(at)
+    let g = bcache.compat.pick(mut r,["g","h"])
+    match r.below(20) {
+        0 | 1 | 2 => "XADD s ${at}-1 f ${wide}"
+        3 | 4 | 5 | 6 => "XDEL s ${id}-1"
+        7 => { let s = "XDEL s"; for i in 0..r.below(120)+1 { std.text.push(mut s," ${id+i}-1") }; s }
+        8 => "XTRIM s MAXLEN ${200+r.below(100)}${refs(mut r)}"
+        9 => "XRANGE s (${id} + COUNT ${1+r.below(3)}"
+        10 => "XREVRANGE s ${id} - COUNT ${1+r.below(3)}"
+        11 => "XREAD COUNT 2 STREAMS s ${id}"
+        12 => "XREADGROUP GROUP ${g} u COUNT ${1+r.below(5)} STREAMS s >"
+        13 => "XREADGROUP GROUP ${g} u COUNT 3 STREAMS s ${id}"
+        14 => "XACKDEL s ${g}${refs(mut r)} IDS 2 ${id}-1 ${id+1}-1"
+        15 => "XDELEX s${refs(mut r)} IDS 2 ${id}-1 ${id+1}-1"
+        16 => "XCLAIM s ${g} v 0 ${id}-1 ${id+1}-1 JUSTID"
+        17 => "XGROUP SETID s ${g} ${id}"
+        18 => "XREAD STREAMS s +"
+        _ => "XINFO STREAM s"
+    }
+}
+
+test "streams with many emptied blocks match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2+seed%2,|mut p: bcache.compat.Pair| -> () {
+            let r = std.rand.seeded(seed+100)
+            let x = std.text.repeat("x",4100)
+            let start = wide(400)
+            for c in ["XGROUP CREATE s g 0","XGROUP CREATE s h 200"] { start.push(c.clone()) }
+            compare(mut p,"start",.Same,start)?
+            for round in 0..60 {
+                let part: std.Vec<str> = std.Vec.new()
+                for i in 0..40 { part.push(hole_command(mut r,401+round*40+i,x)) }
+                for c in ["XLEN s","XPENDING s g","XINFO GROUPS s"] { part.push(c.clone()) }
+                if round%10 == 9 { part.push("XRANGE s - +"); part.push("XREVRANGE s + -") }
+                compare(mut p,"seed ${seed}, round ${round}",.AllowFewerAfterDeletes,part)?
+                if p.differ.len() > 0 { break }
+            }
+            first_few(p)
+        })?
+    }
+}
+
+test "many groups and consumers come and go as in Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2+seed%2,|mut p: bcache.compat.Pair| -> () {
+            let r = std.rand.seeded(seed+200)
+            compare(mut p,"start",.Same,["XADD s 1-1 f v","XADD s 2-1 f v","XADD s 3-1 f v","XGROUP CREATE s all 0"])?
+            for round in 0..24 {
+                // Mostly made, then mostly removed, down to none.
+                let growing = round%12 < 6
+                let part: std.Vec<str> = std.Vec.new()
+                for _ in 0..400 {
+                    let k = r.below(1500)
+                    let more = (r.below(5) > 0) == growing
+                    part.push(match r.below(6) {
+                        0 | 1 | 2 => if more { "XGROUP CREATE s g${k} ${r.below(4)}" } else { "XGROUP DESTROY s g${k}" }
+                        3 => if more { "XGROUP CREATECONSUMER s all c${k}" } else { "XGROUP DELCONSUMER s all c${k}" }
+                        4 => "XREADGROUP GROUP g${k} c${r.below(3)} COUNT 1 STREAMS s >"
+                        _ => "XPENDING s g${k}"
+                    })
+                }
+                for c in ["XINFO GROUPS s","XINFO CONSUMERS s all","XINFO STREAM s FULL"] { part.push(c.clone()) }
+                if round%12 == 11 {
+                    for k in 0..1500 { part.push("XGROUP DESTROY s g${if round == 11 { k } else { 1499-k }}"); part.push("XGROUP DELCONSUMER s all c${k}") }
+                    for c in ["XINFO GROUPS s","XINFO CONSUMERS s all","XDELEX s ACKED IDS 1 1-1","XSETID s 9-0 ENTRIESADDED 9"] { part.push(c.clone()) }
+                }
+                compare(mut p,"seed ${seed}, round ${round}",.AllowFewerAfterDeletes,part)?
+                if p.differ.len() > 0 { break }
+            }
+            first_few(p)
+        })?
+    }
+}
+
+// Redis reports the size of its index, a tree over the first IDs of the blocks. Large entries make many blocks, and
+// IDs that are close, far apart, or equal in one half make trees of every shape. After trimming, Redis does not
+// always join nodes again, so its count can be higher there.
+test "XINFO STREAM counts blocks and nodes as Redis does" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2+seed%2,|mut p: bcache.compat.Pair| -> () {
+            let r = std.rand.seeded(seed)
+            let value = std.text.repeat("v",1500)
+            for round in 0..24u64 {
+                let all: std.Vec<str> = std.Vec.new()
+                all.push("DEL k")
+                let ms = r.below(1000)
+                let seq = 1u64
+                let wide = round%6
+                for i in 0..300u64 {
+                    if wide == 5 && r.below(3) > 0 { seq=seq+1+(r.next()>>(8+8*r.below(7))) }
+                    else { let step=1+(r.next()>>(match wide { 0 => 62, 1 => 56, 2 => 48, 3 => 40, _ => 12+8*r.below(6) })); ms=ms+step; seq=if r.below(2) == 0 { 0 } else { r.next()>>8 } }
+                    all.push("XADD k ${ms}-${seq} f ${value}")
+                    if i%37 == 0 || i == 299 { all.push("XINFO STREAM k") }
+                }
+                compare(mut p,"round ${round}",.Same,all)?
+            }
+        })?
+    }
+}
+
+test "XNACK counts each returned entry and XCLAIM counts dropped pending entries" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [
+                    ("XGROUP CREATE returned g 0 MKSTREAM", "+OK"),
+                    ("XADD returned 1-1 a b", "$$3\r\n1-1"),
+                    ("XADD returned 2-1 a b", "$$3\r\n2-1"),
+                    ("XADD returned 3-1 a b", "$$3\r\n3-1"),
+                    ("XREADGROUP GROUP g c STREAMS returned >", "*1"),
+                    ("XADD dropped 1-1 a b", "$$3\r\n1-1"),
+                    ("XGROUP CREATE dropped g 0", "+OK"),
+                    ("XREADGROUP GROUP g c STREAMS dropped >", "*1"),
+                    ("XDEL dropped 1-1", ":1")
+                ])?
+                let field = "rdb_changes_since_last_save"
+                let before = bcache.client.number_in(bcache.client.ask(mut c,"INFO persistence")?,field)?
+                bcache.client.expect(mut c, [("XNACK returned g FAIL IDS 3 1-1 2-1 3-1", ":3")])?
+                let after_nack = bcache.client.number_in(bcache.client.ask(mut c,"INFO persistence")?,field)?
+                assert after_nack == before+3
+                bcache.client.expect(mut c, [
+                    ("XCLAIM dropped g c 0 1-1", "*0"), ("XPENDING dropped g", "*4\r\n:0")
+                ])?
+                let after_claim = bcache.client.number_in(bcache.client.ask(mut c,"INFO persistence")?,field)?
+                assert after_claim == after_nack+1
+                bcache.client.expect(mut c, [("XCLAIM dropped g c 0 1-1", "*0")])?
+                assert bcache.client.number_in(bcache.client.ask(mut c,"INFO persistence")?,field)? == after_claim
+            }
+            bcache.compat.compare(mut p, "after lookup", ["XPENDING dropped g"])?
+        })?
+    }
+}

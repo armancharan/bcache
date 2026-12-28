@@ -1,0 +1,172 @@
+// The commands that read or change part of a text, or change it only when it holds what they say, answer as Redis does.
+namespace bcache.compat;
+
+const DIGEST_OF_HELLO: str = "9555e8555c62dcfd"
+const TEXTED: [str; 6] = ["PING","SET k hello; SET j yellow; PEXPIRE j 100000","SET k 41 PX 100000; SET j 2.5","SET k '\\xff\\x00\\x7f\\x01'; SET j ''","RPUSH k a; SET j 9223372036854775807","SET k ohmytext; SET j mynewtext"]
+const TEXT_LOOKS: [str; 9] = ["TYPE k","GET k","GET j","GET new","GET other","PTTL k","PTTL j","PTTL new","DBSIZE"]
+fn condition_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for name in ["DELEX","DIGEST","MSETEX","INCREX","SUBSTR"] { for rest in [""," k"," none"," k 1"," k 1 2"," k 0 -1 3"] { out.push("${name}${rest}") } }
+    for c in ["IFEQ hello","IFEQ ''","ifeq 41","IFNE hello","IFNE 41","IFDEQ ${DIGEST_OF_HELLO}","ifdeq 9555E8555C62DCFD","IFDNE ${DIGEST_OF_HELLO}","IFDEQ short","IFDNE 95555e8555c62dcfd","IFDEQ zzzzzzzzzzzzzzzz","IFEQ","IFDNE"] {
+        for k in ["k","none"] { out.push("DELEX ${k} ${c}") }
+        for rest in [""," KEEPTTL"," EX 100"," EXAT 5"," EX 0"," NX"," XX"," IFEQ x"," IFNE x"," foo"] { out.push("SET k new ${c}${rest}"); out.push("SET none new${rest} ${c}") }
+    }
+    for c in ["IFEQ hello GET","GET IFNE hello","IFDEQ ${DIGEST_OF_HELLO} GET","GET IFDNE ${DIGEST_OF_HELLO} PX 100000"] { out.push("SET k new ${c}"); out.push("SET none new ${c}") }
+    for one in ["DELEX k FOO x","DELEX none FOO x","DELEX k IFEQ a b","DELEX k j new","DIGEST j","COMMAND GETKEYS MSETEX 2 a 1 b 2 EX 5","COMMAND GETKEYS MSETEX 3 a 1 b 2","COMMAND GETKEYS MSETEX 2 a b c","COMMAND GETKEYS MSETEX 2 a 1 b","COMMAND GETKEYS MSETEX 3 a b c d","COMMAND GETKEYS LCS a b LEN"] { out.push(one.clone()) }
+    for n in ["0","-1","x","2","2147483648","1"] { out.push("MSETEX ${n} new v") }
+    for rest in [""," NX"," XX"," NX XX"," nx nx"," EX 100"," PX 100000 NX"," XX PX 100000"," EX 100 PX 5"," ex 100 EX 100"," KEEPTTL"," KEEPTTL EX 100"," EX 100 KEEPTTL"," EXAT 5"," PXAT 5"," EXAT 99999999999"," EX 0"," EX -5"," EX x"," EX"," foo"," GET"] {
+        for pairs in ["2 k 1 j 2","2 new a other b","2 new a new b","1 k ''"] { out.push("MSETEX ${pairs}${rest}") }
+    }
+    for by in [""," BYINT 1"," BYINT -50"," BYINT 9223372036854775807"," BYINT -9223372036854775808"," BYINT 1.5"," BYFLOAT 0.5"," BYFLOAT -3e2"," BYFLOAT inf"," BYFLOAT x"," BYFLOAT 1e308"," BYINT 1 BYINT 1"," BYINT 1 BYFLOAT 1"] {
+        for rest in [""," UBOUND 42"," UBOUND 10"," UBOUND 10 SATURATE"," SATURATE LBOUND 0"," LBOUND 100 SATURATE"," LBOUND 5 UBOUND 4"," LBOUND 4.5"," UBOUND x"," SATURATE"," SATURATE SATURATE"," UBOUND 1 UBOUND 2"] { for k in ["k","j","new"] { out.push("INCREX ${k}${by}${rest}") } }
+    }
+    for rest in ["EX 100","PX 100000 ENX","ENX EX 100","ENX","PERSIST","PERSIST ENX","EX 100 PERSIST","PERSIST EX 100","EX 100 EX 100","EXAT 5","EXAT 5 ENX","PXAT 99999999999999","EX 0","EX x","EX","ENX ENX EX 5","UBOUND 5 EX 100","UBOUND 5 SATURATE EX 100","foo","BYINT"] { for k in ["k","j","new"] { out.push("INCREX ${k} ${rest}") } }
+    move out
+}
+fn field_edges() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for name in ["BITFIELD","BITFIELD_RO"] { for rest in [""," k"," none"," k GET"," k GET u8"," k GET u8 0"," none GET u8 0"," k GET i64 0 GET u63 1 GET i1 7"," k GET u8 #1"," k GET u64 0"," k GET i65 0"," k GET i0 0"," k GET u 0"," k GET 8 0"," k GET U8 0"," k GET u08 0"," k GET u8 -1"," k GET u8 x"," k GET u8 #x"," k GET u8 #-1",
+        " k GET i64 #144115188075855872"," k GET u8 4294967296"," k GET u8 4294967295"," k GET u8 1000 GET u8 28"," k SET u8 0 1"," none SET u8 0"," k SET u8 0 x"," k OVERFLOW"," k OVERFLOW foo"," k OVERFLOW SAT"," k OVERFLOW FAIL GET u4 0"," k GET u8 0 FOO"," k SET u8 0 1 GET u8 0 x"] { out.push("${name}${rest}") } }
+    for over in ["","OVERFLOW WRAP ","overflow sat ","OVERFLOW FAIL "] {
+        for kind in ["u8","i8","u1","i1","i64","u63","i5","u13"] {
+            for x in ["1","-1","127","128","255","256","-128","-129","9223372036854775807","-4611686018427387904","-9223372036854775808","-9223372036854775680","-9223372036854775681"] { out.push("BITFIELD k ${over}SET ${kind} 3 ${x} GET ${kind} 3"); out.push("BITFIELD k ${over}INCRBY ${kind} #1 ${x} INCRBY ${kind} #1 ${x}") }
+            out.push("BITFIELD none ${over}INCRBY ${kind} 100 -9223372036854775808 INCRBY ${kind} 0 -9223372036854775808")
+        }
+    }
+    for rest in [""," k"," k 0"," k 0 -1"," none 0 -1"," k -1 -2"," k 5 2"," k 0 0"," k 0 100"," k -100 -1"," k x 1"," k 0 x"," none x 1"," k 1 1"] { for more in [""," BIT"," bit"," BYTE BIT"," BIT BYTE"," ZEROS"," ZEROS BIT ZEROS"," LIMIT 1"," LIMIT 3"," LIMIT 1 BIT"," BIT LIMIT 0"," LIMIT -1"," LIMIT x"," LIMIT"," LIMIT 9 LIMIT 2 ZEROS"," foo"] { out.push("BITRANGEINTARRAY${rest}${more}") } }
+    for pair in ["k j","j k","k k","k none","none none","k"] { for more in [""," LEN"," IDX"," LEN IDX"," IDX WITHMATCHLEN"," WITHMATCHLEN"," IDX MINMATCHLEN 4 WITHMATCHLEN"," IDX MINMATCHLEN -1"," IDX MINMATCHLEN 0"," MINMATCHLEN x"," MINMATCHLEN"," foo"] { out.push("LCS ${pair}${more}") } }
+    for rest in ["0 -1","-3 -1","1 3","5 1","x 1","0 x","100 200"] { out.push("SUBSTR k ${rest}"); out.push("SUBSTR none ${rest}") }
+    move out
+}
+test "conditions, digests, MSETEX and INCREX match Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,TEXTED,condition_edges(),TEXT_LOOKS)? }
+}
+test "BITFIELD, BITRANGEINTARRAY and LCS match Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,TEXTED,field_edges(),TEXT_LOOKS)? }
+}
+
+test "LCS enforces the configured transient allocation limit after command validation" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let too_large = "-ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len\r\n"
+            let large = std.text.repeat("x",600)
+            let exact = std.text.repeat("x",511)
+            let over = std.text.repeat("x",512)
+            for (command, expected) in [
+                ("CONFIG SET proto-max-bulk-len 1mb","+OK\r\n"),
+                ("SET a ${large}","+OK\r\n"),("SET b ${large}","+OK\r\n"),("RPUSH list x",":1\r\n"),
+                ("LCS list b foo","-ERR The specified keys must contain string values\r\n"),
+                ("LCS a b foo","-ERR syntax error\r\n"),
+                ("LCS a b LEN IDX","-ERR If you want both the length and indexes, please just use IDX.\r\n"),
+                ("LCS a b LEN",too_large.clone()),("LCS a b",too_large.clone()),("LCS a b IDX",too_large.clone()),
+                ("LCS a missing LEN",":0\r\n"),
+                ("SET edge ${exact}","+OK\r\n"),("SET over ${over}","+OK\r\n"),
+                ("LCS edge edge LEN",":511\r\n"),("LCS over edge LEN",too_large.clone()),
+                ("CONFIG SET proto-max-bulk-len 2mb","+OK\r\n"),("LCS a b LEN",":600\r\n"),
+            ] {
+                bcache.client.same(command,bcache.client.ask(mut p.theirs,command)?,expected)
+                bcache.client.same(command,bcache.client.ask(mut p.ours,command)?,expected)
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+fn some_text(mut r: std.rand.Rng) -> str { pick(mut r,["''","a","41","-7","2.5","1e300","9223372036854775807","hello","'\\xff\\x00\\x01'","abcabcabc","text","-9223372036854775808"]) }
+fn a_term(mut r: std.rand.Rng) -> str { pick(mut r,["",""," EX 100"," PX 100000"," EXAT 5"," KEEPTTL"," EX 0"]) }
+fn a_field(mut r: std.rand.Rng) -> str {
+    let kind = "${pick(mut r,["i","u"])}${1+r.below(63)}"
+    let at = "${pick(mut r,["","#"])}${r.below(90)}"
+    let by = if r.below(9) == 0 { pick(mut r,["9223372036854775807","-4611686018427387904","-9223372036854775808","${-9223372036854775807+r.range_i64(0,70000)}"]) } else { "${r.range_i64(-300,300)}" }
+    match r.below(6) { 0 => " GET ${kind} ${at}", 1 | 2 => " SET ${kind} ${at} ${by}", 3 => " OVERFLOW ${pick(mut r,["WRAP","SAT","FAIL"])}", _ => " INCRBY ${kind} ${at} ${by}" }
+}
+fn texting(mut r: std.rand.Rng) -> str {
+    let k = pick(mut r,["a","b","c"])
+    match r.below(20) {
+        0 => "SET ${k} ${some_text(mut r)}",
+        1 => "SET ${k} ${some_text(mut r)} ${pick(mut r,["IFEQ","IFNE"])} ${some_text(mut r)}${a_term(mut r)}${pick(mut r,[""," GET"])}",
+        2 => "SET ${k} ${some_text(mut r)}${a_term(mut r)} ${pick(mut r,["IFDEQ","IFDNE"])} ${DIGEST_OF_HELLO}",
+        3 => "DELEX ${k} ${pick(mut r,["IFEQ","IFNE"])} ${some_text(mut r)}",
+        4 | 5 => "DIGEST ${k}",
+        6 | 7 => "MSETEX 2 a ${some_text(mut r)} ${pick(mut r,["b","c"])} ${some_text(mut r)}${pick(mut r,[""," EX 100"," PX 100000"," KEEPTTL"," EX 0"])}${pick(mut r,[""," NX"," XX"])}",
+        8 | 9 | 10 => "INCREX ${k}${pick(mut r,[""," BYINT 7"," BYINT -90"," BYFLOAT 0.75"," BYINT 9223372036854775807"])}${pick(mut r,[""," UBOUND 50"," LBOUND -9"])}${pick(mut r,[""," SATURATE"])}${pick(mut r,[""," EX 100"," PERSIST"," ENX PX 100000"," EXAT 5"])}",
+        11 | 12 | 13 | 14 => { let out = "BITFIELD ${k}"; for _ in 0u64..1+r.below(5) { out.push(a_field(mut r)) }; move out },
+        15 => "BITRANGEINTARRAY ${k} ${r.range_i64(-9,9)} ${r.range_i64(-9,60)}${pick(mut r,[""," BIT"])}${pick(mut r,[""," LIMIT 3"])}${pick(mut r,[""," ZEROS"])}",
+        16 => "LCS ${k} ${pick(mut r,["a","b"])}${pick(mut r,[""," LEN"," IDX WITHMATCHLEN"," IDX MINMATCHLEN 2"])}",
+        17 => { let out = "SET ${k} "; for _ in 0u64..1+r.below(300) { out.push(pick(mut r,["a","b","c"])) }; move out },
+        18 => "GET ${k}",
+        _ => "PEXPIRE ${k} 100000",
+    }
+}
+test "string commands match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,texting)? }
+}
+
+test "digests match Redis at every length" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let text = ""
+            let lines: std.Vec<str> = std.Vec.new()
+            for i in 0u64..1300 { lines.push("SET d '${text}'"); lines.push("DIGEST d"); text.push_byte((97+(i*i+i/7)%26).to_u8()) }
+            compare(mut p,"short texts",lines)?
+            lines.clear()
+            for n in [1u64,64,1024,1025,2048,65536,1000003] { lines.push("SETRANGE d ${n*3} x"); lines.push("DIGEST d") }
+            compare(mut p,"long texts",lines)?
+        })?
+    }
+}
+// What a save has to write counts every step of BITFIELD that changed something, and a date in the past on a key that is
+// not there changes nothing. Left out: a new key whose steps all fail. Redis makes it and counts nothing; here it counts.
+test "changes since the last save are counted as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let ours = bcache.client.connect(p.ports.0)?
+            let theirs = bcache.client.connect(p.ports.1)?
+            p.compared=1
+            for one in ["BITFIELD t INCRBY u8 0 1 INCRBY u8 0 -1","BITFIELD t SET u8 0 0 SET u8 0 0","BITFIELD t SET u8 64 0 SET u8 0 0 GET u8 0","BITFIELD t OVERFLOW FAIL INCRBY u8 0 999 SET u8 900 0","SET none x EXAT 5","SET none x IFNE y EXAT 5","SET t x EXAT 5","SETBIT t 0 1"] {
+                assert "${one} ${bcache.client.ask(mut ours,one)?} ${bcache.save.field_of(mut ours,"rdb_changes_since_last_save")?}" == "${one} ${bcache.client.ask(mut theirs,one)?} ${bcache.save.field_of(mut theirs,"rdb_changes_since_last_save")?}"
+            }
+            bcache.client.close(ours)
+            bcache.client.close(theirs)
+        })?
+    }
+}
+
+test "string encoding follows edits across copies, moves and replacements" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            for command in [
+                "SET spare x","SET k 1","APPEND k 2","OBJECT ENCODING k","DEL spare","OBJECT ENCODING k",
+                "COPY k other","OBJECT ENCODING other","RENAME other renamed","OBJECT ENCODING renamed",
+                "MOVE renamed 1","SELECT 1","OBJECT ENCODING renamed","SELECT 0","INCR k","OBJECT ENCODING k",
+                "SET k foo","APPEND k ''","OBJECT ENCODING k","SET k foo","SETRANGE k 0 ''","OBJECT ENCODING k",
+                "SETRANGE k 1 a","OBJECT ENCODING k","SETRANGE new 0 1","OBJECT ENCODING new",
+                "SETBIT bit 7 1","OBJECT ENCODING bit","SET k A","BITFIELD k GET u8 0","OBJECT ENCODING k",
+                "BITFIELD k SET u8 0 65","OBJECT ENCODING k","BITOP OR k bit","OBJECT ENCODING k",
+                "PFADD h one","OBJECT ENCODING h","SET k 1","OBJECT ENCODING k","DEL k","APPEND k 1","OBJECT ENCODING k"
+            ] {
+                let expected = bcache.client.ask(mut p.theirs,command)?
+                assert !std.text.starts_with(expected,"-")
+                bcache.client.same(command,bcache.client.ask(mut p.ours,command)?,expected)
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "string encoding distinguishes decimal results from integer counters" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            for command in [
+                "SET n 5","INCRBYFLOAT n 1","OBJECT ENCODING n","COPY n copy","OBJECT ENCODING copy",
+                "INCR n","OBJECT ENCODING n","INCREX n BYFLOAT 1","OBJECT ENCODING n",
+                "APPEND n 2","OBJECT ENCODING n","SET n 82","OBJECT ENCODING n"
+            ] {
+                let expected = bcache.client.ask(mut p.theirs,command)?
+                assert !std.text.starts_with(expected,"-")
+                bcache.client.same(command,bcache.client.ask(mut p.ours,command)?,expected)
+                p.compared += 1
+            }
+        })?
+    }
+}

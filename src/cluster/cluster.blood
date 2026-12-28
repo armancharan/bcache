@@ -1,0 +1,467 @@
+namespace bcache;
+// Several servers that share the keys among them. Each key belongs to one of 16,384 slots, each slot to one
+// leader, and a leader's followers take over when it fails.
+//
+// The rules are those of Redis Cluster, and so are the commands and the messages between servers, so its tools,
+// its clients and its servers work here: bcache and Redis can be members of one cluster. Servers talk to each other
+// over a port of their own, the bus. cluster_bus.blood has the messages, cluster_watch.blood what a server does by itself.
+//
+// Whoever holds a slot has an epoch, a number that grows. When two claim the same slot, the higher epoch
+// wins. A follower gets a new epoch only from the votes of most leaders that hold slots, and a leader votes
+// once per epoch, on disk before it says so. That way two servers cannot take over the same slots at once.
+
+priv const NOBODY: u16 = 65535
+priv const MAP: u64 = 2048 // bytes that say for each slot whether a server holds it
+priv const BARRIER: i32 = 85 // F_BARRIERFSYNC
+priv const MOST: u64 = 1000 // servers in a cluster
+priv const TICK: u64 = 100
+// With a short timeout the rounds are shorter, so that a server which does its work does not take itself for one that stood still.
+priv fn pace_of(s: State) -> u64 { let x=s.c.patience/5; if x > TICK { TICK } else if x < 10 { 10 } else { x } }
+priv const EARLY: u64 = 2000 // ms after its start in which a server hears from the others before it serves keys
+priv const BAN: u64 = 60000 // ms that a server told to forget another does not learn of it again
+priv const HANDOVER: u64 = 5000 // ms that a planned change of leader may take
+priv const BUS_STEP: u64 = 10000 // from the port of clients to that of the bus, unless it is chosen
+priv const W_BUS: u64 = 64 // servers that may come, for which files are asked for
+priv const BUS_SHUT: str = "BC_CLUSTER leaves the port for other servers open: any host able to reach it can join the cluster, speak its protocol, and threaten all of it. bcache cannot check who a server is. Set BC_CLUSTER_PROTECTED=no to say that only trusted hosts can reach the port, for instance because a firewall blocks it.\n"
+priv const BUS_OPEN: str = "WARNING: the port for other servers of the cluster is not protected (BC_CLUSTER_PROTECTED=no). Any host able to reach it can join the cluster. Only trusted hosts should reach it.\n"
+priv const NO_CLUSTER: str = "-ERR This instance has cluster support disabled\r\n"
+priv const CROSS: str = "-CROSSSLOT Keys in request don't hash to the same slot\r\n"
+priv const UNSTABLE: str = "-TRYAGAIN Multiple keys request during rehashing of slot\r\n"
+priv const DOWN: str = "-CLUSTERDOWN The cluster is down\r\n"
+priv const TRIMMING_SLOT: str = "-TRYAGAIN Slot is being trimmed\r\n"
+priv const DOWN_READS: str = "-CLUSTERDOWN The cluster is down and only accepts read commands\r\n"
+priv const UNSERVED: str = "-CLUSTERDOWN Hash slot not served\r\n"
+
+priv struct Report { priv id: str, priv at: u64 }
+/// Doubted: it has not answered this server for too long. Failed: most leaders agreed on that, at this time.
+@derive(Copy, Eq)
+priv enum Health { Fine, Doubted, Failed(u64) }
+/// Until a server is Known, only its address is. Meeting: it is also to be asked in.
+@derive(Copy, Eq)
+priv enum Intro { Known, Greeting, Meeting }
+// An address and its ports: for clients, for clients with TLS, and for servers.
+@derive(Eq)
+priv struct Address { priv ip: str, priv port: u64, priv tls: u64, priv bus: u64 }
+// addr: where it is. host, human: names that people gave it.
+// shard: the name that a leader and its followers share. slave: it follows. leader: whom, or empty when that is not known.
+// count: how many slots it holds, and slots has a bit for each, or nothing when it has none. offset: how much of its leader's stream it has.
+// heard: when anything came from it. pinged: since when an answer is missing, or 0. ponged: when it last answered.
+// call: the connection to it, since `made`. back: the one from it.
+// health: whether it answers. reports: who else doubts it.
+// voted: when this server last voted on who replaces it. intro: how far the two have got to know each other, from `since` on.
+// lost: its address is not known. stays: it never replaces its leader. talks: it reads what follows the plain messages.
+// orphan: since when none of its followers works, or 0. had: it had followers once, so another shard may lend it one.
+priv struct Node {
+    priv id: str, priv addr: Address, priv host: str, priv human: str, priv shard: str,
+    priv slave: bool, priv leader: str, priv epoch: u64, priv count: u64, priv slots: std.bytes.Bytes, priv offset: u64,
+    priv heard: u64, priv pinged: u64, priv ponged: u64, priv call: bcache.net.Call, priv made: u64, priv back: bcache.net.Call,
+    priv health: Health, priv reports: std.Vec<Report>, priv voted: u64,
+    priv intro: Intro, priv since: u64, priv lost: bool, priv stays: bool, priv talks: bool, priv orphan: u64, priv had: bool,
+}
+// A message on its way, and the connections it goes over.
+priv struct Letter { priv to: std.Vec<bcache.net.Call>, priv what: std.bytes.Bytes }
+// A MIGRATE that a client waits for.
+priv struct Move { priv id: u64, priv from: u64, priv db: i64, priv host: str, priv port: u64, priv limit: u64, priv copy: bool, priv replace: bool, priv login: std.bytes.Bytes, priv keys: std.Vec<std.Vec<u8>> }
+// nodes: the servers, this one first. owners: who holds each slot, by place in nodes. loose: slots whose owner no longer says that it holds them. going, coming: who a slot is
+// being moved to, or from. epoch: the highest seen. voted: the last one this server voted in. up: whether keys
+// are served. size: how many leaders hold slots. lonely: when this server last could not reach most of them.
+// begun: when it started. stood: it stood still during this round. ticked: when it last looked around. unsaved: the file is out of date. kept: the epochs that are surely on the disk. tell: everyone must hear at once.
+// moved: who serves what changed, and waiting clients must learn it. dealt: when one of the others was last picked to be asked.
+// banned: servers to forget. asking: the next command may use a slot that is still coming. asked: this one may.
+// frozen: until when writes wait, or 0.
+// at, sent, voters, rank, bid: the election: when it starts, whether votes were asked for, who gave one, how
+// many followers have more data, and the epoch. hand: until when a planned change of leader may go on. heir: who then follows no more, when this one leads.
+// absent: until when this server stays silent, or 0. See sit_out.
+// goal: how much of the stream the old leader sent before it stopped, plus one. ready: this server has it.
+// mail: messages to send. They go when the file is written, so that nothing is said that a crash would make untrue. cuts: connections to close.
+// said_out, said_in: messages by kind. burst: connections closed since too much waited for them. secret: what servers of one cluster prove themselves with.
+priv struct Cluster {
+    priv on: bool, priv path: str, priv lock: i32, priv patience: u64, priv nodes: std.Vec<Node>,
+    priv owners: std.Vec<u16>, priv loose: std.bytes.Bytes, priv going: std.Vec<u16>, priv coming: std.Vec<u16>, priv moving: u64,
+    priv epoch: u64, priv voted: u64, priv up: bool, priv size: u64, priv lonely: u64, priv stood: bool, priv begun: u64, priv ticked: u64, priv next: u64, priv dealt: u64,
+    priv unsaved: bool, priv kept: str, priv tell: bool, priv moved: bool, priv banned: std.Vec<Report>,
+    priv asking: bool, priv asked: bool, priv reader: bool, priv frozen: u64,
+    priv at: u64, priv sent: bool, priv voters: std.Vec<str>, priv rank: u64, priv bid: u64,
+    priv hand: u64, priv heir: str, priv goal: u64, priv ready: bool, priv said: str, priv absent: u64,
+    priv mail: std.Vec<Letter>, priv cuts: std.Vec<bcache.net.Call>, priv said_out: std.Vec<u64>, priv said_in: std.Vec<u64>, priv burst: u64, priv secret: str,
+    // tasks: the move of slots that goes on, and past those before it. trims: slots whose keys are being removed, and counts of that. known_as: which server a client says it is.
+    // lag, pause: cluster-slot-migration-handoff-max-lag-bytes, and -write-pause-timeout in ms. peak: the most changes that ever waited here. clock: when the last round was.
+    // notes, tells: what the log of this server, and its followers, are to be told. told: when followers last were. veiled: which keys can be seen may have changed. eager: more can be done at once.
+    priv tasks: std.Vec<Task>, priv past: std.Vec<Task>, priv trims: std.Vec<Clearing>, priv trim_all: u64, priv trim_done: u64, priv trims_begun: u64, priv trims_done: u64, priv trims_cut: u64, priv known_as: std.Vec<(u64,str)>,
+    // pings: ms after which a silent server is asked, or 0 for half the timeout. most_past: how many ended moves are told of. drain: ms after which a new owner that caught up must have the slots.
+    priv pings: u64, priv most_past: u64, priv drain: u64,
+    priv lag: u64, priv pause: u64, priv peak: u64, priv clock: u64, priv notes: std.Vec<str>, priv tells: std.Vec<str>, priv told: u64, priv veiled: bool, priv eager: bool,
+    priv jobs: std.Vec<Move>, priv line: i32, priv line_to: str, priv line_db: i64, priv line_used: u64,
+    // partial: serves while slots have no server. reads, hears: serves reads, and shard channels, while the cluster is down.
+    // stays: never replaces its leader. stale_by: how old its data may be then, in timeouts, or 0 for any.
+    // roams: goes to another leader when its own needs it less, or lost its slots. barrier: how many followers a leader keeps then. link_room: bytes that may wait for a server, or 0.
+    // sealed: the client that runs now came by an encrypted connection.
+    priv partial: bool, priv reads: bool, priv hears: bool, priv stays: bool, priv stale_by: u64, priv roams: bool, priv barrier: u64, priv link_room: u64, priv sealed: bool,
+    // points: how servers are named to clients. told_ip: the address that settings give this one. door: its own port for the others.
+    priv points: u8, priv told_ip: str, priv door: u64,
+    priv slot: u64, priv loads: u64, priv load: std.Vec<SlotLoad>, // the slot of the command that runs, and see slot_load.blood
+}
+@derive(Copy)
+priv struct Range { priv from: u64, priv to: u64 }
+
+priv fn no_call() -> bcache.net.Call { bcache.net.Call { place: 0, id: 0 } }
+priv fn new_cluster() -> Cluster {
+    Cluster {
+        on: false, path: "", lock: -1, patience: 15000, nodes: std.Vec.new<Node>(), owners: std.Vec.new<u16>(), loose: std.bytes.Bytes.new(), going: std.Vec.new<u16>(), coming: std.Vec.new<u16>(), moving: 0,
+        epoch: 0, voted: 0, up: false, size: 0, lonely: 0, stood: false, begun: 0, ticked: 0, next: 0, dealt: 0, unsaved: false, kept: "", tell: false, moved: false,
+        banned: std.Vec.new<Report>(), asking: false, asked: false, reader: false, frozen: 0,
+        at: 0, sent: false, voters: std.Vec.new<str>(), rank: 0, bid: 0, hand: 0, heir: "", goal: 0, ready: false, said: "", absent: 0,
+        mail: std.Vec.new<Letter>(), cuts: std.Vec.new<bcache.net.Call>(), said_out: std.Vec.new<u64>(), said_in: std.Vec.new<u64>(), burst: 0, secret: "",
+        tasks: std.Vec.new<Task>(), past: std.Vec.new<Task>(), trims: std.Vec.new<Clearing>(), trim_all: 0, trim_done: 0, trims_begun: 0, trims_done: 0, trims_cut: 0, known_as: std.Vec.new<(u64,str)>(),
+        pings: 0, most_past: 32, drain: 60000, lag: 1048576, pause: 10000, peak: 0, clock: 0, notes: std.Vec.new<str>(), tells: std.Vec.new<str>(), told: 0, veiled: false, eager: false,
+        jobs: std.Vec.new<Move>(), line: -1, line_to: "", line_db: 0, line_used: 0,
+        partial: false, reads: false, hears: true, stays: false, stale_by: 10, roams: true, barrier: 1, link_room: 0, sealed: false, points: 0, told_ip: "", door: 0, slot: NONE, loads: 0, load: std.Vec.new<SlotLoad>(),
+    }
+}
+priv fn new_node(id: str, move addr: Address, shard: str, now: u64) -> Node {
+    Node {
+        id: id.clone(), addr, host: "", human: "", shard: shard.clone(), slave: false, leader: "", epoch: 0, count: 0, slots: std.bytes.Bytes.new(), offset: 0,
+        heard: 0, pinged: 0, ponged: 0, call: no_call(), made: 0, back: no_call(), health: .Fine, reports: std.Vec.new<Report>(), voted: 0,
+        intro: .Known, since: now, lost: false, stays: false, talks: false, orphan: 0, had: false,
+    }
+}
+
+// ---- servers and slots
+
+priv fn node_at(s: State, id: str) -> u64 {
+    if id.len() == 0 { return NONE }
+    for i in 0..s.c.nodes.len() { if s.c.nodes[i].id == id { return i } }
+    NONE
+}
+priv fn is_id(v: str) -> bool {
+    if v.len() != 40 { return false }
+    for i in 0..40 { let c=v.byte(i); if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+    true
+}
+priv fn leading(s: State) -> bool { !s.c.nodes[0].slave }
+// The leader of a server, itself when it leads, or NONE.
+priv fn boss_of(s: State, i: u64) -> u64 { if s.c.nodes[i].slave { node_at(s,s.c.nodes[i].leader) } else { i } }
+priv fn follows_node(s: State, i: u64, j: u64) -> bool { s.c.nodes[i].slave && s.c.nodes[i].leader == s.c.nodes[j].id }
+// Whether a server has a say in who leads: leaders with slots do.
+priv fn votes(s: State, i: u64) -> bool { !s.c.nodes[i].slave && s.c.nodes[i].count > 0 }
+priv fn owner(s: State, slot: u64) -> u64 { if s.c.owners[slot] == NOBODY { NONE } else { s.c.owners[slot].to_u64() } }
+priv fn bit_of(v: [u8], j: u64) -> bool { v[j/8]&(1u8<<(j&7).to_u8()) != 0 }
+priv fn set_bit(mut b: std.bytes.Bytes, j: u64, on: bool) {
+    if b.len() == 0 { if !on { return }; b=std.bytes.Bytes.zeroed(MAP) }
+    let bit=1u8<<(j&7).to_u8()
+    b.set(j/8,if on { b.byte(j/8)|bit } else { b.byte(j/8)&~bit })
+}
+priv fn is_loose(s: State, slot: u64) -> bool { s.c.loose.len() > 0 && bit_of(s.c.loose.view_of(),slot) }
+priv fn give_slot(mut s: State, slot: u64, to: u64) {
+    let old=owner(s,slot)
+    if old == to { return }
+    if old != NONE {
+        s.c.nodes[old].count -= 1
+        if s.c.nodes[old].count == 0 { s.c.nodes[old].slots=std.bytes.Bytes.new() } else { set_bit(mut s.c.nodes[old].slots,slot,false) }
+    }
+    if to != NONE { s.c.nodes[to].count += 1; set_bit(mut s.c.nodes[to].slots,slot,true) }
+    set_bit(mut s.c.loose,slot,false)
+    s.c.owners[slot]=if to == NONE { NOBODY } else { to.to_u16() }
+    forget_load(mut s,slot)
+    s.c.unsaved=true
+    s.c.moved=true
+    s.c.veiled=true
+}
+priv fn give_all(mut s: State, from: u64, to: u64) { if s.c.nodes[from].count == 0 { return }; for j in 0..SLOTS { if owner(s,j) == from { give_slot(mut s,j,to) } } }
+// Notes that a slot is on its way to or from a server, or, with NONE, that it no longer is.
+priv fn send_off(mut s: State, slot: u64, to: u64) {
+    let had=s.c.going[slot] != NOBODY
+    s.c.going[slot]=if to == NONE { NOBODY } else { to.to_u16() }
+    s.c.moving=s.c.moving+(if to == NONE { 0 } else { 1 })-(if had { 1 } else { 0 })
+    s.c.unsaved=true
+}
+priv fn expect_slot(mut s: State, slot: u64, from: u64) {
+    let had=s.c.coming[slot] != NOBODY
+    s.c.veiled=true
+    s.c.coming[slot]=if from == NONE { NOBODY } else { from.to_u16() }
+    s.c.moving=s.c.moving+(if from == NONE { 0 } else { 1 })-(if had { 1 } else { 0 })
+    s.c.unsaved=true
+}
+priv fn settle_slots(mut s: State) {
+    if s.c.moving == 0 { return }
+    for j in 0..SLOTS { if s.c.going[j] != NOBODY { send_off(mut s,j,NONE) }; if s.c.coming[j] != NOBODY { expect_slot(mut s,j,NONE) } }
+}
+// Forgets a server. The last one in the list takes its place.
+priv fn remove_node(mut s: State, i: u64) {
+    cut_call(mut s,s.c.nodes[i].call)
+    cut_call(mut s,s.c.nodes[i].back)
+    give_all(mut s,i,NONE)
+    let id=s.c.nodes[i].id.clone()
+    for j in 0..s.c.nodes.len() {
+        report(mut s,j,id,false,0)
+        if s.c.nodes[j].slave && s.c.nodes[j].leader == id { s.c.nodes[j].leader="" }
+    }
+    let last=s.c.nodes.len()-1
+    for j in 0..SLOTS {
+        if s.c.going[j].to_u64() == i { send_off(mut s,j,NONE) }
+        if s.c.coming[j].to_u64() == i { expect_slot(mut s,j,NONE) }
+        if i != last {
+            if s.c.owners[j].to_u64() == last { s.c.owners[j]=i.to_u16() }
+            if s.c.going[j].to_u64() == last { s.c.going[j]=i.to_u16() }
+            if s.c.coming[j].to_u64() == last { s.c.coming[j]=i.to_u16() }
+        }
+    }
+    let _ = s.c.nodes.swap_remove(i) ?? new_node("",Address { ip: "", port: 0, tls: 0, bus: 0 },"",0)
+    s.c.unsaved=true
+}
+priv fn show_ranges(v: std.Vec<Range>, gap: str) -> str {
+    let t=""
+    for r in v {
+        if t.len() > 0 { t.push(gap) }
+        t.push(if r.from == r.to { "${r.from}" } else { "${r.from}-${r.to}" })
+    }
+    t
+}
+priv fn ranges(s: State, i: u64) -> std.Vec<Range> {
+    let v=std.Vec.new<Range>()
+    if s.c.nodes[i].count == 0 { return v }
+    let j: u64 = 0
+    while j < SLOTS {
+        if owner(s,j) != i { j += 1; continue }
+        let from=j
+        while j < SLOTS && owner(s,j) == i { j += 1 }
+        v.push(Range { from, to: j-1 })
+    }
+    v
+}
+// Reads "0-5,9". None when it is anything else.
+priv fn read_ranges(t: str) -> Option<std.Vec<Range>> {
+    let v=std.Vec.new<Range>()
+    if t == "-" { return .Some(v) }
+    for part in std.text.split(t,",") {
+        let ends=std.text.split(part,"-")
+        let from=std.text.parse_u64(ends[0]) ?? NONE
+        let to=if ends.len() == 1 { from } else { std.text.parse_u64(ends[1]) ?? NONE }
+        if ends.len() > 2 || from >= SLOTS || to >= SLOTS || from > to { return .None }
+        v.push(Range { from, to })
+    }
+    .Some(v)
+}
+// Keep the cluster deadline independent of CLIENT UNPAUSE.
+priv fn freeze_writes(mut s: State, until: u64) { s.c.frozen=until; hush(mut s) }
+priv fn most_epoch(s: State) -> u64 {
+    let m=s.c.epoch
+    for x in s.c.nodes { if x.epoch > m { m=x.epoch } }
+    m
+}
+// Takes a higher epoch without a vote. When two servers do so at once they get the same one, and `part_epochs` parts them.
+priv fn raise_epoch(mut s: State) -> bool {
+    let m=most_epoch(s)
+    if m >= EPOCH_MOST || (s.c.nodes[0].epoch != 0 && s.c.nodes[0].epoch == m) { return false }
+    s.c.epoch=m+1
+    s.c.nodes[0].epoch=m+1
+    s.c.unsaved=true
+    s.c.tell=true
+    true
+}
+// The keys live on with another server, so nobody hears of it.
+priv fn clear_slot(mut s: State, slot: u64) { while s.k.cache.chain.heads[slot] != 0 { lapse_as(mut s.k,s.k.cache.chain.heads[slot].to_u64()-1,0,"del") }; pass_on(mut s) }
+
+// ---- where a command belongs
+
+// What the keys of a command, or of a whole transaction, have in common.
+// slot: theirs, or NONE without keys. mixed: they have several. many: more than one key. here, away: how many exist here, or do not.
+priv struct Aim { priv slot: u64, priv mixed: bool, priv many: bool, priv here: u64, priv away: u64, priv shard: bool, priv first: std.Vec<u8> }
+priv fn no_aim() -> Aim { Aim { slot: NONE, mixed: false, many: false, here: 0, away: 0, shard: false, first: std.Vec.new<u8>() } }
+/// All keys or channels in a single request must share one slot.
+priv fn same_slot(mut g: Aim, slot: u64) -> bool {
+    if g.slot == NONE { g.slot = slot }
+    else if g.slot != slot { g.mixed = true; return false }
+    true
+}
+
+priv fn aim_at(mut g: Aim, name: str, d: [u8], a: std.Vec<u64>, n: u64, step: u64, s: State, now: u64) {
+    let w=keys_of(name,d,a,n,step)
+    let i=w.first
+    while i != 0 {
+        let k=key(d,a,i)
+        let slot=slot_for(s.k.cache.chain,k)
+        if g.slot == NONE && s.c.moving > 0 { g.first=owned(k) }
+        if !same_slot(mut g,slot) { return }
+        if s.c.moving > 0 {
+            if g.first.view_of() != k { g.many=true }
+            let r=seek(s.k.cache,k)
+            if r != NONE && !past_due(s.k, r, now) { g.here += 1 } else { g.away += 1 }
+        }
+        i=next_key(w.end,w.step,i)
+    }
+}
+// The same for shard channels, which any server with the slot serves, whether or not it is moving.
+priv fn aim_shard(mut g: Aim, name: str, d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace) {
+    if name != "ssubscribe" && name != "spublish" { return }
+    g.shard=true
+    for j in 1..(if name == "spublish" { 2 } else { n }) {
+        let slot=slot_for(s.cache.chain,arg(d,a,j))
+        if !same_slot(mut g,slot) { return }
+    }
+}
+priv fn aim_migrate(mut g: Aim, d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace) {
+    let from: u64 = 3
+    let end: u64 = 4
+    let i: u64 = 6
+    while i < n {
+        if eq(arg(d,a,i),"keys") { if arg(d,a,3).len() > 0 { return }; from=i+1; end=n; break }
+        i=i+(if eq(arg(d,a,i),"auth") { 2 } else if eq(arg(d,a,i),"auth2") { 3 } else { 1 })
+    }
+    for j in from..end {
+        let slot=slot_for(s.cache.chain,arg(d,a,j))
+        if !same_slot(mut g,slot) { return }
+    }
+}
+priv fn point(mut out: std.bytes.Bytes, s: State, word: str, slot: u64, to: u64) {
+    out.push_str(word); out.push_str(" "); out.push_u64(slot); out.push_str(" ")
+    out.push_str(endpoint(s,to)); out.push_str(":"); out.push_u64(client_port(s,to)); out.push_str("\r\n")
+}
+// Says where these keys are when they are not served here. False: they are.
+priv fn astray(g: Aim, mut s: State, mut out: std.bytes.Bytes, writing: bool, asked: bool) -> bool {
+    if g.mixed { out.push_str(CROSS); return true }
+    if g.slot == NONE { return false }
+    let at=owner(s,g.slot)
+    if at == NONE { out.push_str(UNSERVED); return true }
+    if !s.c.up {
+        if g.shard { if !s.c.hears { out.push_str(DOWN); return true } }
+        else if !s.c.reads { out.push_str(DOWN); return true }
+        else if writing { out.push_str(DOWN_READS); return true }
+    }
+    if at == 0 && !g.shard && s.c.going[g.slot] != NOBODY && g.away > 0 {
+        if g.here > 0 { out.push_str(UNSTABLE) } else { point(mut out,s,"-ASK",g.slot,s.c.going[g.slot].to_u64()) }
+        return true
+    }
+    if at == 0 && writing && s.c.trims.len() > 0 && trims_slot(s,g.slot) { out.push_str(TRIMMING_SLOT); return true }
+    if at == 0 { return false }
+    if s.c.coming[g.slot] != NOBODY && asked {
+        if g.many && g.away > 0 { out.push_str(UNSTABLE); return true }
+        return false
+    }
+    if (s.c.reader || g.shard) && !writing && follows_node(s,0,at) { return false }
+    point(mut out,s,"-MOVED",g.slot,at)
+    true
+}
+/// Adds the keys of one command, or its shard channels. MIGRATE names its keys in a way of its own.
+priv fn aim_command(mut g: Aim, name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, s: State, now: u64) {
+    if x.keys { aim_at(mut g, name, d, a, n, x.step, s, now) }
+    else if name == "migrate" { aim_migrate(mut g, d, a, n, s.k) }
+    else { aim_shard(mut g, name, d, a, n, s.k) }
+}
+
+/// Walk the queued requests without executing them. The end offsets in
+/// the session are absolute, so the next request starts at the last end.
+priv fn aim_queue(mut g: Aim, s: State, at: u64, now: u64) {
+    let word = 0u64
+    let start = 0u64
+    for count in s.tx.sessions[at].counts {
+        let bounds = std.Vec.with_capacity<u64>(2 * count)
+        for _ in 0..count {
+            bounds.push(start)
+            start = s.tx.sessions[at].ends[word]
+            bounds.push(start)
+            word += 1
+        }
+        let raw = arg(s.tx.sessions[at].words, bounds, 0)
+        let .Some(x) = command(s.commands, raw) else { continue }
+        let name = lowered(raw)
+        aim_command(mut g, name, x, s.tx.sessions[at].words, bounds, count, s, now)
+    }
+}
+
+// EXEC goes where the commands that it holds go, taken together.
+priv fn exec_elsewhere(mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool {
+    if !waiting(s) { return false }
+    let at = mine(s)
+    let g = no_aim()
+    aim_queue(mut g, s, at, now)
+    if !astray(g, mut s, mut out, s.tx.sessions[at].writes, s.c.asked) {
+        s.c.slot = g.slot
+        return false
+    }
+    let _ = finish(mut s, at)
+    true
+}
+
+// Answers a command whose keys are not served here. False means it can run.
+priv fn elsewhere(name: str, d: [u8], a: std.Vec<u64>, n: u64, x: Spec, mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool {
+    s.c.slot = NONE
+    let g = no_aim()
+    let writing = false
+    let asked = s.c.asked
+    if name == "migrate" {
+        aim_migrate(mut g, d, a, n, s.k)
+        // MIGRATE runs at both ends during a slot transfer.
+        if !g.mixed && g.slot != NONE && (s.c.going[g.slot] != NOBODY || s.c.coming[g.slot] != NOBODY) { return false }
+        writing = true
+    } else if x.keys {
+        aim_at(mut g, name, d, a, n, x.step, s, now)
+        writing = alters(x, name, d, a) || (x.scripts && says(name, d, a, s) & (UNSAID | NO_WRITES) == 0)
+        asked = asked || name == "restore-asking"
+    } else if name == "exec" {
+        return exec_elsewhere(mut s, mut out, now)
+    } else {
+        aim_shard(mut g, name, d, a, n, s.k)
+        if !g.shard { return false }
+    }
+    if !astray(g, mut s, mut out, writing, asked) {
+        s.c.slot = g.slot
+        return false
+    }
+    spoil(mut s)
+    true
+}
+// Clients that wait for keys this server no longer serves go where those are.
+priv fn turn_away(mut s: State) {
+    if s.b.live == 0 { return }
+    s.c.sealed=says_yes(s,"tls-cluster") // nobody asks now, and then Redis names the port that servers use
+    for at in 0..s.b.waits.len() {
+        if s.b.waits[at].id == 0 || s.b.waits[at].queues.len() == 0 { continue }
+        let q=s.b.waits[at].queues[0].clone()
+        let slot=slot_for(s.k.cache.chain,q[1..q.len()])
+        let o=owner(s,slot)
+        let out=std.bytes.Bytes.new()
+        if !s.c.up { out.push_str(DOWN) }
+        else if o == NONE { out.push_str(UNSERVED) }
+        else if o == 0 || s.c.coming[slot] != NOBODY || follows_node(s,0,o) { continue }
+        else { point(mut out,s,"-MOVED",slot,o) }
+        answer_wait(mut s,at,false,move out)
+    }
+}
+
+// ---- between rounds
+
+// A server that stood still for long may have been replaced meanwhile. Before it serves again it waits as one
+// that was cut off, whichever comes first when it wakes: a command, or its own round. What it changed in the round
+// that was interrupted may be lost, so those clients get no answer.
+priv fn look_up(mut s: State, now: u64) { if now > s.c.ticked+s.c.patience { s.c.up=false; s.c.lonely=now; s.c.stood=true } }
+// Whether the changes of this round count. Asked last, right before the answers go.
+priv fn steady(mut s: State) -> bool needs { bcache.net.Mac } {
+    if !s.c.on { return true }
+    look_up(mut s,bcache.net.ms())
+    let v=!s.c.stood
+    s.c.stood=false
+    v
+}
+// False when the file cannot be written: then nothing this server says could be relied on.
+priv fn cluster_round(mut s: State, mut net: bcache.net.Net, now: u64) -> bool needs { Lua, Outside, std.os.Libc, bcache.net.Mac, std.sys.Dns } {
+    look_up(mut s,now)
+    s.c.clock=now
+    step_tasks(mut s,mut net,now)
+    if !s.l.busy { carry(mut s,mut net,now) }
+    if s.c.frozen != 0 && (now > s.c.frozen || !leading(s)) { freeze_writes(mut s,0) }
+    if now < s.c.next && !s.c.tell && !s.c.moved { return keep_config(mut s) && post_mail(mut s,mut net) }
+    s.c.next=now+pace_of(s)
+    s.c.ticked=now
+    if s.c.absent != 0 && (now > s.c.absent || !leading(s)) { s.c.absent=0; s.c.lonely=now }
+    tie(mut s,now)
+    look_for_failures(mut s,now)
+    judge(mut s,now)
+    elect(mut s,now)
+    roam(mut s,now)
+    judge(mut s,now)
+    if s.c.moved { s.c.moved=false; turn_away(mut s); pub_turn_away(mut s); deliver(mut s,mut net) }
+    if !keep_config(mut s) { return false }
+    speak(mut s,mut net,now)
+    keep_config(mut s) && post_mail(mut s,mut net)
+}

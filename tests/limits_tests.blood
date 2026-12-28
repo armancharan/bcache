@@ -1,0 +1,456 @@
+// Where bcache differs from Redis on purpose: its limits, and the commands it only partly has.
+namespace bcache.limits;
+
+test "HELLO picks a reply format" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            let two = bcache.client.ask(mut c,"HELLO")?
+            assert std.text.starts_with(two,"*14\r\n$$6\r\nserver\r\n$$6\r\nbcache\r\n")
+            assert std.text.contains(two,"$$5\r\nproto\r\n:2\r\n")
+            bcache.client.expect(mut c,[
+                ("HELLO 2",two.clone()),
+                ("HELLO 4","-NOPROTO"),
+                ("HELLO x","-ERR"),
+                ("HELLO 3 SETNAME","-ERR"),
+                ("HELLO 3 AUTH x y","-WRONGPASS"),
+                // A refused HELLO changes nothing.
+                ("GET none","$$-1\r\n"),
+            ])?
+            let three = bcache.client.ask(mut c,"HELLO 3 AUTH default x SETNAME x")?
+            assert std.text.starts_with(three,"%7\r\n$$6\r\nserver\r\n$$6\r\nbcache\r\n")
+            assert std.text.contains(three,"$$5\r\nproto\r\n:3\r\n")
+            bcache.client.expect(mut c,[("GET none","_\r\n"),("HELLO",three)])?
+            let info = bcache.client.ask(mut c,"INFO")?
+            assert std.text.contains(info,"\r\ntxt:# Server")
+            // Other connections keep their own format.
+            let d = bcache.client.connect(port)?
+            bcache.client.expect(mut d,[("GET none","$$-1\r\n")])?
+            bcache.client.expect(mut c,[("HELLO 2",two),("GET none","$$-1\r\n")])?
+        })?
+    }
+}
+
+test "connection commands that client libraries send" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            bcache.client.expect(mut c,[
+                ("CLIENT SETINFO LIB-NAME x","+OK\r\n"),
+                ("client setname x","+OK\r\n"),
+                ("CONFIG SET port 1","-ERR"),
+                ("SELECT 16","-ERR DB index"),
+                ("CLIENT SETINFO foo bar","-ERR Unrecognized option"),
+                ("CLIENT SETNAME 'a b'","-ERR"),
+                ("HELLO 3 SETNAME 'a b'","-ERR"),
+                ("CLIENT SETINFO lib-ver 'a b'","-ERR"),
+                ("AUTH DEFAULT x","-WRONGPASS"),
+                ("HELLO 3 AUTH DEFAULT x","-WRONGPASS"),
+                ("AUTH default x","+OK\r\n"),
+                ("CLIENT BOGUS","-ERR unknown subcommand 'BOGUS'"),
+            ])?
+            // A name ends at its first zero byte, as in Redis: what follows is not checked.
+            for name in ["","a-b","\\x00","a\\x00b","a\\x00 b","a\\x00\\xff"] {
+                bcache.client.expect(mut c,[
+                    ("CLIENT SETNAME '${name}'","+OK\r\n"),
+                    ("CLIENT SETINFO lib-name '${name}'","+OK\r\n"),
+                    ("HELLO 2 SETNAME '${name}'","*14\r\n"),
+                ])?
+            }
+            for name in [" ","a b\\x00","\\x0a\\x00","\\x7f","\\x80"] {
+                bcache.client.expect(mut c,[("CLIENT SETNAME '${name}'","-ERR"),("CLIENT SETINFO lib-name '${name}'","-ERR")])?
+            }
+            bcache.client.expect(mut c,[("GET none","$$-1\r\n")])?
+            let help = bcache.client.ask(mut c,"CLIENT HELP")?
+            assert std.text.starts_with(help,"*")
+            assert std.text.contains(help,"SETNAME")
+        })?
+    }
+}
+
+test "INFO and DBSIZE" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            bcache.client.expect(mut c,[("SET k v","+OK\r\n")])?
+            let info = bcache.client.ask(mut c,"INFO")?
+            assert std.text.contains(info,"loading:0")
+            assert std.text.contains(info,"db0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n")
+            let cluster = "$$30\r\n# Cluster\r\ncluster_enabled:0\r\n\r\n"
+            bcache.client.expect(mut c,[
+                ("INFO cluster",cluster.clone()),
+                ("INFO CLUSTER",cluster.clone()),
+                ("INFO Cluster",cluster),
+                ("INFO bogus","$$0\r\n\r\n"),
+                ("SET gone v PX 1","+OK\r\n"),
+            ])?
+            std.sys.Clock.sleep(std.time.millis(10))
+            // Expired keys are never counted.
+            bcache.client.expect(mut c,[("DBSIZE",":1\r\n")])?
+        })?
+    }
+}
+
+test "refused options and keys leave the stored value alone" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            bcache.client.expect(mut c,[
+                ("SET k v","+OK\r\n"),
+                ("SET k new EXAT 9999999999 EX 5","-ERR"),
+                ("SET k new PXAT 9999999999999 KEEPTTL","-ERR"),
+                ("GETEX k EXAT 9999999999 PERSIST","-ERR"),
+                ("SET \\xff\\xfe v","+OK\r\n"),
+                ("GET \\xff\\xfe","$$1\r\nv\r\n"),
+                ("DEL \\xff \\xff\\xfe",":1\r\n"),
+                ("SET \\xff v zz","-ERR syntax error\r\n"),
+                ("GET k","$$1\r\nv\r\n"),
+            ])?
+        })?
+    }
+}
+
+test "counters stop at both ends of a signed 64-bit number" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            let top = "9223372036854775807"
+            let low = "-9223372036854775808"
+            for (end,commands) in [
+                (top.clone(),["INCR n","INCRBY n 1","INCRBY n ${top}","DECRBY n -1"]),
+                (low.clone(),["DECR n","DECRBY n 1","INCRBY n -1","INCRBY n ${low}"]),
+            ] {
+                bcache.client.expect(mut c,[("SET n ${end}","+OK\r\n")])?
+                for command in commands {
+                    bcache.client.expect(mut c,[(command.clone(),"-ERR increment or decrement would overflow"),("GET n",bcache.client.bulk(end))])?
+                }
+            }
+            bcache.client.expect(mut c,[
+                ("SET n 9223372036854775806","+OK\r\n"),
+                ("INCR n",":${top}\r\n"),
+                ("SET n -9223372036854775807","+OK\r\n"),
+                ("DECR n",":${low}\r\n"),
+            ])?
+        })?
+    }
+}
+
+test "values hold 512 MB, and one reply holds 1 GB" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            let big = std.text.repeat("x",64000)
+            bcache.client.expect(mut c,[
+                ("SET big ${big}","+OK\r\n"),
+                ("GET big",bcache.client.bulk(big)),
+                ("APPEND big y",":64001\r\n"),
+                ("SETRANGE big 64001 yz",":64003\r\n"),
+                ("GET big",bcache.client.bulk("${big}yyz")),
+                ("SET big ${big}","+OK\r\n"),
+            ])?
+            let many = std.text.repeat(" big",70)
+            bcache.client.send(c,bcache.client.frame("MGET${many}"))?
+            let all = std.text.repeat(bcache.client.bulk(big),70)
+            let got = bcache.client.read(mut c)?
+            assert got.to_str()? == "*70\r\n${all}"
+            let gets = std.bytes.Bytes.new()
+            for _ in 0..200 { gets.push_bytes(bcache.client.frame("GET big").view_of()) }
+            bcache.client.send(c,gets)?
+            let one = bcache.client.bulk(big)
+            for _ in 0..200 {
+                let reply = bcache.client.read(mut c)?
+                assert reply.to_str()? == one
+            }
+
+            // The longest value, and one byte more.
+            bcache.client.expect(mut c,[
+                ("SETRANGE most 536870911 x",":536870912\r\n"),
+                ("APPEND most y","-ERR string exceeds"),
+                ("SETRANGE most 536870912 y","-ERR string exceeds"),
+                ("STRLEN most",":536870912\r\n"),
+                ("GETRANGE most -1 -1","$1\r\nx\r\n"),
+            ])?
+            bcache.client.ends(port,b"*2\r\n$3\r\nGET\r\n$536870913\r\n","-ERR Protocol error: invalid bulk length\r\n")?
+            // This reply is 1,073,741,824 bytes, header included. One more byte is refused.
+            bcache.client.expect(mut c,[("SETRANGE last 536870879 x",":536870880\r\n")])?
+            bcache.client.send(c,bcache.client.frame("MGET most last"))?
+            bcache.client.skip(mut c,1073741824)?
+            bcache.client.expect(mut c,[
+                ("PING","+PONG\r\n"),
+                ("APPEND last x",":536870881\r\n"),
+                ("MGET most last","-ERR reply exceeds 1 GB"),
+                ("PING","+PONG\r\n"),
+            ])?
+            // The same limit for collections: 1,017 bytes below it, then 7 bytes above.
+            let near = std.text.repeat("m",1048563)
+            bcache.client.expect(mut c,[
+                ("DEL most last",":2\r\n"),
+                ("SADD near ${near}",":1\r\n"),
+                ("SADD past ${near}m",":1\r\n"),
+            ])?
+            bcache.client.send(c,bcache.client.frame("SRANDMEMBER near -1024"))?
+            bcache.client.skip(mut c,1073740807)?
+            bcache.client.expect(mut c,[
+                ("PING","+PONG\r\n"),
+                ("SRANDMEMBER past -1024","-ERR reply exceeds 1 GB"),
+                ("PING","+PONG\r\n"),
+                ("DEL past",":1\r\n"),
+                ("ARSET past 0 ${near}m",":1\r\n"),
+                ("SET weight_a ${near}m","+OK\r\n"),
+                ("DEL near",":1\r\n"),
+            ])?
+            let words = ""
+            for _ in 0u64..1024 { words.push(" 0") }
+            bcache.client.expect(mut c,[("ARMGET past${words}","-ERR reply exceeds 1 GB")])?
+            // And for what SORT stores.
+            words = ""
+            for _ in 0u64..1100 { words.push(" a") }
+            bcache.client.expect(mut c,[
+                ("RPUSH near${words}",":1100\r\n"),
+                ("SORT near BY nosort GET weight_* STORE new","-ERR reply exceeds 1 GB"),
+                ("EXISTS new",":0\r\n"),
+                ("PING","+PONG\r\n"),
+            ])?
+        })?
+    }
+}
+
+// The value is cut in pieces of many sizes, and the next command shares its last piece.
+test "a large value may arrive in pieces of any size" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let text = std.bytes.Bytes.new()
+            for i in 0..30000 { text.push_str("${i}\r\n") }
+            let value = text.to_str()?
+            let data = bcache.client.frame("SET cut 0")
+            data.clear()
+            data.push_str("*3\r\n$$3\r\nSET\r\n$$3\r\ncut\r\n${bcache.client.bulk(value)}*2\r\n$$3\r\nGET\r\n$$3\r\ncut\r\n")
+            for piece in [997u64,4096,16384,65535,65536,65537,100003] {
+                let c = bcache.client.connect(port)?
+                let at = 0u64
+                while at < data.len() {
+                    let to = std.num.min(at+piece,data.len())
+                    bcache.client.send(c,data.view_range(at,to))?
+                    at = to
+                }
+                let ok = bcache.client.read(mut c)?
+                assert ok.to_str()? == "+OK\r\n"
+                let got = bcache.client.read(mut c)?
+                assert got.to_str()? == bcache.client.bulk(value)
+                bcache.client.close(c)
+            }
+        })?
+    }
+}
+
+test "commands hold a million words" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            // Around 65,536 bytes, the size of one read.
+            let big = std.text.repeat("x",40000)
+            let head = bcache.client.frame("MSET a ${big} b ${std.text.repeat("x",20000)}")
+            let fit = 65536-head.len()+20000
+            let full = "MSET a ${big} b ${std.text.repeat("x",fit)}"
+            assert bcache.client.frame(full).len() == 65536
+            bcache.client.ends(port,bcache.client.frames([full.clone(),"QUIT"]),"+OK\r\n+OK\r\n")?
+            bcache.client.ends(port,bcache.client.frames(["PING","${full}x","QUIT"]),"+PONG\r\n+OK\r\n+OK\r\n")?
+            let words = std.bytes.Bytes.new()
+            words.push_str("*1000001\r\n$$6\r\nEXISTS\r\n")
+            for _ in 0..1000000 { words.push_str("$$0\r\n\r\n") }
+            words.push_bytes(bcache.client.frame("QUIT").view_of())
+            bcache.client.ends(port,words,":0\r\n+OK\r\n")?
+            bcache.client.ends(port,b"*2147483648\r\n","-ERR Protocol error: invalid multibulk length\r\n")?
+        })?
+    }
+}
+
+// A client may hold 4 MB of an unfinished command whatever the others do.
+test "unfinished commands take a limited amount of memory" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=1mb",|port: u64| -> () {
+            let calm = bcache.client.connect(port)?
+            let part = std.bytes.Bytes.new()
+            part.push_str("*3\r\n$$3\r\nSET\r\n$$1\r\nk\r\n$$400000000\r\n")
+            part.resize(20000000,120)
+            let open: std.Vec<bcache.client.Client> = std.Vec.new()
+            for _ in 0..8 {
+                let c = bcache.client.connect(port)?
+                bcache.client.send(c,part)?
+                open.push(c)
+            }
+            let refused = 0u64
+            let waiting = 0u64
+            for i in 0..open.len() {
+                try {
+                    let said = bcache.client.rest(mut open[i],300)?
+                    bcache.client.same("a refused client",bcache.client.show(said),"-OOM command not allowed when used memory > 'maxmemory'.\r\n")
+                    refused += 1
+                } catch { bcache.client.Lost.Slow => { waiting += 1 }, other => { fail other } }
+            }
+            assert refused > 0
+            assert waiting > 0
+            // Input that waits counts as memory in use, until its connection ends.
+            bcache.client.expect(mut calm,[("PING","+PONG\r\n"),("SET a b","-OOM command not allowed when used memory > 'maxmemory'.\r\n"),("GET a","$-1\r\n")])?
+            for c in open { bcache.client.close(c) }
+            let tries = 0u64
+            while bcache.client.ask(mut calm,"SET a b")? != "+OK\r\n" { tries += 1; assert tries < 10000 }
+            bcache.client.expect(mut calm,[("GET a","$1\r\nb\r\n")])?
+        })?
+    }
+}
+
+// What a server says to raw bytes, up to where it closes the connection, or until it answers the PING that ends them.
+fn typed(port: u64, sent: [u8]) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c=bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    let whole=std.bytes.Bytes.new()
+    whole.push_bytes(sent)
+    whole.push_str("\r\n*2\r\n$$4\r\nPING\r\n$$3\r\nend\r\n")
+    bcache.client.send(c,whole.view_of())?
+    let said=""
+    loop {
+        let r=try { bcache.client.show(bcache.client.read(mut c)?.view_of()) } catch { bcache.client.Lost.Closed | bcache.client.Lost.Reset => "(closed)", other => { fail other } }
+        said.push(r)
+        if r == "(closed)" || r == "$$3\r\nend\r\n" { return said }
+    }
+    said
+}
+
+test "commands may be typed as plain text" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let lines: std.Vec<str> = std.Vec.new()
+            for x in ["PING","ping\nPING a b","PING ${std.text.repeat("x",65000)}","  \r\n \tpInG\t hello ","SET a b\r\nGET a","SET 'a b' \"c\\x41\\n\\\"d\"\r\nGET 'a b'","SET q 'it\\'s \\n'\r\nGET q","SET x\"y z\" 1\r\nKEYS x*","GET \"a","GET 'a","GET \"a\"b","GET 'a'b",
+                "SET e \"\"\r\nSTRLEN e","\"\"","GET a\\x41","ECHO \"\\xzz\\x4\"","ECHO \"\\q\\a\\b\\t\\r\"","QUIT\r\nPING","NOSUCH a","POST / HTTP/1.1","host: x","MULTI\r\nSET m 1\r\nINCR m\r\nEXEC","BLPOP none 0.01","RPUSH l 1\r\nBLPOP l 0","EVAL 'return {KEYS[1],ARGV[1]}' 1 k v",
+                "ECHO \x0b\x0c a\x0bb"] { lines.push(x.clone()) }
+            let marks=["a","\"","'"," ","\\","\\x41","\\n","x","\\'","\t","\"\"","b c"]
+            let seed=7u64
+            for i in 0..400 {
+                let x="ECHO "
+                for _ in 0..1+i%6 { seed=(seed*1103515245+12345)%2147483648; x.push(marks[(seed/65536)%marks.len()]) }
+                lines.push(move x)
+            }
+            for x in lines { bcache.client.same(x,typed(p.ports.0,std.bytes.of_str(x))?,typed(p.ports.1,std.bytes.of_str(x))?); p.compared=p.compared+1 }
+        })?
+        bcache.client.served(|port: u64| -> () {
+            bcache.client.ends(port,"GET / HTTP/1.1\r\nHost: x\r\nPING\r\n","-ERR wrong number of arguments for 'get' command\r\n")?
+            // Redis says so as well, when its first 64 KB arrive in one piece.
+            bcache.client.ends(port,"PING ${std.text.repeat("x",70000)}","-ERR Protocol error: too big inline request\r\n")?
+        })?
+    }
+}
+
+test "lengths have one spelling, and nothing follows QUIT" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let quit = "*1\r\n$$4\r\nQUIT\r\n"
+            bcache.client.ends(port,"*01\r\n$$4\r\nPING\r\n${quit}","-ERR Protocol error: invalid multibulk length\r\n")?
+            for spelling in [
+                "*1\r\n$$04\r\nPING\r\n",
+                "*1\r\n$$000000000004\r\nPING\r\n",
+                "*2\r\n$$4\r\nPING\r\n$$00\r\n\r\n",
+            ] { bcache.client.ends(port,"${spelling}${quit}","-ERR Protocol error: invalid bulk length\r\n")? }
+            bcache.client.ends(port,bcache.client.frames(["PING ''","QUIT"]),"$$0\r\n\r\n+OK\r\n")?
+            bcache.client.ends(port,bcache.client.frames(["PING","QUIT","PING"]),"+PONG\r\n+OK\r\n")?
+        })?
+    }
+}
+
+test "a memory-full cache refuses writes atomically and evicts nothing" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=1kb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            let kept=0u64
+            let full=false
+            for i in 0u64..1000 {
+                let answer=bcache.client.ask(mut c,"SET n${i} 0")?
+                if answer == "+OK\r\n" { kept=kept+1 } else {
+                    assert std.text.starts_with(answer,"-OOM")
+                    full=true
+                    break
+                }
+            }
+            assert full && kept > 5 && kept < 1000
+            bcache.client.expect(mut c,[
+                ("DBSIZE",":${kept}\r\n"),
+                ("SET more 1","-OOM"),
+                ("INCR more","-OOM"),
+                ("APPEND more 1","-OOM"),
+                ("MSET n0 changed more 1","-OOM"),
+                // MSET is all or nothing.
+                ("GET n0","$$1\r\n0\r\n"),
+                ("SET n0 again","-OOM"),
+                ("GET n0","$$1\r\n0\r\n"),
+                ("DBSIZE",":${kept}\r\n"),
+                ("PEXPIRE n5 1",":1\r\n"),
+            ])?
+            std.sys.Clock.sleep(std.time.millis(10))
+            // An expired key makes room.
+            bcache.client.expect(mut c,[("SET more 1","+OK\r\n"),("DBSIZE",":${kept}\r\n")])?
+        })?
+    }
+}
+
+test "128 connections are served, and another is told no after a short wait" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_CLIENTS=128",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            let others: std.Vec<bcache.client.Client> = std.Vec.new()
+            for _ in 0..127 { others.push(bcache.client.connect(port)?) }
+            bcache.client.expect(mut c,[("PING","+PONG\r\n")])?
+            for i in 0..127 { bcache.client.expect(mut others[i],[("PING","+PONG\r\n")])? }
+            let late = bcache.client.connect(port)?
+            bcache.client.send(late,bcache.client.frame("PING"))?
+            // Closing on a client that has already sent a command may reach it as a reset.
+            let early = try { bcache.client.rest(mut late,2000)?.into_str_lossy() } catch { bcache.client.Lost.Reset => "", bcache.client.Lost.Slow => "still open", other => { fail other } }
+            assert early == "-ERR max number of clients reached\r\n"
+            for o in others { bcache.client.close(o) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            let next = bcache.client.connect(port)?
+            bcache.client.expect(mut next,[("PING","+PONG\r\n")])?
+        })?
+    }
+}
+
+test "an equal deadline is neither later nor sooner" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for rule in ["GT","LT"] {
+                // The clock may tick inside a pair, so one refusal in fifty is enough.
+                let pairs = std.bytes.Bytes.new()
+                pairs.push_bytes(bcache.client.frame("SET k v").view_of())
+                for _ in 0..50 {
+                    pairs.push_bytes(bcache.client.frame("PEXPIRE k 100000").view_of())
+                    pairs.push_bytes(bcache.client.frame("PEXPIRE k 100000 ${rule}").view_of())
+                }
+                bcache.client.send(c,pairs)?
+                let set = bcache.client.read(mut c)?
+                assert set.to_str()? == "+OK\r\n"
+                let refused = 0u64
+                for _ in 0..50 {
+                    let first = bcache.client.read(mut c)?
+                    assert first.to_str()? == ":1\r\n"
+                    let second = bcache.client.read(mut c)?
+                    if second.to_str()? == ":0\r\n" { refused += 1 }
+                }
+                assert refused > 0
+            }
+        })?
+    }
+}
+
+test "a port that is not valid text is refused" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let said = bcache.client.run("BC_PORT=$$(printf '2\\377001') ${bcache.client.BCACHE} 2>&1 >/dev/null & p=$$!; (sleep 3; kill $$p 2>/dev/null) & wait $$p; echo \"exit $$?\"")
+        assert said == "BC_PORT must be a port from 1024 to 65535\nexit 1\n"
+    }
+}

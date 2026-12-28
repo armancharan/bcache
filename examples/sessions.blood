@@ -1,0 +1,60 @@
+/// Who is signed in.
+namespace bcache.examples.sessions;
+
+@derive(std.Json, std.Eq)
+pub struct Session { pub user: str, pub from: str }
+
+const LASTS: std.time.Duration = std.time.seconds(1800); // without a request
+
+/// Signs somebody in, and answers with the token for their cookie. from: what to show in a list of their sessions.
+pub fn start(user: str, from: str) -> str needs { bcache.Store, std.sys.Random } fails { bcache.Error } {
+    let secret=try { std.sys.Random.bytes(16)? } catch { _ => fail bcache.Error.Refused { why: "no random bytes" } }
+    let token=std.enc.hex_str_in(secret,std.enc.Case.Lower)
+    // The session and its end are written in one step, so that none is left that never ends.
+    bcache.set_json_for<Session>("session:${token}",Session { user: user.clone(), from: from.clone() },LASTS)?
+    // The sessions of each user, so that all can be ended at once. Those that ended by themselves are dropped here,
+    // so that the list does not grow for users who never sign out.
+    drop_ended(user)?
+    let _ = bcache.Store.sadd("sessions:${user}",token)?
+    keep_list(user)?
+    token
+}
+
+priv fn drop_ended(user: str) needs { bcache.Store } fails { bcache.Error } {
+    for token in bcache.Store.smembers("sessions:${user}")? {
+        if !bcache.Store.exists("session:${std.text.from_utf8_lossy(token)}")? { let _ = bcache.Store.srem("sessions:${user}", token)? }
+    }
+}
+
+// The list lasts as long as the latest of its sessions can.
+priv fn keep_list(user: str) needs { bcache.Store } fails { bcache.Error } {
+    let _ = bcache.Store.expire("sessions:${user}",LASTS)?
+}
+
+/// The session of a token. Each request keeps it going.
+pub fn find(token: str) -> std.Option<Session> needs { bcache.Store } fails { bcache.Error } {
+    let kept=bcache.get_json<Session>("session:${token}")?
+    if kept is .Some(s) {
+        let _ = bcache.Store.expire("session:${token}",LASTS)?
+        keep_list(s.user.clone())?
+    }
+    kept
+}
+
+/// Signs somebody out of one session, and tells whether it was still going.
+pub fn end(token: str) -> bool needs { bcache.Store } fails { bcache.Error } {
+    let .Some(s) = bcache.get_json<Session>("session:${token}")? else { return false }
+    let _ = bcache.Store.srem("sessions:${s.user}",token)?
+    bcache.Store.delete("session:${token}")?
+}
+
+/// Signs somebody out everywhere, and answers with how many sessions were still going.
+pub fn end_all(user: str) -> u64 needs { bcache.Store } fails { bcache.Error } {
+    let ended: u64 = 0
+    for token in bcache.Store.smembers("sessions:${user}")? {
+        if bcache.Store.delete("session:${std.text.from_utf8_lossy(token)}")? { ended=ended+1 }
+        // A concurrent sign-in may already have added a different token.
+        let _ = bcache.Store.srem("sessions:${user}", token)?
+    }
+    ended
+}

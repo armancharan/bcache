@@ -1,0 +1,400 @@
+namespace bcache.closing;
+
+// SHUTDOWN, WAITAOF and FAILOVER.
+
+const WRONG: [str; 40] = [
+    "SHUTDOWN ABORT","SHUTDOWN SAVE NOSAVE","SHUTDOWN ABORT NOW","SHUTDOWN x","SHUTDOWN NOSAVE x","FAILOVER ABORT","FAILOVER ABORT x","FAILOVER","FAILOVER TIMEOUT 0","FAILOVER TIMEOUT x","FAILOVER TO h","FAILOVER TO h x","FAILOVER TO h 1",
+    "FAILOVER FORCE","FAILOVER FORCE FORCE","FAILOVER TIMEOUT 5 TIMEOUT 5","PSYNC x 1 FAILOVER","WAITAOF","WAITAOF 0 0","WAITAOF 2 0 0","WAITAOF x 0 0","WAITAOF -1 0 0","WAITAOF 0 x 0","WAITAOF 0 -1 0","WAITAOF 0 0 x","WAITAOF 0 0 -1","WAITAOF 1 0 0",
+    "WAITAOF 0 0 0","WAITAOF 0 1 10","SET a b","WAITAOF 0 1 10","MULTI","WAITAOF 0 3 0","EXEC","MULTI","SHUTDOWN","EXEC","CONFIG GET shutdown-timeout","CONFIG SET shutdown-timeout -1","CONFIG SET shutdown-timeout x"]
+
+// A client that says it follows and never tells how far it is.
+fn silent(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let f = bcache.client.connect(port)?
+    let _ = bcache.client.ask(mut f,"REPLCONF listening-port 9 capa bcache")?
+    bcache.client.send(f,bcache.client.frame("PSYNC ? -1"))?
+    let c = bcache.client.connect(port)?
+    bcache.client.until(mut c,"INFO replication","state=online")?
+    bcache.client.close(c)
+    f
+}
+fn field(mut c: bcache.client.Client, name: str, wanted: str) -> bool needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    for _ in 0..500 {
+        if std.text.contains(bcache.client.ask(mut c,"INFO replication")?,"\r\n${name}:${wanted}\r\n") { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+// Whether the server closed the connection without a word.
+fn closed(mut c: bcache.client.Client) -> bool needs { std.os.Libc, bcache.client.Sys } { try { bcache.client.rest(mut c,5000)?.len() == 0 } catch { _ => false } }
+
+test "SHUTDOWN, FAILOVER and WAITAOF answer as Redis to words they do not take, and with nobody to wait for" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () { bcache.compat.compare(mut p,"",WRONG)? })?
+    }
+}
+test "SHUTDOWN saves, and goes on when it cannot" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        // Each round starts from what the one before left. The snapshot decides once the log is empty.
+        for (settings,words,before,after) in [("BC_SAVE='${dir}/log' BC_SYNC=no","SHUTDOWN","$$-1\r\n","$$1\r\n1\r\n"),("BC_SAVE='${dir}/log' BC_SYNC=everysec","SHUTDOWN NOSAVE NOW","$$1\r\n1\r\n","$$1\r\n2\r\n"),
+            ("BC_SNAPSHOT='${dir}/snap'","SHUTDOWN","$$-1\r\n","$$1\r\n1\r\n"),("BC_SNAPSHOT='${dir}/snap'","SHUTDOWN NOSAVE","$$1\r\n1\r\n","$$1\r\n1\r\n"),("BC_SNAPSHOT='${dir}/snap' BC_SNAPSHOT_TIMES=''","SHUTDOWN","$$1\r\n1\r\n","$$1\r\n1\r\n"),("BC_SNAPSHOT='${dir}/snap' BC_SNAPSHOT_TIMES=''","SHUTDOWN SAVE","$$1\r\n1\r\n","$$1\r\n2\r\n")] {
+                let s = bcache.client.launch("${settings} ${bcache.client.BCACHE}")?
+                defer bcache.client.stop(move s)
+                bcache.client.ready(s.port)?
+                let c = bcache.client.connect(s.port)?
+                bcache.client.expect(mut c,[("GET n",before.clone()),("INCR n",":")])?
+                bcache.client.send(c,bcache.client.frame(words))?
+                assert closed(mut c)
+                // The lock on the log is free, so the server is gone.
+                let again = bcache.client.launch("${settings} ${bcache.client.BCACHE}")?
+                defer bcache.client.stop(move again)
+                bcache.client.ready(again.port)?
+                let d = bcache.client.connect(again.port)?
+                bcache.client.expect(mut d,[("GET n",after.clone())])?
+            }
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("SHUTDOWN SAVE","-ERR Errors trying to SHUTDOWN. Check logs.\r\n"),("SET a b","+OK\r\n")])?
+            bcache.client.send(c,bcache.client.frame("SHUTDOWN SAVE FORCE"))?
+            assert closed(mut c)
+        })?
+    }
+}
+test "writes wait while SHUTDOWN waits for a follower, and go on after SHUTDOWN ABORT" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let f = silent(port)?
+            let c = bcache.client.connect(port)?
+            let w = bcache.client.connect(port)?
+            let q = bcache.client.connect(port)?
+            let x = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("SET n 1","+OK\r\n"),("SET soon 1 PX 50","+OK\r\n"),("XADD s 1-1 a 1","$$3\r\n1-1\r\n"),("XGROUP CREATE s g 0","+OK\r\n"),("XREADGROUP GROUP g one STREAMS s >","*1\r\n")])?
+            let y = bcache.client.connect(port)?
+            bcache.client.send(y,bcache.client.frame("XREADGROUP GROUP g two BLOCK 5000 CLAIM 150 STREAMS s >"))?
+            bcache.client.expect(mut q,[("MULTI","+OK\r\n"),("INCR n","+QUEUED\r\n")])?
+            let m = bcache.client.connect(port)?
+            bcache.client.expect(mut m,[("REPLCONF listening-port 9","+OK\r\n"),("MULTI","+OK\r\n"),("PUBLISH ch 1","+QUEUED\r\n")])?
+            bcache.client.send(x,bcache.client.frame("SHUTDOWN"))?
+            std.sys.Clock.sleep(std.time.millis(100))
+            bcache.client.send(w,bcache.client.frames(["GET n","INCR n","GET n"]))?
+            bcache.client.send(q,bcache.client.frame("EXEC"))?
+            bcache.client.send(m,bcache.client.frame("EXEC"))?
+            std.sys.Clock.sleep(std.time.millis(200))
+            assert try { bcache.client.more(mut m,50)?; false } catch { _ => true }
+            // Reads go on, before the write in the same pipeline too. A key that lapses is not seen. A waiting reader claims nothing.
+            assert std.text.contains(bcache.client.ask(mut c,"XPENDING s g")?,"one") && !std.text.contains(bcache.client.ask(mut c,"XPENDING s g")?,"two")
+            let r = bcache.client.read(mut w)?
+            assert r.view_of() == b"$1\r\n1\r\n"
+            bcache.client.expect(mut c,[("GET n","$$1\r\n1\r\n"),("GET soon","$$-1\r\n"),("SHUTDOWN ABORT","+OK\r\n"),("SHUTDOWN ABORT","-ERR No shutdown in progress.\r\n")])?
+            assert bcache.client.show(bcache.client.read(mut x)?.view_of()) == "-ERR Errors trying to SHUTDOWN. Check logs.\r\n"
+            let a = bcache.client.show(bcache.client.read(mut w)?.view_of())
+            let b = bcache.client.show(bcache.client.read(mut q)?.view_of())
+            assert (a == ":2\r\n" && b == "*1\r\n:3\r\n") || (a == ":3\r\n" && b == "*1\r\n:2\r\n")
+            let _ = bcache.client.read(mut w)?
+            assert std.text.contains(bcache.client.show(bcache.client.read(mut y)?.view_of()),"1-1")
+            let told = bcache.client.read(mut m)?
+            assert told.view_of() == b"*1\r\n:0\r\n"
+            // It does not wait for ever.
+            bcache.client.expect(mut c,[("GET n","$$1\r\n3\r\n"),("CONFIG SET shutdown-timeout 1","+OK\r\n"),("INCR n",":4\r\n")])?
+            bcache.client.send(c,bcache.client.frame("SHUTDOWN"))?
+            assert closed(mut c)
+            bcache.client.close(f)
+        })?
+    }
+}
+test "FAILOVER hands over with every write that was answered, and the other followers go on" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port}",|near: u64| -> () {
+                bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port}",|far: u64| -> () {
+                    let c = bcache.client.connect(port)?
+                    let n = bcache.client.connect(near)?
+                    let f = bcache.client.connect(far)?
+                    assert field(mut n,"master_link_status","up")? && field(mut f,"master_link_status","up")?
+                    let w = bcache.client.connect(port)?
+                    let done = 0u64
+                    for i in 0..200000 {
+                        if i == 500 { bcache.client.expect(mut c,[("FAILOVER TO 127.0.0.1 ${near} TIMEOUT 5000","+OK\r\n")])? }
+                        let r = bcache.client.ask(mut w,"INCR n")?
+                        if std.text.starts_with(r,"-READONLY") { break }
+                        assert r == ":${done+1}\r\n"
+                        done += 1
+                    }
+                    assert done >= 500 && done < 200000
+                    assert field(mut c,"role","slave")? && field(mut c,"master_link_status","up")? && field(mut c,"master_failover_state","no-failover")? && field(mut n,"role","master")? && field(mut f,"master_link_status","up")?
+                    bcache.client.expect(mut n,[("GET n","$$${"${done}".len}\r\n${done}\r\n"),("INCR n",":${done+1}\r\n"),("WAIT 1 5000",":1\r\n")])?
+                    let told = bcache.client.ask(mut n,"INFO stats")?
+                    assert std.text.contains(told,"\r\nsync_full:0\r\n")
+                    std.sys.Clock.sleep(std.time.millis(200))
+                    for port in [port,far] { let d = bcache.client.connect(port)?; bcache.client.expect(mut d,[("GET n","$$${"${done+1}".len}\r\n${done+1}\r\n")])? }
+                })?
+            })?
+        })?
+    }
+}
+test "FAILOVER hands over to a Redis follower and gets the lead back, and no write is lost or copied twice" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let (ours,theirs) = p.ports
+            p.compared += 1
+            bcache.client.expect(mut p.theirs,[("REPLICAOF 127.0.0.1 ${ours}","+OK\r\n")])?
+            assert field(mut p.theirs,"master_link_status","up")?
+            bcache.client.expect(mut p.ours,[("SET base x","+OK\r\n"),("SELECT 2","+OK\r\n"),("HSET h f v","${":"}1\r\n"),("SELECT 0","+OK\r\n"),("FAILOVER TO 127.0.0.1 1","-ERR FAILOVER target HOST and PORT is not a replica.\r\n")])?
+            let done = 0u64
+            for turn in 0u64..6 {
+                let (from,to) = if turn%2 == 0 { (ours,theirs) } else { (theirs,ours) }
+                let c = bcache.client.connect(from)?
+                let d = bcache.client.connect(to)?
+                let w = bcache.client.connect(from)?
+                let before = done
+                for i in 0..200000 {
+                    if i == 200 { bcache.client.expect(mut c,[(if turn < 2 { "FAILOVER TO 127.0.0.1 ${to} TIMEOUT 5000" } else { "FAILOVER" },"+OK\r\n")])? }
+                    let r = bcache.client.ask(mut w,"INCR n")?
+                    if std.text.starts_with(r,"-READONLY") { break }
+                    assert r == ":${done+1}\r\n"
+                    done += 1
+                }
+                assert done >= before+200
+                assert field(mut d,"role","master")? && field(mut c,"role","slave")? && field(mut c,"master_link_status","up")? && field(mut c,"master_failover_state","no-failover")?
+                bcache.client.expect(mut d,[("GET n","$$${"${done}".len}\r\n${done}\r\n"),("SELECT 2","+OK\r\n"),("HINCRBY h turn 1",":${turn+1}\r\n"),("RPUSH l a b c",":${3*turn+3}\r\n"),("SELECT 0","+OK\r\n"),("PFADD p ${turn}",":1\r\n"),("PFCOUNT p",":${turn+1}\r\n"),("WAIT 1 5000",":1\r\n")])?
+                for look in ["GET n","GET base","PFCOUNT p"] { assert bcache.client.ask(mut c,look)? == bcache.client.ask(mut d,look)? }
+                bcache.client.expect(mut c,[("SELECT 2","+OK\r\n"),("HGET h turn","$$1\r\n${turn+1}\r\n"),("LLEN l",":${3*turn+3}\r\n")])?
+                for x in [c,d,w] { bcache.client.close(x) }
+            }
+            assert std.text.contains(bcache.client.ask(mut p.ours,"INFO stats")?,"\r\nsync_full:1\r\n") && std.text.contains(bcache.client.ask(mut p.theirs,"INFO stats")?,"\r\nsync_full:0\r\n")
+        })?
+    }
+}
+test "FAILOVER that no follower can take ends with the same leader" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let f = silent(port)?
+            let c = bcache.client.connect(port)?
+            let w = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("INCR n",":1\r\n"),("FAILOVER","+OK\r\n"),("FAILOVER","-ERR FAILOVER already in progress.\r\n"),("REPLICAOF h 1","-ERR REPLICAOF not allowed while failing over.\r\n")])?
+            assert field(mut c,"master_failover_state","waiting-for-sync")?
+            bcache.client.send(w,bcache.client.frame("INCR n"))?
+            std.sys.Clock.sleep(std.time.millis(50))
+            bcache.client.expect(mut c,[("GET n","$$1\r\n1\r\n"),("FAILOVER ABORT","+OK\r\n")])?
+            let r = bcache.client.read(mut w)?
+            assert r.view_of() == b":2\r\n"
+            bcache.client.expect(mut c,[("FAILOVER TIMEOUT 100","+OK\r\n"),("INCR n",":3\r\n")])?
+            // With FORCE it hands over to one that is not there, until that is aborted.
+            bcache.client.expect(mut c,[("FAILOVER TO 127.0.0.1 9 TIMEOUT 100 FORCE","+OK\r\n")])?
+            assert field(mut c,"master_failover_state","failover-in-progress")?
+            bcache.client.expect(mut c,[("FAILOVER ABORT","+OK\r\n"),("INCR n",":4\r\n")])?
+            assert field(mut c,"role","master")?
+            bcache.client.close(f)
+        })?
+    }
+}
+test "WAITAOF waits for the disks, here and at a follower" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        bcache.client.served_with("BC_SAVE='${dir}/a' BC_SYNC=everysec",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            // A second after the last sync the next write is synced at once, and the one after that is not.
+            std.sys.Clock.sleep(std.time.millis(1100))
+            bcache.client.expect(mut c,[("SET a 1","+OK\r\n"),("WAITAOF 1 0 5000","*2\r\n:1\r\n:0\r\n"),("SET a 2","+OK\r\n"),("WAITAOF 1 0 1","*2\r\n:0\r\n:0\r\n"),("WAITAOF 1 0 5000","*2\r\n:1\r\n:0\r\n"),("WAITAOF 0 1 10","*2\r\n:1\r\n:0\r\n")])?
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port}",|plain: u64| -> () {
+                let n = bcache.client.connect(plain)?
+                assert field(mut n,"master_link_status","up")?
+                // This one has no log, so it does not count.
+                bcache.client.expect(mut c,[("SET a 3","+OK\r\n"),("WAIT 1 5000",":1\r\n"),("WAITAOF 0 1 1500","*2\r\n:1\r\n:0\r\n")])?
+                bcache.client.expect(mut n,[("WAITAOF 0 0 0","-ERR WAITAOF cannot be used with replica instances.")])?
+            })?
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port} BC_SAVE='${dir}/b' BC_SYNC=everysec",|near: u64| -> () {
+                let n = bcache.client.connect(near)?
+                assert field(mut n,"master_link_status","up")?
+                bcache.client.expect(mut c,[("SET a 4","+OK\r\n"),("WAITAOF 0 1 5000","*2\r\n:"),("SET a 5","+OK\r\n"),("WAITAOF 1 1 5000","*2\r\n:1\r\n:1\r\n"),("WAITAOF 1 2 100","*2\r\n:1\r\n:1\r\n")])?
+            })?
+        })?
+        let always = bcache.save.folder()
+        bcache.client.served_with("BC_SAVE='${always}/a' BC_SYNC=always",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("SET a 1","+OK\r\n"),("WAITAOF 1 0 0","*2\r\n:1\r\n:0\r\n")])?
+        })?
+    }
+}
+test "Ctrl-C and kill save as SHUTDOWN does" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let settings = "BC_SNAPSHOT='${dir}/snap'"
+        let n = 0u64
+        for sig in [2i32,15] {
+            let s = bcache.client.launch("${settings} ${bcache.client.BCACHE}")?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            bcache.client.expect(mut c,[("INCR n",":${n+1}\r\n")])?
+            n += 1
+            // A follower that lags holds it up, and a second signal ends that.
+            let f = silent(s.port)?
+            bcache.client.expect(mut c,[("INCR n",":${n+1}\r\n")])?
+            n += 1
+            let _ = bcache.client.Sys.kill(s.pid,sig)
+            std.sys.Clock.sleep(std.time.millis(200))
+            bcache.client.expect(mut c,[("GET n","$$1\r\n${n}\r\n")])?
+            let _ = bcache.client.Sys.kill(s.pid,sig)
+            assert closed(mut c)
+            bcache.client.close(f)
+        }
+        let s = bcache.client.launch("${settings} ${bcache.client.BCACHE}")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("GET n","$$1\r\n4\r\n")])?
+    }
+}
+test "a follower that ends amid its first copy leaves its old snapshot as it is" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for block in 0..4000 {
+                let line = "MSET"
+                for i in 0u64..100 { std.text.push(mut line," key:${block*100+i} ${i}") }
+                bcache.client.expect(mut c,[(line,"+OK\r\n")])?
+            }
+            let s = bcache.client.launch("BC_SNAPSHOT='${dir}/snap' ${bcache.client.BCACHE}")?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let d = bcache.client.connect(s.port)?
+            bcache.client.expect(mut d,[("SET old 1","+OK\r\n"),("SAVE","+OK\r\n"),("REPLICAOF 127.0.0.1 ${port}","+OK\r\n")])?
+            let amid = false
+            for _ in 0..200000 { if std.text.starts_with(bcache.client.ask(mut d,"GET old")?,"-LOADING") { amid=true; break } }
+            assert amid
+            bcache.client.send(d,bcache.client.frame("SHUTDOWN SAVE"))?
+            assert closed(mut d)
+            let again = bcache.client.launch("BC_SNAPSHOT='${dir}/snap' ${bcache.client.BCACHE}")?
+            defer bcache.client.stop(move again)
+            bcache.client.ready(again.port)?
+            let e = bcache.client.connect(again.port)?
+            bcache.client.expect(mut e,[("GET old","$$1\r\n1\r\n"),("DBSIZE",":1\r\n")])?
+        })?
+    }
+}
+test "a client that leaves while its write waits is gone, and costs nothing" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = bcache.client.launch("BC_CLIENTS=12 ${bcache.client.BCACHE}")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let f = silent(s.port)?
+        let c = bcache.client.connect(s.port)?
+        let more = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("SET n 1","+OK\r\n"),("FAILOVER","+OK\r\n")])?
+        bcache.client.send(more,bcache.client.frame("INCR n"))?
+        for _ in 0..30 {
+            let w = bcache.client.connect(s.port)?
+            bcache.client.send(w,bcache.client.frame("INCR n"))?
+            std.sys.Clock.sleep(std.time.millis(5))
+            bcache.client.close(w)
+            // The place that it leaves serves the next one.
+            let r = bcache.client.connect(s.port)?
+            bcache.client.expect(mut r,[("GET n","$$1\r\n1\r\n")])?
+            bcache.client.close(r)
+        }
+        bcache.client.send(more,bcache.client.frame("GET n"))?
+        std.sys.Clock.sleep(std.time.millis(100))
+        let (_,before) = bcache.client.spent(s.pid)?
+        std.sys.Clock.sleep(std.time.millis(1000))
+        let (_,after) = bcache.client.spent(s.pid)?
+        assert after-before < 0.4
+        bcache.client.expect(mut c,[("FAILOVER ABORT","+OK\r\n")])?
+        let a = bcache.client.read(mut more)?
+        assert a.view_of() == b":2\r\n"
+        let b = bcache.client.read(mut more)?
+        assert b.view_of() == b"$1\r\n2\r\n"
+        bcache.client.close(f)
+    }
+}
+test "FAILOVER there and back with nothing written copies nothing" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port}",|near: u64| -> () {
+                let a = bcache.client.connect(port)?
+                let b = bcache.client.connect(near)?
+                assert field(mut b,"master_link_status","up")?
+                let start = std.perf.now_ns()
+                for i in 0u64..8 {
+                    let (from,to) = if i%2 == 0 { (port,near) } else { (near,port) }
+                    let c = bcache.client.connect(from)?
+                    let d = bcache.client.connect(to)?
+                    bcache.client.expect(mut c,[("FAILOVER TO 127.0.0.1 ${to} TIMEOUT 5000","+OK\r\n")])?
+                    assert field(mut d,"role","master")? && field(mut c,"role","slave")? && field(mut c,"master_link_status","up")?
+                    bcache.client.close(c)
+                    bcache.client.close(d)
+                }
+                // Nobody waits for the next look at the clock.
+                assert std.perf.now_ns()-start < 4000000000
+                assert std.text.contains(bcache.client.ask(mut a,"INFO stats")?,"\r\nsync_full:1\r\n") && std.text.contains(bcache.client.ask(mut b,"INFO stats")?,"\r\nsync_full:0\r\n")
+            })?
+        })?
+    }
+}
+test "WAITAOF does not count what a follower synced of another leader" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let long = std.text.repeat("x",20000)
+        bcache.client.served(|port: u64| -> () {
+            bcache.client.served(|other: u64| -> () {
+                bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port} BC_SAVE='${dir}/f' BC_SYNC=always",|near: u64| -> () {
+                    let c = bcache.client.connect(port)?
+                    let d = bcache.client.connect(other)?
+                    let n = bcache.client.connect(near)?
+                    assert field(mut n,"master_link_status","up")?
+                    bcache.client.expect(mut c,[("SET a ${long}","+OK\r\n"),("WAITAOF 0 1 5000","*2\r\n:0\r\n:1\r\n")])?
+                    bcache.client.expect(mut n,[("CONFIG SET appendfsync no","+OK\r\n"),("REPLICAOF 127.0.0.1 ${other}","+OK\r\n")])?
+                    assert field(mut n,"master_link_status","up")?
+                    bcache.client.expect(mut d,[("SET a 1","+OK\r\n"),("WAIT 1 5000",":1\r\n"),("WAITAOF 0 1 1500","*2\r\n:0\r\n:0\r\n"),("WAITAOF 0 1 9223372036854775807","-ERR timeout is out of range\r\n"),("WAIT 1 9223372036854775807","-ERR timeout is out of range\r\n")])?
+                })?
+            })?
+        })?
+    }
+}
+
+test "SHUTDOWN retires a background writer before deciding what to save" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for option in ["NOSAVE", "SAVE"] {
+            let dir = bcache.save.folder()
+            let s = bcache.client.launch("BC_DEBUG_COMMAND=yes BC_SNAPSHOT=${dir}/dump.rdb BC_SNAPSHOT_TIMES='' ${bcache.client.BCACHE}")?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [("DEBUG POPULATE 200000 p 80", "+OK"), ("BGSAVE", "+Background saving started")])?
+            let started = bcache.client.run("cd ${dir} && for i in 1 2 3 4 5 6 7 8 9 10; do if test -f dump.rdb.*.new; then echo writing; break; fi; sleep 0.01; done")
+            assert started == "writing\n"
+            bcache.client.send(c, bcache.client.frame("SHUTDOWN ${option}"))?
+            assert closed(mut c)
+            let expected = if option == "SAVE" { "dump.rdb\n" } else { "" }
+            bcache.client.same(option, bcache.client.run("ls -1 ${dir}"), expected)
+        }
+    }
+}
+
+test "a second shutdown joins the first without changing its save policy" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let settings = "BC_SNAPSHOT=${dir}/dump.rdb BC_SNAPSHOT_TIMES=''"
+        bcache.client.served_with(settings, |port: u64| -> () {
+            let follower = silent(port)?
+            defer bcache.client.close(follower)
+            let first = bcache.client.connect(port)?
+            defer bcache.client.close(first)
+            let second = bcache.client.connect(port)?
+            defer bcache.client.close(second)
+            bcache.client.expect(mut first, [("CONFIG SET shutdown-timeout 1", "+OK"), ("SET k 1", "+OK")])?
+            bcache.client.send(first, bcache.client.frame("SHUTDOWN SAVE"))?
+            assert bcache.client.ending(mut first, 100)? is .Open
+            bcache.client.send(second, bcache.client.frame("SHUTDOWN NOSAVE"))?
+            assert closed(mut second)
+            assert closed(mut first)
+        })?
+        bcache.client.served_with(settings, |port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [("GET k", "$$1\r\n1\r\n")])?
+        })?
+    }
+}

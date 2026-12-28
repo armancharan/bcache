@@ -1,0 +1,760 @@
+namespace bcache
+
+// CLUSTER and its subcommands.
+
+// ---- commands
+
+/// Parse an in-range slot or return NONE after reporting the error.
+priv fn slot_arg(d: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let v = int(d) ?? -1
+    if v < 0 || v >= SLOTS.to_i64() {
+        say_fault(mut out, "Invalid or out of range slot")
+        return NONE
+    }
+    v.to_u64()
+}
+
+/// Resolve a node ID or quote it in the requested error.
+priv fn known_node(d: [u8], a: std.Vec<u64>, i: u64, s: State, mut out: std.bytes.Bytes, before: str) -> u64 {
+    let j = node_at(s, text_at(d, a, i))
+    if j == NONE {
+        out.push_str("-ERR ")
+        out.push_str(before)
+        out.push_str(" ")
+        quote(mut out, arg(d, a, i), NONE)
+        out.push_str("\r\n")
+    }
+    j
+}
+
+/// Reject an unknown subcommand or the wrong argument count before dispatch.
+priv fn cluster_faults(sub: str, d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) -> bool {
+    let (least, most): (u64, u64) = match sub {
+        "info" | "nodes" | "slots" | "shards" | "myid" | "myshardid" | "links" | "bumpepoch" | "saveconfig" | "flushslots" | "help" => (2, 2),
+        "slot-stats" | "migration" => (4, ANY),
+        "syncslots" => (3, ANY),
+        "keyslot" | "countkeysinslot" | "forget" | "replicate" | "replicas" | "slaves" | "set-config-epoch" => (3, 3),
+        // lowered handles at most 16 bytes, so compare the long form directly.
+        _ if arg(d, a, 1).len() == 21 && eq(arg(d, a, 1), "count-failure-reports") => (3, 3),
+        "getkeysinslot" => (4, 4),
+        "meet" => (4, 5),
+        "addslots" | "delslots" => (3, ANY),
+        "addslotsrange" | "delslotsrange" => (4, ANY),
+        "setslot" => (4, ANY),
+        "failover" | "reset" => (2, 3),
+        _ => (0, 0),
+    }
+    if least == 0 {
+        unknown_subcommand(mut out, arg(d, a, 1), false, called(d, a))
+        return true
+    }
+    if n > most && least < most {
+        unknown_subcommand(mut out, arg(d, a, 1), true, called(d, a))
+        return true
+    }
+    if n < least || n > most {
+        wrong_subcommand_count(mut out, "cluster", sub)
+        return true
+    }
+    false
+}
+
+/// The connections to and from the other servers of the cluster.
+priv fn show_links(s: State, net: bcache.net.Net, mut out: std.bytes.Bytes) needs { std.os.Libc } {
+    let body = std.bytes.Bytes.new()
+    let found: u64 = 0
+    for j in 1..s.c.nodes.len() {
+        for (way, id) in [("to", s.c.nodes[j].call.id), ("from", s.c.nodes[j].back.id)] {
+            if id == 0 { continue }
+            for i in 1..bcache.net.places(net) {
+                if bcache.net.id_of(net, i) != id { continue }
+                let .Some(c) = bcache.net.seen(net, i) else { continue }
+                found += 1
+                pairs(mut body, s.client.proto, 6)
+                text(mut body, "direction")
+                text(mut body, way)
+                text(mut body, "node")
+                text(mut body, s.c.nodes[j].id)
+                text(mut body, "create-time")
+                count(mut body, at_wall(s.k, c.born))
+                text(mut body, "events")
+                text(mut body, if c.owed > 0 { "rw" } else { "r" })
+                text(mut body, "send-buffer-allocated")
+                count(mut body, c.room)
+                text(mut body, "send-buffer-used")
+                count(mut body, c.owed)
+            }
+        }
+    }
+    array(mut out, found)
+    out.push_bytes(body.view_of())
+}
+
+/// Parse the sort metric, optional limit and direction before collecting slot statistics.
+priv fn slot_order(d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) -> Option<(u64, u64, bool)> {
+    let by = NONE
+    for i in 0..LOAD_NAMES.len() { if eq(arg(d, a, 3), LOAD_NAMES[i]) && shows_load(s, i) { by = i } }
+    if by == NONE {
+        say_fault(mut out, "Unrecognized sort metric for ORDERBY.")
+        return .None
+    }
+    let most = SLOTS
+    let up = false
+    let limits: u64 = 0
+    let ways: u64 = 0
+    let i: u64 = 4
+    while i < n {
+        if eq(arg(d, a, i), "limit") && i + 1 < n {
+            let v = int(arg(d, a, i + 1)) ?? 0
+            if v < 1 || v > SLOTS.to_i64() {
+                say_fault(mut out, "Limit has to lie in between 1 and 16384 (maximum number of slots).")
+                return .None
+            }
+            most = v.to_u64()
+            limits += 1
+            i += 1
+        } else if eq(arg(d, a, i), "asc") || eq(arg(d, a, i), "desc") {
+            up = eq(arg(d, a, i), "asc")
+            ways += 1
+        } else {
+            out.push_str(SYNTAX)
+            return .None
+        }
+        if limits > 1 || ways > 1 {
+            say_fault(mut out, "Multiple filters of the same type are disallowed.")
+            return .None
+        }
+        i += 1
+    }
+    .Some((by, most, up))
+}
+
+/// Report the enabled metrics for slots owned by this shard.
+priv fn slot_stats(d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    let mine = boss_of(s, 0)
+    let found = std.Vec.new<(u64, u64)>()
+    let held = slot_memory(s)
+    if n == 5 && eq(arg(d, a, 2), "slotsrange") {
+        let from = slot_arg(arg(d, a, 3), mut out)
+        if from == NONE { return }
+        let to = slot_arg(arg(d, a, 4), mut out)
+        if to == NONE { return }
+        if from > to {
+            say_fault(mut out, "Start slot number ${from} is greater than end slot number ${to}")
+            return
+        }
+        for j in from..to + 1 { if mine != NONE && owner(s, j) == mine { found.push((0, j)) } }
+    } else if eq(arg(d, a, 2), "orderby") {
+        let .Some((by, most, up)) = slot_order(d, a, n, s, mut out) else { return }
+        for j in 0..SLOTS {
+            if mine == NONE || owner(s, j) != mine { continue }
+            let c = load_of(s, held, j, by)
+            found.push((if up { c } else { NONE - c }, j))
+        }
+        std.Vec.sort(mut found)
+        while found.len() > most { let _ = found.try_pop() }
+    } else {
+        unknown_subcommand(mut out, arg(d, a, 1), true, called(d, a))
+        return
+    }
+    array(mut out, found.len())
+    let shown = 0u64
+    for i in 0..LOAD_NAMES.len() { if shows_load(s, i) { shown += 1 } }
+    for (_, j) in found {
+        array(mut out, 2)
+        count(mut out, j)
+        pairs(mut out, s.client.proto, shown)
+        for i in 0..LOAD_NAMES.len() {
+            if !shows_load(s, i) { continue }
+            text(mut out, LOAD_NAMES[i])
+            count(mut out, load_of(s, held, j, i))
+        }
+    }
+}
+
+/// Dispatch a CLUSTER request after checking mode and arity.
+priv fn cluster_command(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    let sub = lowered(arg(d, a, 1))
+    if cluster_faults(sub, d, a, n, mut out) { return }
+    if !s.c.on {
+        out.push_str(NO_CLUSTER)
+        return
+    }
+    match sub {
+        "migration" => migration(d, a, n, mut s, mut out),
+        "syncslots" => syncslots(d, a, n, mut s, mut out, now),
+        "myid" => text(mut out, s.c.nodes[0].id),
+        "myshardid" => text(mut out, s.c.nodes[0].shard),
+        "links" => s.asks.push(new_query(.Links, .Some(out.len()))),
+        "slot-stats" => slot_stats(d, a, n, s, mut out),
+        "help" => cluster_help(d, a, mut out),
+        "info" => cluster_info(s, mut out),
+        "nodes" => cluster_nodes(s, mut out),
+        "slots" => show_slots(s, mut out),
+        "shards" => show_shards(s, mut out),
+        "keyslot" => count(mut out, slot_for(s.k.cache.chain, arg(d, a, 2))),
+        "countkeysinslot" => slot_keys(d, a, false, s, mut out),
+        "getkeysinslot" => slot_keys(d, a, true, s, mut out),
+        "meet" => cluster_meet(d, a, n, mut s, mut out, now),
+        "addslots" => change_slots(.Add, d, a, n, mut s, mut out),
+        "delslots" => change_slots(.Remove, d, a, n, mut s, mut out),
+        "addslotsrange" => change_slots(.AddRange, d, a, n, mut s, mut out),
+        "delslotsrange" => change_slots(.RemoveRange, d, a, n, mut s, mut out),
+        "flushslots" => {
+            if s.k.cache.rows.len() > 0 {
+                say_fault(mut out, "DB must be empty to perform CLUSTER FLUSHSLOTS.")
+                return
+            }
+            give_all(mut s, 0, NONE)
+            out.push_str("+OK\r\n")
+        }
+        "setslot" => set_slot(d, a, n, mut s, mut out, now),
+        "bumpepoch" => {
+            out.push_str(if raise_epoch(mut s) { "+BUMPED " } else { "+STILL " })
+            out.push_u64(s.c.nodes[0].epoch)
+            out.push_str("\r\n")
+        }
+        "saveconfig" => {
+            s.c.unsaved = true
+            out.push_str("+OK\r\n")
+        }
+        "forget" => forget_node(d, a, mut s, mut out, now),
+        "replicate" => cluster_replicate(d, a, mut s, mut out, now),
+        "replicas" | "slaves" => show_replicas(d, a, s, mut out),
+        "failover" => cluster_failover(d, a, n, mut s, mut out, now),
+        "set-config-epoch" => set_epoch(d, a, mut s, mut out),
+        "reset" => cluster_reset(d, a, n, mut s, mut out),
+        _ => { // count-failure-reports
+            let i = known_node(d, a, 2, s, mut out, "Unknown node")
+            if i != NONE { count(mut out, reported(s, i, now)) }
+        }
+    }
+}
+
+/// List the CLUSTER forms under the name the client used.
+priv fn cluster_help(d: [u8], a: std.Vec<u64>, mut out: std.bytes.Bytes) {
+    say_help(mut out, called(d, a), [
+        " <subcommand> [<arg> ...]. Subcommands are:",
+        "INFO, NODES, SLOTS, SHARDS",
+        "    Describe the cluster, its servers, and who holds which slots.",
+        "MYID",
+        "    Give the name of this server.",
+        "MYSHARDID",
+        "    Give the name that a leader and its followers share.",
+        "LINKS",
+        "    Describe the connections to the other servers.",
+        "SLOT-STATS SLOTSRANGE <start> <end>, SLOT-STATS ORDERBY KEY-COUNT [LIMIT <limit>] [ASC|DESC]",
+        "    Count the keys in the slots of this shard.",
+        "KEYSLOT <key>, COUNTKEYSINSLOT <slot>, GETKEYSINSLOT <slot> <count>",
+        "    Give the slot of a key, or the keys in a slot.",
+        "MEET <ip> <port>, FORGET <node-id>",
+        "    Add or remove a server.",
+        "REPLICATE <node-id>, REPLICAS <node-id>",
+        "    Follow a server, or list those that follow it.",
+        "FAILOVER [FORCE|TAKEOVER]",
+        "    Make this follower the leader.",
+        "ADDSLOTS <slot> [<slot> ...], DELSLOTS <slot> [<slot> ...], FLUSHSLOTS",
+        "    Take or give up slots.",
+        "ADDSLOTSRANGE <start> <end> [<start> <end> ...], DELSLOTSRANGE <start> <end> [<start> <end> ...]",
+        "    The same for ranges of slots.",
+        "SETSLOT <slot> (MIGRATING|IMPORTING|NODE <node-id>|STABLE)",
+        "    Move a slot between servers.",
+        "MIGRATION IMPORT <start> <end> [<start> <end> ...]",
+        "    Take slots over from the server that has them, with their keys.",
+        "MIGRATION (STATUS|CANCEL) (ID <task-id>|ALL)",
+        "    Show or end such moves.",
+        "BUMPEPOCH, SET-CONFIG-EPOCH <epoch>, SAVECONFIG, COUNT-FAILURE-REPORTS <node-id>",
+        "    Used by tools.",
+        "RESET [HARD|SOFT]",
+        "    Leave the cluster."
+    ])
+}
+
+/// Return one line per node using the negotiated protocol.
+priv fn cluster_nodes(s: State, mut out: std.bytes.Bytes) {
+    let t = std.bytes.Bytes.new()
+    for i in 0..s.c.nodes.len() {
+        t.push_str(node_line(s, i, false))
+        t.push_str("\n")
+    }
+    verbatim(mut out, s.client.proto, t)
+}
+
+/// Count or list local keys. Parse both integers before checking the range.
+priv fn slot_keys(d: [u8], a: std.Vec<u64>, list: bool, s: State, mut out: std.bytes.Bytes) {
+    let .Some(v) = int(arg(d, a, 2)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    let most = 0i64
+    if list {
+        let .Some(limit) = int(arg(d, a, 3)) else {
+            out.push_str(NOT_INT)
+            return
+        }
+        most = limit
+    }
+    if v < 0 || v >= SLOTS.to_i64() || most < 0 {
+        say_fault(mut out, if list { "Invalid slot or number of keys" } else { "Invalid slot" })
+        return
+    }
+    let slot = v.to_u64()
+    let have = if serves(s, slot) { s.k.cache.chain.counts[slot].to_u64() } else { 0 }
+    if !list {
+        count(mut out, have)
+        return
+    }
+    let left = if most.to_u64() < have { most.to_u64() } else { have }
+    array(mut out, left)
+    let i = s.k.cache.chain.heads[slot].to_u64()
+    while left > 0 {
+        bulk(mut out, name_of(s.k.cache, i - 1))
+        i = s.k.cache.chain.next[i - 1].to_u64()
+        left -= 1
+    }
+}
+
+/// Validate the client and bus ports before introducing a node.
+priv fn cluster_meet(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if would_tell(s, mut out) { return }
+    let .Some(port) = int(arg(d, a, 3)) else {
+        out.push_str("-ERR Invalid base port specified: ")
+        quote(mut out, arg(d, a, 3), NONE)
+        out.push_str("\r\n")
+        return
+    }
+    let bus = 0i64
+    if n > 4 {
+        let .Some(x) = int(arg(d, a, 4)) else {
+            out.push_str("-ERR Invalid bus port specified: ")
+            quote(mut out, arg(d, a, 4), NONE)
+            out.push_str("\r\n")
+            return
+        }
+        bus = x
+    } else if port >= 1 && port <= 65535 {
+        bus = port + BUS_STEP.to_i64()
+    }
+    let ip = text_at(d, a, 2)
+    let sealed = says_yes(s, "tls-cluster")
+    if port < 1 || port > 65535 || bus < 1 || bus > 65535 || !greet(mut s, Address { ip, port: if sealed { 0 } else { port.to_u64() }, tls: if sealed { port.to_u64() } else { 0 }, bus: bus.to_u64() }, true, now) {
+        out.push_str("-ERR Invalid node address specified: ")
+        quote(mut out, arg(d, a, 2), NONE)
+        out.push_str(":")
+        quote(mut out, arg(d, a, 3), NONE)
+        out.push_str("\r\n")
+        return
+    }
+    s.c.next = 0
+    out.push_str("+OK\r\n")
+}
+
+/// Ban the node temporarily so gossip cannot immediately restore it.
+priv fn forget_node(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let id = text_at(d, a, 2)
+    if node_at(s, id) == NONE && is_banned(s, std.text.lower(id), now) {
+        out.push_str("+OK\r\n")
+        return
+    }
+    let i = known_node(d, a, 2, s, mut out, "Unknown node")
+    if i == NONE { return }
+    if i == 0 {
+        say_fault(mut out, "I tried hard but I can't forget myself...")
+        return
+    }
+    if follows_node(s, 0, i) {
+        say_fault(mut out, "Can't forget my master!")
+        return
+    }
+    ban(mut s, id, now + BAN)
+    remove_node(mut s, i)
+    out.push_str("+OK\r\n")
+}
+
+/// Follow a known leader after checking local keys and slot ownership.
+priv fn cluster_replicate(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let i = known_node(d, a, 2, s, mut out, "Unknown node")
+    if i == NONE { return }
+    if i == 0 {
+        say_fault(mut out, "Can't replicate myself")
+        return
+    }
+    if s.c.nodes[i].slave {
+        say_fault(mut out, "I can only replicate a master, not a replica.")
+        return
+    }
+    if leading(s) && (s.c.nodes[0].count > 0 || s.k.cache.rows.len() > 0) {
+        say_fault(mut out, "To set a master the node must be empty and without assigned slots.")
+        return
+    }
+    follow_node(mut s, i, now)
+    out.push_str("+OK\r\n")
+}
+
+/// List the followers of a known leader.
+priv fn show_replicas(d: [u8], a: std.Vec<u64>, s: State, mut out: std.bytes.Bytes) {
+    let i = known_node(d, a, 2, s, mut out, "Unknown node")
+    if i == NONE { return }
+    if s.c.nodes[i].slave {
+        say_fault(mut out, "The specified node is not a master")
+        return
+    }
+    let c: u64 = 0
+    for j in 0..s.c.nodes.len() { if follows_node(s, j, i) { c += 1 } }
+    array(mut out, c)
+    for j in 0..s.c.nodes.len() { if follows_node(s, j, i) { text(mut out, node_line(s, j, false)) } }
+}
+
+/// Request an election, a coordinated handover or an immediate takeover.
+priv fn cluster_failover(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let how = if n == 3 { lowered(arg(d, a, 2)) } else { "" }
+    if n == 3 && how != "force" && how != "takeover" {
+        out.push_str(SYNTAX)
+        return
+    }
+    if leading(s) {
+        say_fault(mut out, "You should send CLUSTER FAILOVER to a replica")
+        return
+    }
+    let i = node_at(s, s.c.nodes[0].leader)
+    if i == NONE {
+        say_fault(mut out, "I'm a replica but my master is unknown to me")
+        return
+    }
+    if how == "" && (s.c.nodes[i].health is .Failed(_) || s.c.nodes[i].call.id == 0) {
+        say_fault(mut out, "Master is down or failed, please use CLUSTER FAILOVER FORCE")
+        return
+    }
+    calm(mut s)
+    if most_epoch(s) >= EPOCH_MOST {
+        say_fault(mut out, "Cluster epoch exhausted")
+        return
+    }
+    if how == "takeover" {
+        raise_epoch(mut s)
+        replace_leader(mut s, i)
+    } else {
+        s.c.hand = now + HANDOVER
+        s.c.ready = how == "force"
+        s.c.next = 0
+        if how == "" {
+            let to = std.Vec.new<bcache.net.Call>()
+            to.push(s.c.nodes[i].call)
+            say_plain(mut s, move to, .Handover, false)
+        }
+    }
+    out.push_str("+OK\r\n")
+}
+
+/// Assign an initial epoch only to an isolated node.
+priv fn set_epoch(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes) {
+    let .Some(v) = int(arg(d, a, 2)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    if v < 0 { say_fault(mut out, "Invalid config epoch specified: ${v}") }
+    else if s.c.nodes.len() > 1 { say_fault(mut out, "The user can assign a config epoch only when the node does not know any other node.") }
+    else if s.c.nodes[0].epoch != 0 { say_fault(mut out, "Node config epoch is already non-zero") }
+    else {
+        s.c.nodes[0].epoch = v.to_u64()
+        if s.c.epoch < v.to_u64() { s.c.epoch = v.to_u64() }
+        s.c.unsaved = true
+        out.push_str("+OK\r\n")
+    }
+}
+
+/// Leave the cluster and discard a replica’s copy. A hard reset also replaces both IDs.
+priv fn cluster_reset(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let hard = n == 3 && eq(arg(d, a, 2), "hard")
+    if n == 3 && !hard && !eq(arg(d, a, 2), "soft") {
+        out.push_str(SYNTAX)
+        return
+    }
+    if leading(s) && s.k.cache.rows.len() > 0 {
+        say_fault(mut out, "CLUSTER RESET can't be called with master nodes containing keys")
+        return
+    }
+    if !leading(s) {
+        s.c.nodes[0].slave = false
+        s.c.nodes[0].leader = ""
+        lead(mut s)
+        let had = s.k.cache.rows.len() > 0
+        clear(mut s.k)
+        if had && s.fx.on { emptied(mut s) }
+        touched_all(mut s, NONE)
+    }
+    let _ = cancel_task(mut s, "CLUSTER RESET")
+    drop_trims(mut s)
+    calm(mut s)
+    settle_slots(mut s)
+    for j in 0..SLOTS { give_slot(mut s, j, NONE) }
+    while s.c.nodes.len() > 1 { remove_node(mut s, s.c.nodes.len() - 1) }
+    s.c.banned.clear()
+    if hard {
+        s.c.epoch = 0
+        s.c.voted = 0
+        s.c.nodes[0].epoch = 0
+        s.c.nodes[0].id = new_stream_name(mut s.k)
+        s.c.nodes[0].shard = new_stream_name(mut s.k)
+    }
+    s.c.unsaved = true
+    out.push_str("+OK\r\n")
+}
+
+@derive(Copy, Eq)
+priv enum SlotAction { Add, Remove, AddRange, RemoveRange }
+
+/// Validate the entire set of slots before changing ownership.
+priv fn change_slots(action: SlotAction, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let adds = action == .Add || action == .AddRange
+    let wide = action == .AddRange || action == .RemoveRange
+    if wide && n % 2 == 1 {
+        wrong_subcommand_count(mut out, "cluster", lowered(arg(d, a, 1)))
+        return
+    }
+    // Single-slot forms reject any malformed slot before checking ownership.
+    // Range forms validate and check each pair in order.
+    if !wide {
+        for j in 2..n {
+            if slot_arg(arg(d, a, j), mut out) == NONE { return }
+        }
+    }
+    let picked_slots = std.Vec.filled<bool>(SLOTS, false)
+    let j: u64 = 2
+    while j < n {
+        let from = slot_arg(arg(d, a, j), mut out)
+        if from == NONE { return }
+        let to = if wide { slot_arg(arg(d, a, j + 1), mut out) } else { from }
+        if to == NONE { return }
+        if from > to {
+            say_fault(mut out, "start slot number ${from} is greater than end slot number ${to}")
+            return
+        }
+        for x in from..to + 1 {
+            if adds && owner(s, x) != NONE {
+                say_fault(mut out, "Slot ${x} is already busy")
+                return
+            }
+            if !adds && owner(s, x) == NONE {
+                say_fault(mut out, "Slot ${x} is already unassigned")
+                return
+            }
+            if picked_slots[x] {
+                say_fault(mut out, "Slot ${x} specified multiple times")
+                return
+            }
+            picked_slots[x] = true
+        }
+        j = j + if wide { 2 } else { 1 }
+    }
+    for x in 0..SLOTS {
+        if !picked_slots[x] { continue }
+        if s.c.coming[x] != NOBODY { expect_slot(mut s, x, NONE) }
+        cancel_with(mut s, x)
+        give_slot(mut s, x, if adds { 0 } else { NONE })
+    }
+    s.c.tell = true
+    out.push_str("+OK\r\n")
+}
+
+/// Check conflicts with migration and trimming before changing a slot.
+priv fn set_slot(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if !leading(s) {
+        say_fault(mut out, "Please use SETSLOT only with masters.")
+        return
+    }
+    let slot = slot_arg(arg(d, a, 2), mut out)
+    if slot == NONE { return }
+    for t in s.c.tasks {
+        if !holds_slot(t.ranges, slot) { continue }
+        say_fault(mut out, "Slot ${slot} is currently in an active atomic slot migration. CLUSTER SETSLOT cannot be used at this time. To perform a legacy slot migration instead, first cancel the ongoing task with CLUSTER MIGRATION CANCEL")
+        return
+    }
+    if trims_slot(s, slot) {
+        say_fault(mut out, "There is a pending trim job for slot ${slot}. Most probably, this is due to a failed atomic slot migration. CLUSTER SETSLOT cannot be used at this time. Please retry later once the trim job is completed.")
+        return
+    }
+    let what = lowered(arg(d, a, 3))
+    if what == "stable" && n == 4 {
+        send_off(mut s, slot, NONE)
+        expect_slot(mut s, slot, NONE)
+        out.push_str("+OK\r\n")
+        return
+    }
+    if n != 5 || (what != "migrating" && what != "importing" && what != "node") {
+        say_fault(mut out, "Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP")
+        return
+    }
+    if what == "migrating" && owner(s, slot) != 0 {
+        say_fault(mut out, "I'm not the owner of hash slot ${slot}")
+        return
+    }
+    if what == "importing" && owner(s, slot) == 0 {
+        say_fault(mut out, "I'm already the owner of hash slot ${slot}")
+        return
+    }
+    let i = known_node(d, a, 4, s, mut out, if what == "node" { "Unknown node" } else { "I don't know about node" })
+    if i == NONE { return }
+    if s.c.nodes[i].slave {
+        say_fault(mut out, "Target node is not a master")
+        return
+    }
+    match what {
+        "migrating" => send_off(mut s, slot, i),
+        "importing" => expect_slot(mut s, slot, i),
+        _ => { if !assign_slot(mut s, slot, i, now, mut out) { return } }
+    }
+    out.push_str("+OK\r\n")
+}
+
+/// Transfer ownership after checking for remaining keys and epoch overflow.
+priv fn assign_slot(mut s: State, slot: u64, i: u64, now: u64, mut out: std.bytes.Bytes) -> bool {
+    if i == 0 && s.c.coming[slot] != NOBODY && most_epoch(s) >= EPOCH_MOST {
+        say_fault(mut out, "Cluster epoch exhausted")
+        return false
+    }
+    let had = owner(s, slot) == 0
+    if had && i != 0 && s.k.cache.chain.counts[slot] > 0 {
+        say_fault(mut out, "Can't assign hashslot ${slot} to a different node while I still hold keys for this hash slot.")
+        return false
+    }
+    if s.k.cache.chain.counts[slot] == 0 { send_off(mut s, slot, NONE) }
+    give_slot(mut s, slot, i)
+    if i == 0 && s.c.coming[slot] != NOBODY {
+        raise_epoch(mut s)
+        expect_slot(mut s, slot, NONE)
+    }
+    s.c.tell = true
+    if had && i != 0 && s.c.nodes[0].count == 0 && s.c.roams { follow_node(mut s, i, now) }
+    true
+}
+
+/// Report slot coverage, epochs, bus traffic and migrations.
+priv fn cluster_info(s: State, mut out: std.bytes.Bytes) {
+    let given: u64 = 0
+    let fine: u64 = 0
+    let doubtful: u64 = 0
+    let bad: u64 = 0
+    for j in 0..SLOTS {
+        let o = owner(s, j)
+        if o == NONE { continue }
+        given += 1
+        match s.c.nodes[o].health { .Failed(_) => { bad += 1 }, .Doubted => { doubtful += 1 }, .Fine => { fine += 1 } }
+    }
+    let k = boss_of(s, 0)
+    let t = std.bytes.Bytes.new()
+    t.push_str("cluster_state:")
+    t.push_str(if s.c.up { "ok" } else { "fail" })
+    t.push_str("\r\n")
+    line_of(mut t, "cluster_slots_assigned", given)
+    line_of(mut t, "cluster_slots_ok", fine)
+    line_of(mut t, "cluster_slots_pfail", doubtful)
+    line_of(mut t, "cluster_slots_fail", bad)
+    line_of(mut t, "cluster_known_nodes", s.c.nodes.len())
+    line_of(mut t, "cluster_size", s.c.size)
+    line_of(mut t, "cluster_current_epoch", s.c.epoch)
+    line_of(mut t, "cluster_my_epoch", if k == NONE { s.c.nodes[0].epoch } else { s.c.nodes[k].epoch })
+    for way in ["sent", "received"] {
+        let all: u64 = 0
+        for i in 0..M_KINDS {
+            let n = if way == "sent" { s.c.said_out[i] } else { s.c.said_in[i] }
+            if n > 0 {
+                all += n
+                line_of(mut t, "cluster_stats_messages_${MESSAGE_NAMES[i]}_${way}", n)
+            }
+        }
+        line_of(mut t, "cluster_stats_messages_${way}", all)
+    }
+    line_of(mut t, "total_cluster_links_buffer_limit_exceeded", s.c.burst)
+    moves_info(s, mut t)
+    verbatim(mut out, s.client.proto, t)
+}
+
+/// Group contiguous slots by owner and list the replicas ready to serve them.
+priv fn show_slots(s: State, mut out: std.bytes.Bytes) {
+    let body = std.bytes.Bytes.new()
+    let c: u64 = 0
+    let j: u64 = 0
+    while j < SLOTS {
+        let o = owner(s, j)
+        let from = j
+        while j < SLOTS && owner(s, j) == o { j += 1 }
+        if o == NONE { continue }
+        let after = std.Vec.new<u64>()
+        for i in 0..s.c.nodes.len() {
+            if follows_node(s, i, o) && !(s.c.nodes[i].health is .Failed(_)) && node_offset(s, i) > 0 { after.push(i) }
+        }
+        array(mut body, 3 + after.len())
+        count(mut body, from)
+        count(mut body, j - 1)
+        show_place(mut body, s, o)
+        for i in after { show_place(mut body, s, i) }
+        c += 1
+    }
+    array(mut out, c)
+    out.push_bytes(body.view_of())
+}
+
+/// Servers with one shard name belong together, whichever of them leads.
+priv fn show_shards(s: State, mut out: std.bytes.Bytes) {
+    let shards = std.Vec.new<str>()
+    for x in s.c.nodes { if x.intro == .Known && !shards.contains(x.shard) { shards.push(x.shard.clone()) } }
+    array(mut out, shards.len())
+    for shard in shards {
+        let all = std.Vec.new<u64>()
+        let head = NONE
+        for i in 0..s.c.nodes.len() {
+            let x = s.c.nodes[i]
+            if x.intro == .Known && x.shard == shard {
+                all.push(i)
+                // A surviving member identifies the shard's primary.
+                if head == NONE && !(x.health is .Failed(_)) { head = boss_of(s, i) }
+            }
+        }
+        pairs(mut out, s.client.proto, 2)
+        text(mut out, "slots")
+        let v = if head == NONE { std.Vec.new<Range>() } else { ranges(s, head) }
+        array(mut out, 2 * v.len())
+        for r in v {
+            count(mut out, r.from)
+            count(mut out, r.to)
+        }
+        text(mut out, "nodes")
+        array(mut out, all.len())
+        for i in all { show_shard_node(s, i, mut out) }
+    }
+}
+
+/// The local offset advances between gossip messages.
+priv fn node_offset(s: State, i: u64) -> u64 { if i == 0 { s.r.offset } else { s.c.nodes[i].offset } }
+
+/// Describe one shard member, including only its advertised endpoints.
+priv fn show_shard_node(s: State, i: u64, mut out: std.bytes.Bytes) {
+    let offset = node_offset(s, i)
+    let x = s.c.nodes[i]
+    pairs(mut out, s.client.proto, 6 + (if x.addr.port > 0 { 1 } else { 0 }) + (if x.addr.tls > 0 { 1 } else { 0 }) + (if x.host != "" { 1 } else { 0 }))
+    text(mut out, "id")
+    text(mut out, x.id)
+    if x.addr.port > 0 {
+        text(mut out, "port")
+        count(mut out, x.addr.port)
+    }
+    if x.addr.tls > 0 {
+        text(mut out, "tls-port")
+        count(mut out, x.addr.tls)
+    }
+    text(mut out, "ip")
+    text(mut out, x.addr.ip)
+    text(mut out, "endpoint")
+    text(mut out, endpoint(s, i))
+    if x.host != "" {
+        text(mut out, "hostname")
+        text(mut out, x.host)
+    }
+    text(mut out, "role")
+    text(mut out, if x.slave { "replica" } else { "master" })
+    text(mut out, "replication-offset")
+    count(mut out, offset)
+    text(mut out, "health")
+    text(mut out, if x.health is .Failed(_) { "fail" } else if x.slave && offset == 0 { "loading" } else { "online" })
+}

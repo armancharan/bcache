@@ -1,0 +1,467 @@
+namespace bcache;
+// What a key holds. Text sits in the entry itself. Every other kind sits in a list of its own, and the
+// entry's value is a place in that list, so moving or renaming a key never copies its contents.
+priv const TEXT: u8 = 0;
+priv const HASH: u8 = 1;
+priv const SET: u8 = 2;
+priv const LIST: u8 = 3;
+priv const ZSET: u8 = 4;
+priv const STREAM: u8 = 5;
+priv const ARRAY: u8 = 6;
+priv const VECTORS: u8 = 7;
+priv const BITMAP: u8 = 8; // a row says 7, and has one byte more behind its place
+priv const WRONGTYPE: str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+// What things take beyond their own bytes, measured on macOS: a key, a stream or what a large collection keeps on the
+// side, and an array, vector set or bitmap.
+priv const OVER: u64 = 40;
+priv const HOLD: u64 = 200;
+priv const HASH_HOLD: u64 = 64;
+// The record of a hash, set, list or sorted set, whose members lie elsewhere.
+priv const PACK_HOLD: u64 = 40;
+// What n bytes take once the allocator has rounded them up.
+priv fn rounded(n: u64) -> u64 { n+if n < 3072 { n/3 } else { 1024 } }
+// What a buffer with room for n bytes takes, with its head of eight. The allocator's sizes come in steps of 16 up to 128
+// bytes, then in quarters of a power of two, and from 32 KB up in pages of 16 KB.
+priv fn block(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if n <= 120 { return (n+23)&~15 }
+    let step=if n > 32760 { 16384 } else { quarter(n+7) }
+    (n+7+step)&~(step-1)
+}
+// A quarter of the highest power of two in x.
+@inline(always)
+priv fn quarter(x: u64) -> u64 { 1u64<<(61-std.u64.leading_zeros(x)) }
+// How many entries one batch checks for passed deadlines, and one eviction compares.
+priv const CHECKS: u64 = 20;
+
+priv fn kind(s: Keyspace, i: u64) -> u8 { kind_at(s.cache,i) }
+priv fn kind_at(t: Table, i: u64) -> u8 { let k=kind_of(t.rows[i].tag); if k == VECTORS && value_of(t,i).len() > 4 { BITMAP } else { k } }
+priv fn short_kind(k: u8) -> u8 { if k == BITMAP { VECTORS } else { k } }
+// The longest text a client may make. What a leader or a log says is done in any case.
+priv fn longest(s: Keyspace) -> u64 { if s.applying { MAX_VALUE } else { s.bulk } }
+// Where a collection sits in the list of its kind. The type says which list that is, so that the place of a list
+// cannot be used as that of a hash. Hashes and sets share one list, and so one type.
+@derive(Copy, Eq)
+priv struct At<T> { at: u64 }
+priv trait Held { fn tag() -> u8 }
+@derive(Copy, Eq)
+priv struct Lists {}
+@derive(Copy, Eq)
+priv struct Hashes {}
+@derive(Copy, Eq)
+priv struct Zsets {}
+@derive(Copy, Eq)
+priv struct Streams {}
+@derive(Copy, Eq)
+priv struct Arrays {}
+@derive(Copy, Eq)
+priv struct VectorSets {}
+priv impl Held for Lists { fn tag() -> u8 { LIST } }
+priv impl Held for Zsets { fn tag() -> u8 { ZSET } }
+priv impl Held for Streams { fn tag() -> u8 { STREAM } }
+priv impl Held for Arrays { fn tag() -> u8 { ARRAY } }
+priv impl Held for VectorSets { fn tag() -> u8 { VECTORS } }
+// No collection: the key is missing.
+priv fn nowhere<T>() -> At<T> { At<T> { at: NONE } }
+priv fn lacks<T>(h: At<T>) -> bool { h.at == NONE }
+// What a row says its place is. The caller has looked at the kind of the row.
+priv fn seat_at(s: Keyspace, i: u64) -> u64 { std.bytes.load_u32_le(value_of(s.cache,i),0).to_u64() }
+priv fn slot<T>(s: Keyspace, i: u64) -> At<T> { At<T> { at: seat_at(s,i) } }
+priv fn expiry(s: Keyspace, i: u64) -> u64 { if i == NONE { 0 } else { date_of(s.cache,i) } }
+/// The half-open range between two positions, each counted from the end when negative and both held
+/// within `len`. None when it is empty.
+priv fn clamped_range(first: i64, last: i64, len: u64) -> Option<(u64, u64)> {
+    let all = len.to_i64()
+    let from = if first < 0 { first + all } else { first }
+    let to = if last < 0 { last + all } else { last }
+    if from < 0 { from = 0 }
+    if to < 0 { to = 0 }
+    if to >= all { to = all - 1 }
+    if from > to { return .None }
+    .Some((from.to_u64(), to.to_u64() + 1))
+}
+/// Two positions from the end in the wrong order. Some commands answer these with nothing, even where
+/// holding them within the length would make them meet.
+priv fn crossed_from_end(first: i64, last: i64) -> bool { first < 0 && last < 0 && first > last }
+priv fn owned(b: [u8]) -> std.Vec<u8> {
+    let v=std.Vec.with_capacity<u8>(b.len())
+    v.push_bytes(b)
+    v
+}
+// The bytes a key accounts for. s.k.used is the sum of these.
+priv fn weight(s: Keyspace, i: u64) -> u64 {
+    let own=OVER+entry_bytes(s.cache,i)
+    match kind(s,i) {
+        HASH | SET => own+PACK_HOLD+hash_bytes(s,slot(s,i)),
+        LIST => own+PACK_HOLD+list_bytes(s,slot(s,i)),
+        ZSET => own+PACK_HOLD+zset_bytes(s,slot(s,i)),
+        STREAM => own+HOLD+s.streams[slot<Streams>(s,i).at].bytes,
+        ARRAY => own+HASH_HOLD+s.arrays[slot<Arrays>(s,i).at].bytes,
+        VECTORS => own+HASH_HOLD+s.vectors[slot<VectorSets>(s,i).at].bytes,
+        BITMAP => own+HASH_HOLD+s.bitmaps[slot<Bitmaps>(s,i).at].bytes,
+        _ => own,
+    }
+}
+// Gives back what an entry holds. The entry itself must be replaced or removed next.
+priv fn gone(mut s: Keyspace, i: u64) {
+    mark_at(mut s,i)
+    refund(mut s,weight(s,i))
+    let k=kind(s,i)
+    if k == TEXT { if i < s.cache.forms.len() { s.cache.forms[i] = .Automatic }; return }
+    let at=seat_at(s,i)
+    match k {
+        HASH | SET => hash_free(mut s,At<Hashes> { at }),
+        LIST => list_free(mut s,At<Lists> { at }),
+        ZSET => zset_free(mut s,At<Zsets> { at }),
+        STREAM => { s.streams[at]=new_stream(s.life,s.most) }
+        ARRAY => { s.arrays[at]=new_array() }
+        VECTORS => { end_searches(mut s,At<VectorSets> { at }); s.vectors[at]=new_vectors(V_FLOAT,0,4) }
+        BITMAP => { s.bitmaps[at]=new_bitmap() }
+        _ => {}
+    }
+    s.spare[k.to_u64()].push(at)
+}
+// An entry that lapsed or was evicted. It does not count as a change by a command.
+priv fn lapse(mut s: Keyspace, i: u64) { s.tallies.lapsed += 1; lapse_as(mut s,i,TELL_LAPSED,"expired") }
+priv fn lapse_as(mut s: Keyspace, i: u64, class: u64, event: str) {
+    if !s.timed { lose(mut s,i,class,event); return }
+    let start=std.perf.now_ns()
+    lose(mut s,i,class,event)
+    let took=std.perf.now_ns()-start
+    if class == TELL_EVICTED { if took > s.longest_evict { s.longest_evict=took } } else if took > s.longest_lapse { s.longest_lapse=took }
+}
+priv fn lose(mut s: Keyspace, i: u64, class: u64, event: str) {
+    let dirty=s.dirty
+    if !s.tells && s.hears == 0 && !s.traced { drop_at(mut s,i); s.dirty=dirty; return }
+    let had=s.moved.len()
+    if s.tells { s.lapsed.push((s.db,owned(name_of(s.cache,i)))) }
+    if s.hears != 0 { let name=owned(name_of(s.cache,i)); tell(mut s,class,event,name) }
+    drop_at(mut s,i)
+    not_by_command(mut s,had)
+    s.dirty=dirty
+}
+// What moved since then lapsed, or was evicted.
+priv fn not_by_command(mut s: Keyspace, had: u64) { for i in had..s.moved.len() { let k=s.moved[i].0.clone(); s.moved[i]=(move k,false) } }
+priv fn drop_at(mut s: Keyspace, i: u64) {
+    gone(mut s,i)
+    if s.blessed.rows.len() > 0 { let name=owned(name_of(s.cache,i)); let _ = unbless_key(mut s,name) }
+    remove(mut s.cache,i)
+}
+priv fn drop(mut s: Keyspace, key: [u8]) {
+    let i=seek(s.cache,key)
+    if i != NONE { drop_at(mut s,i) }
+}
+priv fn clear(mut s: Keyspace) {
+    let traced=s.traced
+    s.traced=false // one word for all of them
+    while s.cache.rows.len() > 0 { drop_at(mut s,s.cache.rows.len()-1) }
+    s.traced=traced
+    if traced { s.moved.clear(); s.wiped=true }
+    s.floor=NONE
+    s.next=NONE
+    s.cursor=0
+    s.dates=new_dates()
+}
+/// Existing keys remain visible through their deadline, including a zero TTL.
+/// Commands assigning an immediate expiry handle deletion separately.
+@inline(always)
+priv fn past_due(s: Keyspace, i: u64, now: u64) -> bool {
+    let at = expiry(s, i)
+    at != 0 && at < now
+}
+
+/// Note a new deadline.
+priv fn due(mut s: Keyspace, expiry: u64) {
+    if expiry == 0 { return }
+    if expiry < s.floor { s.floor=expiry }
+    if expiry < s.next { s.next=expiry }
+}
+// Whether a row belongs to a slot that is not served here.
+@inline(always)
+priv fn veiled(s: Keyspace, i: u64) -> bool { s.veil.len() > 0 && bit_of(s.veil.view_of(),s.cache.chain.home[i].to_u64()) }
+// Checks entries downwards from the cursor, count at most. Removal moves the last entry into the
+// gap, and every entry above the cursor is already checked, so none is missed.
+priv fn sweep(mut s: Keyspace, count: u64, now: u64) {
+    if now < s.floor || !s.decides || s.naps { return }
+    if s.cursor == 0 || s.cursor > s.cache.rows.len() { s.cursor=s.cache.rows.len() }
+    let left=count
+    let start=std.perf.now_ns()
+    let (looked,late)=(0u64,0u64)
+    while s.cursor > 0 && left > 0 {
+        s.cursor -= 1
+        left -= 1
+        let at=expiry(s,s.cursor)
+        if at == 0 || veiled(s,s.cursor) { continue }
+        looked += 1
+        if at < now { late += 1; s.tallies.unasked += 1; lapse(mut s,s.cursor) } else if at < s.next { s.next=at }
+    }
+    searched(mut s.tallies,looked,late,s.cursor > 0,start)
+    if s.cursor == 0 { s.floor=s.next; s.next=NONE }
+}
+// Looks for expired keys when space runs out. Where others can go instead, only a few are looked at, at most once a millisecond,
+// so that no command waits for it: millions of keys take some seconds. Otherwise the command would be refused, so every key
+// is visited, at most ten times a second.
+priv const SALVAGED: u64 = 2000
+priv fn salvage(mut s: Keyspace, now: u64) {
+    if now < s.floor || !s.decides || (now >= s.swept && now-s.swept < (if s.evicts { 1 } else { 100 })) { return }
+    s.swept=now
+    if s.evicts { sweep(mut s,SALVAGED,now) } else { reclaim(mut s,now) }
+}
+// Removes every key whose deadline has passed.
+priv fn reclaim(mut s: Keyspace, now: u64) {
+    if now < s.floor || !s.decides { return }
+    s.cursor=0
+    s.next=NONE
+    sweep(mut s,NONE,now)
+}
+priv fn dice(mut s: Keyspace, below: u64) -> u64 {
+    s.rolls += 1
+    let b=std.bytes.Bytes.with_capacity(20)
+    b.push_u64(s.rolls)
+    std.crypto.SipKey.hash13(s.seed,b.view_of())%below
+}
+priv fn live(mut s: Keyspace, key: [u8], now: u64) -> u64 {
+    let i=seek(s.cache,key)
+    if i == NONE { s.tallies.absent += 1; return NONE }
+    if past_due(s, i, now) && !s.applying && !s.shows {
+        s.tallies.absent += 1
+        // Whom a server follows says when a key is gone. Until then a lapsed one is only hidden.
+        if s.decides { lapse(mut s,i) }
+        return NONE
+    }
+    s.tallies.found += 1
+    if !s.still { used_now(mut s,i,now) }
+    i
+}
+// The same for a key that is about to be written: INFO does not count whether it was there.
+priv fn quietly(mut s: Keyspace, key: [u8], now: u64) -> u64 {
+    let found=s.tallies.found
+    let absent=s.tallies.absent
+    let i=live(mut s,key,now)
+    s.tallies.found=found
+    s.tallies.absent=absent
+    i
+}
+// The same without counting as a use.
+priv fn still(mut s: Keyspace, key: [u8], now: u64) -> u64 {
+    let i=seek(s.cache,key)
+    if i == NONE { return NONE }
+    let seen=s.cache.rows[i].seen
+    let j=live(mut s,key,now)
+    if j != NONE { s.cache.rows[j].seen=seen }
+    j
+}
+// Stores text, replacing whatever the key held.
+priv fn store(mut s: Keyspace, key: [u8], value: [u8], expiry: u64, now: u64) {
+    store_text(mut s,key,value,expiry,now,.Automatic)
+}
+priv fn store_text(mut s: Keyspace, key: [u8], value: [u8], expiry: u64, now: u64, form: TextForm) {
+    let i=seek(s.cache,key)
+    store_text_at(mut s,i,key,value,expiry,now,form)
+}
+// The same for a key that was looked for. row: where it is, or NONE.
+priv fn store_text_at(mut s: Keyspace, row: u64, key: [u8], value: [u8], expiry: u64, now: u64, form: TextForm) {
+    let i=row
+    if i == NONE {
+        mark(mut s,key)
+        i=insert(mut s.cache,key,value,expiry,first_use(s,now),TEXT)
+    } else {
+        gone(mut s,i)
+        refill(mut s.cache,i,value)
+        date_row(mut s.cache,i,expiry)
+        s.cache.rows[i].tag=tagged(key.len(),TEXT)
+        replaced_now(mut s,i,now)
+    }
+    if !(form is .Automatic) { set_form(mut s.cache,i,form) }
+    charge(mut s,weight(s,i))
+    due(mut s,expiry)
+}
+priv fn expire_at(mut s: Keyspace, i: u64, expiry: u64) {
+    mark_at(mut s,i)
+    date_row(mut s.cache,i,expiry)
+    due(mut s,expiry)
+}
+// Follows an edit of text in place. before: what the entry took until then.
+priv fn edited(mut s: Keyspace, i: u64, before: u64) { mark_at(mut s,i); reweigh(mut s,before,entry_bytes(s.cache,i)) }
+// Moves whatever from holds to another name. A key already there is replaced in its own row, so a scan
+// still finds that name.
+priv fn move_key(mut s: Keyspace, from: [u8], to: [u8], now: u64) {
+    mark(mut s,from)
+    mark(mut s,to)
+    let i=seek(s.cache,from)
+    if i == NONE { return }
+    let before=entry_bytes(s.cache,i)
+    let form = text_form(s.cache,i)
+    let value=owned(value_of(s.cache,i))
+    let expiry=date_of(s.cache,i)
+    let seen=if counts_uses(s.policy) { first_use(s,now) } else { s.cache.rows[i].seen }
+    let what=kind_of(s.cache.rows[i].tag)
+    remove(mut s.cache,i)
+    let _ = unbless_key(mut s,to)
+    if unbless_key(mut s,from) { bless_key(mut s,to) }
+    let j=seek(s.cache,to)
+    if j == NONE { j=insert(mut s.cache,to,value,expiry,seen,what) } else {
+        gone(mut s,j)
+        refill(mut s.cache,j,value)
+        date_row(mut s.cache,j,expiry)
+        s.cache.rows[j].seen=seen
+        s.cache.rows[j].tag=tagged(to.len(),what)
+    }
+    set_form(mut s.cache,j,form)
+    if (kind(s,j) == HASH || kind(s,j) == SET) && is_dated(s,slot<Hashes>(s,j)) { let q=dates_of(s,slot<Hashes>(s,j)); rename_dates(mut s,q,to) }
+    due(mut s,expiry)
+    reweigh(mut s,before,entry_bytes(s.cache,j))
+}
+// True, with the reply written, for a key that holds something other than text.
+priv fn untext(s: Keyspace, i: u64, mut out: std.bytes.Bytes) -> bool {
+    if i == NONE || kind(s,i) == TEXT { return false }
+    out.push_str(WRONGTYPE)
+    true
+}
+// Where the collection at key sits in its own list.
+priv enum Found { At { place: u64 }, Missing, Wrong }
+priv fn look(mut s: Keyspace, key: [u8], want: u8, now: u64) -> Found {
+    let i=live(mut s,key,now)
+    if i == NONE { Found.Missing } else if kind(s,i) != want { Found.Wrong } else { Found.At { place: seat_at(s,i) } }
+}
+// The same for a command: the place, or NONE when the key is missing. .None when it holds another kind, with the
+// reply written, so that no command can go on without having looked.
+priv fn open<T: Held>(mut s: Keyspace, key: [u8], now: u64, mut out: std.bytes.Bytes) -> Option<At<T>> {
+    match open_any(mut s,key,T.tag(),now,mut out) { .Some(at) => .Some(At<T> { at }), .None => .None }
+}
+priv fn open_as(mut s: Keyspace, key: [u8], want: u8, now: u64, mut out: std.bytes.Bytes) -> Option<At<Hashes>> {
+    match open_any(mut s,key,want,now,mut out) { .Some(at) => .Some(At<Hashes> { at }), .None => .None }
+}
+priv fn open_any(mut s: Keyspace, key: [u8], want: u8, now: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    match look(mut s,key,want,now) {
+        Found.At { place } => .Some(place),
+        Found.Missing => .Some(NONE),
+        Found.Wrong => { out.push_str(WRONGTYPE); .None }
+    }
+}
+// Creates an empty collection at a key known to be missing.
+priv fn make<T: Held>(mut s: Keyspace, key: [u8], now: u64) -> At<T> { At<T> { at: make_any(mut s,key,T.tag(),now) } }
+priv fn make_as(mut s: Keyspace, key: [u8], want: u8, now: u64) -> At<Hashes> { At<Hashes> { at: make_any(mut s,key,want,now) } }
+priv fn make_any(mut s: Keyspace, key: [u8], want: u8, now: u64) -> u64 {
+    mark(mut s,key)
+    let at=vacancy(mut s,want)
+    if want == STREAM { s.streams[at].life=s.life; s.streams[at].most=s.most }
+    let i=insert(mut s.cache,key,placed(at,want),0,first_use(s,now),short_kind(want))
+    charge(mut s,weight(s,i))
+    at
+}
+// Replaces whatever a row holds with an empty collection. The key keeps its row, so a scan still finds it.
+priv fn remake<T: Held>(mut s: Keyspace, i: u64, now: u64) -> At<T> { At<T> { at: remake_any(mut s,i,T.tag(),now) } }
+priv fn remake_as(mut s: Keyspace, i: u64, want: u8, now: u64) -> At<Hashes> { At<Hashes> { at: remake_any(mut s,i,want,now) } }
+priv fn remake_any(mut s: Keyspace, i: u64, want: u8, now: u64) -> u64 {
+    gone(mut s,i)
+    let at=vacancy(mut s,want)
+    if want == STREAM { s.streams[at].life=s.life; s.streams[at].most=s.most }
+    let head=head_of(s.cache.rows[i].tag)
+    refill(mut s.cache,i,placed(at,want))
+    date_row(mut s.cache,i,0)
+    s.cache.rows[i].tag=tagged(head,short_kind(want))
+    replaced_now(mut s,i,now)
+    charge(mut s,weight(s,i))
+    at
+}
+// The place of an empty collection that no key holds.
+priv fn vacancy(mut s: Keyspace, want: u8) -> u64 {
+    match s.spare[want.to_u64()].try_pop() {
+        .Some(x) => x,
+        .None => match want {
+            LIST => { s.lists.push(new_list()); s.lists.len()-1 }
+            ZSET => { s.zsets.push(new_zset()); s.zsets.len()-1 }
+            STREAM => { s.streams.push(new_stream(s.life,s.most)); s.streams.len()-1 }
+            ARRAY => { s.arrays.push(new_array()); s.arrays.len()-1 }
+            VECTORS => { s.vectors.push(new_vectors(V_FLOAT,0,4)); s.vectors.len()-1 }
+            BITMAP => { s.bitmaps.push(new_bitmap()); s.bitmaps.len()-1 }
+            _ => { s.hashes.push(new_hash()); s.hashes.len()-1 }
+        },
+    }
+}
+priv fn placed(at: u64, want: u8) -> std.bytes.Bytes {
+    let place=std.bytes.Bytes.with_capacity(5)
+    place.push_u32_le(at.to_u32())
+    if want == BITMAP { place.push_byte(0) }
+    place
+}
+// A size in bytes: digits, then nothing, b, k, kb, m, mb, g, or gb. k is 1000 and kb 1024, as in Redis. NONE when it is not one.
+priv fn size(d: [u8]) -> u64 { size_within(d,1125899906842624) }
+priv fn size_within(d: [u8], most: u64) -> u64 {
+    let n=d.len()
+    let unit: u64 = 1
+    let m=n
+    while m > 0 && (d[m-1] < 48 || d[m-1] > 57) { m -= 1 }
+    if m < n {
+        let end=d[m..n]
+        unit=if eq(end,"b") { 1 } else if eq(end,"k") { 1000 } else if eq(end,"kb") { 1024 } else if eq(end,"m") { 1000000 } else if eq(end,"mb") { 1048576 } else if eq(end,"g") { 1000000000 } else if eq(end,"gb") { 1073741824 } else { return NONE }
+        n=m
+    }
+    if n == 0 || n > 19 { return NONE }
+    let v: u64 = 0
+    for i in 0..n {
+        if d[i] < 48 || d[i] > 57 { return NONE }
+        v=v*10+(d[i]-48).to_u64()
+    }
+    if v > most/unit { return NONE }
+    v*unit
+}
+
+// ---- watching for changes
+
+// Counts a change to a key, by name or by row. Whoever watches it finds the count changed.
+priv fn mark(mut s: Keyspace, name: [u8]) {
+    s.dirty += 1
+    if s.traced { s.moved.push((owned(name),true)) }
+    if s.watched.len() == 0 { return }
+    let .Some(at) = std.SecureMap.index_of_slice_opt(s.watched,name) else { return }
+    s.watched.with_value_mut(at,|mut w: Watched| { w.changes += 1 })
+}
+priv fn mark_at(mut s: Keyspace, i: u64) {
+    if s.watched.len() == 0 && !s.traced { s.dirty += 1; return }
+    let name=owned(name_of(s.cache,i))
+    mark(mut s,name)
+}
+priv fn changes_to(s: Keyspace, name: [u8]) -> u64 { changes_at(s.watched,name) }
+priv fn changes_at(m: std.SecureMap<std.Vec<u8>, Watched>, name: [u8]) -> u64 {
+    let .Some(at) = std.SecureMap.index_of_slice_opt(m,name) else { return 0 }
+    m.values_view()[at].changes
+}
+// Starts to watch a key. False when the same session does already.
+priv fn watch_key(mut s: Keyspace, name: [u8], id: u64) -> bool {
+    let .Some(at) = std.SecureMap.index_of_slice_opt(s.watched,name) else {
+        let by=std.Vec.new<u64>()
+        by.push(id)
+        let _ = s.watched.put(owned(name),Watched { changes: 0, by: move by })
+        return true
+    }
+    for x in s.watched.values_view()[at].by { if x == id { return false } }
+    s.watched.with_value_mut(at,|mut w: Watched| { w.by.push(id) })
+    true
+}
+priv fn unwatch_key(mut s: Keyspace, name: [u8], id: u64) {
+    let .Some(at) = std.SecureMap.index_of_slice_opt(s.watched,name) else { return }
+    s.watched.with_value_mut(at,|mut w: Watched| {
+        let j=0u64
+        while j < w.by.len() { if w.by[j] == id { let _ = w.by.swap_remove(j) ?? 0 } else { j += 1 } }
+    })
+    if s.watched.values_view()[at].by.len() == 0 { let _ = s.watched.remove(owned(name)) }
+}
+
+// The last edit of a collection. Text and missing keys are marked by name instead.
+priv fn stamp(s: Keyspace, name: [u8]) -> u64 { stamp_at(s,s.cache,name) }
+priv fn stamp_at(s: Keyspace, t: Table, name: [u8]) -> u64 {
+    let i=seek(t,name)
+    if i == NONE { return 0 }
+    let k=kind_at(t,i)
+    if k == TEXT { return 0 }
+    let h=std.bytes.load_u32_le(value_of(t,i),0).to_u64()
+    if k == LIST { return s.lists[h].edits }
+    if k == ZSET { return s.zsets[h].edits }
+    if k == STREAM { return s.streams[h].edits }
+    if k == ARRAY { return s.arrays[h].edits }
+    if k == VECTORS { return s.vectors[h].edits }
+    if k == BITMAP { return s.bitmaps[h].edits }
+    s.hashes[h].edits
+}

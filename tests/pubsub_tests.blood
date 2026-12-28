@@ -1,0 +1,430 @@
+namespace bcache.compat;
+
+fn pub_pair(ports: (u64,u64), proto: u64) -> Pair needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let p=Pair { ports, ours: bcache.client.connect(ports.0)?, theirs: bcache.client.connect(ports.1)?, compared: 0, differ: std.Vec.new() }
+    if proto == 3 { bcache.compat.tell(mut p,["HELLO 3"])? }
+    p
+}
+fn pub_reads(mut p: Pair, n: u64, ordered: bool) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let ours=std.Vec.new<str>()
+    let theirs=std.Vec.new<str>()
+    for _ in 0..n {
+        ours.push(bcache.client.show(bcache.client.read(mut p.ours)?.view_of()))
+        theirs.push(bcache.client.show(bcache.client.read(mut p.theirs)?.view_of()))
+    }
+    if !ordered { ours.sort(); theirs.sort() }
+    for i in 0..n { assert ours[i] == theirs[i] }
+    p.compared=p.compared+n
+}
+fn pub_ask(mut p: Pair, command: str, replies: u64) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let frame=bcache.client.frame(command)
+    bcache.client.send(p.ours,frame.view_of())?
+    bcache.client.send(p.theirs,frame.view_of())?
+    // Explicit command arguments determine acknowledgement order.
+    for _ in 0..replies {
+        try { pub_reads(mut p,1,true)? } catch { e => { std.os.write_stderr("pubsub acknowledgement failed: ${command}\n"); fail e } }
+    }
+}
+fn pub_close(p: Pair) needs { std.os.Libc, bcache.client.Sys } { bcache.client.close(p.ours); bcache.client.close(p.theirs) }
+
+test "pubsub protocols patterns restrictions reset and disconnect match Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            both(proto,|mut p| -> () {
+                let sub=pub_pair(p.ports,proto)?
+                let other=pub_pair(p.ports,proto)?
+                pub_ask(mut sub,"SUBSCRIBE news other news",3)?
+                pub_ask(mut sub,"PSUBSCRIBE n* ne?s",2)?
+                pub_ask(mut other,"PSUBSCRIBE n*",1)?
+                compare(mut p,"pubsub counts",["PUBSUB NUMSUB news other missing","PUBSUB NUMPAT"])?
+                compare_names(mut p,"PUBSUB CHANNELS n*")?
+                compare(mut p,"fanout",["PUBLISH news one"])?
+                pub_reads(mut sub,3,false)?
+                pub_reads(mut other,1,true)?
+                compare(mut p,"message order",["PUBLISH news two","PUBLISH news three"])?
+                pub_reads(mut sub,3,false)?; pub_reads(mut sub,3,false)?
+                pub_reads(mut other,2,true)?
+                pub_ask(mut sub,"PUNSUBSCRIBE n* ne?s",2)?
+                pub_ask(mut sub,"UNSUBSCRIBE other missing",2)?
+                pub_ask(mut sub,"PING",1)?; pub_ask(mut sub,"PING payload",1)?
+                if proto == 2 {
+                    for command in ["GET news","PUBLISH news x","HELLO 3","AUTH bad","CLIENT ID","MULTI","PUBSUB NUMSUB news"] { pub_ask(mut sub,command,1)? }
+                } else {
+                    pub_ask(mut sub,"GET missing",1)?
+                    let frames=bcache.client.frames(["PUBLISH news self","GET missing"])
+                    bcache.client.send(sub.ours,frames.view_of())?; bcache.client.send(sub.theirs,frames.view_of())?
+                    pub_reads(mut sub,3,true)? // integer, push, subsequent read
+                    pub_reads(mut other,1,true)?
+                }
+                pub_ask(mut sub,"UNSUBSCRIBE news",1)?
+                pub_ask(mut sub,"UNSUBSCRIBE",1)?
+                pub_ask(mut sub,"PUNSUBSCRIBE",1)?
+                pub_ask(mut sub,"PING",1)?
+                pub_ask(mut other,"QUIT",1)?
+                compare(mut p,"departure cleanup",["PUBSUB NUMPAT","PUBSUB NUMSUB news other"])?
+                compare_names(mut p,"PUBSUB CHANNELS")?
+                pub_ask(mut sub,"SUBSCRIBE reset",1)?
+                pub_ask(mut sub,"RESET",1)?
+                pub_ask(mut sub,"CLIENT GETNAME",1)?; pub_ask(mut sub,"PING",1)?
+                compare(mut p,"reset cleanup",["PUBSUB NUMSUB reset","PUBSUB NUMPAT"])?
+                pub_close(sub); pub_close(other)
+            })?
+        }
+    }
+}
+
+test "pubsub transaction acknowledgements and deferred delivery match Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            both(proto,|mut p| -> () {
+                for channels in ["tx","tx second"] {
+                    let sub=pub_pair(p.ports,proto)?
+                    pub_ask(mut sub,"MULTI",1)?
+                    pub_ask(mut sub,"SUBSCRIBE ${channels}",1)?
+                    pub_ask(mut sub,"PUBLISH tx value",1)?
+                    pub_ask(mut sub,"EXEC",if channels == "tx" { 2 } else { 3 })?
+                    pub_ask(mut sub,"RESET",1)?
+                    pub_close(sub)
+                }
+                compare(mut p,"transaction cleanup",["PUBSUB NUMSUB tx second"])?
+            })?
+        }
+    }
+}
+
+test "published messages reach followers and never enter saved state" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir=bcache.save.folder()
+        bcache.client.served_with("BC_SAVE=${dir}/publog BC_SYNC=always",|port: u64| -> () {
+            let leader=bcache.client.connect(port)?
+            let near=bcache.replication.server("BC_REPLICAOF=127.0.0.1:${port} BC_SAVE=${dir}/near")?
+            defer bcache.client.stop(move near)
+            bcache.client.ready(near.port)?
+            let oracle=bcache.client.launch_redis("--replicaof 127.0.0.1 ${port}")?
+            defer bcache.client.stop(move oracle)
+            bcache.client.ready(oracle.port)?
+            let control=pub_pair((near.port,oracle.port),2)?
+            bcache.replication.up(mut control.ours)?; bcache.replication.up(mut control.theirs)?
+            let far=bcache.replication.server("BC_REPLICAOF=127.0.0.1:${near.port}")?
+            defer bcache.client.stop(move far)
+            bcache.client.ready(far.port)?
+            let far_control=bcache.client.connect(far.port)?
+            bcache.replication.up(mut far_control)?
+            let sub=pub_pair((near.port,oracle.port),2)?
+            pub_ask(mut sub,"SUBSCRIBE feed",1)?
+            let far_sub=bcache.client.connect(far.port)?
+            assert bcache.client.ask(mut far_sub,"SUBSCRIBE feed")? == "*3\r\n$$9\r\nsubscribe\r\n$$4\r\nfeed\r\n:1\r\n"
+            bcache.client.expect(mut leader,[("PUBLISH feed before",":0\r\n"),("WAIT 2 10000",":2\r\n")])?
+            pub_reads(mut sub,1,true)?
+            assert bcache.client.show(bcache.client.read(mut far_sub)?.view_of()) == "*3\r\n$$7\r\nmessage\r\n$$4\r\nfeed\r\n$$6\r\nbefore\r\n"
+            bcache.client.expect(mut leader,[("MULTI","+OK\r\n"),("SET order first","+QUEUED\r\n"),("PUBLISH feed tx","+QUEUED\r\n"),("SET order last","+QUEUED\r\n"),("EXEC","*3\r\n+OK\r\n:0\r\n+OK\r\n"),("WAIT 2 10000",":2\r\n")])?
+            pub_reads(mut sub,1,true)?
+            assert bcache.client.show(bcache.client.read(mut far_sub)?.view_of()) == "*3\r\n$$7\r\nmessage\r\n$$4\r\nfeed\r\n$$2\r\ntx\r\n"
+            compare(mut control,"replicated order",["GET order"])?
+            pub_ask(mut sub,"SSUBSCRIBE part",1)?
+            assert std.text.contains(bcache.client.ask(mut far_sub,"SSUBSCRIBE part")?,"ssubscribe")
+            bcache.client.expect(mut leader,[("SPUBLISH part shard",":0\r\n"),("WAIT 2 10000",":2\r\n")])?
+            pub_reads(mut sub,1,true)?
+            assert bcache.client.show(bcache.client.read(mut far_sub)?.view_of()) == "*3\r\n$$8\r\nsmessage\r\n$$4\r\npart\r\n$$5\r\nshard\r\n"
+            bcache.client.expect(mut leader,[("BGREWRITEAOF","+Background append only file rewriting started\r\n"),("PUBLISH feed after",":0\r\n"),("WAIT 2 10000",":2\r\n")])?
+            pub_reads(mut sub,1,true)?
+            assert bcache.client.show(bcache.client.read(mut far_sub)?.view_of()) == "*3\r\n$$7\r\nmessage\r\n$$4\r\nfeed\r\n$$5\r\nafter\r\n"
+            pub_close(control); pub_close(sub)
+            bcache.client.close(leader); bcache.client.close(far_control); bcache.client.close(far_sub)
+        })?
+        bcache.client.served_with("BC_SAVE=${dir}/publog BC_SYNC=always",|port: u64| -> () {
+            let c=bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("GET order","$$4\r\nlast\r\n"),("PUBSUB CHANNELS","*0\r\n"),("PUBSUB NUMPAT",":0\r\n"),("PUBSUB NUMSUB feed","*2\r\n$$4\r\nfeed\r\n:0\r\n")])?
+            bcache.client.close(c)
+        })?
+    }
+}
+
+test "pubsub metadata empty names binary patterns and protocol changes match Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            both(proto,|mut p| -> () {
+                for name in ["subscribe","unsubscribe","psubscribe","punsubscribe","publish","pubsub","reset","ssubscribe","sunsubscribe","spublish"] {
+                    let frame=bcache.client.frame("COMMAND INFO ${name}")
+                    bcache.client.send(p.ours,frame.view_of())?; bcache.client.send(p.theirs,frame.view_of())?
+                    let ours=bcache.client.read(mut p.ours)?
+                    let theirs=bcache.client.read(mut p.theirs)?
+                    let x=ours.view_of(); let y=theirs.view_of()
+                    let xe=header(x,header(x,0).1).1
+                    let ye=header(y,header(y,0).1).1
+                    for _ in 0..6 { xe=after(x,xe); ye=after(y,ye) }
+                    assert bcache.client.show(x[0..xe]) == bcache.client.show(y[0..ye])
+                }
+                compare(mut p,"pubsub introspection and errors",["PUBSUB HELP","PUBSUB CHANNELS too many","PUBSUB NUMPAT extra","PUBSUB NUMSUB","PUBSUB SHARDCHANNELS","PUBSUB SHARDNUMSUB a missing a","PUBSUB unknown","SUBSCRIBE","PSUBSCRIBE","RESET extra"])?
+                let sub=pub_pair(p.ports,proto)?
+                pub_ask(mut sub,"SUBSCRIBE '' n\\x00\\xff",2)?
+                pub_ask(mut sub,"PSUBSCRIBE ** n* '' *",4)?
+                compare(mut p,"empty channel delivery",["PUBLISH '' ''"])?
+                pub_reads(mut sub,2,false)?
+                compare(mut p,"binary channel delivery",["PUBLISH n\\x00\\xff payload"])?
+                pub_reads(mut sub,4,false)?
+                pub_ask(mut sub,"UNSUBSCRIBE '' n\\x00\\xff",2)?
+                pub_ask(mut sub,"PUNSUBSCRIBE ** n* '' *",4)?
+                if proto == 3 {
+                    pub_ask(mut sub,"SUBSCRIBE changed",1)?
+                    bcache.compat.tell(mut sub,["HELLO 2"])?
+                    pub_ask(mut sub,"PING",1)?
+                    compare(mut p,"changed reply protocol",["PUBLISH changed payload"])?
+                    pub_reads(mut sub,1,true)?
+                    pub_ask(mut sub,"RESET",1)?
+                }
+                pub_close(sub)
+            })?
+        }
+    }
+}
+
+test "pubsub unread clients are dropped at the hard output limit" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p| -> () {
+            let sub=Pair { ports: p.ports, ours: bcache.client.connect_small(p.ports.0)?, theirs: bcache.client.connect_small(p.ports.1)?, compared: 0, differ: std.Vec.new() }
+            pub_ask(mut sub,"SUBSCRIBE slow",1)?
+            let message=std.text.repeat("x",1048576)
+            let ours=false; let theirs=false
+            for _ in 0..64 {
+                let x=bcache.client.ask(mut p.ours,"PUBLISH slow ${message}")?
+                let y=bcache.client.ask(mut p.theirs,"PUBLISH slow ${message}")?
+                assert x == ":0\r\n" || x == ":1\r\n"
+                assert y == ":0\r\n" || y == ":1\r\n"
+                if x == ":0\r\n" { ours=true }
+                if y == ":0\r\n" { theirs=true }
+                if ours && theirs { break }
+            }
+            assert ours && theirs
+            compare(mut p,"hard-limit cleanup",["PUBSUB NUMSUB slow","PUBSUB NUMPAT"])?
+            pub_close(sub)
+        })?
+    }
+}
+
+test "pubsub reset clears authentication transactions names and watches correctly" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let redis=bcache.client.launch_redis("--requirepass sub-secret")?
+        defer bcache.client.stop(move redis)
+        bcache.client.ready(redis.port)?
+        bcache.client.served_with("BC_PASSWORD=sub-secret",|port: u64| -> () {
+            for proto in [2u64,3] {
+                let sub=pub_pair((port,redis.port),2)?
+                pub_ask(mut sub,"SUBSCRIBE auth",1)?
+                pub_ask(mut sub,"AUTH sub-secret",1)?
+                if proto == 3 { bcache.compat.tell(mut sub,["HELLO 3"])? }
+                pub_ask(mut sub,"WATCH watchkey",1)?
+                pub_ask(mut sub,"SUBSCRIBE auth",1)?
+                if proto == 2 { pub_ask(mut sub,"UNSUBSCRIBE auth",1)? }
+                pub_ask(mut sub,"MULTI",1)?; pub_ask(mut sub,"GET watchkey",1)?; pub_ask(mut sub,"EXEC",1)?
+                if proto == 3 { pub_ask(mut sub,"UNSUBSCRIBE auth",1)? }
+                pub_ask(mut sub,"CLIENT SETNAME named",1)?
+
+                let other = pub_pair((port, redis.port), 2)?
+                defer pub_close(other)
+                bcache.client.expect(mut other.ours, [("AUTH sub-secret", "+OK\r\n"), ("SET watchkey before", "+OK\r\n")])?
+                bcache.client.expect(mut other.theirs, [("AUTH sub-secret", "+OK\r\n"), ("SET watchkey before", "+OK\r\n")])?
+                // Control: a write by another client aborts EXEC while the watch is live.
+                bcache.client.expect(mut sub.ours, [("WATCH watchkey", "+OK\r\n")])?
+                bcache.client.expect(mut sub.theirs, [("WATCH watchkey", "+OK\r\n")])?
+                bcache.client.expect(mut other.ours, [("SET watchkey conflict", "+OK\r\n")])?
+                bcache.client.expect(mut other.theirs, [("SET watchkey conflict", "+OK\r\n")])?
+                pub_ask(mut sub,"MULTI",1)?; pub_ask(mut sub,"GET watchkey",1)?
+                let aborted = if proto == 3 { "_\r\n" } else { "*-1\r\n" }
+                assert bcache.client.ask(mut sub.ours, "EXEC")? == aborted
+                assert bcache.client.ask(mut sub.theirs, "EXEC")? == aborted
+
+                bcache.client.expect(mut sub.ours, [("WATCH watchkey", "+OK\r\n")])?
+                bcache.client.expect(mut sub.theirs, [("WATCH watchkey", "+OK\r\n")])?
+                pub_ask(mut sub,"MULTI",1)?; pub_ask(mut sub,"SET never value",1)?; pub_ask(mut sub,"SUBSCRIBE queued",1)?
+                pub_ask(mut sub,"RESET",1)?
+                pub_ask(mut sub,"PING",1)?; pub_ask(mut sub,"AUTH sub-secret",1)?
+                pub_ask(mut sub,"CLIENT GETNAME",1)?; pub_ask(mut sub,"GET never",1)?; pub_ask(mut sub,"PUBSUB NUMSUB auth queued",1)?
+
+                // RESET must have cleared the watch along with the queued transaction.
+                bcache.client.expect(mut other.ours, [("SET watchkey after", "+OK\r\n")])?
+                bcache.client.expect(mut other.theirs, [("SET watchkey after", "+OK\r\n")])?
+                pub_ask(mut sub,"MULTI",1)?; pub_ask(mut sub,"GET watchkey",1)?
+                assert bcache.client.ask(mut sub.ours, "EXEC")? == "*1\r\n$$5\r\nafter\r\n"
+                assert bcache.client.ask(mut sub.theirs, "EXEC")? == "*1\r\n$$5\r\nafter\r\n"
+                pub_close(sub)
+            }
+        })?
+    }
+}
+
+test "pubsub unread clients exceed the soft limit for sixty seconds" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p| -> () {
+            let sub=Pair { ports: p.ports, ours: bcache.client.connect_small(p.ports.0)?, theirs: bcache.client.connect_small(p.ports.1)?, compared: 0, differ: std.Vec.new() }
+            pub_ask(mut sub,"SUBSCRIBE slow",1)?
+            let message=std.text.repeat("x",1048576)
+            for _ in 0..20 {
+                assert bcache.client.ask(mut p.ours,"PUBLISH slow ${message}")? == ":1\r\n"
+                assert bcache.client.ask(mut p.theirs,"PUBLISH slow ${message}")? == ":1\r\n"
+            }
+            compare(mut p,"soft-limit initial registration",["PUBSUB NUMSUB slow"])?
+            for _ in 0..62 { std.sys.Clock.sleep(std.time.millis(1000)) }
+            assert bcache.client.ask(mut p.ours,"PUBSUB NUMSUB slow")? == "*2\r\n$$4\r\nslow\r\n:0\r\n"
+            assert bcache.client.ask(mut p.theirs,"PUBSUB NUMSUB slow")? == "*2\r\n$$4\r\nslow\r\n:0\r\n"
+            p.compared=p.compared+1
+            pub_close(sub)
+        })?
+    }
+}
+
+test "pubsub batches arrive whole in order and before later replies" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            both(proto,|mut p| -> () {
+                let sub=pub_pair(p.ports,proto)?
+                let wide=pub_pair(p.ports,5-proto)?
+                pub_ask(mut sub,"SUBSCRIBE feed",1)?
+                pub_ask(mut wide,"PSUBSCRIBE f*",1)?
+                let batch=std.bytes.Bytes.new()
+                for i in 0..3000 { batch.push_bytes(bcache.client.frame("PUBLISH feed ${i}").view_of()) }
+                bcache.client.send(p.ours,batch.view_of())?; bcache.client.send(p.theirs,batch.view_of())?
+                pub_reads(mut p,3000,true)?
+                pub_reads(mut sub,3000,true)?
+                pub_reads(mut wide,3000,true)?
+                // The publisher has its answer, so the message comes before whatever the reader asks next.
+                let asked=bcache.client.frames(["PING","UNSUBSCRIBE feed","SUBSCRIBE feed"])
+                for i in 0..300 {
+                    pub_ask(mut p,"PUBLISH feed again${i}",1)?
+                    bcache.client.send(sub.ours,asked.view_of())?; bcache.client.send(sub.theirs,asked.view_of())?
+                    pub_reads(mut sub,4,true)?
+                    pub_reads(mut wide,1,true)?
+                }
+                pub_close(sub); pub_close(wide)
+            })?
+        }
+    }
+}
+
+// Reads up to the answer to UNSUBSCRIBE, and returns how many messages came first.
+fn pub_until_left(mut c: bcache.client.Client) -> u64 needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let n=0u64
+    loop {
+        let got=bcache.client.show(bcache.client.read(mut c)?.view_of())
+        if std.text.contains(got,"unsubscribe") { return n }
+        if std.text.contains(got,"message") { n=n+1 }
+    }
+}
+
+test "pubsub messages counted by a publisher come before the reader leaves" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p| -> () {
+            let busy=bcache.client.frames(["SUNION big big big big big big","PING"])
+            let leave=bcache.client.frame("UNSUBSCRIBE feed")
+            let news=bcache.client.frame("PUBLISH feed x")
+            let told=0u64
+            for port in [p.ports.0,p.ports.1] {
+                let work=bcache.client.connect(port)?
+                let from=bcache.client.connect(port)?
+                let sub=bcache.client.connect(port)?
+                for i in 0..40 {
+                    let line="SADD big"
+                    for j in 0..100 { line="${line} member${i}x${j}" }
+                    let _ = bcache.client.ask(mut work,line)?
+                }
+                for _ in 0..100 {
+                    let _ = bcache.client.ask(mut sub,"SUBSCRIBE feed")?
+                    // While the server is busy with the first client, the other two both send.
+                    bcache.client.send(work,busy.view_of())?
+                    bcache.client.send(from,news.view_of())?
+                    bcache.client.send(sub,leave.view_of())?
+                    let count=bcache.client.show(bcache.client.read(mut from)?.view_of())
+                    let seen=pub_until_left(mut sub)?
+                    assert count == ":${seen}\r\n"
+                    told=told+seen
+                    let _ = bcache.client.read(mut work)?; let _ = bcache.client.read(mut work)?
+                }
+                bcache.client.close(work); bcache.client.close(from); bcache.client.close(sub)
+            }
+            assert told > 0
+            p.compared=p.compared+1
+        })?
+    }
+}
+
+test "sharded pubsub on one server matches Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            both(proto,|mut p| -> () {
+                let sub=pub_pair(p.ports,proto)?
+                pub_ask(mut sub,"SSUBSCRIBE a b a",3)?
+                pub_ask(mut sub,"SUBSCRIBE a",1)?
+                pub_ask(mut sub,"PSUBSCRIBE *",1)?
+                for command in ["GET missing","PUBSUB NUMPAT"] { pub_ask(mut sub,command,1)? }
+                compare(mut p,"shard counts",["PUBSUB SHARDNUMSUB a b missing","PUBSUB SHARDCHANNELS a*","PUBSUB NUMSUB a b","PUBSUB CHANNELS","SPUBLISH a shard","SPUBLISH missing x","PUBLISH b plain"])?
+                pub_reads(mut sub,2,true)?
+                pub_ask(mut sub,"SPUBLISH b self",if proto == 3 { 2 } else { 1 })?
+                pub_ask(mut sub,"UNSUBSCRIBE",1)?; pub_ask(mut sub,"PUNSUBSCRIBE",1)?
+                pub_ask(mut sub,"PING",1)?
+                pub_ask(mut sub,"SUNSUBSCRIBE b zz",2)?; pub_ask(mut sub,"SUNSUBSCRIBE",1)?; pub_ask(mut sub,"SUNSUBSCRIBE",1)?
+                pub_ask(mut sub,"PING",1)?
+                for command in ["MULTI","SSUBSCRIBE m","SPUBLISH m v","SUNSUBSCRIBE m","EXEC"] { pub_ask(mut sub,command,1)? }
+                pub_ask(mut sub,"SSUBSCRIBE gone",1)?; pub_ask(mut sub,"RESET",1)?
+                compare(mut p,"shard cleanup and errors",["PUBSUB SHARDCHANNELS","SSUBSCRIBE","SPUBLISH a","SPUBLISH a b c","COMMAND GETKEYS SPUBLISH a b"])?
+                pub_close(sub)
+            })?
+        }
+    }
+}
+
+test "PUBSUB pattern filtering excludes the empty channel from a star match" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p| -> () {
+            let sub=pub_pair(p.ports,2)?
+            defer pub_close(sub)
+            pub_ask(mut sub,"SUBSCRIBE ''",1)?
+            pub_ask(mut sub,"SSUBSCRIBE ''",1)?
+            for port in [p.ports.0,p.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("PUBSUB CHANNELS","*1\r\n$$0\r\n\r\n"),
+                    ("PUBSUB SHARDCHANNELS","*1\r\n$$0\r\n\r\n"),("PUBSUB CHANNELS *","*0\r\n"),
+                    ("PUBSUB SHARDCHANNELS *","*0\r\n")])?
+            }
+            p.compared += 4
+        })?
+    }
+}
+
+test "RESP2 subscriber refusals identify the subcommand" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p| -> () {
+            pub_ask(mut p,"SUBSCRIBE a",1)?
+            for (cmd,name) in [("SLOWLOG GET","slowlog|get"),("OBJECT ENCODING k","object|encoding"),
+                ("XINFO STREAM k","xinfo|stream"),("MEMORY USAGE k","memory|usage"),("SCRIPT LOAD 'return 1'","script|load"),
+                ("FUNCTION LIST","function|list"),("LATENCY LATEST","latency|latest")] {
+                    let error="-ERR Can't execute '${name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n"
+                    assert bcache.client.ask(mut p.ours,cmd)? == error
+                    assert bcache.client.ask(mut p.theirs,cmd)? == error
+                    p.compared += 1
+                }
+        })?
+    }
+}
+
+test "CLIENT REPLY OFF suppresses subscribe errors and queued replies but keeps subscription acknowledgements" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p| -> () {
+            for port in [p.ports.0,p.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                let commands=bcache.client.frames([
+                    "CLIENT REPLY OFF","SUBSCRIBE","CLIENT REPLY ON","ECHO arity",
+                    "CLIENT REPLY OFF","MULTI","SUBSCRIBE a","DISCARD","CLIENT REPLY ON","ECHO queued",
+                    "CLIENT REPLY OFF","SUBSCRIBE a","UNSUBSCRIBE a","CLIENT REPLY ON","ECHO done"])
+                bcache.client.send(c,commands.view_of())?
+                for reply in ["+OK\r\n","$$5\r\narity\r\n","+OK\r\n","$$6\r\nqueued\r\n",
+                    "*3\r\n$$9\r\nsubscribe\r\n$$1\r\na\r\n:1\r\n",
+                    "*3\r\n$$11\r\nunsubscribe\r\n$$1\r\na\r\n:0\r\n","+OK\r\n","$$4\r\ndone\r\n"] {
+                        assert bcache.client.show(bcache.client.read(mut c)?.view_of()) == reply
+                    }
+            }
+            p.compared += 8
+        })?
+    }
+}

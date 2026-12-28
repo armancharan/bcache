@@ -1,0 +1,446 @@
+// What clients hear while a server loads its file at the start, beside a real Redis that loads the same one.
+namespace bcache.loading;
+
+// Not AUTH with a wrong password: a Redis that loads never answers that.
+const EARLY: [str; 50] = ["PING","GET k1","SET k1 v","DBSIZE","FLUSHALL","EVAL 'return 1' 0","FCALL f 0","SCRIPT EXISTS x","SCRIPT LOAD 'return 1'","SCRIPT HELP","FUNCTION LIST","FUNCTION HELP","OBJECT HELP","MEMORY USAGE k1","WAIT 0 0",
+    "ECHO hi","SELECT 3","SELECT 0","CLIENT SETNAME joe","CLIENT GETNAME","CLIENT NO-EVICT ON","CONFIG GET maxmemory-policy","CONFIG SET maxmemory 3gb","CONFIG SET maxmemory-policy allkeys-lru","ACL WHOAMI","ACL SETUSER joe on +get","LATENCY RESET",
+    "WATCH a","UNWATCH","MULTI","ECHO in","GET k1","EXEC","MULTI","ECHO in","CLIENT GETNAME","EXEC","PUBLISH ch m","SHUTDOWN ABORT","NOTHING","SLOWLOG LEN","PUBSUB CHANNELS","READWRITE",
+    "SAVE","BGSAVE","BGSAVE SCHEDULE","BGREWRITEAOF","REPLICAOF NO ONE","REPLICAOF 127.0.0.1 1","SYNC"]
+
+fn started(line: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    started_on(.Client,line)?
+}
+fn started_on(ports: bcache.client.Ports, line: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let s = bcache.client.launch_on(ports,line)?
+    let up = try { bcache.client.ready(s.port)?; true } catch { _ => false }
+    if !up { bcache.client.stop(move s); fail bcache.client.Lost.NoServer { why: line.clone() } }
+    s
+}
+fn loaded(mut c: bcache.client.Client, keys: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let said = ""
+    for _ in 0..3000 { said=bcache.client.ask(mut c,"DBSIZE")?; if !std.text.starts_with(said,"-LOADING") { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+    assert said == ":${keys}\r\n"
+}
+// The names of the fields of INFO that a loading server adds.
+fn names(info: str) -> str {
+    let s = ""
+    for line in std.text.lines(info) { if std.text.starts_with(line,"loading_") { std.text.push(mut s," ${line[0..std.text.find(line,":") ?? 0]}") } }
+    s
+}
+fn filled(line: str, keys: u64, last: str) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let s = started(line)?
+    defer bcache.client.stop(move s)
+    let c = bcache.client.connect(s.port)?
+    defer bcache.client.close(c)
+    let value = std.text.repeat("v",200)
+    let at = 0u64
+    while at < keys {
+        let b = std.bytes.Bytes.new()
+        for i in at..at+1000 { b.push_str("SET k${i} ${value}\r\n") }
+        bcache.client.send(c,b.view_of())?
+        bcache.client.skip(mut c,1000*5)?
+        at += 1000
+    }
+    if last != "" { let _ = bcache.client.ask(mut c,last)? }
+}
+
+// As many keys again, by a server that loads what there is and puts that into a new base file first.
+fn added(line: str, keys: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let s = started(line)?
+    defer bcache.client.stop(move s)
+    let c = bcache.client.connect(s.port)?
+    defer bcache.client.close(c)
+    loaded(mut c,keys)?
+    let _ = bcache.client.ask(mut c,"BGREWRITEAOF")?
+    bcache.client.until(mut c,"INFO persistence","aof_rewrite_in_progress:0\r\n")?
+    let value = std.text.repeat("w",200)
+    let b = std.bytes.Bytes.new()
+    for i in 0..keys { b.push_str("SET m${i} ${value}\r\n"); if i%1000 == 999 { bcache.client.send(c,b.view_of())?; bcache.client.skip(mut c,1000*5)?; b.clear() } }
+}
+// What INFO says of a Redis that loads these append-only files.
+fn seen_by_redis(dir: str) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let s = started("${bcache.client.REDIS} \"${dir}\" --appendonly yes --loading-process-events-interval-bytes 1024 --key-load-delay 5")?
+    defer bcache.client.stop(move s)
+    let c = bcache.client.connect(s.port)?
+    defer bcache.client.close(c)
+    assert std.text.starts_with(bcache.client.ask(mut c,"GET k1")?,"-LOADING")
+    bcache.client.ask(mut c,"INFO persistence")?
+}
+
+test "clients of a server that loads its file hear what those of Redis hear" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+        let keys: u64 = 300000
+        filled("BC_SNAPSHOT=${dir}/dump.rdb BC_SNAPSHOT_TIMES='' ${bcache.client.BCACHE}",keys,"SAVE")?
+        let ours = started("BC_SNAPSHOT=${dir}/dump.rdb BC_SNAPSHOT_TIMES='' ${bcache.client.BCACHE}")?
+        defer bcache.client.stop(move ours)
+        let c = bcache.client.connect(ours.port)?
+        bcache.client.send(c,bcache.client.frames(EARLY))?
+        let said: std.Vec<str> = std.Vec.new()
+        for _ in EARLY { said.push(bcache.client.read(mut c)?.into_str_lossy()) }
+        let info = bcache.client.ask(mut c,"INFO persistence")?
+        assert std.text.contains(info,"\nloading:1\r\n")
+        let theirs = started("${bcache.client.REDIS} \"${dir}\" --key-load-delay 10 --loading-process-events-interval-bytes 1024")?
+        defer bcache.client.stop(move theirs)
+        let r = bcache.client.connect(theirs.port)?
+        bcache.client.send(r,bcache.client.frames(EARLY))?
+        for i in 0..EARLY.len {
+            let wanted = bcache.client.read(mut r)?.into_str_lossy()
+            if EARLY[i] == "SCRIPT HELP" || EARLY[i] == "FUNCTION HELP" || EARLY[i] == "OBJECT HELP" { assert std.text.starts_with(said[i],"-LOADING") == std.text.starts_with(wanted,"-LOADING"); continue }
+            bcache.client.same(EARLY[i],said[i],wanted)
+        }
+        let other = bcache.client.ask(mut r,"INFO persistence")?
+        assert std.text.contains(other,"\nloading:1\r\n")
+        assert names(info) == names(other)
+        assert names(info) != ""
+        // What was set meanwhile stays, and so do the clients.
+        loaded(mut c,keys)?
+        bcache.client.expect(mut c,[("CONFIG GET maxmemory","*2\r\n$$9\r\nmaxmemory\r\n$$10\r\n3221225472\r\n"),("CONFIG GET maxmemory-policy","*2\r\n$$16\r\nmaxmemory-policy\r\n$$11\r\nallkeys-lru\r\n"),("CLIENT GETNAME","$$3\r\njoe\r\n"),("PING","+PONG\r\n")])?
+        let after = bcache.client.ask(mut c,"INFO persistence")?
+        assert std.text.contains(after,"\nloading:0\r\n") && names(after) == ""
+        bcache.client.close(c)
+        bcache.client.close(r)
+    }
+}
+test "SHUTDOWN ends a server that is still loading, and its files stay as they are" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+        let keys: u64 = 300000
+        for how in ["BC_SNAPSHOT=${dir}/snap","BC_SAVE=${dir}/log"] {
+            filled("${how} ${bcache.client.BCACHE}",keys,if std.text.contains(how,"SNAPSHOT") { "SAVE" } else { "BGREWRITEAOF" })?
+            let before = bcache.client.run("cksum ${dir}/*")
+            let s = started("${how} ${bcache.client.BCACHE}")?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            assert bcache.client.ask(mut c,"GET k1")? == "-LOADING Redis is loading the dataset in memory\r\n"
+            bcache.client.say(c,b"SHUTDOWN\r\n")
+            assert bcache.client.rest(mut c,5000)?.len() == 0
+            bcache.client.close(c)
+            assert bcache.client.run("cksum ${dir}/*") == before
+            let again = started("${how} ${bcache.client.BCACHE}")?
+            defer bcache.client.stop(move again)
+            let d = bcache.client.connect(again.port)?
+            loaded(mut d,keys)?
+            bcache.client.close(d)
+        }
+    }
+}
+
+test "append-only files are loaded in turns too, and count as one whole as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for preamble in ["yes","no"] {
+            let dir = std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+            let keys: u64 = 150000
+            let ours_ = "${bcache.client.in_folder(dir)} BC_AOF_USE_RDB_PREAMBLE=${preamble} BC_APPENDONLY=yes $$b"
+            // Half is in the base file, and half in the one after it.
+            filled(ours_,keys,"")?
+            added(ours_,keys)?
+            let size = std.text.parse_u64(std.text.trim_view(bcache.client.run("cat ${dir}/appendonlydir/*.base.* ${dir}/appendonlydir/*.incr.* | wc -c"))) ?? 0
+            let base = std.text.parse_u64(std.text.trim_view(bcache.client.run("cat ${dir}/appendonlydir/*.base.* | wc -c"))) ?? 0
+            assert base > 1000000 && size > base+1000000
+            let other = seen_by_redis(dir)?
+            assert std.text.contains(other,"loading_total_bytes:${size}\r\n")
+            let s = started(ours_)?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            assert bcache.client.ask(mut c,"GET k1")? == "-LOADING Redis is loading the dataset in memory\r\n"
+            let last = 0u64
+            let later = false
+            for _ in 0..100000 {
+                let all = bcache.client.ask(mut c,"INFO persistence")?
+                if std.text.contains(all,"\nloading:0\r\n") { break }
+                bcache.client.same("fields",names(all),names(other))
+                assert std.text.contains(all,"loading_total_bytes:${size}\r\n")
+                let done = bcache.client.number_in(all, "loading_loaded_bytes")?
+                assert done >= last && done <= size
+                if done > base { later=true }
+                last=done
+            }
+            assert later
+            loaded(mut c,2*keys)?
+            bcache.client.close(c)
+        }
+    }
+}
+test "appendonly can be turned on and off while files are loaded, and takes hold when they are" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+        let keys: u64 = 300000
+        let ours_ = "${bcache.client.in_folder(dir)} BC_SNAPSHOT=${dir}/snap $$b"
+        filled(ours_,keys,"SAVE")?
+        let s = started(ours_)?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("GET k1","-LOADING Redis is loading the dataset in memory\r\n"),("CONFIG SET appendonly yes","+OK\r\n"),("GET k1","-LOADING Redis is loading the dataset in memory\r\n")])?
+        assert bcache.client.run("ls ${dir}") == "snap\n"
+        loaded(mut c,keys)?
+        bcache.client.expect(mut c,[("CONFIG GET appendonly","*2\r\n$$10\r\nappendonly\r\n$$3\r\nyes\r\n")])?
+        for _ in 0..2000 { if std.text.contains(bcache.client.run("cat ${dir}/appendonlydir/*.manifest"),"type b") { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+        assert std.text.contains(bcache.client.run("cat ${dir}/appendonlydir/appendonly.aof.manifest"),"type b")
+        bcache.client.close(c)
+    }
+}
+test "a server that is told to end by a signal while it loads tidies up as after SHUTDOWN" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+        filled("BC_SNAPSHOT=${dir}/dump.rdb ${bcache.client.BCACHE}",300000,"SAVE")?
+        for sig in [2i32,15] {
+            for line in ["${bcache.client.BCACHE} --port $$BC_PORT --bind 127.0.0.1 --dir '${dir}' --pidfile '${dir}/pid'","${bcache.client.REDIS} '${dir}' --pidfile '${dir}/pid' --key-load-delay 10 --loading-process-events-interval-bytes 1024"] {
+                let before = bcache.client.run("cksum ${dir}/dump.rdb")
+                let s = started(line)?
+                defer bcache.client.stop(move s)
+                let c = bcache.client.connect(s.port)?
+                assert std.text.starts_with(bcache.client.ask(mut c,"GET k1")?,"-LOADING")
+                bcache.client.same("${line}, the pid",std.text.trim(bcache.client.run("test -s ${dir}/pid && echo there")),"there")
+                let _ = bcache.client.Sys.kill(s.pid,sig)
+                assert bcache.client.quiet_end(mut c,5000)?
+                bcache.client.close(c)
+                let left = "there"
+                for _ in 0..100 { left=std.text.trim(bcache.client.run("test -e ${dir}/pid && echo there || echo gone")); if left == "gone" { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+                bcache.client.same("signal ${sig}, ${line}",left,"gone")
+                assert bcache.client.run("cksum ${dir}/dump.rdb") == before
+            }
+        }
+    }
+}
+test "a transaction queued before a whole copy came is not run on the part that has come" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let a = started("${bcache.client.REDIS} \"$$(mktemp -d)\" --repl-diskless-sync-delay 0")?
+        defer bcache.client.stop(move a)
+        let l = fill_leader(a.port)?
+        let told = std.Vec.new<str>()
+        for line in ["${bcache.client.BCACHE} --port $$BC_PORT --bind 127.0.0.1 --save '' --key-load-delay 100","${bcache.client.REDIS} \"$$(mktemp -d)\" --key-load-delay 100"] {
+            let s = started(line)?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            let q = bcache.client.connect(s.port)?
+            let e = bcache.client.connect(s.port)?
+            bcache.client.expect(mut q,[("MULTI","+OK\r\n"),("GET k1","+QUEUED\r\n"),("DBSIZE","+QUEUED\r\n")])?
+            bcache.client.expect(mut e,[("MULTI","+OK\r\n"),("ECHO x","+QUEUED\r\n")])?
+            bcache.client.expect(mut c,[("REPLICAOF 127.0.0.1 ${a.port}","+OK\r\n")])?
+            let said = ""
+            for _ in 0..2000 { said=bcache.client.ask(mut c,"GET k1")?; if std.text.starts_with(said,"-LOADING") { break }; std.sys.Clock.sleep(std.time.millis(2)) }
+            assert "${line}: ${said[0..8]}" == "${line}: -LOADING"
+            told.push("${bcache.client.ask(mut q,"EXEC")?}${bcache.client.ask(mut e,"EXEC")?}")
+            for x in [c,q,e] { bcache.client.close(x) }
+        }
+        assert std.text.starts_with(told[0],"-EXECABORT")
+        bcache.client.same("EXEC",told[0],told[1])
+        bcache.client.close(l)
+    }
+}
+
+/// Leave enough incompressible data for a full copy to span several reads.
+fn fill_leader(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let l = bcache.client.connect(port)?
+    let _ = bcache.client.ask(mut l,"EVAL 'for i=1,30000 do redis.call(\"set\",\"k\"..i,redis.sha1hex(i)..redis.sha1hex(-i)..redis.sha1hex(i..1)..redis.sha1hex(i..2)..redis.sha1hex(i..3)) end' 0")?
+    l
+}
+
+test "a framed PING between two reads of a partial copy reports LOADING" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let a = started("${bcache.client.REDIS} \"$$(mktemp -d)\" --repl-diskless-sync-delay 0")?
+        defer bcache.client.stop(move a)
+        let leader = fill_leader(a.port)?
+        defer bcache.client.close(leader)
+        for line in ["${bcache.client.BCACHE} --port $$BC_PORT --bind 127.0.0.1 --save '' --key-load-delay 100", "${bcache.client.REDIS} \"$$(mktemp -d)\" --key-load-delay 100"] {
+            let s = started(line)?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [("REPLICAOF 127.0.0.1 ${a.port}", "+OK")])?
+            let probe = bcache.client.frames(["GET k1", "PING", "GET k1"])
+            let observed = false
+            for _ in 0..2000 {
+                bcache.client.send(c, probe.view_of())?
+                let before = bcache.client.read(mut c)?
+                let ping = bcache.client.read(mut c)?
+                let after = bcache.client.read(mut c)?
+                let loading = bcache.client.show(before.view_of())
+                if std.text.starts_with(loading, "-LOADING") && loading == bcache.client.show(after.view_of()) {
+                    bcache.client.same("PING during a full copy", bcache.client.show(ping.view_of()), loading)
+                    observed = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            assert observed
+        }
+    }
+}
+
+fn seed_cluster_loading_rdb(dir: str) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let seed = started("${bcache.client.REDIS} '${dir}' --rdbcompression no")?
+    defer bcache.client.stop(move seed)
+    let c = bcache.client.connect(seed.port)?
+    defer bcache.client.close(c)
+    let data = std.text.repeat("x",4096)
+    for batch in 0u64..12 {
+        let commands = std.Vec.new<str>()
+        for i in 0u64..128 { commands.push("SET key:${batch*128+i} ${data}") }
+        bcache.client.send(c,bcache.client.frames(commands).view_of())?
+        for _ in 0u64..128 { bcache.client.same("seed SET",bcache.client.read(mut c)?.into_str_lossy(),"+OK\r\n") }
+    }
+    bcache.client.expect(mut c,[("SAVE","+OK\r\n")])?
+    assert bcache.save.size_of("${dir}/dump.rdb") > 4*1024*1024
+}
+
+test "cluster discovery and read-only topology queries answer during startup loading" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        seed_cluster_loading_rdb(dir)?
+        let options = "--cluster-enabled yes --cluster-bus-port-protected-mode no --cluster-slot-stats-enabled yes --key-load-delay 1200 --loading-process-events-interval-bytes 1024"
+        let node = std.text.repeat("0",40)
+        let cases = [
+            ("CLUSTER SLOTS","*"),("CLUSTER SHARDS","*"),("CLUSTER NODES","$$"),("CLUSTER INFO","$$"),
+            ("CLUSTER MYID","$$40\r\n"),("CLUSTER MYSHARDID","$$40\r\n"),("CLUSTER KEYSLOT key:0",":2592\r\n"),
+            ("CLUSTER LINKS","*"),("CLUSTER REPLICAS ${node}","-ERR Unknown node"),("CLUSTER SLAVES ${node}","-ERR Unknown node"),
+            ("CLUSTER SLOT-STATS SLOTSRANGE 0 0","*"),("CLUSTER COUNT-FAILURE-REPORTS ${node}","-ERR Unknown node"),
+            ("CLUSTER HELP","*"),("CLUSTER SET-CONFIG-EPOCH 2","-LOADING Redis is loading the dataset in memory\r\n")
+        ]
+        for line in [
+            "${bcache.client.REDIS} '${dir}' ${options} --cluster-config-file redis.nodes",
+            "${bcache.client.BCACHE} --port $$BC_PORT --bind 127.0.0.1 --dir '${dir}' --save '' ${options} --cluster-config-file bcache.nodes"
+        ] {
+            let s = started_on(.Cluster,line)?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            defer bcache.client.close(c)
+            let batch = std.Vec.new<str>()
+            batch.push("INFO persistence")
+            for (command,_) in cases { batch.push(command.clone()) }
+            batch.push("INFO persistence")
+            bcache.client.send(c,bcache.client.frames(batch).view_of())?
+            let first = bcache.client.read(mut c)?.into_str_lossy()
+            let replies = std.Vec.new<str>()
+            for _ in cases { replies.push(bcache.client.read(mut c)?.into_str_lossy()) }
+            let last = bcache.client.read(mut c)?.into_str_lossy()
+            assert bcache.client.required(first,"loading")? == "1"
+            assert bcache.client.required(last,"loading")? == "1"
+            for i in 0..cases.len() {
+                let (command,wanted)=cases[i]
+                let got=replies[i].clone()
+                if !std.text.starts_with(got,wanted) { bcache.client.same(command,got,wanted) }
+            }
+            loaded(mut c,1536)?
+        }
+    }
+}
+
+// Keep the entire request between two loading observations. A round trip per
+// command can outlast the load and turn a refusal into an ordinary success.
+fn during_startup(commands: std.Vec<str>) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let dir = bcache.save.folder()
+    seed_cluster_loading_rdb(dir)?
+    let options = "--enable-protected-configs yes --key-load-delay 1200 --loading-process-events-interval-bytes 1024"
+    for line in [
+        "${bcache.client.REDIS} '${dir}' ${options}",
+        "${bcache.client.BCACHE} --port $$BC_PORT --bind 127.0.0.1 --dir '${dir}' --save '' ${options}"
+    ] {
+        let s = started(line)?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        defer bcache.client.close(c)
+        let batch = std.Vec.new<str>()
+        batch.push("INFO persistence")
+        batch.push("CONFIG GET dir")
+        for command in commands { batch.push(command.clone()) }
+        batch.push("INFO persistence")
+        bcache.client.send(c,bcache.client.frames(batch).view_of())?
+        let first = bcache.client.read(mut c)?.into_str_lossy()
+        let original = bcache.client.read(mut c)?.into_str_lossy()
+        let replies = std.Vec.new<str>()
+        for _ in commands { replies.push(bcache.client.read(mut c)?.into_str_lossy()) }
+        let last = bcache.client.read(mut c)?.into_str_lossy()
+        assert bcache.client.required(first,"loading")? == "1"
+        assert bcache.client.required(last,"loading")? == "1"
+        loaded(mut c,1536)?
+        for i in 0..commands.len() {
+            let command = commands[i].clone()
+            if std.text.ends_with(command," HELP") {
+                let expected = bcache.client.ask(mut c,command)?
+                assert std.text.starts_with(expected,"*")
+                bcache.client.same(command,replies[i],expected)
+            } else {
+                bcache.client.same(command,replies[i],"-LOADING Redis is loading the dataset in memory\r\n")
+            }
+        }
+        bcache.client.expect(mut c,[
+            ("CONFIG GET dir",original),
+            ("CONFIG GET timeout","*2\r\n$$7\r\ntimeout\r\n$$1\r\n0\r\n"),
+            ("CONFIG GET repl-diskless-load","*2\r\n$$18\r\nrepl-diskless-load\r\n$$8\r\ndisabled\r\n")
+        ])?
+    }
+}
+
+test "startup loading allows help but refuses ordinary subcommands" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let commands = std.Vec.new<str>()
+        for name in ["BACKUP HELP","HOTKEYS HELP","MODULE HELP","BACKUP STATUS","HOTKEYS GET","MODULE LIST"] { commands.push(name.clone()) }
+        during_startup(commands)?
+    }
+}
+
+test "startup loading refuses directory and diskless load changes atomically" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let commands = std.Vec.new<str>()
+        commands.push("CONFIG SET timeout 77 repl-diskless-load swapdb")
+        commands.push("CONFIG SET dir ${bcache.save.folder()}")
+        during_startup(commands)?
+    }
+}
+
+test "cluster commands that need the keys wait for a follower's first copy" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let loading = "-LOADING Redis is loading the dataset in memory\r\n"
+        let waits = [
+            "ASKING", "CLUSTER COUNTKEYSINSLOT 1", "CLUSTER GETKEYSINSLOT 1 10", "CLUSTER FORGET ${std.text.repeat("0", 40)}",
+            "CLUSTER SAVECONFIG",
+        ]
+        let answers = [("CLUSTER KEYSLOT key:0", ":2592\r\n"), ("CLUSTER MYID", "$$40\r\n"), ("CLUSTER INFO", "$$"), ("READONLY", "+OK\r\n")]
+        let options = "--save '' --cluster-enabled yes --cluster-bus-port-protected-mode no --key-load-delay 700 --loading-process-events-interval-bytes 1024"
+        for kind in [bcache.client.REDIS, bcache.client.BCACHE] {
+            let a = started_on(.Cluster,"${bcache.client.REDIS} \"$$(mktemp -d)\" ${options} --repl-diskless-sync-delay 0 --rdbcompression no")?
+            defer bcache.client.stop(move a)
+            let dir = bcache.save.folder()
+            let s = started_on(.Cluster,if kind == bcache.client.REDIS { "${kind} '${dir}' ${options}" } else { "${kind} --port $$BC_PORT --bind 127.0.0.1 --dir '${dir}' ${options}" })?
+            defer bcache.client.stop(move s)
+            let leader = bcache.client.connect(a.port)?
+            defer bcache.client.close(leader)
+            let c = bcache.client.connect(s.port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut leader, [("CLUSTER ADDSLOTSRANGE 0 16383", "+OK\r\n"), ("CLUSTER MEET 127.0.0.1 ${s.port}", "+OK\r\n")])?
+            for port in [a.port, s.port] {
+                bcache.cluster.until(port, "CLUSTER INFO", "cluster_known_nodes:2\r\n")?
+                bcache.cluster.up(port)?
+            }
+            let value = std.text.repeat("v", 4096)
+            for i in 0..512 { bcache.client.expect(mut leader, [("SET key:${i} ${value}", "+OK\r\n")])? }
+            bcache.client.expect(mut c, [("CLUSTER REPLICATE ${bcache.cluster.id(a.port)?}", "+OK\r\n")])?
+            let batch = std.Vec.new<str>()
+            batch.push("DBSIZE")
+            for command in waits { batch.push(command.clone()) }
+            for (command, _) in answers { batch.push(command.clone()) }
+            batch.push("DBSIZE")
+            let wire = bcache.client.frames(batch)
+            let observed = false
+            for _ in 0..3000 {
+                bcache.client.send(c, wire.view_of())?
+                let replies = std.Vec.new<str>()
+                for _ in batch { replies.push(bcache.client.read(mut c)?.into_str_lossy()) }
+                if replies[0] == loading && replies[batch.len() - 1] == loading {
+                    for i in 0..waits.len() { bcache.client.same("${kind}: ${waits[i]}", replies[i + 1], loading) }
+                    for i in 0..answers.len() {
+                        let (command, wanted) = answers[i]
+                        let got = replies[waits.len() + i + 1].clone()
+                        if !std.text.starts_with(got, wanted) { bcache.client.same("${kind}: ${command}", got, wanted) }
+                    }
+                    observed = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            assert observed
+        }
+    }
+}

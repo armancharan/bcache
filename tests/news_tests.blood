@@ -1,0 +1,460 @@
+namespace bcache.news;
+
+// Key change notifications beside Redis: for each command, the messages that a listener on every channel gets.
+
+const START: [str; 34] = [
+    "SADDEX ea EXAT 9999999999 MEMBERS 1 a","SADDEX eb EXAT 9999999999 MEMBERS 1 a",
+    "SET s text","SET n 5","SET dn 5 EX 1000","SET f 1.5","HSET h a 1 b 2 c 3","HSET h1 a 1","HSET hd a 1 b 2","HEXPIRE hd 1000 FIELDS 1 a","RPUSH l a b c a","RPUSH l1 a","RPUSH l2 x","SADD e a b c","SADD e1 a","SADD e2 b c d",
+    "SADD ed a b","SEXPIRE ed 1000 MEMBERS 1 a","ZADD z 1 a 2 b 3 c","ZADD z1 1 a","ZADD z2 5 a 6 d","XADD x 1-1 a b","XADD x 2-1 a b","XADD x 3-1 a b","XGROUP CREATE x g 0","XREADGROUP GROUP g c COUNT 1 STREAMS x >","PFADD p a b",
+    "PFADD p2 c","GEOADD geo 13.361389 38.115556 pa 15.087269 37.502669 ca","ARSET ar 0 a b c","ARSET ar1 0 a","VADD v VALUES 2 1 1 a","VADD v VALUES 2 1 2 b","VADD v1 VALUES 2 1 1 a"]
+// Words that look like options, names that come twice, and commands that wait.
+const LINES_D: [str; 16] = ["SMOVE ea eb a","HSETEX h FIELDS 1 ex 1","HSETEX h FIELDS 2 a px b exat","HSETEX h KEEPTTL FIELDS 1 px 5","HSETEX h EX 100 FIELDS 1 px 5","HSETEX h FIELDS 1 px 5 EX 100",
+    "XREADGROUP GROUP g c1 BLOCK 5 STREAMS x >","XREAD BLOCK 5 STREAMS none $$","XREAD BLOCK 5 STREAMS none none2 $$ 0","MSET none 1 none2 2 none 3 s 1 none2 1","DEL s s h none n n",
+    "HDEL h a a b zz","HGETDEL h FIELDS 3 c c d","SADDEX new EX 50 MEMBERS 3 a b a","HGETEX h EX 100 FIELDS 3 a a b","UNLINK s h s"]
+const LINES_A: [str; 225] = [
+    "SET s 2","SET s 2 EX 100","SET s 2 NX","SET s 2 GET","SET s 2 IFEQ no","SETEX s 10 v","SETNX new 1","MSET s 1 new 2 h 3","MSETEX 2 s 1 new 2 EX 100","MSETEX 2 s 1 new 2 NX","SETRANGE s 0 x","INCR new","DECRBY n 2","INCR s",
+    "INCREX n EX 100","INCREX new EX 100","INCREX n BYINT 5 UBOUND 6","GETDEL s","GETEX s EX 100","GETEX s PXAT 1","DELEX s IFEQ text","DELEX h","SETBIT new 1 0","BITFIELD new SET u8 0 1",
+    "BITFIELD s SET u8 0 1 SET u8 8 2 INCRBY u8 0 1","BITOP AND new s n","BITOP AND s none none2","BITOP ONE new s n","MGET s none none2","STRLEN none","PTTL none","OBJECT ENCODING none","MEMORY USAGE none","GETBIT none 1",
+    "LCS none s","SUBSTR none 0 1","DEL s","DEL none","EXPIRE s 0","PEXPIRE h 1000","PERSIST dn","RENAME s new","RENAME s s","RENAMENX s n","COPY s n REPLACE","COPY s new REPLACE","HSET h a 5","HSET new a 1","HSETNX h a 1",
+    "HINCRBY h a 2","HINCRBYFLOAT h a 1.5","HDEL h a","HDEL h1 a","HDEL none a","HMGET none a","HVALS none","HSTRLEN none a","HSCAN none 0","HEXPIRETIME none FIELDS 1 a","HEXPIRE h 100 FIELDS 3 a zz b","HEXPIRE h 0 FIELDS 3 a b c",
+    "HEXPIRE hd 100 NX FIELDS 2 a b","HPERSIST hd FIELDS 1 a","HEXPIRE h 100 FIELDS 2 a a","HGETEX hd PERSIST FIELDS 2 a b","HGETEX h1 EXAT 1 FIELDS 1 a","HGETDEL h FIELDS 2 a zz","HGETDEL none FIELDS 1 a",
+    "HSETEX h EX 100 FIELDS 2 a 1 z 2","HSETEX h FNX FIELDS 1 a 1","HSETEX h1 EXAT 1 FIELDS 1 a 1","HSETEX h PXAT 1 FIELDS 1 zz 1","RPUSH l z y","RPUSHX none z","LINSERT l BEFORE zz z","LSET l 0 z","LREM l 0 zz","LTRIM l 0 -1",
+    "LPOP l","LPOP l 9","RPOP none","LRANGE none 0 1","LMOVE l l2 LEFT RIGHT","LMOVE l l LEFT RIGHT","RPOPLPUSH none l2","LMPOP 1 none LEFT","BLMOVE l l2 LEFT RIGHT 0","LMOVEM l l2 LEFT RIGHT COUNT 2 OBO",
+    "LMOVEM l l2 LEFT RIGHT EXACTLY 9 OBO","LMOVEM none l2 RIGHT LEFT","SADD e a","SADD s a","SREM e zz","SMOVE e e2 a","SMOVE e e a","SMOVE ed e2 a","SISMEMBER none a","SRANDMEMBER none","SINTER e none","SDIFF e none",
+    "SDIFFCARD 2 none e","SINTERSTORE s e e2","SUNIONSTORE new e e2","SUNIONSTORE new none none2","SDIFFSTORE s e e2","SEXPIRE e 100 MEMBERS 2 a zz","SPERSIST ed MEMBERS 2 a b","SADDEX new EX 100 MEMBERS 1 a",
+    "SADDEX e EXAT 1 MEMBERS 1 a","SADDEX ed KEEPTTL MEMBERS 1 a","SADD ed a","ZADD z 1 q","ZADD z INCR 0 a","ZADD none XX 5 zz","ZINCRBY z 0 a","ZREM z zz","ZREM none a","ZREMRANGEBYRANK z 9 9","ZREMRANGEBYLEX z1 - +","ZPOPMAX z",
+    "ZPOPMIN z1","ZMPOP 2 none z MIN COUNT 2","BZPOPMIN none z 0","ZSCORE none a","ZRANK none a","ZCOUNT none 0 1","ZRANGEBYSCORE none 0 1","ZSCAN none 0","ZINTER 2 z none","ZINTERCARD 2 none z","ZUNIONSTORE s 2 z z2",
+    "ZINTERSTORE new 2 z z2","ZDIFFSTORE z1 2 z z","ZRANGESTORE z1 z 9 9","ZRANGESTORE s z 0 1","ZMOVE z new MAX","ZMOVE z z2 BYSCORE 1 2","ZMOVEMEMBER z z2 MEMBERS 1 b","ZMOVEMEMBER z z2 NX MEMBERS 1 a",
+    "HIMPORT SET new form2 1 2 3","HIMPORT SET h form 1 2","GEOADD geo 13.361389 38.115556 pa","GEOSEARCHSTORE z1 geo FROMMEMBER pa BYRADIUS 200 km","GEORADIUS geo 15 37 200 km STORE new","GEOPOS none a",
+    "GEOSEARCH none FROMLONLAT 1 1 BYRADIUS 1 m","GEOSEARCHSTORE new none FROMLONLAT 1 1 BYRADIUS 1 m","XADD new * a b","XADD new NOMKSTREAM * a b","XDEL x 1-1 2-1 3-1","XTRIM x MAXLEN 100","XLEN none","XREAD STREAMS none 0",
+    "XINFO GROUPS none","XGROUP CREATE new g 0 MKSTREAM","XGROUP DESTROY x zz","XGROUP DELCONSUMER x g c","XREADGROUP GROUP g new STREAMS x >","XACK x g 1-1","XPENDING none g","XCLAIM x g c9 0 9-9","XAUTOCLAIM x g c 0 0",
+    "XDELEX x ACKED IDS 1 2-1","XACKDEL x g KEEPREF IDS 1 1-1","XCFGSET x IDMP-DURATION 50","XIDMPRECORD x p 5 3-1","PFMERGE new none","SINTER none none2","SUNION none s none2","ZINTER 2 none none2","ZDIFF 2 none none2",
+    "SINTERSTORE new none none2","SDIFFSTORE new none none2","MGET h none","GET h","XREADGROUP GROUP g c STREAMS none 0","XREAD STREAMS none none2 0 0","XPENDING x zz","XACK none g 1-1 2-1","XGROUP CREATE none g 0",
+    "XGROUP CREATECONSUMER none g c","XDELEX none IDS 1 1-1","XCFGSET none IDMP-DURATION 5","EXISTS none none","HGETEX none PERSIST FIELDS 1 a","HGETEX h EXAT 1 FIELDS 2 a a","HSETEX h EXAT 1 FIELDS 2 a 1 a 2",
+    "SADDEX e MEMBERS 2 a z","SADDEX ed MEMBERS 1 a","SADDEX new EXAT 1 MEMBERS 2 a z","MSET s 1 s 2","DEL h1 h1","SMOVE none s a","RENAMENX none new","SORT s","SORT l BY nosort GET # GET d_*",
+    "GEORADIUSBYMEMBER geo pa 200 km STORE new","ZADD z NX 1 a 1 q","SETRANGE none 0 x","SETBIT s 5 0","BITFIELD s SET u8 200 0","ARGETRANGE ar 0 1","PFADD new","PFMERGE new p p2","PFCOUNT none","PFCOUNT none p",
+    "SORT l ALPHA STORE s","SORT none","SORT l BY w_* GET # GET d_* ALPHA","ARSET ar 9 z","ARMSET new 1 a","ARDEL ar1 0","ARDELRANGE ar 50 60","ARINSERT new q w","ARSEEK ar 1","ARMGET none 0","ARNEXT none","ARSCAN none 0 1",
+    "ARGREP none 0 1 EXACT a","VADD new VALUES 2 1 1 a","VREM v1 a","VSIM none VALUES 2 1 1","VDIM none","VRANDMEMBER none","VRANGE none - + 3"]
+const LINES_B: [str; 224] = [
+    "SET new 2","SET dn 2 KEEPTTL","SET s 2 XX","SET new 2 GET","SET s 2 PXAT 1","PSETEX new 1000 v","GETSET s 1","MSETNX new 1 new2 2","MSETEX 2 s 1 new 2","APPEND s x","SETRANGE new 3 x","DECR n","INCRBYFLOAT f 1","INCREX n",
+    "INCREX dn PERSIST","INCREX dn EX 100 ENX","INCREX n BYINT 5 UBOUND 6 SATURATE","GETDEL none","GETEX dn PERSIST","GETEX none EX 5","DELEX s IFEQ no","SETBIT s 1 1","BITFIELD s SET u8 0 1","BITFIELD new GET u8 0",
+    "BITFIELD_RO s GET u8 0","BITOP OR s s n","BITOP AND new none none2","GET s","EXISTS none","GETRANGE none 0 1","EXPIRETIME none","OBJECT FREQ none","TOUCH none","BITCOUNT none","LCS none none2","KEYS none","DEL s h none",
+    "EXPIRE s 100","EXPIRE s -1","EXPIREAT s 9999999999","PERSIST s","RENAME s n","RENAME none new","COPY s new","COPY s h REPLACE","FLUSHALL","HSET h a 1","HSET s a 1","HSETNX h z 1","HINCRBY h a 0","HINCRBYFLOAT new a 1",
+    "HDEL h a zz b","HDEL h a b c","HGET none a","HGETALL none","HLEN none","HRANDFIELD none","HTTL none FIELDS 1 a","HPERSIST none FIELDS 1 a","HEXPIRE h 0 FIELDS 1 a","HEXPIRE h 100 FIELDS 1 zz","HPEXPIREAT h 1 FIELDS 1 a",
+    "HPERSIST hd FIELDS 2 a b","HGETEX h FIELDS 1 a","HGETEX h PERSIST FIELDS 1 a","HGETEX none EX 1 FIELDS 1 a","HGETDEL h1 FIELDS 1 a","HGETDEL h FIELDS 2 a a","HSETEX new EX 100 FIELDS 1 a 1","HSETEX h FXX FIELDS 1 a 1",
+    "HSETEX new EXAT 1 FIELDS 1 a 1","HSETEX h FIELDS 2 a 1 a 2","LPUSH new z","LPUSHX l a b","LINSERT none BEFORE a b","LSET l 9 a","LREM l1 0 a","LTRIM l 5 9","RPOP l","LPOP l 0","LPOP none 2","LINDEX none 0",
+    "LMOVE l new RIGHT LEFT","LMOVE l1 l1 LEFT RIGHT","LMPOP 2 none l LEFT COUNT 2","BLPOP none l 0","BLMPOP 0 2 none l LEFT COUNT 2","LMOVEM l new LEFT RIGHT EXACTLY 4 BULK","BLMOVEM l l2 RIGHT LEFT 0 COUNT 2 OBO",
+    "LMOVEM l l LEFT RIGHT COUNT 9 BULK","SADD e z a y","SREM e a","SREM e1 a","SMOVE e e2 b","SMOVE e e2 zz","SMOVE ed e1 a","SMISMEMBER none a","SRANDMEMBER none 3","SUNION none none2","SINTERCARD 2 none e","SINTERSTORE new e e2",
+    "SINTERSTORE new e none","SUNIONSTORE e1 e e2","SDIFFSTORE new e e2","SDIFFSTORE e e e2","SEXPIRE e 0 MEMBERS 1 a","SPERSIST e MEMBERS 1 a","SADDEX e MEMBERS 1 z","SADDEX e1 EXAT 1 MEMBERS 1 a","STTL none MEMBERS 1 a",
+    "ZADD z 1 a","ZADD new 1 a","ZADD z NX 5 a","ZADD z GT CH 9 a","ZINCRBY new 1 a","ZREM z a zz b","ZREMRANGEBYRANK z 0 0","ZREMRANGEBYSCORE z 1 2","ZREMRANGEBYLEX z1 [x +","ZPOPMIN z 2","ZPOPMIN none","ZMPOP 1 z1 MAX",
+    "BZPOPMAX z1 0","ZMSCORE none a","ZREVRANK none a","ZRANGE none 0 1","ZRANDMEMBER none","ZUNION 2 none z","ZDIFF 2 none z","ZUNIONSTORE new 2 z z2","ZUNIONSTORE z1 1 none","ZINTERSTORE z1 2 z none","ZRANGESTORE new z 0 1",
+    "ZRANGESTORE new z 9 9","ZRANGESTORE z z 0 0","ZMOVE z1 z2 MIN","ZMOVE none z2 MIN","ZMOVEMEMBER z1 new MEMBERS 1 a","ZMOVEMEMBER z z MEMBERS 1 a","BZMOVE z z2 MIN 0","HIMPORT SET s form 1 2","GEOADD new 1 1 a",
+    "GEOSEARCHSTORE z1 geo FROMLONLAT 1 1 BYRADIUS 1 m","GEORADIUS geo 15 37 200 km STOREDIST z1","GEODIST none a b","GEORADIUS none 1 1 1 m","XADD x * a b","XADD x MAXLEN 1 * a b","XDEL x 1-1","XDEL none 1-1","XTRIM x MAXLEN 0",
+    "XRANGE none - +","XREAD STREAMS x none 0 0","XGROUP CREATE x g2 0","XGROUP SETID x g 0","XGROUP CREATECONSUMER x g c2","XGROUP DELCONSUMER x g zz","XREADGROUP GROUP g c STREAMS x 0","XACK none g 1-1","XCLAIM x g c2 0 1-1",
+    "XCLAIM none g c 0 1-1","XAUTOCLAIM none g c 0 0","XDELEX x IDS 1 9-9","XACKDEL x g IDS 1 3-1","XADD x IDMP p 1 * a b","XADD x KEEPREF MINID 3 * a b","SINTER s none","SINTER none none","SINTERCARD 2 none none2","ZINTER 2 none s",
+    "ZINTERSTORE new 2 none none2","SINTERSTORE new none s","BITOP AND new none h","LCS none h","XREADGROUP GROUP g c STREAMS none >","XREAD STREAMS none $$","XREAD COUNT 1 STREAMS none +","XINFO CONSUMERS none g",
+    "XREADGROUP GROUP g new CLAIM 0 STREAMS x >","XGROUP SETID none g 0","XSETID none 1-1","XACKDEL none g IDS 1 1-1","GEODIST geo pa none","TOUCH none none","HGETEX none FIELDS 1 a","HGETEX hd PERSIST FIELDS 2 a a",
+    "HEXPIRE h 0 FIELDS 2 a a","SADDEX e EX 100 MEMBERS 2 z z","SADDEX ed MEMBERS 2 a z","SADDEX e MEMBERS 2 z z","MSETNX k 1 k 2","GETRANGE h 0 1","LMOVE none s LEFT LEFT","SCAN 0 MATCH none","SORT none BY nosort GET #",
+    "SORT l BY w_* LIMIT 0 1 GET d_* ALPHA","GEORADIUSBYMEMBER_RO none pa 200 km","GETEX dn EXAT 9999999999","BITPOS h 1","BITFIELD s INCRBY u8 0 1","ARMSET ar 0 a 0 b","PFADD p a","PFADD new a","PFMERGE new","PFCOUNT p",
+    "SORT l ALPHA STORE new","SORT none STORE l1","SORT_RO none","SORT e ALPHA","ARSET new 0 a b","ARDEL ar 0","ARDEL none 0","ARDELRANGE ar 0 99","ARRING ar 5 q","ARSEEK none 1","ARLEN none","ARINFO none","ARLASTITEMS none 1",
+    "VADD v VALUES 2 3 1 q","VREM v a","VREM none a","VSIM v VALUES 2 1 1","VINFO none","VLINKS none a"]
+const LINES_C: [str; 224] = [
+    "SET h 2","SET dn 2","SET none 2 XX","SET s 2 IFEQ text","SET new 2 EXAT 1","SETNX s 1","GETSET new 1","MSETNX new 1 s 2","MSETEX 1 dn 1 KEEPTTL","APPEND new x","INCR n","INCRBY n 5","INCRBYFLOAT new 1","INCREX new",
+    "INCREX n PERSIST","INCREX n BYFLOAT 1.5","INCREX n PXAT 1","GETEX s","GETEX s PERSIST","DELEX s","DELEX none","SETBIT new 1 1","BITFIELD s GET u8 0","BITFIELD n INCRBY u8 0 0","BITFIELD s OVERFLOW FAIL INCRBY u2 0 3",
+    "BITOP NOT new s","BITOP AND h s n","GET none","EXISTS s none","TTL none","TYPE none","OBJECT IDLETIME none","DUMP none","BITPOS none 1","DIGEST none","SCAN 0","UNLINK l x","EXPIRE none 100","EXPIRE s 100 XX","PEXPIREAT s 1",
+    "PERSIST none","RENAME s h","RENAMENX s new","COPY s n","COPY none new","FLUSHDB","HSET h z 1 y 2 z 3","HMSET h a 1 q 2","HSETNX new z 1","HINCRBY new a 2","HINCRBY h z x","HDEL h zz","HDEL h a a","HGET h zz","HKEYS none",
+    "HEXISTS none a","HRANDFIELD none 3","HPTTL none FIELDS 1 a","HEXPIRE h 100 FIELDS 1 a","HEXPIRE h1 0 FIELDS 1 a","HEXPIRE none 100 FIELDS 1 zz","HEXPIREAT h 9999999999 FIELDS 2 a b","HPERSIST h FIELDS 1 a",
+    "HGETEX h EX 100 FIELDS 2 a zz","HGETEX h EXAT 1 FIELDS 1 a","HGETDEL h FIELDS 1 a","HGETDEL h FIELDS 1 zz","HSETEX h FIELDS 1 a 1","HSETEX new FIELDS 1 a 1","HSETEX h EXAT 1 FIELDS 1 a 1","HSETEX hd KEEPTTL FIELDS 1 a 1",
+    "LPUSH l z","RPUSHX l z","LINSERT l BEFORE a z","LSET l 0 a","LREM l 0 a","LTRIM l 0 1","LTRIM none 0 1","LPOP l 2","LPOP l1","LLEN none","LPOS none a","LMOVE l1 l2 LEFT LEFT","RPOPLPUSH l l2","LMPOP 1 l1 RIGHT","BRPOP l1 0",
+    "BRPOPLPUSH l l2 0","LMOVEM l l LEFT RIGHT COUNT 2 OBO","LMOVEM l1 l2 RIGHT LEFT","SADD e z","SADD new a","SREM e a zz","SREM e a b c","SMOVE e1 new a","SMOVE none e2 a","SCARD none","SMEMBERS none","SSCAN none 0","SDIFF none e",
+    "SUNIONCARD 2 none e","SINTERSTORE e1 e e2","SINTERSTORE e1 e none","SUNIONSTORE e1 none none2","SDIFFSTORE e1 e e","SEXPIRE e 100 MEMBERS 1 a","SEXPIRE e1 0 MEMBERS 1 a","SADDEX e EX 100 MEMBERS 2 a z","SADDEX e MEMBERS 1 a",
+    "SADDEX new EXAT 1 MEMBERS 1 a","SADDEX e FNX EX 5 MEMBERS 1 a","ZADD z 9 a","ZADD z INCR 1 a","ZADD z XX 5 zz","ZINCRBY z 1 a","ZREM z a","ZREM z1 a","ZREMRANGEBYRANK z 0 -1","ZREMRANGEBYSCORE z 7 8","ZPOPMIN z","ZPOPMAX z 9",
+    "ZPOPMIN z 0","ZMPOP 1 none MIN","BZMPOP 0 1 z MAX","ZCARD none","ZLEXCOUNT none - +","ZRANGE z 9 9","ZRANDMEMBER none 3","ZINTER 2 none z","ZDIFF 2 z none","ZUNIONSTORE z1 2 z z2","ZUNIONSTORE new 1 none",
+    "ZDIFFSTORE new 2 z z2","ZRANGESTORE z1 z 0 1","ZRANGESTORE new none 0 1","ZMOVE z z2 MIN COUNT 2","ZMOVE z z MIN","ZMOVE z z2 MIN COUNT 0","ZMOVEMEMBER z z2 MEMBERS 1 zz","ZMOVEMEMBER z z2 MEMBERS 2 a zz",
+    "HIMPORT SET new form 1 2","GEOADD geo 13 38 q","GEOSEARCHSTORE new geo FROMMEMBER pa BYRADIUS 200 km","GEOSEARCHSTORE new geo FROMLONLAT 1 1 BYRADIUS 1 m","GEORADIUS geo 1 1 1 m STORE z1","GEOHASH none a",
+    "GEOSEARCHSTORE z1 none FROMLONLAT 1 1 BYRADIUS 1 m","XADD x 1-1 a b","XADD x MAXLEN 100 * a b","XDEL x 9-9","XTRIM x MAXLEN 1","XSETID x 9-9","XREVRANGE none + -","XINFO STREAM none","XGROUP CREATE x g 0","XGROUP DESTROY x g",
+    "XGROUP CREATECONSUMER x g c","XREADGROUP GROUP g c STREAMS x >","XREADGROUP GROUP g new2 STREAMS x 0","XPENDING x g","XCLAIM x g c 0 1-1","XAUTOCLAIM x g c3 0 0","XDELEX x IDS 1 1-1","XACKDEL x g IDS 1 1-1",
+    "XNACK x g SILENT IDS 1 1-1","XADD x IDMPAUTO p 7-7 a b","PFMERGE p none","SINTER none s","SDIFF s none","SINTERCARD 2 none s","ZUNION 2 none s","ZINTERSTORE new 2 none s","SDIFFSTORE new none e","MGET none none","LCS h none",
+    "XREADGROUP GROUP g c STREAMS x none > >","XREAD STREAMS x $$","XPENDING none g - + 5","XINFO STREAM none FULL","XADD none NOMKSTREAM * a b","XGROUP DESTROY none g","XTRIM none MAXLEN 1","XNACK none g SILENT IDS 1 1-1",
+    "SMISMEMBER none a b","TOUCH s none","HGETEX h EX 100 FIELDS 2 a a","HSETEX h EX 100 FIELDS 2 a 1 a 2","SEXPIRE e 0 MEMBERS 2 a a","SADDEX e EXAT 1 MEMBERS 2 a z","SADDEX ed KEEPTTL MEMBERS 2 a z","MSET k 1 k 2","DEL s s",
+    "SMOVE e s a","LMOVE l s LEFT LEFT","DUMP h","SORT_RO l BY w_*->f GET d_*->f ALPHA","SORT l BY w_* DESC LIMIT 1 1 STORE new ALPHA","GEOADD geo XX CH 13 38 q","INCREX dn EXAT 1","SETBIT s 100 0","BITFIELD none INCRBY u8 0 0",
+    "ARDELRANGE ar 0 0 5 5","PFADD p z","PFMERGE p p2","PFMERGE p","PFCOUNT p p2","SORT l ALPHA STORE l1","SORT none STORE new","SORT l BY none","ARSET ar 0 z","ARMSET ar 0 a 5 b","ARDEL ar 77","ARDELRANGE ar 0 1","ARINSERT ar q",
+    "ARRING new 5 q","ARGET none 0","ARCOUNT none","ARGETRANGE none 0 1","AROP none 0 1 SUM","VADD v VALUES 2 1 1 a","VREM v zz","VCARD none","VEMB none a","VISMEMBER none a","VGETATTR none a"]
+
+// Everything a listener got until now.
+fn heard(mut q: bcache.client.Client) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.client.send(q,bcache.client.frame("PING over"))?
+    let all: str = ""
+    loop {
+        let m = bcache.client.show(bcache.client.read(mut q)?.view_of())
+        if std.text.contains(m,"$$4\r\nover\r\n") && !std.text.contains(m,"message") { return all }
+        std.text.push(mut all,m)
+    }
+}
+fn listen(port: u64, to: str) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let q = bcache.client.connect(port)?
+    let _ = bcache.client.ask(mut q,"PSUBSCRIBE ${to}")?
+    q
+}
+// The names of the events in what a listener on __keyevent@0__:* got.
+fn events(all: str) -> str {
+    let v: str = ""
+    let parts = std.text.split(all,"\r\n__keyevent@0__:")
+    // The pattern comes before each channel.
+    for i in 1..parts.len() { if !std.text.starts_with(parts[i],"*") { v.push(std.text.split(parts[i],"\r\n")[0]); v.push(" ") } }
+    v
+}
+// Runs each line on both servers, from the same start, and compares what was heard.
+fn beside(flags: str, lines: [str]) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    compare_events(flags,lines,[])?
+}
+
+// A named event sequence also rules out two matching failures.
+fn compare_events(flags: str, lines: [str], expected: [str]) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+        let (ours,theirs) = p.ports
+        let all = std.Vec.new<std.Vec<str>>()
+        for port in [ours,theirs] {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("CONFIG SET notify-keyspace-events ${flags}","+OK\r\n"),("HIMPORT PREPARE form a b","+OK\r\n"),("HIMPORT PREPARE form2 bb a c","+OK\r\n")])?
+            let q = listen(port,"__*")?
+            let got = std.Vec.new<str>()
+            for line in lines {
+                bcache.client.send(c,bcache.client.frame("FLUSHALL"))?
+                for one in START { bcache.client.send(c,bcache.client.frame(one))? }
+                for _ in 0..START.len()+1 { let _ = bcache.client.read(mut c)? }
+                let _ = heard(mut q)?
+                let reply = bcache.client.ask(mut c,line)?
+                let messages = heard(mut q)?
+                if expected.len() > 0 {
+                    bcache.client.same(line,reply,"+OK\r\n")
+                    bcache.client.same(line,events(messages),expected[got.len()])
+                }
+                got.push(messages)
+            }
+            all.push(move got)
+            bcache.client.close(c); bcache.client.close(q)
+        }
+        for i in 0..lines.len() { p.compared += 1; bcache.client.same(lines[i],all[0][i],all[1][i]) }
+    })?
+}
+test "listeners hear of each change to a key as from Redis, by key and by event, part one" { provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { beside("AKEmnoc",LINES_A)?; beside("KAgSTIV",LINES_A)? } }
+test "listeners hear of each change to a key as from Redis, by key and by event, part two" { provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { beside("AKEmnoc",LINES_B)?; beside("KAgSTIV",LINES_B)? } }
+test "listeners hear of each change to a key as from Redis, by key and by event, part three" { provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { beside("AKEmnoc",LINES_C)?; beside("KAgSTIV",LINES_C)? } }
+
+test "listeners hear of each change to a key as from Redis, by key and by event, part four" { provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { beside("AKEmnoc",LINES_D)?; beside("KAgSTIV",LINES_D)? } }
+
+test "the setting takes the same letters as Redis and gives them back in the same order" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let lines = std.Vec.new<str>()
+            for flags in ["KEA","AKEmnocSTIV","g$$lshzxetdba","KE$$","VITS","cEn","q","KEr","KEA ","K","xE","eE","m"] { lines.push("CONFIG SET notify-keyspace-events \"${flags}\""); lines.push("CONFIG GET notify-keyspace-events") }
+            lines.push("CONFIG SET notify-keyspace-events \"\"")
+            lines.push("CONFIG GET notify-keyspace-events")
+            bcache.compat.compare(mut p,"letters",lines)?
+            for d in p.differ { bcache.client.same("difference",d,"") }
+        })?
+        let start = "${bcache.client.BCACHE} 2>&1 >/dev/null; echo \"exit $$?\""
+        assert bcache.client.run("BC_NOTIFY=KEq ${start}") == "BC_NOTIFY: Invalid event class character. Use 'Ag$$lshzxeKEtmdnocaSTIV'.\nexit 1\n"
+    }
+}
+test "listeners hear of keys that lapse on a server that nobody talks to, of fields and members, and of evicted keys" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=1mb BC_EVICTION=allkeys-lru BC_NOTIFY=KEA",|port: u64| -> () {
+            let q = listen(port,"__keyevent@0__:*expired")?
+            let e = listen(port,"__keyevent@0__:evicted")?
+            let c = bcache.client.connect(port)?
+            for i in 0..100 { bcache.client.expect(mut c,[("SET k${i} v PX ${100+i}","+OK\r\n")])? }
+            bcache.client.expect(mut c,[("HSET h a 1 b 2",":2"),("HPEXPIRE h 100 FIELDS 1 a","*1"),("SADD s a",":1"),("SPEXPIRE s 100 MEMBERS 1 a","*1")])?
+            std.sys.Clock.sleep(std.time.millis(600))
+            let all = ""
+            for _ in 0..102 { std.text.push(mut all,bcache.client.show(bcache.client.read(mut q)?.view_of())) }
+            for i in 0..100 { assert std.text.contains(all,"$$22\r\n__keyevent@0__:expired\r\n${bcache.client.bulk("k${i}")}") }
+            assert std.text.contains(all,"__keyevent@0__:hexpired\r\n$$1\r\nh\r\n")
+            assert std.text.contains(all,"__keyevent@0__:sexpired\r\n$$1\r\ns\r\n")
+            assert heard(mut q)? == ""
+            assert heard(mut e)? == ""
+            for i in 0..200 { bcache.client.expect(mut c,[("SETRANGE big${i} 9999 x",":10000")])? }
+            let missing = std.Vec.new<bool>()
+            for i in 0..200 { missing.push(bcache.client.ask(mut c,"EXISTS big${i}")? == ":0\r\n") }
+            let gone = heard(mut e)?
+            assert std.text.contains(gone,"__keyevent@0__:evicted\r\n")
+            // Each key that is no longer there was told of, and no other.
+            for i in 0..200 { bcache.client.same("big${i}","${std.text.contains(gone,bcache.client.bulk("big${i}"))}","${missing[i]}") }
+        })?
+    }
+}
+test "a client hears of its own changes after their replies, and of those of a waiting client" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(3,|mut p: bcache.compat.Pair| -> () {
+            bcache.compat.told_alike(mut p,"own changes",|port: u64| -> str {
+                let c = bcache.client.connect(port)?
+                let w = bcache.client.connect(port)?
+                let said = ""
+                bcache.client.expect(mut c,[("CONFIG SET notify-keyspace-events KEAnoc","+OK\r\n"),("HELLO 3","%")])?
+                bcache.client.expect(mut w,[("HELLO 3","%")])?
+                for one in ["PSUBSCRIBE __key*","SET k 1","MULTI","INCR k","LPUSH l a","DEL k","EXEC","GET k"] { bcache.client.send(c,bcache.client.frame(one))? }
+                bcache.client.send(w,bcache.client.frame("BLPOP wait 0"))?
+                std.sys.Clock.sleep(std.time.millis(100))
+                bcache.client.send(c,bcache.client.frames(["RPUSH wait x","PING between"]))?
+                std.text.push(mut said,heard(mut c)?)
+                std.sys.Clock.sleep(std.time.millis(100))
+                std.text.push(mut said,heard(mut w)?)
+                // Nobody listens any more, so nothing is kept or sent.
+                for one in ["PUNSUBSCRIBE","SET k 2"] { bcache.client.send(c,bcache.client.frame(one))? }
+                std.text.push(mut said,heard(mut c)?)
+                said
+            })?
+        })?
+    }
+}
+test "a client that waits and listens hears of the change before its answer" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(3,|mut p: bcache.compat.Pair| -> () {
+            bcache.compat.told_alike(mut p,"waiting and listening",|port: u64| -> str {
+                let c = bcache.client.connect(port)?
+                let v = bcache.client.connect(port)?
+                let w = bcache.client.connect(port)?
+                let said = ""
+                bcache.client.expect(mut c,[("CONFIG SET notify-keyspace-events KEAnoc","+OK\r\n")])?
+                bcache.client.expect(mut v,[("HELLO 3","%"),("PSUBSCRIBE __key*",">")])?
+                bcache.client.expect(mut w,[("HELLO 3","%"),("PSUBSCRIBE __key*",">")])?
+                bcache.client.send(v,bcache.client.frame("BLPOP wait 0"))?
+                std.sys.Clock.sleep(std.time.millis(100))
+                bcache.client.send(w,bcache.client.frame("BLPOP wait 0"))?
+                std.sys.Clock.sleep(std.time.millis(100))
+                let _ = bcache.client.ask(mut c,"RPUSH wait x y z")?
+                std.sys.Clock.sleep(std.time.millis(100))
+                std.text.push(mut said,heard(mut v)?)
+                std.text.push(mut said,heard(mut w)?)
+                said
+            })?
+        })?
+    }
+}
+test "commands with very many keys or fields stay quick while someone listens" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_NOTIFY=KEA",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let q = bcache.client.connect(port)?
+            let _ = bcache.client.ask(mut q,"SUBSCRIBE __keyevent@0__:nothing")?
+            let names: str = ""
+            let pairs: str = ""
+            for i in 0..150000 { names.push(" k${i}"); pairs.push(" k${i} v") }
+            // Looking through all names before each one would take a minute.
+            let start = std.perf.now_ns()
+            bcache.client.expect(mut c,[("MSET${pairs}","+OK\r\n"),("DEL${names}",":150000\r\n"),("HSET h${pairs}",":150000\r\n"),("HDEL h${names}",":150000\r\n")])?
+            assert std.perf.now_ns()-start < 10000000000
+        })?
+    }
+}
+test "a key that MIGRATE brings is told of once, and those that are not there at its source" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_NOTIFY=KEAnocm",|from: u64| -> () {
+            bcache.client.served_with("BC_NOTIFY=KEAnocm",|to: u64| -> () {
+                let c = bcache.client.connect(from)?
+                let t = bcache.client.connect(to)?
+                for one in ["SET s 1","HSET h a 1 b 2","RPUSH l a b"] { let _ = bcache.client.ask(mut c,one)? }
+                let _ = bcache.client.ask(mut t,"SET l old")?
+                let there = listen(from,"__keyevent@0__:*")?
+                let here = listen(to,"__keyevent@0__:*")?
+                bcache.client.expect(mut c,[("MIGRATE 127.0.0.1 ${to} '' 0 5000 REPLACE KEYS s h l none","+OK\r\n")])?
+                std.sys.Clock.sleep(std.time.millis(50))
+                assert events(heard(mut there)?) == "keymiss del del del "
+                assert events(heard(mut here)?) == "new restore new restore new restore overwritten type_changed "
+            })?
+        })?
+    }
+}
+test "a follower tells its own listeners of what its leader changed" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port} BC_NOTIFY=KEA",|near: u64| -> () {
+                let c = bcache.client.connect(port)?
+                let f = bcache.client.connect(near)?
+                let _ = bcache.client.ask(mut c,"SET there 1")?
+                bcache.client.until(mut f,"EXISTS there",":1\r\n")?
+                let q = listen(near,"__keyevent@0__:*")?
+                for one in ["SET k v","LPUSH l a b","DEL k","SET soon v PX 60"] { let _ = bcache.client.ask(mut c,one)? }
+                std.sys.Clock.sleep(std.time.millis(200))
+                bcache.client.expect(mut c,[("GET soon","$$-1")])?
+                std.sys.Clock.sleep(std.time.millis(200))
+                let all = heard(mut q)?
+                for (event,name) in [("set","k"),("lpush","l"),("del","k"),("set","soon"),("del","soon")] { assert std.text.contains(all,"__keyevent@0__:${event}\r\n${bcache.client.bulk(name)}") }
+            })?
+        })?
+    }
+}
+
+test "RESTORE-ASKING tells listeners about new and replaced keys" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        compare_events("AKEmnoc",["EVAL 'return redis.call(\"RESTORE-ASKING\",KEYS[1],0,redis.call(\"DUMP\",\"s\"),\"REPLACE\")' 1 target","EVAL 'return redis.call(\"RESTORE-ASKING\",KEYS[1],0,redis.call(\"DUMP\",\"s\"),\"REPLACE\")' 1 h"],["new restore ","new restore overwritten type_changed "])?
+    }
+}
+
+test "a duplicate stream producer ID emits no second append or trim" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        beside("Et", ["XADD history IDMP producer item * f v", "XADD history IDMP producer item * f v"])?
+        // beside resets the database before each command. A retry needs one continuous session.
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [("CONFIG SET notify-keyspace-events Et", "+OK\r\n")])?
+                let q = listen(port, "__*")?
+                defer bcache.client.close(q)
+                let append = "XADD history IDMP producer item * f v"
+                let first = bcache.client.ask(mut c, append)?
+                assert std.text.starts_with(first, "$$")
+                assert events(heard(mut q)?) == "xadd "
+                bcache.client.same("retry", bcache.client.ask(mut c, append)?, first)
+                assert heard(mut q)? == ""
+                bcache.client.expect(mut c, [("XLEN history", ":1\r\n")])?
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "writable followers date hash fields without deleting them immediately" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut leaders: bcache.compat.Pair| -> () {
+            bcache.compat.both(2, |mut followers: bcache.compat.Pair| -> () {
+                for (port,upstream) in [(followers.ports.1,leaders.ports.1),(followers.ports.0,leaders.ports.0)] {
+                    let c=bcache.client.connect(port)?
+                    defer bcache.client.close(c)
+                    let leader=bcache.client.connect(upstream)?
+                    defer bcache.client.close(leader)
+                    bcache.client.expect(mut c,[("REPLICAOF 127.0.0.1 ${upstream}","+OK\r\n")])?
+                    bcache.follower_settings.until(mut c,"master_link_status","up")?
+                    bcache.client.expect(mut leader,[("SET replica-ready yes","+OK\r\n"),("WAIT 1 5000",":1\r\n")])?
+                    bcache.client.expect(mut c,[
+                        ("GET replica-ready","$$3\r\nyes\r\n"),
+                        ("CONFIG SET replica-read-only no notify-keyspace-events KEA","+OK\r\n")
+                    ])?
+                    let q=listen(port,"__keyevent@0__:*")?
+                    defer bcache.client.close(q)
+                    bcache.client.expect(mut c,[
+                        ("HSET local-hash f v",":1\r\n"),
+                        ("HPEXPIRE local-hash 0 FIELDS 1 f","*1\r\n:1\r\n")
+                    ])?
+                    // Redis still permits a read in the same millisecond as the deadline.
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    bcache.client.same("past the deadline",bcache.client.ask(mut c,"HGET local-hash f")?,"$$-1\r\n")
+                    assert events(heard(mut q)?) == "hset hexpire "
+                    leaders.compared += 1
+                    followers.compared += 1
+                }
+            })?
+        })?
+    }
+}
+
+test "BITRANGEINTARRAY counts hits and misses and names the missing key" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                let q = listen(port, "__keyevent@0__:*")?
+                defer bcache.client.close(q)
+                bcache.client.expect(mut c, [
+                    ("CONFIG SET notify-keyspace-events KEm", "+OK"), ("SETBIT b 7 1", ":0"), ("CONFIG RESETSTAT", "+OK"),
+                    ("BITRANGEINTARRAY b 0 -1", "*1\r\n:7\r\n"), ("BITRANGEINTARRAY nokey 0 -1", "*0\r\n")
+                ])?
+                let stats = bcache.client.ask(mut c, "INFO stats")?
+                assert bcache.client.number_in(stats, "keyspace_hits")? == 1
+                assert bcache.client.number_in(stats, "keyspace_misses")? == 1
+                let messages = heard(mut q)?
+                assert events(messages) == "keymiss " && std.text.contains(messages, "\r\nnokey\r\n")
+            }
+            bcache.compat.compare(mut p, "still connected", ["PING"])?
+        })?
+    }
+}
+
+test "BLESS GET counts hits and misses and names the missing key" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [
+                    ("SET present 1", "+OK"), ("CONFIG SET notify-keyspace-events Em", "+OK")
+                ])?
+                let q = listen(port, "__keyevent@0__:*")?
+                defer bcache.client.close(q)
+                bcache.client.expect(mut c, [
+                    ("CONFIG RESETSTAT", "+OK"),
+                    ("BLESS SET present NO-EVICT", ":1"),
+                    ("BLESS CLEAR write-missing NO-EVICT", "-ERR no such key"),
+                    ("BLESS gEt present", "*1\r\n$$8\r\nNO-EVICT\r\n"),
+                    ("BLESS GET read-missing", "-ERR no such key")
+                ])?
+                let stats = bcache.client.ask(mut c, "INFO stats")?
+                assert bcache.client.number_in(stats, "keyspace_hits")? == 1
+                assert bcache.client.number_in(stats, "keyspace_misses")? == 1
+                let messages = heard(mut q)?
+                assert events(messages) == "keymiss "
+                assert std.text.contains(messages, "\r\nread-missing\r\n")
+            }
+            bcache.compat.compare(mut p, "flags unchanged", ["BLESS GET present", "GET present"])?
+        })?
+    }
+}
+
+test "XAUTOCLAIM counts lookups before checking arguments" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [
+                    ("SET text v", "+OK"), ("CONFIG SET notify-keyspace-events Em", "+OK")
+                ])?
+                let q = listen(port, "__keyevent@0__:*")?
+                defer bcache.client.close(q)
+                bcache.client.expect(mut c, [
+                    ("CONFIG RESETSTAT", "+OK"),
+                    ("XAUTOCLAIM missing g c bad 0", "-ERR Invalid min-idle-time argument for XAUTOCLAIM"),
+                    ("XAUTOCLAIM text g c bad 0", "-ERR Invalid min-idle-time argument for XAUTOCLAIM")
+                ])?
+                let stats = bcache.client.ask(mut c,"INFO stats")?
+                assert bcache.client.number_in(stats,"keyspace_hits")? == 1
+                assert bcache.client.number_in(stats,"keyspace_misses")? == 1
+                let messages = heard(mut q)?
+                assert events(messages) == "keymiss "
+                assert std.text.contains(messages,"\r\nmissing\r\n")
+            }
+            bcache.compat.compare(mut p, "after lookup", ["GET text"])?
+        })?
+    }
+}
+
+test "SET conditions treat option names as data" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.1, p.ports.0] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [("SET k px", "+OK"), ("CONFIG SET notify-keyspace-events KEAm", "+OK")])?
+                let q = listen(port, "__keyevent@0__:*")?
+                defer bcache.client.close(q)
+                bcache.client.expect(mut c, [
+                    ("CONFIG RESETSTAT", "+OK"), ("SET k v IFEQ px", "+OK"), ("SET nokey v IFEQ get", "$$-1\r\n")
+                ])?
+                assert events(heard(mut q)?) == "set "
+                assert bcache.client.number_in(bcache.client.ask(mut c, "INFO stats")?, "keyspace_misses")? == 0
+                bcache.client.expect(mut c, [("SET k x IFEQ v PX 100000 GET", "$$1\r\nv\r\n")])?
+                assert events(heard(mut q)?) == "set expire "
+            }
+            bcache.compat.compare(mut p, "conditional value", ["GET k"])?
+        })?
+    }
+}
+
+test "Redis decimal scores keep a member named incr out of ZADD options" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        beside("Ez", ["ZADD event 2e308 incr", "ZADD event 1e-330 incr", "ZADD event INCR 1e-330 incr"])?
+    }
+}

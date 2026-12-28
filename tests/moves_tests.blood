@@ -1,0 +1,94 @@
+// The commands that move several items or members to another key, and HIMPORT, answer as Redis does.
+namespace bcache.compat;
+
+const MOVED: [str; 4] = ["PING","RPUSH k a b c d e; RPUSH j 1 2; EXPIRE j 1000; SET t x","ZADD k 1 a 2 b 2 c 3.5 d -inf e; ZADD j 9 a 0 zz; EXPIRE j 1000; SET t x","HSET k z 1; EXPIRE k 1000; RPUSH j one"]
+const MOVED_LOOKS: [str; 8] = ["LRANGE k 0 -1","LRANGE j 0 -1","LRANGE new 0 -1","ZRANGE k 0 -1 WITHSCORES","ZRANGE j 0 -1 WITHSCORES","ZRANGE new 0 -1 WITHSCORES","PTTL j","DBSIZE"]
+const PAIRS: [str; 6] = ["k j","k k","k new","none t","k t","t k"]
+fn list_moves() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for (name,wait) in [("LMOVEM",""),("BLMOVEM"," 0.001")] {
+        for ends in ["LEFT LEFT","left RIGHT","RIGHT left","RIGHT RIGHT","UP LEFT","LEFT UP"] {
+            // The one that waits moves by way of the other, so two of the ends are enough.
+            if wait != "" && ends != "left RIGHT" && ends != "LEFT UP" { continue }
+            for more in [""," COUNT 1 OBO"," COUNT 3 OBO"," COUNT 3 BULK"," count 99 bulk"," EXACTLY 3 OBO"," exactly 5 BULK"," EXACTLY 6 BULK"," COUNT 0 BULK"," COUNT x OBO"," COUNT 2"," COUNT 2 foo"," FOO 2 OBO"," COUNT 2 OBO x"," EXACTLY -1 z"] {
+                for keys in PAIRS { out.push("${name} ${keys} ${ends}${wait}${more}") }
+            }
+        }
+    }
+    for one in ["LMOVEM k j LEFT","BLMOVEM k j LEFT LEFT","BLMOVEM k j LEFT LEFT x","BLMOVEM k j LEFT LEFT -1 COUNT 0 OBO","BLMOVEM k j LEFT LEFT 0 COUNT 0 OBO","COMMAND GETKEYS LMOVEM a b LEFT LEFT","COMMAND GETKEYS BLMOVEM a b LEFT LEFT 0"] { out.push(one.clone()) }
+    move out
+}
+fn member_moves() -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for keys in PAIRS {
+        for what in ["MIN","max","x","BYSCORE 1 2","BYSCORE (1 +inf","BYSCORE 2 1","BYSCORE x 1","BYSCORE -inf inf","BYSCORE 1"] { for more in [""," COUNT 2"," COUNT 99"," COUNT 0"," COUNT x"," COUNT"," FOO 1"," COUNT 1 2"] { out.push("ZMOVE ${keys} ${what}${more}") } }
+        for what in ["MIN","MAX","x"] { for wait in ["0.001","x","-1"] { for more in [""," COUNT 2"," COUNT 0"," COUNT"," FOO 1"] { out.push("BZMOVE ${keys} ${what} ${wait}${more}") } } }
+        for only in [""," NX"," XX"," NX XX"," NX NX"] {
+            for names in [" MEMBERS 2 a b"," MEMBERS 3 a a nx"," MEMBERS 1 q"," MEMBERS 0 a"," MEMBERS x a"," MEMBERS 3 a b"," MEMBERS 1 a b"," MEMBERS 1 e XX"," foo 1 a"," MEMBERS 5 a b c d e"," MEMBERS 1 a MEMBERS 1 b"," MEMBERS 1 a NX"] { out.push("ZMOVEMEMBER ${keys}${only}${names}") }
+        }
+    }
+    for one in ["ZMOVEMEMBER k j NX XX FOO","ZMOVE k j","BZMOVE k j MIN","ZMOVEMEMBER k j MEMBERS 1","COMMAND GETKEYS ZMOVE a b MIN","COMMAND GETKEYS ZMOVEMEMBER a b MEMBERS 1 c","COMMAND GETKEYS BZMOVE a b MIN 0"] { out.push(one.clone()) }
+    move out
+}
+test "moves between lists match Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,MOVED[0..2],list_moves(),MOVED_LOOKS)? }
+}
+test "moves between sorted sets match Redis on edge cases" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,[MOVED[0],MOVED[2],MOVED[3]],member_moves(),MOVED_LOOKS)? }
+}
+
+const FIELDS: [str; 11] = ["a","b","aa","B","field","''","c","zz","long-name-of-a-field","1","\\xff\\x00"]
+fn moving(mut r: std.rand.Rng) -> str {
+    let k = pick(mut r,["a","b","c"])
+    let j = pick(mut r,["a","b","c"])
+    let l = "l${k}"
+    let m = "l${j}"
+    let ends = "${pick(mut r,["LEFT","RIGHT"])} ${pick(mut r,["LEFT","RIGHT"])}"
+    let many = 1+r.below(if r.below(6) == 0 { 400 } else { 6 })
+    let some = "${pick(mut r,["COUNT","EXACTLY"])} ${many} ${pick(mut r,["OBO","BULK"])}"
+    match r.below(20) {
+        0 | 1 => { let out = "RPUSH ${l}"; for _ in 0u64..1+r.below(200) { out.push(" ${r.below(1000)}") }; move out },
+        2 => "LPUSH ${l} ${r.below(50)} text ''",
+        3 | 4 => "LMOVEM ${l} ${m} ${ends} ${some}",
+        5 => "BLMOVEM ${l} ${m} ${ends} 0.001 ${some}",
+        6 => "LRANGE ${l} 0 -1",
+        7 | 8 | 9 => { let out = "ZADD z${k}"; for _ in 0u64..1+r.below(120) { out.push(" ${r.below(40)} m${r.below(500)}") }; move out },
+        10 | 11 => "ZMOVE z${k} z${j} ${pick(mut r,["MIN","MAX"])} COUNT ${many}",
+        12 => "ZMOVE z${k} z${j} BYSCORE ${pick(mut r,["","("])}${r.below(40)} ${pick(mut r,["","("])}${r.below(50)}${pick(mut r,[""," COUNT 3"])}",
+        13 => "BZMOVE z${k} z${j} ${pick(mut r,["MIN","MAX"])} 0.001 COUNT ${many}",
+        14 | 15 => { let out = "ZMOVEMEMBER z${k} z${j}${pick(mut r,[""," NX"," XX"])} MEMBERS ${many}"; for _ in 0..many { out.push(" m${r.below(500)}") }; move out },
+        16 => "ZRANGE z${k} 0 -1 WITHSCORES",
+        17 => { let from = r.below(4); let out = "HIMPORT PREPARE f${r.below(3)}"; for i in from..from+1+r.below(7) { out.push(" ${FIELDS[(i*5+from)%11]}") }; move out },
+        18 => { let out = "HIMPORT SET h${k} f${r.below(3)}"; for _ in 0u64..1+r.below(5) { out.push(" ${r.below(99)}") }; move out },
+        _ => pick(mut r,["HIMPORT DISCARD f1","HGETALL ha","HGETALL hb","HSET ha a 1 x 2","EXPIRE ha 1000","HEXPIRE hb 1000 FIELDS 1 a","TTL ha","DEL ${l} z${k}","HIMPORT DISCARDALL"]),
+    }
+}
+test "moves and prepared hashes match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,moving)? }
+}
+
+const PREPARED: [str; 57] = ["HIMPORT","HIMPORT x","HIMPORT HELP","HIMPORT PREPARE","HIMPORT PREPARE f","HIMPORT SET a f v","HIMPORT PREPARE f bb a ccc b","HIMPORT PREPARE g a a","HIMPORT SET h f 1 2 3 4","HGETALL h","HSET o z 1","EXPIRE o 100",
+    "HIMPORT SET o f 1 2 3 4","TTL o","HGETALL o","HIMPORT SET o f 1 2 3","HIMPORT SET o f","SET t x","HIMPORT SET t f 1 2 3 4","HIMPORT SET t nof 1","HIMPORT SET o nof 1","HIMPORT PREPARE F x","HIMPORT PREPARE f y x","HIMPORT SET o f Y X","HGETALL o",
+    "himport discard f","HIMPORT DISCARD f","HIMPORT DISCARD","HIMPORT DISCARD a b","HIMPORT DISCARDALL x","HIMPORT PREPARE f a","HIMPORT PREPARE g a","HIMPORT DISCARDALL","HIMPORT DISCARDALL",
+    "COMMAND GETKEYS HIMPORT SET a b c","COMMAND GETKEYS HIMPORT PREPARE a b c","MULTI","HIMPORT PREPARE f a","HIMPORT SET o f 5","HIMPORT","HIMPORT x","EXEC","MULTI","HIMPORT PREPARE f a","HIMPORT SET o f 5","HGETALL o","EXEC",
+    "HIMPORT PREPARE f a","MULTI","HIMPORT SET o f 6","DISCARD","HIMPORT SET o f 7","UNWATCH","HIMPORT SET o f 8","RESET","HIMPORT SET o f 1","HIMPORT DISCARDALL"]
+test "HIMPORT matches Redis, and what it prepared ends with its connection" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let lines: std.Vec<str> = std.Vec.new()
+            for one in PREPARED { lines.push(one.clone()) }
+            compare(mut p,"HIMPORT",lines)?
+            let ours = bcache.client.connect(p.ports.0)?
+            let one = bcache.client.connect(p.ports.0)?
+            let before = bcache.save.field_of(mut ours,"used_memory")?
+            for i in 0u64..50 { bcache.client.expect(mut one,[("HIMPORT PREPARE f${i} ${std.text.repeat("x",1000)} b","+OK\r\n")])? }
+            bcache.client.expect(mut ours,[("HIMPORT SET h f1 1 2","-ERR no such fieldset\r\n")])?
+            assert bcache.save.field_of(mut ours,"used_memory")? != before
+            bcache.client.close(one)
+            let back = false
+            for _ in 0..200 { if bcache.save.field_of(mut ours,"used_memory")? == before { back=true; break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            assert back
+            bcache.client.close(ours)
+        })?
+    }
+}

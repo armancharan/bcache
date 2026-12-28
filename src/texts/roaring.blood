@@ -1,0 +1,497 @@
+namespace bcache;
+
+// Compressed bitmaps, a kind of value of their own: what SETBIT, BITFIELD and BITOP make when `bitmap-default-roaring` is on.
+// The bits are cut into parts of 65,536, and only parts with a set bit are kept, in order. Each part is written in the shortest
+// of three ways, which are those of the open Roaring format, so that a snapshot copies them as they are:
+//   a list of the set bits, two bytes each, for 4,096 of them and fewer
+//   a table of all bits, the first one lowest in its byte, for more than that
+//   runs, the first bit of each and how many follow it, two bytes each
+// Bit 0 is the first bit of the text that GETBIT would read, the highest of its first byte.
+
+priv const B_LIST: u8 = 0
+priv const B_TABLE: u8 = 1
+priv const B_RUNS: u8 = 2
+priv const B_FEW: u64 = 4096 // the most bits in a list
+priv const B_BITS: u64 = 65536
+priv const B_TEXT: u64 = 8192 // the bytes of text that a part stands for
+priv const B_LONGEST: u64 = 1152921504606846975 // the most bytes that a bitmap may stand for
+priv const B_COST: u64 = 48 // what a part takes beside its bytes
+
+// high: the part's number. count: how many of its bits are set, never 0.
+priv struct Slab { priv high: u64, priv count: u32, priv form: u8, priv data: std.Vec<u8> }
+// len: the length of the text it stands for, in bytes. bytes: what the parts take.
+priv struct Bitmap { priv len: u64, priv parts: std.Vec<Slab>, priv bytes: u64, priv edits: u64 }
+@derive(Copy, Eq)
+priv struct Bitmaps {}
+priv impl Held for Bitmaps { fn tag() -> u8 { BITMAP } }
+
+priv fn new_bitmap() -> Bitmap { Bitmap { len: 0, parts: std.Vec.new<Slab>(), bytes: 0, edits: 0 } }
+priv fn bitmap_bytes(b: Bitmap) -> u64 {
+    let n=block(b.parts.cap()*B_COST)
+    for p in b.parts { n=n+block(p.data.cap()) }
+    n
+}
+
+// ---- one part
+
+priv fn pair_at(d: [u8], i: u64) -> u64 { std.bytes.load_u16_le(d,2*i).to_u64() }
+priv fn push_pair(mut d: std.Vec<u8>, x: u64) { d.push((x%256).to_u8()); d.push((x/256).to_u8()) }
+// The first of n numbers, each `step` apart, that is above low. Then the one before it is the last that is not.
+priv fn above(d: [u8], n: u64, step: u64, low: u64) -> u64 {
+    let from=0u64
+    let to=n
+    while from < to { let mid=(from+to)/2; if pair_at(d,mid*step) > low { to=mid } else { from=mid+1 } }
+    from
+}
+priv fn part_has(p: Slab, low: u64) -> bool {
+    if p.form == B_TABLE { return p.data[low/8]>>(low%8).to_u8()&1 == 1 }
+    let step: u64 = if p.form == B_RUNS { 2 } else { 1 }
+    let i=above(p.data,p.data.len()/(2*step),step,low)
+    if i == 0 { return false }
+    let first=pair_at(p.data,(i-1)*step)
+    first == low || (p.form == B_RUNS && low-first <= pair_at(p.data,2*i-1))
+}
+// Eight bytes of text as eight of a table, and back.
+priv fn turned(x: u64) -> u64 { x.reverse_bits().swap_bytes() }
+// Sets the bits from the first to the one before the second in a text.
+priv fn fill_bits(mut t: std.Vec<u8>, from: u64, to: u64) {
+    let at=from
+    while at < to && at%8 != 0 { t[at/8]=t[at/8]|(128u64>>(at%8)).to_u8(); at += 1 }
+    while at+8 <= to { t[at/8]=255; at += 8 }
+    while at < to { t[at/8]=t[at/8]|(128u64>>(at%8)).to_u8(); at += 1 }
+}
+priv fn blank(mut t: std.Vec<u8>) { t.clear(); std.Vec.resize_u8(mut t,B_TEXT,0) }
+// Writes a part as the 8,192 bytes of text that it stands for.
+priv fn spread_part(p: Slab, mut t: std.Vec<u8>) {
+    blank(mut t)
+    match p.form {
+        B_TABLE => { let i=0u64; while i < B_TEXT { std.bytes.store_u64_le_slice(mut t,i,turned(std.bytes.load_u64_le(p.data,i))); i += 8 } }
+        B_RUNS => { for i in 0..p.data.len()/4 { let from=pair_at(p.data,2*i); fill_bits(mut t,from,from+pair_at(p.data,2*i+1)+1) } }
+        _ => { for i in 0..p.data.len()/2 { let x=pair_at(p.data,i); t[x/8]=t[x/8]|(128u64>>(x%8)).to_u8() } }
+    }
+}
+// A part from 8,192 bytes of text, in the shortest way. None: no bit is set.
+priv fn shrink_part(high: u64, t: [u8]) -> Option<Slab> {
+    let count=0u64
+    let runs=0u64
+    let last=0u64 // the bit before this word
+    let i=0u64
+    while i < B_TEXT {
+        let x=std.bytes.load_u64_be(t,i)
+        if x != 0 {
+            count += std.u64.popcount(x)
+            runs=runs+std.u64.popcount(x&~((x>>1)|(last<<63)))
+        }
+        last=x&1
+        i += 8
+    }
+    if count == 0 { return .None }
+    let plain=if count <= B_FEW { 2*count } else { B_TEXT }
+    .Some(packed_as(high,t,count,if 4*runs+2 < plain { B_RUNS } else if count <= B_FEW { B_LIST } else { B_TABLE },runs))
+}
+priv fn packed_as(high: u64, t: [u8], count: u64, form: u8, runs: u64) -> Slab {
+    let data=std.Vec.with_capacity<u8>(match form { B_RUNS => 4*runs, B_LIST => 2*count, _ => B_TEXT })
+    match form {
+        B_TABLE => { std.Vec.resize_u8(mut data,B_TEXT,0); let i=0u64; while i < B_TEXT { std.bytes.store_u64_le_slice(mut data,i,turned(std.bytes.load_u64_le(t,i))); i += 8 } }
+        B_RUNS => {
+            let at=0u64
+            while true {
+                let from=first_bit(t,at,B_BITS,true)
+                if from == B_BITS { break }
+                at=first_bit(t,from,B_BITS,false)
+                push_pair(mut data,from); push_pair(mut data,at-from-1)
+                if at == B_BITS { break }
+            }
+        }
+        _ => {
+            let i=0u64
+            while i < B_TEXT {
+                let x=std.bytes.load_u64_be(t,i)
+                while x != 0 { let k=std.u64.leading_zeros(x); push_pair(mut data,i*8+k); x=x&~(9223372036854775808u64>>k) }
+                i += 8
+            }
+        }
+    }
+    Slab { high, count: count.to_u32(), form, data: move data }
+}
+// A part whose first n bits are all set.
+priv fn full_part(high: u64, n: u64) -> Slab {
+    let data=std.Vec.with_capacity<u8>(4)
+    push_pair(mut data,0); push_pair(mut data,n-1)
+    Slab { high, count: n.to_u32(), form: B_RUNS, data: move data }
+}
+
+// ---- a bitmap
+
+// Where part number `high` is, or would go.
+priv fn part_place(b: Bitmap, high: u64) -> u64 {
+    let from=0u64
+    let to=b.parts.len()
+    if to > 0 && b.parts[to-1].high < high { return to }
+    while from < to { let mid=(from+to)/2; if b.parts[mid].high < high { from=mid+1 } else { to=mid } }
+    from
+}
+priv fn has_part(b: Bitmap, at: u64, high: u64) -> bool { at < b.parts.len() && b.parts[at].high == high }
+priv fn bit_in(b: Bitmap, at: u64) -> bool {
+    let i=part_place(b,at/B_BITS)
+    has_part(b,i,at/B_BITS) && part_has(b.parts[i],at%B_BITS)
+}
+// Writes a bit, and makes the bitmap long enough for it. False: nothing changed.
+priv fn put_bit(mut b: Bitmap, at: u64, on: bool) -> bool {
+    let grown=at/8 >= b.len
+    if grown { b.len=at/8+1 }
+    let high=at/B_BITS
+    let low=at%B_BITS
+    let i=part_place(b,high)
+    if !has_part(b,i,high) {
+        if !on { return grown }
+        let data=std.Vec.with_capacity<u8>(8)
+        push_pair(mut data,low)
+        let room=b.parts.cap()
+        add_part(mut b,i,Slab { high, count: 1, form: B_LIST, data: move data })
+        b.bytes=b.bytes+block(b.parts[i].data.cap())+block(b.parts.cap()*B_COST)-block(room*B_COST)
+        return true
+    }
+    if part_has(b.parts[i],low) == on { return grown }
+    let before=block(b.parts[i].data.cap())
+    if b.parts[i].count == 1 && !on { let _ = b.parts.try_remove(i); b.bytes -= before; return true }
+    flip_bit(mut b.parts[i],low,on)
+    b.bytes=b.bytes+block(b.parts[i].data.cap())-before
+    true
+}
+priv fn add_part(mut b: Bitmap, i: u64, move p: Slab) {
+    b.parts.push(move p)
+    let j=b.parts.len()-1
+    while j > i { std.Vec.swap(mut b.parts,j,j-1); j -= 1 }
+}
+// Changes a bit that is not so yet, in a part that keeps at least one.
+priv fn flip_bit(mut p: Slab, low: u64, on: bool) {
+    let count=if on { p.count.to_u64()+1 } else { p.count.to_u64()-1 }
+    if p.form == B_RUNS || (p.form == B_LIST) != (count <= B_FEW) {
+        let t=std.Vec.new<u8>()
+        spread_part(p,mut t)
+        t[low/8]=t[low/8]^(128u64>>(low%8)).to_u8()
+        p=packed_as(p.high,t,count,if count <= B_FEW { B_LIST } else { B_TABLE },0)
+        return
+    }
+    p.count=count.to_u32()
+    if p.form == B_TABLE { p.data[low/8]=p.data[low/8]^(1u64<<(low%8)).to_u8(); return }
+    let len=p.data.len()
+    let i=2*above(p.data,len/2,1,low)
+    if on {
+        push_pair(mut p.data,0)
+        if i < len { p.data.copy_within(i+2,i,len-i) }
+        p.data[i]=(low%256).to_u8()
+        p.data[i+1]=(low/256).to_u8()
+    } else {
+        if i < len { p.data.copy_within(i-2,i,len-i) }
+        std.Vec.resize_u8(mut p.data,len-2,0)
+    }
+}
+// The bitmap of a text.
+priv fn bitmap_of(v: [u8]) -> Bitmap {
+    let b=new_bitmap()
+    b.len=v.len()
+    let t=std.Vec.new<u8>()
+    let at=0u64
+    while at < v.len() {
+        let end=if at+B_TEXT < v.len() { at+B_TEXT } else { v.len() }
+        let p=if end-at == B_TEXT { shrink_part(at/B_TEXT,v[at..end]) } else { blank(mut t); for i in at..end { t[i-at]=v[i] }; shrink_part(at/B_TEXT,t) }
+        if p is .Some(q) { b.parts.push(q) }
+        at=end
+    }
+    b.bytes=bitmap_bytes(b)
+    b
+}
+
+// How many of these bits are set.
+priv fn ones_in(b: Bitmap, from: u64, to: u64) -> u64 {
+    let n=0u64
+    let t=std.Vec.new<u8>()
+    let i=part_place(b,from/B_BITS)
+    while i < b.parts.len() && b.parts[i].high*B_BITS < to {
+        let base=b.parts[i].high*B_BITS
+        if from <= base && base+B_BITS <= to { n += b.parts[i].count.to_u64() }
+        else { spread_part(b.parts[i],mut t); n=n+ones(t,if from > base { from-base } else { 0 },if to-base < B_BITS { to-base } else { B_BITS }) }
+        i += 1
+    }
+    n
+}
+// The first of these bits that is set, or clear. `to` when none is.
+priv fn first_in(b: Bitmap, from: u64, to: u64, set: bool) -> u64 {
+    let t=std.Vec.new<u8>()
+    let at=from
+    let i=part_place(b,from/B_BITS)
+    while at < to {
+        let there=has_part(b,i,at/B_BITS)
+        if !there && !set { return at }
+        if !there { if i >= b.parts.len() || b.parts[i].high*B_BITS >= to { return to }; at=b.parts[i].high*B_BITS }
+        let base=at/B_BITS*B_BITS
+        if set || b.parts[i].count.to_u64() < B_BITS {
+            let end=if to-base < B_BITS { to-base } else { B_BITS }
+            spread_part(b.parts[i],mut t)
+            let x=first_bit(t,at-base,end,set)
+            if x < end { return base+x }
+        }
+        if to-base <= B_BITS { return to }
+        at=base+B_BITS
+        i += 1
+    }
+    to
+}
+// The number that starts at a bit, as `bits_at` reads one from a text.
+priv fn field_in(b: Bitmap, at: u64, bits: u64) -> u64 {
+    let x=0u64
+    for i in 0..bits { x=(x<<1)|if (at+i)/8 < b.len && bit_in(b,at+i) { 1 } else { 0 } }
+    x
+}
+priv fn put_field(mut b: Bitmap, at: u64, bits: u64, x: u64) { for i in 0..bits { let _ = put_bit(mut b,at+i,x>>(bits-1-i)&1 == 1) } }
+
+// ---- in the keyspace
+
+// After a change that did not go through `hold_bitmap`. before: what it took until then.
+priv fn bitmap_changed(mut s: Keyspace, h: At<Bitmaps>, before: u64) {
+    s.edits += 1
+    s.bitmaps[h.at].edits=s.edits
+    reweigh(mut s,before,s.bitmaps[h.at].bytes)
+}
+priv fn hold_bitmap(mut s: Keyspace, h: At<Bitmaps>, move b: Bitmap) {
+    let before=s.bitmaps[h.at].bytes
+    b.bytes=bitmap_bytes(b)
+    s.bitmaps[h.at]=move b
+    bitmap_changed(mut s,h,before)
+}
+priv fn copy_bitmap(mut s: Keyspace, from: At<Bitmaps>, to: At<Bitmaps>) { let b=s.bitmaps[from.at].clone(); hold_bitmap(mut s,to,move b) }
+// Whether what a command makes now is to be a compressed bitmap. What another server or the log says is done as it is said.
+priv fn packs_bits(s: State) -> bool { s.k.packs && !s.k.applying && !s.fx.replaying && !follows(s) }
+// Makes the text at a key, or nothing, a compressed bitmap that stands for the same, and tells of it. The date stays.
+priv fn pack_key(mut s: Keyspace, k: [u8], i: u64, now: u64) {
+    if i == NONE { let _ = make<Bitmaps>(mut s,k,now); s.edits += 1; tell(mut s,TELL_NEW,"new",k); return }
+    let b=bitmap_of(value_of(s.cache,i))
+    let due=expiry(s,i)
+    let h=remake<Bitmaps>(mut s,i,now)
+    hold_bitmap(mut s,h,move b)
+    if due != 0 { let r=seek(s.cache,k); expire_at(mut s,r,due) }
+    tell(mut s,TELL_KIND,"type_changed",k)
+}
+// True, with the reply written, for a key that holds neither text nor a bitmap.
+priv fn unbits(s: Keyspace, i: u64, mut out: std.bytes.Bytes) -> bool {
+    if i == NONE || kind(s,i) == TEXT || kind(s,i) == BITMAP { return false }
+    out.push_str(WRONGTYPE)
+    true
+}
+priv fn is_bitmap(s: Keyspace, i: u64) -> bool { i != NONE && kind(s,i) == BITMAP }
+// What a leader or a log says before a SETBIT or BITFIELD that made a compressed bitmap. No client may say it.
+priv fn bitconvert(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let k=key(d,a,1)
+    let i=live(mut s,k,now)
+    if unbits(s,i,mut out) || (i == NONE && bits_name_too_long(k,mut out)) { return }
+    if !is_bitmap(s,i) { pack_key(mut s,k,i,now) }
+    out.push_str("+OK\r\n")
+}
+priv fn bits_name_too_long(k: [u8], mut out: std.bytes.Bytes) -> bool { too_long_for("a compressed bitmap",k,mut out) }
+
+// ---- BITOP
+
+// The most parts that BITOP NOT may add where its source has none.
+priv fn most_missing(s: Keyspace) -> u64 { let n=(s.bulk+7)/B_TEXT+1; if n > B_BITS { n } else { B_BITS } }
+// The text that part number `high` of a source stands for. False when no bit of it is set, and then the text is all zeros.
+priv fn part_text(s: Keyspace, i: u64, high: u64, mut t: std.Vec<u8>) -> bool {
+    if i != NONE && kind(s,i) == BITMAP {
+        let h=seat_at(s,i)
+        let at=part_place(s.bitmaps[h],high)
+        if has_part(s.bitmaps[h],at,high) { spread_part(s.bitmaps[h].parts[at],mut t); return true }
+    }
+    blank(mut t)
+    if i == NONE || kind(s,i) == BITMAP { return false }
+    let v=value_of(s.cache,i)
+    if high*B_TEXT >= v.len() { return false }
+    let end=if (high+1)*B_TEXT < v.len() { (high+1)*B_TEXT } else { v.len() }
+    mix(mut t,v[high*B_TEXT..end],Mix.Or)
+    true
+}
+priv fn bits_len(s: Keyspace, i: u64) -> u64 { if i == NONE { 0 } else if kind(s,i) == BITMAP { s.bitmaps[seat_at(s,i)].len } else { value_of(s.cache,i).len() } }
+/// Complement touches every part, including the gaps of a sparse source.
+priv fn inverted_bitmap(s: Keyspace, row: u64, most: u64) -> Bitmap {
+    let result = new_bitmap()
+    result.len = most
+    let bytes = std.Vec.new<u8>()
+    let parts = (most-1)/B_TEXT+1
+    for high in 0..parts {
+        let end = if high+1 == parts { (most-high*B_TEXT)*8 } else { B_BITS }
+        if !part_text(s, row, high, mut bytes) {
+            result.parts.push(full_part(high, end))
+            continue
+        }
+        invert(mut bytes)
+        if end < B_BITS {
+            std.Vec.resize_u8(mut bytes, end/8, 0)
+            std.Vec.resize_u8(mut bytes, B_TEXT, 0)
+        }
+        if shrink_part(high, bytes) is .Some(part) { result.parts.push(part) }
+    }
+    result
+}
+
+/// Only visit parts that can contribute a set bit to the result.
+priv fn source_parts(s: Keyspace, op: BitOp, rows: std.Vec<u64>) -> std.Vec<u64> {
+    let highs = std.Vec.new<u64>()
+    let first_only = op == .And || op == .Diff || op == .AndOr
+    for j in 0..rows.len() {
+        if first_only && j > 0 { break }
+        let row = rows[j]
+        if row == NONE || (op == .Diff1 && j == 0) { continue }
+        if kind(s, row) == BITMAP {
+            for part in s.bitmaps[seat_at(s, row)].parts { highs.push(part.high) }
+        } else {
+            let parts = (bits_len(s, row)+B_TEXT-1)/B_TEXT
+            for high in 0..parts { highs.push(high) }
+        }
+    }
+    std.Vec.sort_unstable(mut highs)
+    std.Vec.dedup(mut highs)
+    highs
+}
+
+/// Reuse the same buffers across all occupied parts of a compressed result.
+priv fn combined(s: Keyspace, op: BitOp, rows: std.Vec<u64>, most: u64) -> Bitmap {
+    if op == .Not { return inverted_bitmap(s, rows[0], most) }
+    let result = new_bitmap()
+    result.len = most
+    let highs = source_parts(s, op, rows)
+    let first = if stands_apart(op) { 1u64 } else { 0 }
+    let sum = std.Vec.new<u8>()
+    let source = std.Vec.new<u8>()
+    let twice = std.Vec.new<u8>()
+    let both = std.Vec.new<u8>()
+    for high in highs {
+        let present = part_text(s, rows[first], high, mut sum)
+        if op == .One { blank(mut twice) }
+        for j in (first+1)..rows.len() {
+            if op == .And && !present { break }
+            present = part_text(s, rows[j], high, mut source)
+            if !present && op != .And { continue }
+            fold_bits(op, mut sum, source, mut twice, mut both)
+        }
+        if first == 1 { let _ = part_text(s, rows[0], high, mut source) }
+        finish_bits(op, mut sum, mut twice, source)
+        if shrink_part(high, sum) is .Some(part) { result.parts.push(part) }
+    }
+    result
+}
+
+// ---- in snapshots
+
+priv const ROARING_RUNS: u64 = 12347 // how the portable format of Roaring starts when some parts are runs
+priv const ROARING_PLAIN: u64 = 12346 // and when none is
+
+// The length and then the bits, as Redis writes them: the 64-bit portable format of Roaring. Parts whose numbers agree above
+// their lowest 16 bits go together, with a head that says for each its number and how many bits are set.
+priv fn put_bitmap(mut out: std.bytes.Bytes, b: Bitmap) {
+    let v=std.bytes.Bytes.with_capacity(8)
+    let groups=0u64
+    for i in 0..b.parts.len() { if i == 0 || b.parts[i].high/B_BITS != b.parts[i-1].high/B_BITS { groups += 1 } }
+    v.push_u64_le(groups)
+    let from=0u64
+    while from < b.parts.len() {
+        let top=b.parts[from].high/B_BITS
+        let to=from
+        let runs=false
+        while to < b.parts.len() && b.parts[to].high/B_BITS == top { if b.parts[to].form == B_RUNS { runs=true }; to += 1 }
+        let n=to-from
+        v.push_u32_le(top.to_u32())
+        let start=v.len()
+        if runs {
+            v.push_u32_le((ROARING_RUNS+(n-1)*B_BITS).to_u32())
+            let marks=std.Vec.zeroed_u8((n+7)/8)
+            for i in 0..n { if b.parts[from+i].form == B_RUNS { marks[i/8]=marks[i/8]|(1u64<<(i%8)).to_u8() } }
+            v.push_bytes(marks.view_of())
+        } else { v.push_u32_le(ROARING_PLAIN.to_u32()); v.push_u32_le(n.to_u32()) }
+        for i in from..to { v.push_u16_le((b.parts[i].high%B_BITS).to_u16()); v.push_u16_le((b.parts[i].count-1).to_u16()) }
+        // Where each part starts, which a short group with runs leaves out.
+        if !runs || n >= 4 {
+            let at=v.len()-start+4*n
+            for i in from..to { v.push_u32_le(at.to_u32()); at=at+b.parts[i].data.len()+if b.parts[i].form == B_RUNS { 2 } else { 0 } }
+        }
+        for i in from..to {
+            if b.parts[i].form == B_RUNS { v.push_u16_le((b.parts[i].data.len()/4).to_u16()) }
+            v.push_bytes(b.parts[i].data.view_of())
+        }
+        from=to
+    }
+    put_len(mut out,b.len)
+    put_text(mut out,v.view_of())
+}
+// Reads the same. None when anything in it is not as it must be.
+priv fn read_bitmap(len: u64, v: [u8]) -> Option<Bitmap> {
+    if len > B_LONGEST || v.len() < 8 { return .None }
+    let groups=std.bytes.load_u64_le(v,0)
+    let b=new_bitmap()
+    b.len=len
+    let at=8u64
+    let t=std.Vec.new<u8>()
+    for g in 0..groups {
+        if at+8 > v.len() { return .None }
+        let top=std.bytes.load_u32_le(v,at).to_u64()
+        if b.parts.len() > 0 && b.parts[b.parts.len()-1].high/B_BITS >= top { return .None }
+        let cookie=std.bytes.load_u32_le(v,at+4).to_u64()
+        at += 8
+        let runs=cookie%B_BITS == ROARING_RUNS
+        let n=cookie/B_BITS+1
+        let marks=at
+        if runs { at=at+(n+7)/8 }
+        else {
+            if cookie != ROARING_PLAIN || at+4 > v.len() { return .None }
+            n=std.bytes.load_u32_le(v,at).to_u64()
+            at += 4
+            if n > B_BITS { return .None }
+        }
+        let heads=at
+        at=at+4*n+if !runs || n >= 4 { 4*n } else { 0 }
+        if at > v.len() { return .None }
+        for i in 0..n {
+            let high=top*B_BITS+std.bytes.load_u16_le(v,heads+4*i).to_u64()
+            let count=std.bytes.load_u16_le(v,heads+4*i+2).to_u64()+1
+            if b.parts.len() > 0 && b.parts[b.parts.len()-1].high >= high { return .None }
+            let form=if runs && v[marks+i/8]>>(i%8).to_u8()&1 == 1 { B_RUNS } else if count <= B_FEW { B_LIST } else { B_TABLE }
+            let size=match form { B_LIST => 2*count, B_TABLE => B_TEXT, _ => 0 }
+            if form == B_RUNS {
+                if at+2 > v.len() { return .None }
+                size=4*std.bytes.load_u16_le(v,at).to_u64()
+                at += 2
+            }
+            if size == 0 || size > v.len()-at { return .None }
+            let p=Slab { high, count: count.to_u32(), form, data: owned(v[at..at+size]) }
+            at += size
+            if !part_sound(p) { return .None }
+            // In the shortest way, whichever it came in.
+            spread_part(p,mut t)
+            if shrink_part(high,t) is .Some(q) { b.parts.push(q) }
+        }
+    }
+    if at != v.len() { return .None }
+    if b.parts.len() > 0 { let i=b.parts.len()-1; if (b.parts[i].high*B_BITS+last_bit(b.parts[i]))/8 >= len { return .None } }
+    b.bytes=bitmap_bytes(b)
+    .Some(b)
+}
+// Whether a part that came from elsewhere is in order, and has as many bits as it says. Redis does not look at that number for runs.
+priv fn part_sound(p: Slab) -> bool {
+    if p.form == B_TABLE { return ones(p.data,0,B_BITS) == p.count.to_u64() }
+    let next=0u64 // the lowest that may come now
+    if p.form == B_LIST { for i in 0..p.data.len()/2 { let x=pair_at(p.data,i); if x < next { return false }; next=x+1 }; return true }
+    for i in 0..p.data.len()/4 {
+        let from=pair_at(p.data,2*i)
+        let more=pair_at(p.data,2*i+1)
+        if from < next || from+more >= B_BITS { return false }
+        next=from+more+2 // one that touches the last would have been part of it
+    }
+    true
+}
+priv fn last_bit(p: Slab) -> u64 {
+    let n=p.data.len()/2
+    if p.form == B_LIST { return pair_at(p.data,n-1) }
+    if p.form == B_RUNS { return pair_at(p.data,n-2)+pair_at(p.data,n-1) }
+    let i=B_TEXT-1
+    while p.data[i] == 0 { i -= 1 }
+    i*8+7-std.u8.leading_zeros(p.data[i]).to_u64()
+}

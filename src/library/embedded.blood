@@ -1,0 +1,402 @@
+/// A cache inside a Blood program: the engine of the bcache server, called directly.
+///
+/// `Cache` is owned by whoever opens it and used by one task at a time. For a cache that several tasks share, or that can
+/// be replaced by a server, see `bcache.Store`. Keys, fields and values are bytes; a `str` can be passed as it is.
+///
+/// ```blood
+/// let c=bcache.Cache.open(bcache.Config { memory: 64000000, eviction: .LeastRecent })?
+/// c.set_for("greeting","hello",std.time.seconds(60))?
+/// let shown=c.get_text("greeting")? // .Some("hello")
+/// ```
+namespace bcache;
+
+/// What to drop when the cache is full.
+@derive(Eq, Copy)
+pub enum Eviction {
+    /// Nothing: writes fail with `Error.Full`.
+    Never,
+    /// Keys that have not been used for a while.
+    LeastRecent,
+    /// Keys that are seldom used.
+    LeastFrequent,
+    /// Among keys that end by themselves, those not used for a while.
+    LeastRecentDated,
+    /// Among keys that end by themselves, those that end first.
+    Soonest,
+}
+
+pub struct Config {
+    /// Bytes that keys and values may take, by bcache's own estimate. 0 means no limit.
+    /// A write is refused, or makes room, when the cache is already full, so one value can go past the limit.
+    pub memory: u64 = 0,
+    pub eviction: Eviction = .Never,
+}
+
+/// Why a call failed. `Network` comes only from a server.
+@derive(Eq)
+pub enum Error {
+    /// The cache is full and may not drop anything.
+    Full,
+    /// The key holds another kind of value.
+    WrongKind,
+    /// The value is not a whole number, or the sum would not fit in 64 bits, or a score is not a number.
+    NotNumber,
+    /// A key, field or value over 512 MB.
+    TooLong,
+    /// The bytes are not the text or the type that was asked for.
+    Encoding,
+    /// The server could not be reached or went away. sent: it may have run the command.
+    Network { sent: bool },
+    /// The server answered with this error.
+    Refused { why: str },
+}
+
+/// A member of a sorted set.
+@derive(Eq)
+pub struct Scored { pub member: std.Vec<u8>, pub score: f64 }
+
+pub struct Cache { priv k: Keyspace, priv opened: u64 }
+
+priv const MOST_BYTES: u64 = 536870912
+priv const NO_LIFETIME: str = "a counter needs a lifetime that is positive"
+
+priv fn not_too_long(x: [u8]) fails { Error } { if x.len() > MOST_BYTES { fail Error.TooLong } }
+
+/// How long until a deadline, in whole ms and at least one, or .None when it is not in the future.
+priv fn ms_until(d: std.time.Duration) -> std.Option<u64> {
+    let ns=d.ns
+    if ns <= 0 { .None } else { .Some((ns.to_u64()+999999)/1000000) }
+}
+
+pub fn Cache.open(config: Config) -> Cache needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    // The hash takes a secret, so that whoever chooses the keys cannot make them collide.
+    let seed=try { std.crypto.SipKey.random()? } catch { std.os.Errno { .. } => fail Error.Refused { why: "the system gave no random bytes" } }
+    let k=new_keyspace(seed,if config.memory == 0 { NONE } else { config.memory },config.eviction != Eviction.Never)
+    k.databases=1
+    let policy=match config.eviction {
+        Eviction.LeastFrequent => Policy.Frequent,
+        Eviction.LeastRecentDated => Policy.FadingRecent,
+        Eviction.Soonest => Policy.Soonest,
+        _ => Policy.Recent
+    }
+    k.policy=policy
+    Cache { k: move k, opened: std.sys.Clock.now() }
+}
+
+// Milliseconds since the cache was opened, from 1 on, since a deadline of 0 means none.
+priv fn Cache.now(c: Cache) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now()-c.opened)/1000000+1 }
+
+// Before every write that can grow the cache.
+priv fn Cache.room(mut c: Cache, now: u64) fails { Error } {
+    sweep(mut c.k,4,now) // a few keys at a time, so that lapsed ones go without a timer
+    if full(c.k) && !relieve(mut c.k,now) { fail Error.Full }
+}
+// The place of a collection, or nowhere().
+priv fn Cache.place<T>(mut c: Cache, key: [u8], kind: u8, now: u64) -> At<T> fails { Error } {
+    match look(mut c.k,key,kind,now) { Found.At { place } => At<T> { at: place }, Found.Missing => nowhere<T>(), Found.Wrong => fail Error.WrongKind }
+}
+priv fn Cache.place_for<T>(mut c: Cache, key: [u8], kind: u8, now: u64) -> At<T> fails { Error } {
+    not_too_long(key)?
+    c.room(now)?
+    let h=c.place<T>(key,kind,now)?
+    if lacks(h) { At<T> { at: make_any(mut c.k,key,kind,now) } } else { h }
+}
+priv fn Cache.text(mut c: Cache, key: [u8], now: u64) -> u64 fails { Error } {
+    let i=live(mut c.k,key,now)
+    if i != NONE && kind(c.k,i) != TEXT { fail Error.WrongKind }
+    i
+}
+
+// ---- Keys ----
+
+pub fn Cache.get(mut c: Cache, key: [u8]) -> std.Option<std.Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    let i=c.text(key,c.now())?
+    if i == NONE { .None } else { .Some(owned(value_of(c.k.cache,i))) }
+}
+/// The value as text. Fails with `Error.Encoding` when it is not UTF-8.
+pub fn Cache.get_text(mut c: Cache, key: [u8]) -> std.Option<str> needs { std.sys.Clock } fails { Error } {
+    let i=c.text(key,c.now())?
+    if i == NONE { return .None }
+    .Some(try { std.text.from_utf8_slice(value_of(c.k.cache,i))? } catch { std.Malformed { .. } => fail Error.Encoding })
+}
+/// Appends the value to `into` and tells whether there was one. Allocates nothing when it fits.
+pub fn Cache.get_into(mut c: Cache, key: [u8], mut into: std.bytes.Bytes) -> bool needs { std.sys.Clock } fails { Error } {
+    let i=c.text(key,c.now())?
+    if i == NONE { return false }
+    into.push_bytes(value_of(c.k.cache,i))
+    true
+}
+/// Replaces whatever the key holds, and any end it had.
+pub fn Cache.set(mut c: Cache, key: [u8], value: [u8]) needs { std.sys.Clock } fails { Error } {
+    not_too_long(key)?
+    not_too_long(value)?
+    let now=c.now()
+    c.room(now)?
+    store(mut c.k,key,value,0,now)
+}
+/// The same for a value that ends by itself after `ttl`. A `ttl` that is not positive removes the key.
+pub fn Cache.set_for(mut c: Cache, key: [u8], value: [u8], ttl: std.time.Duration) needs { std.sys.Clock } fails { Error } {
+    not_too_long(key)?
+    not_too_long(value)?
+    let now=c.now()
+    let .Some(ms) = ms_until(ttl) else { drop(mut c.k,key); return }
+    c.room(now)?
+    store(mut c.k,key,value,now+ms,now)
+}
+/// The values of several keys, in their order. A key of another kind counts as missing.
+pub fn Cache.get_many(mut c: Cache, keys: [[u8]]) -> std.Vec<std.Option<std.Vec<u8>>> needs { std.sys.Clock } {
+    let now=c.now()
+    let found=std.Vec.with_capacity<std.Option<std.Vec<u8>>>(keys.len())
+    for key in keys {
+        let i=live(mut c.k,key,now)
+        if i == NONE || kind(c.k,i) != TEXT { found.push(.None) } else { found.push(.Some(owned(value_of(c.k.cache,i)))) }
+    }
+    found
+}
+/// Sets several keys to text. When one fails, those before it may be set.
+pub fn Cache.set_many(mut c: Cache, pairs: [(str,str)]) needs { std.sys.Clock } fails { Error } {
+    for (key,value) in pairs { c.set(key,value)? }
+}
+/// Tells whether there was something to delete.
+pub fn Cache.delete(mut c: Cache, key: [u8]) -> bool needs { std.sys.Clock } {
+    let had=live(mut c.k,key,c.now()) != NONE
+    drop(mut c.k,key)
+    had
+}
+pub fn Cache.exists(mut c: Cache, key: [u8]) -> bool needs { std.sys.Clock } { live(mut c.k,key,c.now()) != NONE }
+/// Lets a key end after `ttl`, and tells whether there is one. A `ttl` that is not positive removes it.
+pub fn Cache.expire(mut c: Cache, key: [u8], ttl: std.time.Duration) -> bool needs { std.sys.Clock } {
+    let now=c.now()
+    let i=live(mut c.k,key,now)
+    if i == NONE { return false }
+    match ms_until(ttl) { .Some(ms) => expire_at(mut c.k,i,now+ms), .None => drop_at(mut c.k,i) }
+    true
+}
+/// How long a key still has. .None when it is missing or does not end.
+pub fn Cache.ttl(mut c: Cache, key: [u8]) -> std.Option<std.time.Duration> needs { std.sys.Clock } {
+    let now=c.now()
+    let i=live(mut c.k,key,now)
+    let at=expiry(c.k,i)
+    if at == 0 { .None } else { .Some(std.time.millis((at-now).to_i64())) }
+}
+/// Adds to a whole number, which counts as 0 when it is missing, and answers with the sum. The key keeps its end.
+pub fn Cache.incr(mut c: Cache, key: [u8], by: i64) -> i64 needs { std.sys.Clock } fails { Error } {
+    not_too_long(key)?
+    let now=c.now()
+    c.room(now)?
+    increase(mut c, key, by, now)?
+}
+
+/// Use the same clock and eviction decision when deciding whether to start a TTL.
+priv fn increase(mut c: Cache, key: [u8], by: i64, now: u64) -> i64 fails { Error } {
+    match bump(mut c.k,key,by,now) { Bump.To { value } => value, Bump.Wrong => fail Error.WrongKind, _ => fail Error.NotNumber }
+}
+/// Counts one more, for a counter that ends `ttl` after its first count. Both happen in one step, so that no counter
+/// is left without an end.
+pub fn Cache.count_for(mut c: Cache, key: [u8], ttl: std.time.Duration) -> i64 needs { std.sys.Clock } fails { Error } {
+    // Counters that are never kept would let every caller through a limit.
+    let .Some(ms) = ms_until(ttl) else { fail Error.Refused { why: NO_LIFETIME } }
+    not_too_long(key)?
+    let now = c.now()
+    c.room(now)?
+    let new = live(mut c.k, key, now) == NONE
+    let count = increase(mut c, key, 1, now)?
+    if new { let i=live(mut c.k,key,now); expire_at(mut c.k,i,now+ms) }
+    count
+}
+
+// ---- Hashes ----
+
+pub fn Cache.hget(mut c: Cache, key: [u8], field: [u8]) -> std.Option<std.Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Hashes>(key,HASH,c.now())?
+    let i=find(c.k,h,field)
+    if i == NONE { .None } else { .Some(owned(value_in(c.k,h,i))) }
+}
+/// Tells whether the field is new.
+pub fn Cache.hset(mut c: Cache, key: [u8], field: [u8], value: [u8]) -> bool needs { std.sys.Clock } fails { Error } {
+    not_too_long(field)?
+    not_too_long(value)?
+    let h=c.place_for<Hashes>(key,HASH,c.now())?
+    put_hash(mut c.k,h,field,value)
+}
+pub fn Cache.hdel(mut c: Cache, key: [u8], field: [u8]) -> bool needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Hashes>(key,HASH,c.now())?
+    if lacks(h) { return false }
+    let had=cut(mut c.k,h,field)
+    tidy_hash(mut c.k,key,h)
+    had
+}
+pub fn Cache.hlen(mut c: Cache, key: [u8]) -> u64 needs { std.sys.Clock } fails { Error } { members(c.k,c.place<Hashes>(key,HASH,c.now())?) }
+/// Every field with its value, in no order.
+pub fn Cache.hgetall(mut c: Cache, key: [u8]) -> std.Vec<(std.Vec<u8>,std.Vec<u8>)> needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Hashes>(key,HASH,c.now())?
+    let n=members(c.k,h)
+    let all=std.Vec.with_capacity<(std.Vec<u8>,std.Vec<u8>)>(n)
+    let i: u64 = 0
+    for _ in 0..n { all.push((owned(name_in(c.k,h,i)),owned(value_in(c.k,h,i)))); i=after(c.k,h,i) }
+    all
+}
+/// Adds to a field that holds a whole number, and answers with the sum.
+pub fn Cache.hincr(mut c: Cache, key: [u8], field: [u8], by: i64) -> i64 needs { std.sys.Clock } fails { Error } {
+    not_too_long(field)?
+    let now=c.now()
+    c.room(now)? // before the old value is read: it can evict this very key
+    let h=c.place<Hashes>(key,HASH,now)?
+    let i=find(c.k,h,field)
+    let old: i64 = 0
+    if i != NONE { let .Some(v) = int(value_in(c.k,h,i)) else { fail Error.NotNumber }; old=v }
+    let .Some(new) = sum(old,by) else { fail Error.NotNumber }
+    let at=c.place_for<Hashes>(key,HASH,now)?
+    let shown=std.bytes.Bytes.with_capacity(20)
+    shown.push_i64(new)
+    let _ = put_hash(mut c.k,at,field,shown)
+    new
+}
+
+// ---- Lists ----
+
+/// Adds at the front, and answers with the length.
+pub fn Cache.lpush(mut c: Cache, key: [u8], value: [u8]) -> u64 needs { std.sys.Clock } fails { Error } { c.push(key,value,true)? }
+/// Adds at the end, and answers with the length.
+pub fn Cache.rpush(mut c: Cache, key: [u8], value: [u8]) -> u64 needs { std.sys.Clock } fails { Error } { c.push(key,value,false)? }
+priv fn Cache.push(mut c: Cache, key: [u8], value: [u8], front: bool) -> u64 needs { std.sys.Clock } fails { Error } {
+    not_too_long(value)?
+    let h=c.place_for<Lists>(key,LIST,c.now())?
+    append_item(mut c.k,h,value,if front { .Left } else { .Right })
+    length(c.k,h)
+}
+/// Takes the first item.
+pub fn Cache.lpop(mut c: Cache, key: [u8]) -> std.Option<std.Vec<u8>> needs { std.sys.Clock } fails { Error } { c.pop(key,true)? }
+/// Takes the last item.
+pub fn Cache.rpop(mut c: Cache, key: [u8]) -> std.Option<std.Vec<u8>> needs { std.sys.Clock } fails { Error } { c.pop(key,false)? }
+priv fn Cache.pop(mut c: Cache, key: [u8], front: bool) -> std.Option<std.Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Lists>(key,LIST,c.now())?
+    if lacks(h) { return .None }
+    let digits=no_digits()
+    let item=owned(nth(c.k,h,if front { 0 } else { length(c.k,h)-1 },mut digits))
+    shed(mut c.k,h,if front { .Left } else { .Right })
+    settle(mut c.k,key,h)
+    .Some(move item)
+}
+pub fn Cache.llen(mut c: Cache, key: [u8]) -> u64 needs { std.sys.Clock } fails { Error } { length(c.k,c.place<Lists>(key,LIST,c.now())?) }
+/// The items from one position to another, both included. -1 is the last one.
+pub fn Cache.lrange(mut c: Cache, key: [u8], first: i64, last: i64) -> std.Vec<std.Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Lists>(key,LIST,c.now())?
+    let part=span(first,last,length(c.k,h))
+    let items=std.Vec.with_capacity<std.Vec<u8>>(part.len)
+    for i in 0..part.len { let digits=no_digits(); items.push(owned(nth(c.k,h,part.from+i,mut digits))) }
+    items
+}
+
+// ---- Sets ----
+
+/// Tells whether the member is new.
+pub fn Cache.sadd(mut c: Cache, key: [u8], member: [u8]) -> bool needs { std.sys.Clock } fails { Error } {
+    not_too_long(member)?
+    let h=c.place_for<Hashes>(key,SET,c.now())?
+    if find(c.k,h,member) != NONE { return false }
+    let _ = put(mut c.k,h,member,b"")
+    true
+}
+pub fn Cache.srem(mut c: Cache, key: [u8], member: [u8]) -> bool needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Hashes>(key,SET,c.now())?
+    if lacks(h) { return false }
+    let had=cut(mut c.k,h,member)
+    tidy(mut c.k,key,h)
+    had
+}
+pub fn Cache.sismember(mut c: Cache, key: [u8], member: [u8]) -> bool needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Hashes>(key,SET,c.now())?
+    find(c.k,h,member) != NONE
+}
+pub fn Cache.scard(mut c: Cache, key: [u8]) -> u64 needs { std.sys.Clock } fails { Error } { members(c.k,c.place<Hashes>(key,SET,c.now())?) }
+/// Every member, in no order.
+pub fn Cache.smembers(mut c: Cache, key: [u8]) -> std.Vec<std.Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Hashes>(key,SET,c.now())?
+    let n=members(c.k,h)
+    let all=std.Vec.with_capacity<std.Vec<u8>>(n)
+    let i: u64 = 0
+    for _ in 0..n { let digits=no_digits(); all.push(owned(member_in(c.k,h,i,mut digits))); i=after(c.k,h,i) }
+    all
+}
+
+// ---- Sorted sets ----
+
+/// Gives a member a score, and tells whether it is new.
+pub fn Cache.zadd(mut c: Cache, key: [u8], member: [u8], score: f64) -> bool needs { std.sys.Clock } fails { Error } {
+    not_too_long(member)?
+    if score.is_nan() { fail Error.NotNumber }
+    let h=c.place_for<Zsets>(key,ZSET,c.now())?
+    let old=score_of(c.k,h,member)
+    if old != .Some(score) { put_score(mut c.k,h,member,score) }
+    old.is_none()
+}
+/// Adds to the score of a member, which counts as 0 when it is missing, and answers with the sum.
+pub fn Cache.zincr(mut c: Cache, key: [u8], member: [u8], by: f64) -> f64 needs { std.sys.Clock } fails { Error } {
+    not_too_long(member)?
+    let now=c.now()
+    c.room(now)? // before the old score is read: it can evict this very key
+    let h=c.place<Zsets>(key,ZSET,now)?
+    let old: std.Option<f64> = if lacks(h) { .None } else { score_of(c.k,h,member) }
+    let new=(old ?? 0.0)+by
+    if new.is_nan() { fail Error.NotNumber }
+    let at=c.place_for<Zsets>(key,ZSET,now)?
+    put_score(mut c.k,at,member,new)
+    new
+}
+pub fn Cache.zrem(mut c: Cache, key: [u8], member: [u8]) -> bool needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Zsets>(key,ZSET,c.now())?
+    if lacks(h) || !strike(mut c.k,h,member) { return false }
+    shrink(mut c.k,key,h)
+    true
+}
+pub fn Cache.zscore(mut c: Cache, key: [u8], member: [u8]) -> std.Option<f64> needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Zsets>(key,ZSET,c.now())?
+    if lacks(h) { .None } else { score_of(c.k,h,member) }
+}
+pub fn Cache.zcard(mut c: Cache, key: [u8]) -> u64 needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Zsets>(key,ZSET,c.now())?
+    if lacks(h) { 0 } else { ranked_count(c.k,h) }
+}
+/// The members from one rank to another, both included, lowest score first. -1 is the last one.
+pub fn Cache.zrange(mut c: Cache, key: [u8], first: i64, last: i64) -> std.Vec<Scored> needs { std.sys.Clock } fails { Error } { c.leaders(key,first,last,false)? }
+/// The same, highest score first.
+pub fn Cache.zrevrange(mut c: Cache, key: [u8], first: i64, last: i64) -> std.Vec<Scored> needs { std.sys.Clock } fails { Error } { c.leaders(key,first,last,true)? }
+priv fn Cache.leaders(mut c: Cache, key: [u8], first: i64, last: i64, back: bool) -> std.Vec<Scored> needs { std.sys.Clock } fails { Error } {
+    let h=c.place<Zsets>(key,ZSET,c.now())?
+    if lacks(h) { return std.Vec.new<Scored>() }
+    let len=ranked_count(c.k,h)
+    let part=span(first,last,len)
+    let at=if back { len-part.from-part.len } else { part.from }
+    let found=scored(c.k,h,at,part.len)
+    if back { found.reverse() }
+    found
+}
+priv fn scored(s: Keyspace, h: At<Zsets>, from: u64, total: u64) -> std.Vec<Scored> {
+    let found=std.Vec.with_capacity<Scored>(total)
+    if total == 0 { return found }
+    let b=s.zsets[h.at].big.to_u64()
+    if b == 0 {
+        let d=zset_flat(s,h)
+        let width=zset_width(s,h)
+        let i: u64 = 0
+        for _ in 0..from { i=next_member(d,width,i) }
+        for _ in 0..total { found.push(Scored { member: owned(packed_name(d,width,i)), score: packed_score(d,width,i) }); i=next_member(d,width,i) }
+        return found
+    }
+    let p=ranked(s.rankings[b-1],from)
+    for k in 0..total {
+        let i=stand_place(s.rankings[b-1],p)
+        found.push(Scored { member: owned(place_name(s.rankings[b-1],i)), score: place_score(s.rankings[b-1],i) })
+        if k+1 < total { p=onward(s.rankings[b-1],p,false) }
+    }
+    found
+}
+
+// ---- The whole cache ----
+
+/// How many keys there are, with those that have ended but were not touched since.
+pub fn Cache.len(c: Cache) -> u64 { c.k.cache.rows.len() }
+/// Bytes that keys and values take, by the count that `Config.memory` limits.
+pub fn Cache.used(c: Cache) -> u64 { c.k.used }
+pub fn Cache.empty(mut c: Cache) { clear(mut c.k) }

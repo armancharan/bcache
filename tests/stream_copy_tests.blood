@@ -1,0 +1,66 @@
+namespace bcache.stream_copy;
+
+test "a rewrite resumes inside large stream blocks and preserves every entry" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let settings = "BC_SAVE=${dir}/log BC_REWRITE=0 BC_SYNC=everysec"
+        let before = ""
+        bcache.client.served_with(settings, |port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [("CONFIG SET stream-node-max-entries 300 stream-node-max-bytes 1048576", "+OK")])?
+            let payload = std.text.repeat("v", 1024)
+            let entries = std.Vec.new<str>()
+            for i in 1u64..601 { entries.push("XADD history ${i}-0 f ${i}-${payload}") }
+            bcache.client.send(c, bcache.client.frames(entries))?
+            for _ in entries { let _ = bcache.client.read(mut c)? }
+            bcache.client.expect(mut c, [("XLEN history", ":600\r\n"), ("XDEL history 17-0 480-0", ":2\r\n")])?
+            before = bcache.client.ask(mut c, "XRANGE history - +")?
+            bcache.save.rewrite(mut c)?
+            assert bcache.save.field_of(mut c, "aof_last_bgrewrite_status")? == "ok"
+        })?
+        bcache.client.served_with(settings, |port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [("XLEN history", ":598\r\n")])?
+            assert bcache.client.ask(mut c, "XRANGE history - +")? == before
+        })?
+    }
+}
+
+test "RESP3 vector changes count toward snapshots and progress files respect existing names" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let path = "${dir}/dump.rdb"
+        let _ = bcache.client.run("printf a > ${path}.pace && printf b > ${path}.pages")
+        assert bcache.client.run("cat ${path}.pace ${path}.pages") == "ab"
+        bcache.client.served_with("BC_SNAPSHOT=${path} BC_SNAPSHOT_TIMES=", |port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [("HELLO 3", "%"), ("VADD v VALUES 1 1 x", "#t"), ("VREM v x", "#t"), ("VREM v x", "#f")])?
+            assert bcache.save.field_of(mut c, "rdb_changes_since_last_save")? == "2"
+            bcache.client.expect(mut c, [("BGSAVE", "+Background")])?
+            bcache.snapshot.finished(mut c, 1)?
+            assert bcache.save.field_of(mut c, "rdb_last_bgsave_status")? == "ok"
+        })?
+        assert bcache.client.run("cat ${path}.pace ${path}.pages") == "ab"
+    }
+}
+
+test "a raw batch leaves typed requests in the original database outside any transaction" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        bcache.client.served_with("BC_DATABASES=2", |port: u64| -> () {
+            provide { bcache.Remote(bcache.Server { port: port.to_u16(), keep: 1 }) } {
+                bcache.Store.set("home", "original")?
+                let selected = bcache.Raw.batch([std.text.split("SELECT 1", " "), std.text.split("SET home other", " ")])?
+                assert selected.len() == 2
+                assert (bcache.Store.get_text("home")? ?? "") == "original"
+                let _ = bcache.Raw.batch([std.text.split("MULTI", " ")])?
+                bcache.Store.set("home", "next")?
+                assert (bcache.Store.get_text("home")? ?? "") == "next"
+                assert bcache.Store.count_for("n", std.time.seconds(10))? == 1
+                assert bcache.Store.count_for("n", std.time.seconds(10))? == 2
+            }
+        })?
+    }
+}

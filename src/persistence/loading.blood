@@ -1,0 +1,82 @@
+namespace bcache;
+
+// While a file is loaded at the start, clients are served between its pieces. Commands that need the data are told to
+// come back later, and INFO says how far the loading got. As in Redis this happens once for every two megabytes, so
+// nobody notices that a small file is loaded.
+priv const LOAD_STEP: u64 = 2097152
+
+// on: a file is being loaded. next: how many bytes of it are to be loaded before clients are looked after. past: bytes of files before
+// this one. began: when, in seconds of the day's clock. limit, evicts, base: what the settings say, which the loading itself does not go by.
+priv struct Filling { priv on: bool, priv size: u64, priv done: u64, priv past: u64, priv next: u64, priv began: u64, priv limit: u64, priv evicts: bool, priv base: u64, priv used: u64 }
+priv fn not_filling() -> Filling { Filling { on: false, size: 0, done: 0, past: 0, next: 0, began: 0, limit: NONE, evicts: false, base: 0, used: 0 } }
+
+priv fn begin_loading(mut s: State, size: u64) {
+    s.z.filling=Filling { on: true, size, done: 0, past: 0, next: LOAD_STEP, began: s.k.wall/1000000, limit: s.k.limit, evicts: s.k.evicts, base: s.k.base, used: 0 }
+}
+priv fn end_loading(mut s: State) {
+    s.z.filling.on=false
+    s.k.limit=s.z.filling.limit
+    s.k.evicts=s.z.filling.evicts
+    s.k.base=s.z.filling.base
+}
+
+/// Topology is available during loading. Keys and configuration changes must wait.
+priv fn cluster_while_loading(sub: [u8]) -> bool {
+    for name in [
+        "help", "slots", "shards", "nodes", "info", "myid", "myshardid", "keyslot",
+        "links", "replicas", "slaves", "slot-stats", "count-failure-reports"
+    ] {
+        if eq(sub, name) { return true }
+    }
+    false
+}
+
+// Serves whoever sent something, when enough was loaded since the last time. False when the server is to end.
+priv fn meanwhile(mut s: State, mut net: bcache.net.Net, upto: u64) -> bool needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, Twin, std.sys.Env, bcache.net.Mac, Disk, Drive, std.os.Libc } {
+    let done=s.z.filling.past+upto
+    s.z.filling.done=done
+    if done < s.z.filling.next { return true }
+    s.z.filling.next=done+LOAD_STEP
+    let (limit,evicts,base)=(s.k.limit,s.k.evicts,s.k.base)
+    let (db,open,replays)=(s.k.db,s.client.db,s.fx.replaying)
+    let (entered,free,user)=(s.client.entered,s.client.free,s.client.user)
+    s.k.limit=s.z.filling.limit
+    s.k.evicts=s.z.filling.evicts
+    s.k.base=s.z.filling.base
+    s.fx.replaying=false
+    bcache.net.rounds(mut net,true)
+    bcache.net.bound(mut net,0)
+    let start=std.perf.now_ns()
+    // A server that was told to end says so in `ends_by`. Any other failure ends it too.
+    let good=try { turns(mut s,mut net,true)?; true } catch { _ => false }
+    spike_since(mut s,"while-blocked-cron",start)
+    s.z.filling.limit=s.k.limit
+    s.z.filling.evicts=s.k.evicts
+    s.z.filling.base=s.k.base
+    s.k.limit=limit
+    s.k.evicts=evicts
+    s.k.base=base
+    turn_to(mut s.k,db)
+    s.client.db=open
+    s.client.entered=entered
+    s.client.free=free
+    s.client.user=user
+    s.client.id=0
+    s.client.subscribed=0
+    s.client.quiet=0
+    s.client.proto=2
+    s.fx.replaying=replays
+    s.fx.wrote=false
+    good && s.z.ends_by.is_none()
+}
+priv fn filling_info(s: State, mut t: std.bytes.Bytes) {
+    if !s.z.filling.on { return }
+    let f=s.z.filling
+    let gone=gone_by(s.k.wall/1000000,f.began)
+    line_of(mut t,"loading_start_time",f.began)
+    line_of(mut t,"loading_total_bytes",f.size)
+    line_of(mut t,"loading_rdb_used_mem",f.used)
+    line_of(mut t,"loading_loaded_bytes",f.done)
+    fraction(mut t,"loading_loaded_perc",f.done*100,f.size,"")
+    line_of(mut t,"loading_eta_seconds",if gone == 0 { 1 } else { gone*(f.size-f.done)/(f.done+1) })
+}

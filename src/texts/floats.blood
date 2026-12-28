@@ -1,0 +1,167 @@
+namespace bcache;
+
+/// Reads a number as C's strtold does where long double is double: decimal, hexadecimal, or infinity.
+/// Numbers out of a float's reach become infinity or zero. None: not a number.
+priv fn number(d: [u8]) -> Option<f64> {
+    if d.len() == 0 { return .None }
+    let at: u64 = if d[0] == 43 || d[0] == 45 { 1 } else { 0 }
+    if d.len() > at + 2 && d[at] == 48 && lower(d[at + 1]) == 120 {
+        let .Some(x) = hex(d[at + 2..d.len()]) else { return .None }
+        return .Some(if d[0] == 45 { 0.0 - x } else { x })
+    }
+    let x: f64 = try { std.num.parse_f64_bytes(d)? } catch { std.Malformed { .. } => { return .None } }
+    if x != x { .None } else { .Some(x) }
+}
+
+/// Increments on strings and hashes, and timeouts, reject numbers out of range.
+priv fn float(d: [u8]) -> Option<f64> {
+    if d.len() >= 5120 { return .None }
+    let .Some(x) = number(d) else { return .None }
+    let at: u64 = if d[0] == 43 || d[0] == 45 { 1 } else { 0 }
+    if x - x != 0.0 { return if lower(d[at]) == 105 { .Some(x) } else { .None } }
+    if x == 0.0 { // refused when a digit before the exponent shows that the number was not zero
+        let based = d.len() > at + 2 && d[at] == 48 && lower(d[at + 1]) == 120
+        for j in (if based { at + 2 } else { at })..d.len() {
+            let c = lower(d[j])
+            if c == (if based { 112 } else { 101 }) { break }
+            if (c >= 49 && c <= 57) || (based && c >= 97 && c <= 102) { return .None }
+        }
+    }
+    .Some(x)
+}
+
+/// Scores, weights and geographic arguments use Redis string2d. Its
+/// decimal fast path accepts some values that round to zero or infinity.
+priv fn sorted_number(d: [u8]) -> Option<f64> {
+    match float(d) {
+        .Some(x) => .Some(x),
+        .None => wide_decimal(d),
+    }
+}
+
+/// A long decimal has no length limit here. If it rounded out of range,
+/// only Redis's fast path accepts it, with at most 19 significant digits
+/// and a power of ten from -342 through 308 after removing the point.
+@cold
+priv fn wide_decimal(d: [u8]) -> Option<f64> {
+    if d.len() == 0 { return .None }
+    let first: u64 = if d[0] == '+' || d[0] == '-' { 1 } else { 0 }
+    if first == d.len() { return .None }
+    if d[first] != '.' && (d[first] < '0' || d[first] > '9') { return .None }
+    if first + 1 < d.len() && d[first] == '0' && lower(d[first + 1]) == 'x' { return .None }
+    let .Some(value) = number(d) else { return .None }
+    if value != 0.0 && value - value == 0.0 { return .Some(value) }
+
+    let digits = 0u64
+    let fractional = 0i64
+    let point = false
+    let i = first
+    while i < d.len() && lower(d[i]) != 'e' {
+        if d[i] == '.' {
+            point = true
+        } else {
+            if d[i] != '0' || digits != 0 { digits += 1 }
+            if digits > 19 { return .None }
+            if point { fractional += 1 }
+        }
+        i += 1
+    }
+    if digits == 0 { return .Some(value) }
+
+    let exponent = 0i64
+    if i < d.len() {
+        i += 1
+        let negative = d[i] == '-'
+        if negative || d[i] == '+' { i += 1 }
+        // number validated every digit. Saturate at Redis's cutoff.
+        while i < d.len() && exponent < 268435456 {
+            exponent = exponent * 10 + (d[i] - '0').to_i64()
+            i += 1
+        }
+        if negative { exponent = 0 - exponent }
+    }
+    let power = exponent - fractional
+    if power < -342 || power > 308 { .None } else { .Some(value) }
+}
+
+/// The digits of a hexadecimal number after its 0x, rounded to the nearest float, ties to even.
+priv fn hex(d: [u8]) -> Option<f64> {
+    let digits: u64 = 0
+    let power: i64 = 0
+    let any = false
+    let point = false
+    let i: u64 = 0
+    while i < d.len() {
+        let c = lower(d[i])
+        if c == '.' && !point {
+            point = true
+            i += 1
+            continue
+        }
+        let .Some(v) = std.enc.hex_nibble(c) else { break }
+        any = true
+        if digits < 1152921504606846976 {
+            digits = digits * 16 + v.to_u64()
+            if point { power -= 4 }
+        } else {
+            // Keep one sticky bit for rounding once the significand is full.
+            if v != 0 { digits = digits | 1 }
+            if !point { power += 4 }
+        }
+        i += 1
+    }
+    if !any { return .None }
+    let .Some(extra) = binary_exponent(d[i..d.len()]) else { return .None }
+    .Some(rounded_hex(digits, power + extra))
+}
+
+/// A hexadecimal float may end in P followed by a signed decimal exponent.
+priv fn binary_exponent(tail: [u8]) -> Option<i64> {
+    if tail.len() == 0 { return .Some(0) }
+    if lower(tail[0]) != 'p' { return .None }
+    let minus = tail.len() > 1 && tail[1] == '-'
+    let first: u64 = if minus || (tail.len() > 1 && tail[1] == '+') { 2 } else { 1 }
+    if first >= tail.len() { return .None }
+    let power: i64 = 0
+    for digit in tail[first..tail.len()] {
+        if digit < '0' || digit > '9' { return .None }
+        if power < 1000000 { power = power * 10 + (digit - '0').to_i64() }
+    }
+    .Some(if minus { -power } else { power })
+}
+
+/// Round m times two to the power e to the nearest double, breaking ties to even.
+priv fn rounded_hex(digits: u64, power: i64) -> f64 {
+    let m = digits
+    let e = power
+    if m == 0 { return 0.0 }
+    while m < 9223372036854775808 {
+        m *= 2
+        e -= 1
+    }
+    let top = e + 63
+    if top > 1023 { return std.f64.from_bits(9218868437227405312) }
+    if top < -1075 { return 0.0 }
+    let lost: u64 = if top >= -1022 { 11 } else { (11 - 1022 - top).to_u64() }
+    let kept: u64 = if lost == 64 { 0 } else { m >> lost }
+    let half: u64 = 1 << (lost - 1)
+    let rest: u64 = if lost == 64 { m } else { m - (kept << lost) }
+    if rest > half || (rest == half && kept % 2 == 1) { kept += 1 }
+    // A carry out of the significand raises the exponent, possibly to infinity.
+    let bits: u64 = if top >= -1022 { ((top + 1022).to_u64() << 52) + kept } else { kept }
+    std.f64.from_bits(bits)
+}
+
+/// Write a floating point value in the form used by Redis.
+priv fn float_text(x: f64) -> std.bytes.Bytes {
+    let shown: str = ""
+    std.text.push_f64_ties_even(mut shown, x, 17)
+    let end = shown.len()
+    while shown.byte(end - 1) == 48 { end -= 1 }
+    if shown.byte(end - 1) == 46 { end -= 1 }
+    let v = std.bytes.Bytes.with_capacity(end)
+    let minus_zero = end == 2 && shown.byte(0) == 45 && shown.byte(1) == 48
+    let from: u64 = if minus_zero { 1 } else { 0 }
+    for j in from..end { v.push_byte(shown.byte(j)) }
+    v
+}

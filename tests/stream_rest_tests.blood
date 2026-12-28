@@ -1,0 +1,382 @@
+// Entries given back (XNACK), taken over by a reader (CLAIM), replies with a limit (MAXSIZE), and messages added once (IDMP).
+namespace bcache.streams;
+
+const FIVE: str = "XADD k 1-1 a 1; XADD k 2-1 bb 22 c 3; XADD k 3-1 d 4; XADD k 4-1 e 5; XADD k 5-1 f 6"
+const SHARED_OUT: str = "XGROUP CREATE k g 0; XGROUP CREATE k h 0; XREADGROUP GROUP g c COUNT 2 STREAMS k >; XREADGROUP GROUP g d COUNT 1 STREAMS k >"
+const GROUP_LOOKS: [str; 8] = ["XPENDING k g","XPENDING k g - + 9","XPENDING k g IDLE 100000 - + 9","XPENDING k g - + 9 c","XINFO GROUPS k","XINFO CONSUMERS k g","XINFO STREAM k FULL","XINFO STREAM k"]
+
+// Runs each command on each state, and then shows what became of it.
+fn on_states(protocol: u64, states: [str], commands: [str], after: [str]) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.compat.both(protocol,|mut p: bcache.compat.Pair| -> () {
+        for state in states {
+            for e in commands {
+                let all: std.Vec<str> = std.Vec.new()
+                all.push("FLUSHALL")
+                for one in std.text.split(state,"; ") { all.push(one.clone()) }
+                all.push(e.clone())
+                for a in after { all.push(a.clone()) }
+                compare(mut p,"${bcache.client.short(e)}, on ${state}",.Same,all)?
+            }
+        }
+        first_few(p)
+    })?
+}
+
+test "entries given back match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let all: std.Vec<str> = std.Vec.new()
+        for mode in ["SILENT","fail","FATAL","no"] {
+            for rest in ["IDS 1 1-1","IDS 2 1-1 3-1","IDS 3 1-1 1-1 9-9","IDS 1 4-1","IDS 1 4-1 FORCE","IDS 1 9-1 FORCE","FORCE IDS 2 4-1 2-1 RETRYCOUNT 7","RETRYCOUNT 0 IDS 1 1-1","RETRYCOUNT -1 IDS 1 1-1",
+                "RETRYCOUNT x IDS 1 1-1","IDS 0 1-1","IDS x 1-1","IDS 2 1-1","IDS 1 1-1 2-1","IDS 1 bad","IDS 1 1","FORCE FORCE FORCE","IDS 1 1-1 RETRYCOUNT","IDS 1 1-1 RETRYCOUNT 9223372036854775807",
+                "IDS 1 1-1 IDS 1 2-1","IDS 1 -","IDS 9999999999 1-1"] { all.push("XNACK k g ${mode} ${rest}") }
+        }
+        for one in ["XNACK k none FAIL IDS 1 1-1","XNACK none g FAIL IDS 1 1-1","XNACK t g FAIL IDS 1 1-1","XNACK none g BAD IDS 1 1-1","XNACK k g FAIL IDS 1","COMMAND GETKEYS XNACK k g FAIL IDS 1 1-1"] { all.push(one.clone()) }
+        on_states(2+seed%2,["${FIVE}; SET t x; ${SHARED_OUT}"],all,GROUP_LOOKS)?
+    }
+}
+
+test "readers that claim match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let states: std.Vec<str> = std.Vec.new()
+        for more in ["PING","XNACK k g FAIL IDS 1 2-1","XNACK k g SILENT IDS 3 3-1 1-1 2-1","XNACK k g FATAL IDS 1 1-1","XDEL k 1-1"] { states.push("${FIVE}; ${SHARED_OUT}; ${more}") }
+        let after: std.Vec<str> = std.Vec.new()
+        for a in GROUP_LOOKS { after.push(a.clone()) }
+        after.push("XADD k 9-1 z z")
+        after.push("XREADGROUP GROUP g d CLAIM 0 STREAMS k >")
+        for a in GROUP_LOOKS { after.push(a.clone()) }
+        on_states(2+seed%2,states,["XCLAIM k g d 1000000 1-1","XCLAIM k g d 0 1-1 JUSTID","XCLAIM k g d 0 1-1 IDLE 5000","XAUTOCLAIM k g d 1000000 0","XAUTOCLAIM k g d 0 0 COUNT 1","XACK k g 1-1 2-1",
+            "XREADGROUP GROUP g c STREAMS k 0","XREADGROUP GROUP g c CLAIM 1000000 STREAMS k >","XREADGROUP GROUP g c CLAIM 1000000 COUNT 1 STREAMS k >","XREADGROUP GROUP g c CLAIM 0 STREAMS k >",
+            "XREADGROUP GROUP g c CLAIM 0 COUNT 3 STREAMS k >","XREADGROUP GROUP g new CLAIM 0 NOACK STREAMS k >","XREADGROUP GROUP g c NOACK CLAIM 0 COUNT 4 STREAMS k >","XREADGROUP GROUP g c CLAIM -1 STREAMS k >",
+            "XREADGROUP GROUP g c CLAIM x STREAMS k >","XREADGROUP GROUP g c CLAIM","XREADGROUP GROUP g c CLAIM 0 STREAMS k k > 0","XREADGROUP GROUP g c CLAIM 0 STREAMS k k 0 >","XREAD CLAIM 0 STREAMS k 0",
+            "XREADGROUP GROUP g c CLAIM 0 MAXCOUNT 2 STREAMS k k > >","XGROUP DELCONSUMER k g c","XDEL k 1-1","XTRIM k MAXLEN 0","XACKDEL k g IDS 2 1-1 2-1","XDELEX k ACKED IDS 1 1-1","XACKDEL k g ACKED IDS 1 1-1",
+            "XGROUP SETID k g 0","XADD k MAXLEN 1 ACKED 6-1 a b","XREADGROUP GROUP g c CLAIM 0 BLOCK 20 STREAMS k >","XREADGROUP GROUP g c CLAIM 0 STREAMS k 0","XREADGROUP GROUP g c CLAIM 9223372036854775807 STREAMS k >"],after)?
+    }
+}
+
+test "replies with a limit on their size match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let state = "${FIVE}; ${SHARED_OUT}; COPY k j"
+        let all: std.Vec<str> = std.Vec.new()
+        for one in ["XREAD MAXSIZE 0 STREAMS k 0","XREAD MAXSIZE -1 STREAMS k 0","XREAD MAXSIZE x STREAMS k 0","XREAD MAXSIZE"] { all.push(one.clone()) }
+        for i in 0u64..110 {
+            let most = 1+3*i+seed%3
+            all.push("XREAD MAXSIZE ${most} STREAMS k j 0 0")
+            all.push("XREAD COUNT 2 MAXSIZE ${most} STREAMS j k 1 0")
+            all.push("XREADGROUP GROUP g d MAXSIZE ${most} STREAMS k j 0 0")
+            all.push("XREADGROUP GROUP g d MAXSIZE ${most} CLAIM 0 STREAMS k j > >")
+            all.push("XREADGROUP GROUP h d MAXSIZE ${most} STREAMS j k > >")
+        }
+        on_states(2+seed%2,[state],all,["XPENDING k g - + 9","XPENDING j g - + 9","XINFO GROUPS j"])?
+    }
+}
+
+// Ids far ahead, so that nothing that producers sent gets too old meanwhile.
+const FAR: u64 = 19000000000000;
+fn rest_command(mut r: std.rand.Rng, mut at: u64) -> str {
+    let g = bcache.compat.pick(mut r,["g","h"])
+    let u = bcache.compat.pick(mut r,["u","v","w"])
+    let ids = ""
+    let n = 1+r.below(3)
+    for _ in 0..n { std.text.push(mut ids," ${FAR+at-r.below(25)}-1") }
+    let how = bcache.compat.pick(mut r,["KEEPREF","DELREF","ACKED"])
+    match r.below(50) {
+        x if x < 11 => { at += 1; "XADD k ${FAR+at}-1 f ${at}" }
+        x if x < 21 => "XREADGROUP GROUP ${g} ${u}${bcache.compat.pick(mut r,[" CLAIM 0"," CLAIM 1000000",""," NOACK"," CLAIM 0 NOACK"])}${bcache.compat.pick(mut r,[""," COUNT 2"," COUNT 1"," MAXSIZE 90"])} STREAMS k >"
+        x if x < 30 => "XNACK k ${g} ${bcache.compat.pick(mut r,["SILENT","FAIL","FATAL"])} IDS ${n}${ids}${bcache.compat.pick(mut r,[""," FORCE"," RETRYCOUNT 3"," FORCE RETRYCOUNT 0"])}"
+        x if x < 33 => "XACK k ${g}${ids}"
+        x if x < 36 => "XCLAIM k ${g} ${u} ${bcache.compat.pick(mut r,["0","1000000"])}${ids}${bcache.compat.pick(mut r,[""," FORCE"," JUSTID"," RETRYCOUNT 5"])}"
+        36 | 37 => "XAUTOCLAIM k ${g} ${u} ${bcache.compat.pick(mut r,["0","1000000"])} 0 COUNT 3"
+        38 => "XDEL k${ids}"
+        39 => "XTRIM k MAXLEN ${5+r.below(15)} ${how}"
+        40 => "XACKDEL k ${g} ${how} IDS ${n}${ids}"
+        41 => "XREADGROUP GROUP ${g} ${u} COUNT 5 STREAMS k 0"
+        42 => "XIDMPRECORD k ${bcache.compat.pick(mut r,["p","q"])} ${r.below(12)} ${FAR+at-r.below(10)}-1"
+        43 => match r.below(8) { 0 => "XCFGSET k IDMP-MAXSIZE ${3+r.below(17)}", 1 => "XGROUP DELCONSUMER k ${g} ${u}", 2 => "XCFGSET k IDMP-DURATION 80000", 3 => "COPY k j REPLACE", 4 => "XGROUP SETID k ${g} ${FAR+at-r.below(9)}-1", _ => "XINFO STREAM k" }
+        44 | 45 => "XPENDING k ${g} - + 50"
+        46 => "XINFO GROUPS k"
+        47 => "XINFO CONSUMERS k ${g}"
+        48 => "XINFO STREAM k FULL COUNT 0"
+        _ => "XPENDING k ${g}"
+    }
+}
+test "streams with claims and names of producers match Redis in random mixes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2+seed%2,|mut p: bcache.compat.Pair| -> () {
+            let r = std.rand.seeded(seed)
+            let at: u64 = 30
+            compare(mut p,"start",.Same,["FLUSHALL","XGROUP CREATE k g 0 MKSTREAM","XGROUP CREATE k h 0"])?
+            for _ in 0..500 {
+                let part: std.Vec<str> = std.Vec.new()
+                for _ in 0..20 { let one = rest_command(mut r,mut at); part.push(move one) }
+                compare(mut p,"seed ${seed}",.AllowFewerAfterDeletes,part)?
+                if p.differ.len() > 0 { break }
+            }
+            first_few(p)
+            assert p.compared > 10000
+        })?
+    }
+}
+
+// The id in a reply, or what else came.
+fn id_in(reply: str) -> str { let parts: std.Vec<str> = std.Vec.new(); for one in std.text.split(reply,"\r\n") { parts.push(one.clone()) }; if parts.len() > 1 { parts[1].clone() } else { reply.clone() } }
+
+/// A message a producer named, and the id that each server gave it.
+struct Sent { ask: str, ours: str, theirs: str }
+
+/// Sends many named messages to a few streams, with names that are often repeated, and expects both sides to know the same ones.
+fn named_at_random(mut p: bcache.compat.Pair, mut r: std.rand.Rng) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    compare(mut p,"settings",.Same,["CONFIG GET stream-idmp-duration","CONFIG GET stream-idmp-maxsize","CONFIG SET stream-idmp-duration 0","CONFIG SET stream-idmp-duration 86401","CONFIG SET stream-idmp-maxsize x","CONFIG SET stream-idmp-maxsize 3 stream-idmp-duration 2","CONFIG GET stream-idmp-duration","CONFIG GET stream-idmp-maxsize"])?
+    let known: std.Vec<Sent> = std.Vec.new()
+    let again = 0u64
+    for _ in 0..1500 {
+        let k = bcache.compat.pick(mut r,["a","b"])
+        let who = bcache.compat.pick(mut r,["p","q"])
+        let ask = if r.below(3) == 0 { "XADD ${k} IDMPAUTO ${who} * f ${r.below(5)} g h" } else { "XADD ${k} MAXLEN 9 IDMP ${who} ${r.below(6)} * f v" }
+        let ours = id_in(bcache.client.ask(mut p.ours,ask)?)
+        let theirs = id_in(bcache.client.ask(mut p.theirs,ask)?)
+        let there = false
+        for one in known { if one.ask == ask && (one.ours == ours || one.theirs == theirs) { there=true; if one.ours != ours || one.theirs != theirs { p.differ.push("${ask}: one side added it again") } } }
+        if there { again += 1 } else { known.push(Sent { ask: move ask, ours: move ours, theirs: move theirs }) }
+        p.compared += 1
+    }
+    assert again > 100
+    compare(mut p,"names left out",.Same,["XLEN a","XLEN b"])?
+}
+
+test "bad lines and settings of producers that name their messages match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let all: std.Vec<str> = std.Vec.new()
+        for one in ["IDMP p i 5-5 a 1","IDMP p i bad a 1","IDMPAUTO p a 1","IDMP p * a 1","IDMP p i IDMP p j * a 1","IDMPAUTO p IDMP p j * a 1","IDMP '' i * a 1","IDMP p '' * a 1","IDMPAUTO '' * a 1",
+            "NOMKSTREAM IDMP p i * a 1","IDMP p i * a","IDMP","IDMP p","IDMPAUTO","IDMP p i","IDMP p i *"] { all.push("XADD none ${one}") }
+        for one in ["","IDMP-DURATION 5","IDMP-DURATION 100","IDMP-DURATION 0","IDMP-DURATION 86401","IDMP-DURATION 86400 IDMP-MAXSIZE 10000","IDMP-MAXSIZE 10001","IDMP-MAXSIZE 0","IDMP-MAXSIZE x",
+            "IDMP-DURATION 5 IDMP-DURATION 5","IDMP-MAXSIZE 5 IDMP-MAXSIZE 5","IDMP-MAXSIZE","FOO 1","IDMP-MAXSIZE 2 foo"] { all.push("XCFGSET k ${one}"); all.push("XCFGSET none ${one}"); all.push("XCFGSET t ${one}") }
+        for one in ["p i ${FAR}-1","p i ${FAR}-2","p j ${FAR}-2","p j ${FAR}-9","p j 1","p j x","'' j ${FAR}-1","p '' ${FAR}-1","p","p j ${FAR}-2 x","p j 0-0"] { all.push("XIDMPRECORD k ${one}"); all.push("XIDMPRECORD none ${one}"); all.push("XIDMPRECORD t ${one}") }
+        on_states(2+seed%2,["XADD k ${FAR}-1 a 1; XADD k ${FAR}-2 b 2; SET t x; XIDMPRECORD k p i ${FAR}-1; XIDMPRECORD k q i ${FAR}-1"],all,["XINFO STREAM k","XINFO STREAM k FULL","TYPE none"])?
+    }
+}
+test "producers that name their messages match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let r = std.rand.seeded(seed)
+            named_at_random(mut p,mut r)?
+            first_few(p)
+        })?
+    }
+}
+test "names of messages lapse though no command comes, as in Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let r = std.rand.seeded(seed)
+            named_at_random(mut p,mut r)?
+            std.sys.Clock.sleep(std.time.millis(3400))
+            for k in ["a","b"] {
+                let ours = bcache.client.ask(mut p.ours,"XINFO STREAM ${k}")?
+                assert std.text.contains(ours,"pids-tracked\r\n:0\r\n") && std.text.contains(ours,"iids-tracked\r\n:0\r\n")
+            }
+            first_few(p)
+        })?
+    }
+}
+test "the names that Redis makes from messages of many lengths are ours too" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let r = std.rand.seeded(seed)
+            bcache.compat.tell(mut p,["CONFIG SET stream-idmp-maxsize 5000 stream-idmp-duration 9000"])?
+            let sent: std.Vec<(str,str)> = std.Vec.new()
+            for i in 0u64..290 {
+                let long = if i < 260 { i } else { [500u64,511,512,513,1015,1016,1017,1024,1025,2048,3000,4096,5000,8000,12000][i%15]+i%2 }
+                let first = std.text.repeat("${r.below(10)}",r.below(long.clone()/2+1))
+                let one = "'${first}' '${std.text.repeat("${r.below(10)}y",(long-first.len())/2)}'"
+                let two = if i%3 == 0 { " x ${i} y ''" } else { "" }
+                let id = bcache.client.ask(mut p.theirs,"XADD m IDMPAUTO p * ${one}${two}")?
+                sent.push((if two == "" { one.clone() } else { "y '' ${one} x ${i}" },move id))
+            }
+            bcache.client.send(p.theirs,bcache.client.frame("DUMP m"))?
+            let whole = bcache.snapshot.inside(bcache.client.read(mut p.theirs)?.view_of())
+            bcache.client.send(p.ours,bcache.client.words([bcache.client.text("RESTORE"),bcache.client.text("m"),bcache.client.text("0"),move whole]))?
+            assert bcache.client.show(bcache.client.read(mut p.ours)?.view_of()) == "+OK\r\n"
+            for (body,id) in sent { p.compared += 1; if bcache.client.ask(mut p.ours,"XADD m IDMPAUTO p * ${body}")? != id { p.differ.push("not known again: ${bcache.client.short(body)}") } }
+            first_few(p)
+        })?
+    }
+}
+
+test "a stream gives back the memory of claims and of names" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for i in 0u64..3000 { let _ = bcache.client.ask(mut c,"XADD k ${FAR+i}-1 f v")? }
+            bcache.client.expect(mut c,[("XGROUP CREATE k g 0","+OK\r\n"),("XGROUP CREATECONSUMER k g u",":1\r\n"),("XCFGSET k IDMP-MAXSIZE 1000","+OK\r\n"),("XIDMPRECORD k p first ${FAR}-1","+OK\r\n"),("XCFGSET k IDMP-MAXSIZE 500","+OK\r\n")])?
+            let before = bcache.client.used_memory(mut c)?
+            let _ = bcache.client.ask(mut c,"XREADGROUP GROUP g u STREAMS k >")?
+            let noted = bcache.client.used_memory(mut c)?
+            for _ in 0..12 { let _ = bcache.client.ask(mut c,"XREADGROUP GROUP g u CLAIM 0 STREAMS k >")? }
+            let lined = bcache.client.used_memory(mut c)?
+            assert lined > noted+3000*30 && lined < noted+3000*32*3+4096
+            for i in 0u64..3000 { let _ = bcache.client.ask(mut c,"XACK k g ${FAR+i}-1")? }
+            bcache.client.same("memory without claims","${bcache.client.used_memory(mut c)?}","${before}")
+            for i in 0u64..3000 { bcache.client.expect(mut c,[("XIDMPRECORD k producer${i%7} name${i} ${FAR+i}-1","+OK\r\n")])? }
+            assert bcache.client.used_memory(mut c)? > before+3000*100
+            bcache.client.expect(mut c,[("XCFGSET k IDMP-MAXSIZE 499","+OK\r\n")])?
+            bcache.client.same("memory without names","${bcache.client.used_memory(mut c)?}","${before}")
+            bcache.client.expect(mut c,[("DEL k",":1\r\n")])?
+            assert bcache.client.used_memory(mut c)? == 0
+        })?
+    }
+}
+
+// Both servers are asked, since the times in the replies differ too much to compare them whole.
+test "readers that wait take over entries as soon as they are old enough or given back" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0,p.ports.1] {
+                let c = bcache.client.connect(port)?
+                let one = bcache.client.connect(port)?
+                let two = bcache.client.connect(port)?
+                let start = ["FLUSHALL","XADD k 1-1 a 1","XADD k 2-1 b 2","XGROUP CREATE k g 0","XREADGROUP GROUP g u STREAMS k >"]
+                // Old enough while no command comes, for two in line that take one each.
+                for x in start { let _ = bcache.client.ask(mut c,x)? }
+                let from = bcache.blocking.ms()
+                bcache.client.send(one,bcache.client.frame("XREADGROUP GROUP g v BLOCK 0 CLAIM 300 COUNT 1 STREAMS k >"))?
+                std.sys.Clock.sleep(std.time.millis(20))
+                bcache.client.send(two,bcache.client.frame("XREADGROUP GROUP g w BLOCK 0 CLAIM 300 COUNT 1 STREAMS k >"))?
+                let first = bcache.client.show(bcache.client.read(mut one)?.view_of())
+                let second = bcache.client.show(bcache.client.read(mut two)?.view_of())
+                let took = bcache.blocking.ms()-from
+                assert std.text.contains(first,"1-1") && !std.text.contains(first,"2-1") && std.text.contains(second,"2-1")
+                assert took >= 250 && took < 3000
+                // Given back: at once.
+                for x in start { let _ = bcache.client.ask(mut c,x)? }
+                bcache.client.send(one,bcache.client.frame("XREADGROUP GROUP g v BLOCK 5000 CLAIM 1000000 STREAMS k >"))?
+                bcache.client.await_field(mut c, "INFO clients", "blocked_clients", "1", 100, 10)?
+                bcache.client.expect(mut c,[("XNACK k g FAIL IDS 1 2-1",":1\r\n")])?
+                let given = bcache.client.show(bcache.client.read(mut one)?.view_of())
+                assert std.text.contains(given,"2-1") && !std.text.contains(given,"1-1")
+                // Handed to someone else meanwhile: later.
+                for x in start { let _ = bcache.client.ask(mut c,x)? }
+                let again = bcache.blocking.ms()
+                bcache.client.send(one,bcache.client.frame("XREADGROUP GROUP g v BLOCK 0 CLAIM 400 STREAMS k >"))?
+                std.sys.Clock.sleep(std.time.millis(200))
+                let _ = bcache.client.ask(mut c,"XCLAIM k g q 0 1-1 2-1 JUSTID")?
+                assert std.text.contains(bcache.client.show(bcache.client.read(mut one)?.view_of()),"2-1") && bcache.blocking.ms()-again >= 550
+                p.compared += 3
+                for x in [c,one,two] { bcache.client.close(x) }
+            }
+        })?
+    }
+}
+
+fn stream_as_told(mut c: bcache.client.Client, name: str) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let told = bcache.client.ask(mut c,"XINFO STREAM ${name}")?
+    // Redis counts the nodes of its own tree.
+    let parts = std.text.split(told,"radix-tree-nodes\r\n")
+    if parts.len() < 2 { return told }
+    let (_,after) = (parts[0].clone(),parts[1].clone())
+    let end = std.text.find(after,"\r\n") ?? 0
+    "${parts[0]}${after[end..after.len()]}"
+}
+test "a copy of a stream has its claims and names, also at followers and after a restart, and gives back its memory" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let place = "BC_SAVE=${dir}/log"
+        let l = bcache.replication.server(place)?
+        defer bcache.client.stop(move l)
+        bcache.client.ready(l.port)?
+        let near = bcache.replication.server("BC_REPLICAOF=127.0.0.1:${l.port}")?
+        defer bcache.client.stop(move near)
+        bcache.client.ready(near.port)?
+        let far = bcache.client.launch(bcache.replication.REDIS)?
+        defer bcache.client.stop(move far)
+        bcache.client.ready(far.port)?
+        let c = bcache.client.connect(l.port)?
+        let n = bcache.client.connect(near.port)?
+        let f = bcache.client.connect(far.port)?
+        bcache.client.expect(mut f,[("REPLICAOF 127.0.0.1 ${l.port}","+OK")])?
+        bcache.replication.up(mut n)?
+        bcache.replication.up(mut f)?
+        for i in 0u64..300 { let _ = bcache.client.ask(mut c,"XADD k IDMP p${i%3} name${i%90} * f ${i}")? }
+        // The entry goes, and its name stays.
+        let _ = bcache.client.ask(mut c,"XADD k MAXLEN 60 IDMP q last * f v")?
+        let _ = bcache.client.ask(mut c,"XTRIM k MAXLEN 50")?
+        bcache.client.expect(mut c,[("XGROUP CREATE k g 0","+OK"),("XREADGROUP GROUP g u STREAMS k >","*1"),("XREADGROUP GROUP g v CLAIM 0 COUNT 3 STREAMS k >","*1"),("COPY k d",":1"),("PEXPIRE d 1000000",":1"),("COPY d e",":1"),("WAIT 2 5000",":2")])?
+        let whole = stream_as_told(mut c,"k")?
+        assert std.text.contains(whole,"iids-tracked\r\n:91\r\n")
+        for name in ["d","e"] {
+            bcache.client.same("${name}, here",stream_as_told(mut c,name)?,whole)
+            bcache.client.same("${name}, at bcache",stream_as_told(mut n,name)?,whole)
+            bcache.client.same("${name}, at Redis",stream_as_told(mut f,name)?,whole)
+        }
+        std.sys.Clock.sleep(std.time.millis(1200))
+        bcache.save.crash(l)
+        let again = bcache.replication.server(place)?
+        defer bcache.client.stop(move again)
+        bcache.client.ready(again.port)?
+        let r = bcache.client.connect(again.port)?
+        // How often names came again is not in a log, except for copies.
+        for name in ["d","e"] { bcache.client.same("${name}, after a restart",stream_as_told(mut r,name)?,whole) }
+        // Copies are as large as what they came from, and all they took comes back.
+        bcache.client.expect(mut r,[("COPY k x",":1"),("XCFGSET x IDMP-MAXSIZE 5","+OK"),("XACK x g 1-1",":0"),("XREADGROUP GROUP g v CLAIM 0 COUNT 3 STREAMS x >","*1"),("COPY x y",":1"),("XTRIM y MAXLEN 0",":50"),("XGROUP DESTROY y g",":1"),("DEL k d e x y",":5")])?
+        assert bcache.client.used_memory(mut r)? == 0
+        for x in [c,n,f,r] { bcache.client.close(x) }
+    }
+}
+test "names in a copy are forgotten in time, though no command comes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("CONFIG SET stream-idmp-duration 1","+OK"),("XADD k IDMP p i * a 1","$$"),("COPY k d",":1"),("DEL k",":1")])?
+            std.sys.Clock.sleep(std.time.millis(3200))
+            assert std.text.contains(bcache.client.ask(mut c,"XINFO STREAM d")?,"iids-tracked\r\n:0\r\n")
+            bcache.client.expect(mut c,[("XADD d IDMP p i * a 1","$$"),("DEL d",":1")])?
+            assert bcache.client.used_memory(mut c)? == 0
+        })?
+    }
+}
+test "one CLAIM takes over all that is old enough, however much" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for _ in 0..40 {
+                let part: std.Vec<str> = std.Vec.new()
+                for _ in 0..500 { part.push("XADD k * f v") }
+                bcache.client.send(c,bcache.client.frames(part))?
+                for _ in 0..500 { let _ = bcache.client.read(mut c)? }
+            }
+            let _ = bcache.client.ask(mut c,"XGROUP CREATE k g 0")?
+            let _ = bcache.client.ask(mut c,"XREADGROUP GROUP g u STREAMS k >")?
+            let _ = bcache.client.ask(mut c,"XADD k * new 1")?
+            assert std.text.starts_with(bcache.client.ask(mut c,"XREADGROUP GROUP g v CLAIM 0 STREAMS k >")?,"*1\r\n*2\r\n$$1\r\nk\r\n*20001\r\n")
+        })?
+    }
+}
+test "a damaged time of a consumer does no harm" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let v = "\\x15\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x01\\x01\\x67\\x00\\x00\\x81\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x01\\x01\\x75\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x80\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x0b\\x00\\x59\\x84\\xf7\\x0e\\x7e\\xb3\\xdf\\x5e"
+            bcache.client.expect(mut c,[("RESTORE k 0 ${v}","+OK"),("XINFO CONSUMERS k g","*1\r\n*8\r\n$$4\r\nname\r\n$$1\r\nu\r\n$$7\r\npending\r\n:0\r\n$$4\r\nidle\r\n:0\r\n"),("PING","+PONG")])?
+        })?
+    }
+}
+// Each look at the stream is one for all who wait, not one for each of them.
+test "many readers that wait with CLAIM cost little" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = bcache.replication.server("")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("XGROUP CREATE k g 0 MKSTREAM","+OK"),("XADD k 1-1 a 1","$$3"),("XREADGROUP GROUP g u STREAMS k >","*1")])?
+        let all: std.Vec<bcache.client.Client> = std.Vec.new()
+        for i in 0..800 {
+            let w = bcache.client.connect(s.port)?
+            bcache.client.send(w,bcache.client.frame("XREADGROUP GROUP g w${i} BLOCK 0 CLAIM 100 STREAMS k >"))?
+            all.push(w)
+        }
+        std.sys.Clock.sleep(std.time.millis(3000))
+        bcache.client.expect(mut c,[("XLEN k",":1")])?
+        let (_,busy) = bcache.client.spent(s.pid)?
+        assert busy < 1.0
+        for w in all { bcache.client.close(w) }
+        bcache.client.close(c)
+    }
+}

@@ -1,0 +1,721 @@
+namespace bcache;
+
+// What people look at while the server runs: SLOWLOG, LATENCY, MONITOR and HOTKEYS.
+// `run` calls `ran` once for every command that ran, with the time at which it began.
+
+// A command that took long. took, cpu: in microseconds; cpu is 0 when it was not measured. count: how many words it had.
+priv struct Slow { priv id: u64, priv when: u64, priv took: u64, priv cpu: u64, priv words: std.Vec<std.Vec<u8>>, priv count: u64, priv addr: str, priv name: std.Vec<u8> }
+// The times of one kind of event: for each second that had one, the longest, in milliseconds. at: where the next goes.
+priv struct Spikes { priv event: str, priv most: u64, priv at: u64, priv seconds: std.Vec<u64>, priv times: std.Vec<u64> }
+// The keys that used the most of something. A key takes over the smallest place when none is free; owed: what it found there.
+priv struct Hottest { priv names: std.SecureMap<std.Vec<u8>,u64>, priv keys: std.Vec<std.Vec<u8>>, priv sums: std.Vec<u64>, priv owed: std.Vec<u64>, priv total: u64 }
+// HOTKEYS. on: it counts now. kept: there is something to show. began: by the wall clock. start, lasts, ended: in milliseconds. slots: the chosen ones, or none.
+// sums: time in nanoseconds and bytes, of all commands, of those in the chosen slots, and of the sampled ones among them.
+priv struct Hotkeys {
+    priv on: bool, priv kept: bool, priv cpu: bool, priv net: bool, priv most: u64, priv ratio: u64, priv began: u64, priv start: u64, priv lasts: u64, priv ended: u64,
+    priv slots: std.Vec<u64>, priv times: std.Vec<u64>, priv bytes: std.Vec<u64>, priv by_time: Hottest, priv by_bytes: Hottest,
+    priv shift: i64, // by how much DEBUG moved the start back, in milliseconds
+    priv closes: u64, // when it stops counting, in nanoseconds, or 0
+    priv user: u64, priv system: u64, priv fresh: bool, // processor time at the start, in microseconds, and whether it is still to be read
+}
+// clock: when the last command ended, or 0 when something else ran since. spent: what a waiting command used before.
+// tally: for each place in RULES, how many commands took how long.
+// from, door: the client's address and port. burnt: processor time of the process, in microseconds, as last read at `checked`.
+// inside: a command runs as a part of another, which is the one that counts.
+priv struct Observed {
+    priv clock: u64, priv spent: u64, priv timed: bool, priv tally: std.Vec<u64>,
+    priv log: std.Vec<Slow>, priv kept: u64, priv serial: u64, priv unmeasured: u64, priv measures: bool, priv starved: u64, priv starved_rounds: u64, priv warned: u64,
+    priv slower: i64, priv most: u64, priv words: u64, priv letters: u64,
+    priv spikes: std.Vec<Spikes>, priv least: u64, priv hot: Hotkeys, priv from: bcache.net.At, priv door: u64, priv burnt_user: u64, priv burnt_system: u64, priv checked: u64, priv ping: u64, priv inside: bool,
+}
+priv const EDGES: u64 = 21 // 1, 2, 4 ... microseconds, and more than half a second
+priv const LONG: u64 = 10000 // microseconds from which on the processor time is noted
+priv const SPIKES: u64 = 160
+priv const HOT_SPARE: u64 = 10 // places for each key that is asked for
+
+priv fn new_observed(seed: std.crypto.SipKey, ping: u64) -> Observed {
+    Observed {
+        clock: 0, spent: 0, timed: true, tally: std.Vec.filled<u64>(RULE_COUNT*EDGES,0),
+        log: std.Vec.new<Slow>(), kept: 0, serial: 0, unmeasured: 0, measures: true, starved: 0, starved_rounds: 0, warned: 0, slower: 10000, most: 128, words: 32, letters: 128,
+        spikes: std.Vec.new<Spikes>(), least: 0, hot: no_hotkeys(seed), from: bcache.net.At.Local, door: 0, burnt_user: 0, burnt_system: 0, checked: 0, ping, inside: false,
+    }
+}
+priv fn no_hottest(seed: std.crypto.SipKey) -> Hottest {
+    Hottest { names: std.SecureMap.with_key<std.Vec<u8>,u64>(seed), keys: std.Vec.new<std.Vec<u8>>(), sums: std.Vec.new<u64>(), owed: std.Vec.new<u64>(), total: 0 }
+}
+priv fn no_hotkeys(seed: std.crypto.SipKey) -> Hotkeys {
+    Hotkeys {
+        on: false, kept: false, cpu: false, net: false, most: 10, ratio: 1, began: 0, start: 0, lasts: 0, ended: 0, slots: std.Vec.new<u64>(),
+        times: std.Vec.filled<u64>(3,0), bytes: std.Vec.filled<u64>(3,0), by_time: no_hottest(seed), by_bytes: no_hottest(seed), closes: 0, user: 0, system: 0, fresh: false, shift: 0,
+    }
+}
+
+// ---- every command
+
+// When the command that is about to run begins, in nanoseconds.
+priv fn begins(s: State) -> u64 { if s.o.clock == 0 { std.perf.now_ns() } else { s.o.clock } }
+// Where RULES has the command, or its subcommand. NONE when there is no such subcommand, or its words do not fit.
+priv fn rule_of(s: State, x: Spec, d: [u8], a: std.Vec<u64>, n: u64) -> u64 {
+    let at=s.who.places[x.id]
+    if at == NONE { return NONE }
+    let end=s.who.rules.ends[at]
+    if end == at+1 { return at }
+    if n < 2 { return NONE }
+    let rule = sub_rule(s.who.rules, at, arg(d,a,1))
+    if rule == NONE || server_only(s.who.rules.all[rule].0) { return NONE }
+    let arity = s.who.rules.all[rule].3
+    if (if arity < 0 { n.to_i64() < -arity } else { n.to_i64() != arity }) { return NONE }
+    rule
+}
+priv fn in_group(s: State, rule: u64, group: u64) -> bool { s.who.rules.all[rule].1>>group&1 != 0 }
+priv const GROUP_ADMIN: u64 = 14
+priv const GROUP_FAST: u64 = 15
+/// Charge the command that produced the effect, once. A script or EXEC
+/// can finish after its nested commands have already been measured.
+priv fn time_effects(mut s: State, name: str, took: u64) {
+    let end = s.fx.out.len()
+    if end <= s.aof.replay.measured { return }
+    s.aof.replay.measured = end
+    if name == "exec" || name == "publish" || name == "spublish" { return }
+    s.aof.replay.micros += took / 1000
+}
+
+// Called when a command ran. waits: it found nothing and asked to wait. said: how much it answered.
+priv fn ran(x: Spec, name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, start: u64, waits: bool, said: u64) {
+    if s.fx.replaying || s.o.inside || x.hidden { return }
+    let end=std.perf.now_ns()
+    s.o.clock=end
+    let took=if end > start { end-start } else { 0 }
+    if s.aof.yes && s.save.on { time_effects(mut s, name, took) }
+    let at=rule_of(s,x,d,a,n)
+    if at == NONE { return }
+    if s.b.again { s.o.spent += took; if waits { return }; took=s.o.spent }
+    // ROLE and LASTSAVE are in the group too, although they need no rights.
+    else if s.p.lines[PUB_MONITOR].len() > 0 && !x.scripts && (!in_group(s,at,GROUP_ADMIN) || name == "role" || name == "lastsave") { show_monitors(name,d,a,n,mut s) }
+    if s.c.loads&LOAD_CPU != 0 && !waits && !s.tx.whole && !s.l.inside { add_slot_time(mut s,took) }
+    if waits && s.b.parked != 0 && !s.b.again { s.b.waits[s.b.parked-1].spent=took; return }
+    count_run(x,name,at,d,a,n,mut s,took,said)
+}
+// Counts a command that is over.
+priv fn count_run(x: Spec, name: str, at: u64, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, took: u64, said: u64) {
+    add_run(mut s,at,took)
+    if s.o.timed {
+        let i=at*EDGES+bucket(took)
+        s.o.tally[i] += 1
+    }
+    let us=took/1000
+    if s.o.slower >= 0 && us >= s.o.slower.to_u64() && s.o.most > 0 && name != "exec" { add_slow(mut s,at,us); keep_slow(name,d,a,n,mut s,us) }
+    if s.o.least > 0 && us/1000 >= s.o.least { spike(mut s,if in_group(s,at,GROUP_FAST) { "fast-command" } else { "command" },us/1000) }
+    if s.o.hot.on && x.keys { heat(x,name,d,a,n,mut s,took,said) }
+}
+// The time of a waiting command that something else than its own words answered.
+priv fn waited(mut s: State, at: u64, said: [u8]) {
+    let words=std.bytes.Bytes.new()
+    let ends=std.Vec.new<u64>()
+    std.mem.swap(mut words,mut s.b.waits[at].words)
+    std.mem.swap(mut ends,mut s.b.waits[at].ends)
+    if ends.len() < 2 { return }
+    if said.len() > 0 && said[0] == 45 { add_fault(mut s,said,words.view_of(),ends,ends.len()/2,NONE) }
+    let .Some(x)=command(s.commands,arg(words.view_of(),ends,0)) else { return }
+    let rule=rule_of(s,x,words.view_of(),ends,ends.len()/2)
+    if rule == NONE { return }
+    let id=s.client.id
+    let from=s.o.from
+    let door=s.o.door
+    s.client.id = s.b.waits[at].id
+    std.mem.swap(mut s.client.name, mut s.b.waits[at].name)
+    let spent=s.b.waits[at].spent
+    s.o.from=s.b.waits[at].from
+    s.o.door=s.b.waits[at].door
+    // Its reply is not counted by HOTKEYS, as in Redis.
+    let hot=s.o.hot.on
+    s.o.hot.on=false
+    count_run(x,command_name(x),rule,words.view_of(),ends,ends.len()/2,mut s,spent,0)
+    s.o.hot.on=hot
+    std.mem.swap(mut s.client.name, mut s.b.waits[at].name)
+    s.client.id=id
+    s.o.from=from
+    s.o.door=door
+}
+// The first edge that a time does not pass. The edges are those of the answers of Redis, which keeps two digits of each time.
+priv fn bucket(took: u64) -> u64 {
+    let v=took/1032
+    let i: u64=0
+    while v > 0 { v=v>>1; i += 1 }
+    if i >= EDGES { EDGES-1 } else { i }
+}
+// Whether a word must not be shown.
+priv fn secret(name: str, d: [u8], a: std.Vec<u64>, n: u64, i: u64) -> bool {
+    match name {
+        "auth" => i > 0,
+        "hello" => {
+            let j: u64=2
+            while j < n {
+                if eq(arg(d,a,j),"auth") { if i == j+1 || i == j+2 { return true }; j += 3 } else if eq(arg(d,a,j),"setname") { j += 2 } else { j += 1 }
+            }
+            false
+        }
+        "acl" => i > 1 && (eq(arg(d,a,1),"setuser") || eq(arg(d,a,1),"deluser") || eq(arg(d,a,1),"getuser")),
+        "config" => i > 2 && i%2 == 1 && eq(arg(d,a,1),"set") && (eq(arg(d,a,i-1),"tls-key-file-pass") || eq(arg(d,a,i-1),"tls-client-key-file-pass") || eq(arg(d,a,i-1),"requirepass") || eq(arg(d,a,i-1),"masterauth") || eq(arg(d,a,i-1),"masteruser")),
+        "migrate" => {
+            let j: u64=6
+            while j < n {
+                if eq(arg(d,a,j),"auth") { if i == j+1 { return true }; j += 2 }
+                else if eq(arg(d,a,j),"auth2") { if i == j+1 || i == j+2 { return true }; j += 3 }
+                else if eq(arg(d,a,j),"keys") { return false }
+                else { j += 1 }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+priv fn from_where(s: State) -> str { bcache.net.end_text(s.o.from,s.o.door,if s.o.from == bcache.net.At.Local { knob_text(s,row_of("unixsocket")) } else { "" }) }
+
+// ---- SLOWLOG
+
+priv fn keep_slow(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, us: u64) {
+    let words=std.Vec.new<std.Vec<u8>>()
+    let shown=if n > s.o.words { s.o.words } else { n }
+    for i in 0..shown {
+        if shown < n && i == shown-1 { words.push(owned(std.bytes.of_str("... (${n-shown+1} more arguments)"))); break }
+        let w=if secret(name,d,a,n,i) { b"(redacted)"[0..10] } else { arg(d,a,i) }
+        if w.len() > s.o.letters {
+            let v=owned(w[0..s.o.letters])
+            for c in std.bytes.of_str("... (${w.len()-s.o.letters} more bytes)") { v.push(c) }
+            words.push(move v)
+        } else { words.push(owned(w)) }
+    }
+    let e=Slow { id: s.o.serial, when: s.k.wall/1000000, took: us, cpu: 0, words: move words, count: n, addr: if s.l.inside { "" } else { from_where(s) }, name: if s.l.inside { std.Vec.new<u8>() } else { owned(s.client.name.view_of()) } }
+    s.o.serial += 1
+    s.o.log.push(move e)
+    s.o.unmeasured += 1
+    s.o.kept=if s.o.kept+1 > s.o.most { s.o.most } else { s.o.kept+1 }
+    // What is no longer shown goes many at a time.
+    if s.o.log.len() > 2*s.o.kept+64 {
+        let left=std.Vec.with_capacity<Slow>(s.o.kept)
+        for _ in 0..s.o.kept { match s.o.log.try_pop() { .Some(e) => left.push(move e), .None => break } }
+        s.o.log.clear()
+        loop { match left.try_pop() { .Some(e) => s.o.log.push(move e), .None => break } }
+    }
+}
+priv fn slowlog(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let sub=lowered(arg(d,a,1))
+    match sub {
+        "help" if n == 2 => say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","GET [<count>]",
+            "    Return top <count> entries from the slowlog (default: 10, -1 mean all).","    Entries are made of:",
+            "    id, timestamp, time in microseconds, arguments array, client IP and port,","    client name, total argument count, upper-bound estimate of CPU time in","    microseconds",
+            "    (0 when not measured: blocked, shorter than 10 milliseconds, or","    off-cpu-tracking is off)","LEN","    Return the length of the slowlog.","RESET","    Reset the slowlog.","HELP","    Print this help."]),
+        "help" | "len" | "reset" if n != 2 => wrong_subcommand_count(mut out,"slowlog",sub),
+        "len" => count(mut out,s.o.kept),
+        "reset" => { s.o.log.clear(); s.o.kept=0; s.o.unmeasured=0; out.push_str("+OK\r\n") }
+        "get" => {
+            if n > 3 { unknown_subcommand(mut out,arg(d,a,1),true,called(d,a)); return }
+            let most: i64=10
+            if n == 3 {
+                most=int(arg(d,a,2)) ?? -2
+                if most < -1 { say_fault(mut out,"count should be greater than or equal to -1"); return }
+            }
+            let many=if most < 0 || most.to_u64() > s.o.kept { s.o.kept } else { most.to_u64() }
+            array(mut out,many)
+            for i in 0..many {
+                let e=s.o.log.len()-1-i
+                array(mut out,8)
+                count(mut out,s.o.log[e].id); count(mut out,s.o.log[e].when); count(mut out,s.o.log[e].took)
+                array(mut out,s.o.log[e].words.len())
+                for w in s.o.log[e].words { bulk(mut out,w.view_of()) }
+                text(mut out,s.o.log[e].addr); bulk(mut out,s.o.log[e].name.view_of()); count(mut out,s.o.log[e].count); count(mut out,s.o.log[e].cpu)
+            }
+        }
+        _ => unknown_subcommand(mut out,arg(d,a,1),false,called(d,a)),
+    }
+}
+// Reads the processor time, once a millisecond at most.
+priv fn read_burnt(mut s: State, now: u64) needs { bcache.net.Mac } {
+    let (user,system)=bcache.net.burnt()
+    s.o.burnt_user=user
+    s.o.burnt_system=system
+    s.o.checked=now
+}
+// After a client's commands: the slow ones among them used no more processor time than was used since it was last read.
+// Whoever waited for a processor for 10 milliseconds, a command or all of them together, is counted for INFO.
+priv fn measure(mut s: State) needs { bcache.net.Mac, std.os.Libc } {
+    let took=bcache.net.ms()-s.o.checked
+    let long=took >= LONG/1000 && s.o.slower >= 0 && took*1000 >= s.o.slower.to_u64()
+    for i in 1..s.o.unmeasured+1 { if i <= s.o.log.len() && s.o.log[s.o.log.len()-i].took >= LONG { long=true } }
+    if (long && s.o.measures) || s.o.hot.fresh {
+        let before=s.o.burnt_user+s.o.burnt_system
+        let at=s.o.checked
+        read_burnt(mut s,at)
+        if s.o.measures {
+            let used=s.o.burnt_user+s.o.burnt_system-before
+            measured(mut s,used)
+        }
+        if s.o.hot.fresh { s.o.hot.fresh=false; s.o.hot.user=s.o.burnt_user; s.o.hot.system=s.o.burnt_system }
+    }
+    s.o.unmeasured=0
+}
+priv fn pinged(mut s: State) {
+    let start=begins(s)
+    let end=std.perf.now_ns()
+    s.o.clock=end
+    let took=if end > start { end-start } else { 0 }
+    let at=s.o.ping
+    add_run(mut s,at,took)
+    if !s.o.timed { return }
+    let i=at*EDGES+bucket(took)
+    s.o.tally[i] += 1
+}
+// Says at most once a second that the server ran out of processor time.
+priv fn tell_starved(mut s: State, what: str) needs { std.os.Libc } {
+    let now=std.perf.now_ns()
+    if s.o.warned != 0 && now-s.o.warned <= 1000000000 { return }
+    s.o.warned=now
+    tell_log(s,WARNING,what)
+}
+// When a round begins: whether the one before, which took `took`, was kept from the processor. written: how much of it went into the log.
+priv fn starved_round(mut s: State, took: u64, written: u64) needs { std.os.Libc } {
+    let burnt=s.o.burnt_user+s.o.burnt_system
+    let before=s.f.round_burnt
+    s.f.round_burnt=burnt
+    if !s.o.measures || s.o.slower < 0 || took < LONG || took < s.o.slower.to_u64() { return }
+    let had=burnt-before+written
+    if took < had+LONG { return }
+    s.o.starved_rounds += 1
+    tell_starved(mut s,"Event loop cycle off-CPU: took ${took}us, ${took-had}us off-CPU\n")
+}
+priv fn measured(mut s: State, us: u64) needs { std.os.Libc } {
+    let last=s.o.log.len()
+    for i in 1..s.o.unmeasured+1 {
+        if i > last { break }
+        let took=s.o.log[last-i].took
+        if took >= LONG {
+            s.o.log[last-i].cpu=if us < took { us } else { took }
+        }
+        if took >= us+LONG { s.o.starved += 1; tell_starved(mut s,"Slow command off-CPU: took ${took}us, at least ${took-us}us off-CPU\n") }
+    }
+    s.o.unmeasured=0
+}
+
+// ---- LATENCY
+
+priv fn spike(mut s: State, event: str, ms: u64) {
+    if s.o.least == 0 || ms < s.o.least { return }
+    let at=NONE
+    for i in 0..s.o.spikes.len() { if s.o.spikes[i].event == event { at=i } }
+    if at == NONE {
+        at=s.o.spikes.len()
+        s.o.spikes.push(Spikes { event: event.clone(), most: 0, at: 0, seconds: std.Vec.filled<u64>(SPIKES,0), times: std.Vec.filled<u64>(SPIKES,0) })
+    }
+    let second=s.k.wall/1000000
+    if ms > s.o.spikes[at].most { s.o.spikes[at].most=ms }
+    let i=s.o.spikes[at].at
+    let last=(i+SPIKES-1)%SPIKES
+    if s.o.spikes[at].seconds[last] == second { if ms > s.o.spikes[at].times[last] { s.o.spikes[at].times[last]=ms }; return }
+    s.o.spikes[at].seconds[i]=second
+    s.o.spikes[at].times[i]=ms
+    s.o.spikes[at].at=(i+1)%SPIKES
+}
+// Notes what the server did between commands. start: when it began, in nanoseconds.
+priv fn spike_since(mut s: State, event: str, start: u64) {
+    s.o.clock=0
+    if s.o.least > 0 { let ms=(std.perf.now_ns()-start)/1000000; spike(mut s,event,ms) }
+}
+// The keys that took longest to let go of since the last look.
+priv fn spikes_of_keys(mut s: State) {
+    let (lapse,evict)=(s.k.longest_lapse,s.k.longest_evict)
+    s.k.longest_lapse=0
+    s.k.longest_evict=0
+    if lapse > 0 { spike(mut s,"expire-del",lapse/1000000) }
+    if evict > 0 { spike(mut s,"evict-del",evict/1000000) }
+}
+priv fn histogram(mut out: std.bytes.Bytes, proto: u64, s: State, at: u64) -> bool {
+    let all: u64=0
+    let steps: u64=0
+    for i in at*EDGES..(at+1)*EDGES { let v=s.o.tally[i]; all += v; if v > 0 { steps += 1 } }
+    if all == 0 { return false }
+    text(mut out,shown_name(s.who.rules.all[at].0))
+    pairs(mut out,proto,2)
+    text(mut out,"calls"); count(mut out,all)
+    text(mut out,"histogram_usec"); pairs(mut out,proto,steps)
+    let sum: u64=0
+    for i in 0..EDGES {
+        let v=s.o.tally[at*EDGES+i]
+        if v == 0 { continue }
+        sum += v
+        // The last edge is that of the longest time Redis keeps.
+        count(mut out,if i == EDGES-1 { 1073741 } else { ((1032<<i)-1)/1000 })
+        count(mut out,sum)
+    }
+    true
+}
+priv fn latency(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let sub=lowered(arg(d,a,1))
+    let proto=s.client.proto
+    match sub {
+        "help" | "doctor" | "latest" if n != 2 => wrong_subcommand_count(mut out,"latency",sub),
+        "history" | "graph" if n != 3 => wrong_subcommand_count(mut out,"latency",sub),
+        "help" => say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","DOCTOR","    Return a human readable latency analysis report.",
+            "GRAPH <event>","    Return an ASCII latency graph for the <event> class.","HISTORY <event>","    Return time-latency samples for the <event> class.",
+            "LATEST","    Return the latest latency samples for all events.","RESET [<event> ...]","    Reset latency data of one or more <event> classes.","    (default: reset all data for all event classes)",
+            "HISTOGRAM [COMMAND ...]","    Return a cumulative distribution of latencies in the format of a histogram for the specified command names.",
+            "    If no commands are specified then all histograms are replied.","HELP","    Print this help."]),
+        "latest" => {
+            array(mut out,s.o.spikes.len())
+            for e in s.o.spikes {
+                let last=(e.at+SPIKES-1)%SPIKES
+                array(mut out,4); text(mut out,e.event); count(mut out,e.seconds[last]); count(mut out,e.times[last]); count(mut out,e.most)
+            }
+        }
+        "history" => {
+            let at=spikes_of(s,arg(d,a,2))
+            if at == NONE { array(mut out,0); return }
+            let (seconds,times)=spike_times(s.o.spikes[at])
+            array(mut out,seconds.len())
+            for i in 0..seconds.len() { array(mut out,2); count(mut out,seconds[i]); count(mut out,times[i]) }
+        }
+        "graph" => {
+            let at=spikes_of(s,arg(d,a,2))
+            if at == NONE { out.push_str("-ERR No samples available for event '"); quote(mut out,arg(d,a,2),NONE); out.push_str("'\r\n"); return }
+            verbatim(mut out,proto,drawn_spikes(s.o.spikes[at],s.k.wall/1000000))
+        }
+        "doctor" => verbatim(mut out,proto,diagnosis(s)),
+        "reset" => {
+            let gone: u64=0
+            let i=s.o.spikes.len()
+            while i > 0 {
+                i -= 1
+                let named=n == 2
+                for j in 2..n { if eq(arg(d,a,j),s.o.spikes[i].event) { named=true } }
+                if named { try { let _ = s.o.spikes.remove(i)?; () } catch { _ => () }; gone += 1 }
+            }
+            count(mut out,gone)
+        }
+        "histogram" => {
+            let body=std.bytes.Bytes.new()
+            let found: u64=0
+            if n == 2 { for i in 0..RULE_COUNT { if histogram(mut body,proto,s,i) { found += 1 } } }
+            for j in 2..n {
+                let at=rule_at(s.who.rules,arg(d,a,j))
+                if at == NONE { continue }
+                for i in at..s.who.rules.ends[at] { if histogram(mut body,proto,s,i) { found += 1 } }
+            }
+            pairs(mut out,proto,found)
+            out.push_bytes(body.view_of())
+        }
+        _ => unknown_subcommand(mut out,arg(d,a,1),false,called(d,a)),
+    }
+}
+priv fn spikes_of(s: State, event: [u8]) -> u64 { for i in 0..s.o.spikes.len() { if same(event,s.o.spikes[i].event) { return i } }; NONE }
+priv fn spike_times(e: Spikes) -> (std.Vec<u64>,std.Vec<u64>) {
+    let seconds=std.Vec.new<u64>()
+    let times=std.Vec.new<u64>()
+    for j in 0..SPIKES {
+        let i=(e.at+j)%SPIKES
+        if e.seconds[i] != 0 { seconds.push(e.seconds[i]); times.push(e.times[i]) }
+    }
+    (move seconds,move times)
+}
+// One column for each second that had a sample, oldest first: four rows of bars, and under them how long ago it was, read downwards.
+priv fn drawn_spikes(e: Spikes, now: u64) -> std.bytes.Bytes {
+    let (seconds,times)=spike_times(e)
+    let high: u64=0
+    let low=NONE
+    for v in times { if v > high { high=v }; if v < low { low=v } }
+    let b=std.bytes.Bytes.new()
+    b.push_str("${e.event} - high ${high} ms, low ${low} ms (all time high ${e.most} ms)\n")
+    for _ in 0..80 { b.push_str("-") }
+    b.push_str("\n")
+    for row in 0u64..4 {
+        let floor=4-row
+        for v in times {
+            // Eighths of the way from the lowest to the highest, at least one.
+            let part=if high == low { 8 } else { 1+(v-low)*7/(high-low) }
+            b.push_str(if part >= 2*floor { "#" } else if part == 2*floor-1 { "_" } else { " " })
+        }
+        b.push_str("\n")
+    }
+    b.push_str("\n")
+    let marks=std.Vec.new<str>()
+    let deep: u64=0
+    for t in seconds { let m=ago(if now > t { now-t } else { 0 }); if m.len > deep { deep=m.len }; marks.push(move m) }
+    for i in 0..deep {
+        for m in marks { if i < m.len { b.push_byte(m.byte(i)) } else { b.push_str(" ") } }
+        b.push_str("\n")
+    }
+    b
+}
+priv fn ago(t: u64) -> str { if t < 60 { "${t}s" } else if t < 3600 { "${t/60}m" } else if t < 86400 { "${t/3600}h" } else { "${t/86400}d" } }
+priv fn diagnosis(s: State) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    if s.o.spikes.len() == 0 {
+        b.push_str(if s.o.least == 0 { "Latency events are not collected. CONFIG SET latency-monitor-threshold <milliseconds> collects those that take at least that long.\n" }
+            else { "Nothing took ${s.o.least} ms or longer since latency events are collected, or since LATENCY RESET.\n" })
+        return b
+    }
+    let now=s.k.wall/1000000
+    let i: u64=0
+    for e in s.o.spikes {
+        i += 1
+        let (seconds,times)=spike_times(e)
+        let sum: u64=0
+        for v in times { sum += v }
+        let mean=sum/times.len()
+        let off: u64=0
+        for v in times { off=off+if v > mean { v-mean } else { mean-v } }
+        let span=if now > seconds[0] { now-seconds[0] } else { 1 }
+        let pace=span*100/times.len()
+        b.push_str("${i}. ${e.event}: ${times.len()} in the last ${span} s, one every ${pace/100}.${if pace%100 < 10 { "0" } else { "" }}${pace%100} s. Average ${mean} ms, mean deviation ${off/times.len()} ms, longest ever ${e.most} ms.\n")
+    }
+    b.push_str("\nWhat can help:\n")
+    // SLOWLOG takes signed microseconds. Keep the suggested setting in its range.
+    let limit = 9223372036854775807u64
+    let micros = if s.o.least > limit/1000 { limit } else { s.o.least*1000 }
+    for e in s.o.spikes {
+        b.push_str("- ${e.event}: ")
+        b.push_str(match e.event {
+            "command" => if s.o.slower < 0 || s.o.most == 0 { "the slow log is off. CONFIG SET slowlog-log-slower-than ${micros} keeps the commands behind these times." }
+                else if s.o.slower.to_u64() > micros { "the slow log leaves some of them out. CONFIG SET slowlog-log-slower-than ${micros} keeps them all." }
+                else { "SLOWLOG GET shows them. Large collections take long to read or delete whole: read them in parts, and split them." },
+            "fast-command" => "these commands do little work, so the machine was probably busy with something else. Give the server a processor core of its own.",
+            "expire-cycle" => "many keys or large ones lapsed at once. Spread their dates, or split large collections.",
+            "eviction-cycle" => "memory was full and much had to go at once. Raise maxmemory, or write smaller values.",
+            "aof-write" | "aof-write-alone" | "aof-write-active-child" | "aof-fsync" | "aof-fsync-always" | "aof-rename" | "aof-fstat" => "the disk was slow to take the log. Use a local disk that nothing else keeps busy, or CONFIG SET appendfsync everysec.",
+            "fork" => "starting a snapshot or a new log takes longer as memory in use grows. Do it less often, or split the data over more servers.",
+            _ => "no advice.",
+        })
+        b.push_str("\n")
+    }
+    b
+}
+
+// ---- MONITOR
+
+// A quoted word as redis-cli shows it.
+priv fn quoted(mut b: std.bytes.Bytes, w: [u8]) {
+    let digits="0123456789abcdef"
+    b.push_str("\"")
+    for c in w {
+        match c {
+            34 => b.push_str("\\\""), 92 => b.push_str("\\\\"), 10 => b.push_str("\\n"), 13 => b.push_str("\\r"), 9 => b.push_str("\\t"), 7 => b.push_str("\\a"), 8 => b.push_str("\\b"),
+            _ => if c >= 32 && c < 127 { b.push_byte(c) } else { b.push_str("\\x"); b.push_byte(digits.byte((c>>4).to_u64())); b.push_byte(digits.byte((c&15).to_u64())) },
+        }
+    }
+    b.push_str("\"")
+}
+priv fn show_monitors(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State) {
+    let b=std.bytes.Bytes.new()
+    let part="${1000000+s.k.wall%1000000}" 
+    let db=if s.l.inside { s.k.db } else { s.client.db }
+    b.push_str("+${s.k.wall/1000000}.${part[1..7]} [${db} ${if s.l.inside { "lua" } else if s.o.from == bcache.net.At.Local { "unix:${knob_text(s,row_of("unixsocket"))}" } else { from_where(s) }}]")
+    for i in 0..n { b.push_str(" "); quoted(mut b,if secret(name,d,a,n,i) { b"(redacted)"[0..10] } else { arg(d,a,i) }) }
+    b.push_str("\r\n")
+    let mine=s.client.id
+    for j in 0..s.p.lines[PUB_MONITOR].values_view()[0].len() {
+        let slot=s.p.lines[PUB_MONITOR].values_view()[0][j]
+        pub_send(mut s,slot,mine,b.view_of(),b.view_of())
+    }
+}
+priv fn monitor(mut s: State, mut out: std.bytes.Bytes) {
+    if s.tx.whole { say_fault(mut out,"MONITOR isn't allowed for DENY BLOCKING client"); return }
+    if s.fx.replaying || s.k.applying || monitors(s) { return }
+    let slot=pub_ensure(mut s)
+    pub_add(mut s,slot,b"",PUB_MONITOR)
+    out.push_str("+OK\r\n")
+}
+priv fn monitors(s: State) -> bool {
+    if s.p.lines[PUB_MONITOR].len() == 0 { return false }
+    let at=pub_slot(s,s.client.id)
+    at != NONE && s.p.clients[at].names[PUB_MONITOR].len() > 0
+}
+
+// ---- HOTKEYS
+
+priv fn warm(mut h: Hottest, name: [u8], v: u64, places: u64) {
+    h.total += v
+    if v == 0 { return }
+    if h.names.index_of_slice_opt(name) is .Some(i) { let at=h.names.values_view()[i]; h.sums[at] += v; return }
+    if h.keys.len() < places {
+        let _ = h.names.put(owned(name),h.keys.len())
+        h.keys.push(owned(name)); h.sums.push(v); h.owed.push(0)
+        return
+    }
+    let least: u64=0
+    for i in 1..h.sums.len() { if h.sums[i] < h.sums[least] { least=i } }
+    let _ = h.names.remove(h.keys[least])
+    let _ = h.names.put(owned(name),least)
+    h.keys[least]=owned(name)
+    h.owed[least]=h.sums[least]
+    h.sums[least] += v
+}
+// The keys with the most, and how much each used while it had its place.
+priv fn hottest(h: Hottest, most: u64) -> std.Vec<(u64,u64)> {
+    let v=std.Vec.new<(u64,u64)>()
+    for i in 0..h.keys.len() {
+        let sum=h.sums[i]-h.owed[i]
+        if sum == 0 { continue }
+        let at=v.len()
+        v.push((i,sum))
+        while at > 0 && v[at-1].1 < sum { let above=v[at-1]; v[at]=above; at -= 1; v[at]=(i,sum) }
+        if v.len() > most { v.truncate(most) }
+    }
+    v
+}
+priv fn show_hottest(mut out: std.bytes.Bytes, h: Hottest, most: u64, unit: u64) {
+    let v=hottest(h,most)
+    array(mut out,2*v.len())
+    for (i,sum) in v { bulk(mut out,h.keys[i].view_of()); count(mut out,sum/unit) }
+}
+priv fn digits_of(v: u64) -> u64 { let n: u64=1; let w=v; while w > 9 { w=w/10; n += 1 }; n }
+priv fn heat(x: Spec, name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, took: u64, said: u64) {
+    if s.o.hot.closes != 0 && s.o.clock >= s.o.hot.closes { return }
+    let w=keys_of(name,d,a,n,x.step)
+    let many: u64=0
+    let i=w.first
+    while i != 0 { many += 1; i=next_key(w.end,w.step,i) }
+    if many == 0 { return }
+    // What the command took on the wire, both ways.
+    let bytes=said+3+digits_of(n)
+    for j in 0..n { let l=arg(d,a,j).len(); bytes=bytes+5+digits_of(l)+l }
+    let chosen=s.o.hot.slots.len() == 0 || has_slot(s.o.hot.slots,slot_for(s.k.cache.chain,key(d,a,w.first)))
+    let sampled=s.o.hot.ratio <= 1 || dice(mut s.k,s.o.hot.ratio) == 0
+    s.o.hot.times[0] += took
+    s.o.hot.bytes[0] += bytes
+    if !chosen { return }
+    s.o.hot.times[1] += took
+    s.o.hot.bytes[1] += bytes
+    if !sampled { return }
+    s.o.hot.times[2] += took
+    s.o.hot.bytes[2] += bytes
+    let places=HOT_SPARE*s.o.hot.most
+    i=w.first
+    while i != 0 {
+        if s.o.hot.cpu { warm(mut s.o.hot.by_time,key(d,a,i),took/many,places) }
+        if s.o.hot.net { warm(mut s.o.hot.by_bytes,key(d,a,i),bytes/many,places) }
+        i=next_key(w.end,w.step,i)
+    }
+}
+priv fn has_slot(v: std.Vec<u64>, slot: u64) -> bool { let (lo,hi)=(0u64,v.len()); while lo < hi { let m=(lo+hi)/2; if v[m] < slot { lo=m+1 } else { hi=m } }; lo < v.len() && v[lo] == slot }
+priv fn whole_number(d: [u8], low: i64, high: i64) -> Option<u64> { let .Some(v)=int(d) else { return .None }; if v < low || v > high { .None } else { .Some(v.to_u64()) } }
+priv fn hotkeys(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let sub=lowered(arg(d,a,1))
+    let proto=s.client.proto
+    cool(mut s,now)
+    match sub {
+        "help" | "stop" | "get" | "reset" if n != 2 => wrong_subcommand_count(mut out,"hotkeys",sub),
+        "help" => say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "START <METRICS count [CPU] [NET]> [COUNT k] [DURATION duration] [SAMPLE ratio] [SLOTS count slot...]","    Starts hotkeys tracking with specified metrics.",
+            "    * METRICS count [CPU] [NET]","        Specify count of metrics and choose amongst:","        - CPU: Track hotkeys by CPU time percentage","        - NET: Track hotkeys by network bytes percentage",
+            "    * COUNT k","        Specifies the value of K for the top-K hotkeys tracking. Default: 10",
+            "    * DURATION duration","        Specifies tracking duration in seconds. 0 means tracking will continue until manually stopped. Default: 0",
+            "    * SAMPLE ratio","        Keys are tracked with probability 1/ratio. Default: 1 (tracks every key)",
+            "    * SLOTS count slot...","        Specify which slots to track keys from. Only available in cluster mode. Default: empty (track all slots)",
+            "STOP","    Stop hotkeys tracking. Results are still available via GET","GET","    Get results from hotkeys tracking.",
+            "RESET","    Reset memory used for hotkeys tracking. Tracking must have been stopped.","    Results will no longer be available after this command.","HELP","    Print this help."]),
+        "stop" => { if !s.o.hot.on { nil(mut out,proto) } else { s.o.hot.on=false; s.o.hot.ended=now; out.push_str("+OK\r\n") } }
+        "reset" => {
+            if s.o.hot.on { say_fault(mut out,"hotkey tracking session in progress, stop tracking first"); return }
+            s.o.hot=no_hotkeys(s.k.seed)
+            out.push_str("+OK\r\n")
+        }
+        "get" => { if !s.o.hot.kept { nil(mut out,proto) } else { show_hotkeys(s,mut out,now) } }
+        "start" => begin_hotkeys(d,a,n,mut s,mut out,now),
+        _ => unknown_subcommand(mut out,arg(d,a,1),false,called(d,a)),
+    }
+}
+// Ends a session whose time is up.
+priv fn cool(mut s: State, now: u64) {
+    if s.o.hot.on && s.o.hot.lasts > 0 && now >= s.o.hot.ended { s.o.hot.on=false }
+}
+priv fn begin_hotkeys(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if s.o.hot.on { say_fault(mut out,"hotkey tracking session already in progress"); return }
+    if n < 4 || !eq(arg(d,a,2),"metrics") { say_fault(mut out,"METRICS parameter is required"); return }
+    let .Some(many)=whole_number(arg(d,a,3),1,2) else { say_fault(mut out,"METRICS count must be > 0 and <= 2"); return }
+    let h=no_hotkeys(s.k.seed)
+    let j: u64=4
+    while j < n && j < 4+many {
+        if eq(arg(d,a,j),"cpu") { if h.cpu { say_fault(mut out,"METRICS CPU defined more than once!"); return }; h.cpu=true }
+        else if eq(arg(d,a,j),"net") { if h.net { say_fault(mut out,"METRICS NET defined more than once!"); return }; h.net=true }
+        j += 1
+    }
+    if j != 4+many { say_fault(mut out,"METRICS count does not match number of metric types provided"); return }
+    if !h.cpu && !h.net { say_fault(mut out,"METRICS no valid metrics passed. Supported: CPU|NET"); return }
+    while j < n {
+        let o=arg(d,a,j)
+        let more=j+1 < n
+        if more && eq(o,"count") {
+            let .Some(v)=whole_number(arg(d,a,j+1),1,64) else { say_fault(mut out,"COUNT must be between 1 and 64"); return }
+            h.most=v; j += 2
+        } else if more && eq(o,"duration") {
+            let .Some(v)=whole_number(arg(d,a,j+1),0,1000000) else { say_fault(mut out,"DURATION must be between 0 and 1000000"); return }
+            h.lasts=1000*v; j += 2
+        } else if more && eq(o,"sample") {
+            let .Some(v)=whole_number(arg(d,a,j+1),1,2147483647) else { say_fault(mut out,"SAMPLE ratio must be positive"); return }
+            h.ratio=v; j += 2
+        } else if more && eq(o,"slots") {
+            if !s.c.on { say_fault(mut out,"SLOTS parameter cannot be used in non-cluster mode"); return }
+            if h.slots.len() > 0 { say_fault(mut out,"SLOTS parameter already specified"); return }
+            let .Some(v)=whole_number(arg(d,a,j+1),1,SLOTS.to_i64()) else { say_fault(mut out,"SLOTS count must be between 1 and 16384"); return }
+            if j+1+v >= n { say_fault(mut out,"not enough slot numbers provided"); return }
+            for i in 0..v {
+                let .Some(slot)=whole_number(arg(d,a,j+2+i),0,SLOTS.to_i64()-1) else { say_fault(mut out,"Invalid or out of range slot"); return }
+                if owner(s,slot) != 0 { say_fault(mut out,"slot ${slot} not handled by this node"); return }
+                h.slots.push(slot)
+            }
+            h.slots.sort()
+            for i in 1..h.slots.len() { if h.slots[i] == h.slots[i-1] { say_fault(mut out,"duplicate slot number"); return } }
+            j=j+2+v
+        } else { out.push_str(SYNTAX); return }
+    }
+    h.on=true
+    h.kept=true
+    h.began=s.k.wall/1000
+    h.start=now
+    h.ended=now+h.lasts
+    if h.lasts > 0 { h.closes=std.perf.now_ns()+1000000*h.lasts }
+    h.fresh=true
+    s.o.hot=move h
+    out.push_str("+OK\r\n")
+}
+// How long the session lasted, or has lasted so far, in ms.
+priv fn lasted(s: State, now: u64) -> u64 {
+    let end=if s.o.hot.on { now } else { s.o.hot.ended }
+    let took=(if end > s.o.hot.start { end-s.o.hot.start } else { 0 }).to_i64().saturating_add(s.o.hot.shift)
+    if took > 0 { took.to_u64() } else { 0 }
+}
+priv fn show_chosen(s: State, mut out: std.bytes.Bytes) {
+    let v=std.Vec.new<Range>()
+    if s.o.hot.slots.len() > 0 {
+        for x in s.o.hot.slots {
+            let last=v.len()
+            if last > 0 && v[last-1].to+1 == x { v[last-1].to=x } else { v.push(Range { from: x, to: x }) }
+        }
+    } else if s.c.on { v=ranges(s,0) } else { v.push(Range { from: 0, to: SLOTS-1 }) }
+    array(mut out,v.len())
+    for r in v { if r.from == r.to { array(mut out,1); count(mut out,r.from) } else { array(mut out,2); count(mut out,r.from); count(mut out,r.to) } }
+}
+priv fn show_hotkeys(s: State, mut out: std.bytes.Bytes, now: u64) {
+    let proto=s.client.proto
+    let chosen=s.o.hot.slots.len() > 0
+    let sampled=s.o.hot.ratio > 1
+    array(mut out,1)
+    pairs(mut out,proto,7+if s.o.hot.cpu { 3 } else { 0 }+if s.o.hot.net { 2 } else { 0 }+if chosen { if sampled { 4 } else { 2 } } else { 0 })
+    text(mut out,"tracking-active"); count(mut out,if s.o.hot.on { 1 } else { 0 })
+    text(mut out,"sample-ratio"); count(mut out,s.o.hot.ratio)
+    text(mut out,"selected-slots"); show_chosen(s,mut out)
+    if chosen && sampled { text(mut out,"sampled-commands-selected-slots-us"); count(mut out,s.o.hot.times[2]/1000) }
+    if chosen { text(mut out,"all-commands-selected-slots-us"); count(mut out,s.o.hot.times[1]/1000) }
+    text(mut out,"all-commands-all-slots-us"); count(mut out,s.o.hot.times[0]/1000)
+    if chosen && sampled { text(mut out,"net-bytes-sampled-commands-selected-slots"); count(mut out,s.o.hot.bytes[2]) }
+    if chosen { text(mut out,"net-bytes-all-commands-selected-slots"); count(mut out,s.o.hot.bytes[1]) }
+    text(mut out,"net-bytes-all-commands-all-slots"); count(mut out,s.o.hot.bytes[0])
+    text(mut out,"collection-start-time-unix-ms"); count(mut out,s.o.hot.began)
+    text(mut out,"collection-duration-ms"); count(mut out,lasted(s,now))
+    if s.o.hot.cpu {
+        text(mut out,"total-cpu-time-user-ms"); count(mut out,if s.o.hot.fresh { 0 } else { (s.o.burnt_user-s.o.hot.user)/1000 })
+        text(mut out,"total-cpu-time-sys-ms"); count(mut out,if s.o.hot.fresh { 0 } else { (s.o.burnt_system-s.o.hot.system)/1000 })
+    }
+    if s.o.hot.net { text(mut out,"total-net-bytes"); count(mut out,s.o.hot.by_bytes.total) }
+    if s.o.hot.cpu { text(mut out,"by-cpu-time-us"); show_hottest(mut out,s.o.hot.by_time,s.o.hot.most,1000) }
+    if s.o.hot.net { text(mut out,"by-net-bytes"); show_hottest(mut out,s.o.hot.by_bytes,s.o.hot.most,1) }
+}

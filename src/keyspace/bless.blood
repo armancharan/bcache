@@ -1,0 +1,74 @@
+namespace bcache;
+
+// BLESS: keys that stay when memory runs out. Their names stand in a table of their own beside those of the database, so
+// that rows need no room for it and BLESS SCAN visits no others. A name is in it only while its key is there.
+
+priv const BLESSING_COST: u64 = 72
+priv fn blessed(s: Keyspace, key: [u8]) -> bool { s.blessed.rows.len() > 0 && seek(s.blessed,key) != NONE }
+priv fn bless_key(mut s: Keyspace, key: [u8]) {
+    if blessed(s,key) { return }
+    let i=insert(mut s.blessed,key,b"",0,0,TEXT)
+    let cost=BLESSING_COST+entry_bytes(s.blessed,i)
+    charge_aside(mut s,cost)
+}
+priv fn unbless_key(mut s: Keyspace, key: [u8]) -> bool {
+    if s.blessed.rows.len() == 0 { return false }
+    let i=seek(s.blessed,key)
+    if i == NONE { return false }
+    refund_aside(mut s,BLESSING_COST+entry_bytes(s.blessed,i))
+    remove(mut s.blessed,i)
+    true
+}
+priv fn blessings(s: Keyspace) -> u64 { let n=s.blessed.rows.len(); for x in s.others { n += x.blessed.rows.len() }; n }
+// What the log, a follower or a new owner is told after the value.
+priv fn blessing(s: Keyspace, key: [u8], mut out: std.bytes.Bytes) {
+    if !blessed(s,key) { return }
+    array(mut out,4); word(mut out,"BLESS"); word(mut out,"SET"); bulk(mut out,key); word(mut out,"NO-EVICT")
+}
+
+priv fn bless(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if handler_arity(s, "bless", d, a, n, "", mut out) { return }
+    match lowered(arg(d,a,1)) {
+        "scan" => bless_scan(d,a,n,s.k,mut out,now),
+        "get" => {
+            let k=key(d,a,2)
+            if look_up_unused(mut s.k,k,now) == NONE { say_fault(mut out,"no such key"); return }
+            if blessed(s.k,k) { array(mut out,1); text(mut out,"NO-EVICT") } else { array(mut out,0) }
+        }
+        sub => {
+            if !eq(arg(d,a,3),"no-evict") { out.push_str(SYNTAX); return }
+            let k=key(d,a,2)
+            if live(mut s.k,k,now) == NONE { say_fault(mut out,"no such key"); return }
+            let on=sub == "set"
+            if blessed(s.k,k) == on { count(mut out,0); return }
+            if on { bless_key(mut s.k,k) } else { let _ = unbless_key(mut s.k,k) }
+            mark(mut s.k,k)
+            tell(mut s.k,TELL_GENERIC,if on { "bless" } else { "unbless" },k)
+            count(mut out,1)
+        }
+    }
+}
+priv fn bless_scan(d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(c) = unsigned_word(arg(d,a,2)) else { out.push_str(NOT_CURSOR); return }
+    if !eq(arg(d,a,3),"no-evict") || (n != 4 && n != 6) || (n == 6 && !eq(arg(d,a,4),"count")) { out.push_str(SYNTAX); return }
+    let step: u64 = 1024
+    if n == 6 {
+        let .Some(v) = int(arg(d,a,5)) else { out.push_str(NOT_INT); return }
+        if v < 1 { say_fault(mut out,"value is out of range, value must between 1 and 9223372036854775807"); return }
+        step=v.to_u64()
+    }
+    let len=s.blessed.rows.len()
+    let i=if c == 0 || c > len { len } else { c }
+    let names=std.bytes.Bytes.new()
+    let found=0u64
+    while i > 0 && step > 0 && names.len() < STEP_BYTES {
+        i -= 1
+        step -= 1
+        let name=name_of(s.blessed,i)
+        let at=seek(s.cache,name)
+        if at == NONE || veiled(s,at) || (past_due(s, at, now)) { continue }
+        bulk(mut names,name)
+        found += 1
+    }
+    walked(mut out,i,found,names)
+}

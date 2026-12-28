@@ -1,0 +1,264 @@
+// rdb_changes_since_last_save, by which the times of the setting save go, beside a real Redis.
+namespace bcache.counting;
+
+fn changes(mut c: bcache.client.Client) -> i64 needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    (bcache.client.counter(mut c,"rdb_changes_since_last_save")?).to_i64()
+}
+// Asks both the same, and compares how far each command brings the count.
+fn count(mut p: bcache.compat.Pair, x: str) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let (a,b) = (changes(mut p.ours)?,changes(mut p.theirs)?)
+    let _ = bcache.client.ask(mut p.ours,x)?
+    let _ = bcache.client.ask(mut p.theirs,x)?
+    let (c,e) = (changes(mut p.ours)?,changes(mut p.theirs)?)
+    p.compared += 1
+    if c-a != e-b { p.differ.push("${x}: ${c-a} changes, in Redis ${e-b}") }
+}
+test "every command counts as many changes as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            // Keys that lapse or are evicted are no changes, and a list that LREM shortens counts by what it lost.
+            for x in ["SET lapsing 1 PX 1","BLPOP nosuch 0.05","GET lapsing","RPUSH lr a b a","LREM lr 0 a","SET a 1","SET b 1","CONFIG SET maxmemory-policy allkeys-random","CONFIG SET maxmemory 1","GET a","CONFIG SET maxmemory 0","FLUSHALL"] { count(mut p,x)? }
+            for x in [
+                "SET a 1","SET a 2","SET a 2 NX","SET a 3 GET","SETNX a 1","SETNX b 1",
+                "SETEX c 100 v","SETEX c 100 w","PSETEX c 100000 v","GETSET a 4","GETDEL a","GETEX c PERSIST",
+                "GETEX c EX 100","MSET a 1 b 2 z 3","MSETNX a 1 q 2","MSETNX q1 1 q2 2","MSETEX 2 q1 1 q2 2 EX 100","INCR a",
+                "INCR nn","INCRBYFLOAT f 1.5","DECRBY a 2","APPEND ap x","APPEND ap y","SETRANGE sr 5 x",
+                "SETRANGE sr 0 ''","SETBIT bb 9 1","SETBIT bb 9 1","SETBIT bb 9 0","BITFIELD bf SET u8 0 5 SET u8 8 6","BITFIELD bf GET u8 0",
+                "BITFIELD bf SET u8 0 5","BITOP AND bo bb bf","BITOP AND bo none1","PFADD hl a b c","PFADD hl a b c","PFADD hl d",
+                "PFADD hl2","PFCOUNT hl3","PFCOUNT hl hl2","DEL a b nosuch","UNLINK z q1","EXPIRE q2 1000",
+                "EXPIRE q2 1000 NX","EXPIRE q2 -1","PERSIST c","PERSIST c","EXPIREAT c 99999999999","RENAME c c2",
+                "RENAMENX c2 c3","RENAMENX c3 bb","COPY c3 c4","COPY c3 c4","COPY c3 c4 REPLACE","MOVE c4 3",
+                "SWAPDB 3 4","TOUCH c3","RPUSH l a b c d a","LPUSH l x y","RPUSHX l q","RPUSHX nol q",
+                "LPOP l","LPOP l 2","RPOP l 0","LREM l 0 a","LREM l 0 zz","LSET l 0 k",
+                "LSET l 0 k","LINSERT l BEFORE k kk","LINSERT l BEFORE nope kk","LTRIM l 0 100","LTRIM l 0 1","RPUSH l 1 2 3 4 5",
+                "LTRIM l 1 2","LMOVE l l LEFT RIGHT","LMOVE l l2 LEFT RIGHT","RPOPLPUSH l l2","RPUSH l3 a b c","LMPOP 1 l3 LEFT COUNT 2",
+                "LMPOP 1 l3 LEFT COUNT 2","BLPOP l2 0","BLMOVE l2 l5 LEFT LEFT 0","SADD s a b c d","SADD s a b","SADD s a e",
+                "SREM s a zz","SREM s b c","SMOVE s s2 d","SMOVE s s2 zz","SMOVE s s2 e","SADD s 1 2 3 4 5 6 7 8",
+                "SPOP s","SPOP s 2","SPOP s 100","SADD s 1 2 3","SADD s2 2 3 4","SINTERSTORE s3 s s2",
+                "SINTERSTORE s3 s nosuch","SINTERSTORE s3 s nosuch","SUNIONSTORE s3 s s2","SUNIONSTORE s3 s s2","SDIFFSTORE s4 s s2","HSET h a 1 b 2",
+                "HSET h a 1 b 2","HSET h a 1 c 2","HMSET h a 1 c 2 d 4","HSETNX h a 1","HSETNX h e 1","HINCRBY h n 1",
+                "HINCRBY h n 1","HINCRBYFLOAT h g 1.5","HDEL h a zz","HDEL h b c","HEXPIRE h 100 FIELDS 1 d","HEXPIRE h 100 FIELDS 2 d e",
+                "HPERSIST h FIELDS 1 d","HPERSIST h FIELDS 1 d","HGETDEL h FIELDS 2 d zz","HGETEX h EX 100 FIELDS 1 e","HGETEX h FIELDS 1 e","HSETEX h EX 100 FIELDS 2 x 1 y 2",
+                "HEXPIRE h 0 FIELDS 1 x","HDEL h e n g y","ZADD z 1 a 2 b 3 c","ZADD z 1 a 2 b 3 c","ZADD z 1 a 2 b 4 c 5 d","ZADD z XX 1 zz",
+                "ZADD z INCR 1 a","ZINCRBY z 1 a","ZINCRBY z 0 a","ZREM z a zz","ZREM z b c","ZADD z 1 a 2 b 3 c 4 d 5 e 6 f",
+                "ZREMRANGEBYRANK z 0 1","ZREMRANGEBYSCORE z 3 4","ZREMRANGEBYLEX z - [zzz","ZADD z 1 a 2 b 3 c 4 d 5 e 6 f","ZPOPMIN z","ZPOPMAX z 2",
+                "ZMPOP 1 z MIN COUNT 2","BZPOPMIN z 0","ZADD z 1 a 2 b 3 c","ZADD z2 1 b 2 c 3 d","ZUNIONSTORE z3 2 z z2","ZUNIONSTORE z3 2 z z2",
+                "ZINTERSTORE z4 2 z z2","ZINTERSTORE z4 2 z nosuch","ZDIFFSTORE z5 2 z z2","ZRANGESTORE z6 z 0 -1","ZRANGESTORE z6 z 5 6","GEOADD g 13.3 38.1 a 15.0 37.5 b",
+                "GEOADD g 13.3 38.1 a","GEOSEARCHSTORE g2 g FROMMEMBER a BYRADIUS 500 km","GEOSEARCHSTORE g2 g FROMMEMBER a BYRADIUS 500 km","RPUSH sl 3 1 2","SORT sl STORE sd","SORT sl STORE sd",
+                "SORT nosl STORE sd","XADD x 1-1 a b","XADD x 1-2 a b","XADD x MAXLEN 2 1-3 a b","XGROUP CREATE x g 0","XGROUP CREATECONSUMER x g c",
+                "XGROUP CREATECONSUMER x g c","XREADGROUP GROUP g c COUNT 1 STREAMS x >","XREADGROUP GROUP g c2 COUNT 1 STREAMS x >","XREADGROUP GROUP g c COUNT 1 STREAMS x 0","XACK x g 1-2","XACK x g 9-9",
+                "XCLAIM x g c3 0 1-3","XAUTOCLAIM x g c4 0 0","XACKDEL x g IDS 1 1-3","XDEL x 1-2","XDEL x 9-9","XADD x 2-1 a b",
+                "XADD x 2-2 a b","XDELEX x IDS 2 2-1 9-9","XTRIM x MAXLEN 0","XTRIM x MAXLEN 0","XSETID x 9-9","XGROUP SETID x g 0",
+                "XGROUP DELCONSUMER x g c","XGROUP DESTROY x g","XGROUP DESTROY x g","XGROUP CREATE xn g 0 MKSTREAM","ARSET ar 1 a b","ARSET ar 1 a b",
+                "ARDEL ar 1 9","ARMSET ar 5 a 7 b","ARDELRANGE ar 0 10","ARINSERT ai a b","ARRING ai 3 a b","ARSEEK ai 1",
+                "VADD v VALUES 2 1 2 a","VADD v VALUES 2 1 2 a","VSETATTR v a '{\"x\":1}'","VREM v a","VREM v zz","SPUBLISH a b",
+                "PUBLISH a b","FUNCTION LOAD \"#!lua name=x\nredis.register_function('f',function() return 1 end)\"","FUNCTION DELETE x","FUNCTION FLUSH","EVAL \"redis.call('set','a',1) redis.call('incr','a')\" 0","SCRIPT FLUSH",
+                "HIMPORT PREPARE f1 a b c","HIMPORT SET hi f1 1 2 3","HIMPORT SET hi f1 1 2 3","FLUSHDB","FLUSHDB","SET a 1",
+                "SET b 1","FLUSHALL","FLUSHALL","FLUSHALL","XADD x 1-1 a b","XADD x 1-2 a b",
+                "XADD x 1-3 a b","XADD x 1-4 a b","XADD x 1-5 a b","XADD x 1-6 a b","XGROUP CREATE x g 0","XREADGROUP GROUP g c COUNT 3 STREAMS x >",
+                "XREADGROUP GROUP g c COUNT 3 STREAMS x 0","XREADGROUP GROUP g d COUNT 2 STREAMS x >","XREADGROUP GROUP g d COUNT 2 NOACK STREAMS x >","XREADGROUP GROUP g d COUNT 2 STREAMS x >","XREADGROUP GROUP g e COUNT 2 STREAMS x >","XCLAIM x g c 0 1-1 1-2 1-3",
+                "XCLAIM x g f 0 1-1 1-2 1-3","XCLAIM x g f 0 1-1 1-2 1-3 JUSTID","XCLAIM x g f 0 9-9","XCLAIM x g ff 0 9-9","XAUTOCLAIM x g c 0 0 COUNT 2","XAUTOCLAIM x g h 0 0 COUNT 2 JUSTID",
+                "XDEL x 1-1 1-2","XAUTOCLAIM x g h 0 0","XCLAIM x g c 0 1-1","XACK x g 1-3 1-4 1-5","XACKDEL x g IDS 2 1-3 1-4","XDELEX x KEEPREF IDS 3 1-3 1-5 9-9",
+                "XADD x NOMKSTREAM MAXLEN 1 2-1 a b","XADD x MINID 9 9-1 a b","XTRIM x MINID 99","ARSET ar 1 a b c","ARSET ar 1 a b","ARMSET ar 5 a 7 b",
+                "ARDEL ar 1 5 9","ARDELRANGE ar 0 10","ARINSERT ai a b c","ARRING ai 2 a b c d","ARGREP ai a","HSETEX h EX 100 FIELDS 2 x 1 y 2",
+                "HSETEX h FIELDS 1 x 1","HSETEX h FNX EX 100 FIELDS 1 x 1","HSETEX h PXAT 1 FIELDS 1 x 1","HSET h a 1 b 2 c 3","HPEXPIRE h 0 FIELDS 2 a b","HEXPIRE h 100 NX FIELDS 2 c zz",
+                "HEXPIRE h 100 NX FIELDS 2 c zz","HPEXPIREAT h 1 FIELDS 1 c","HSET h a 1 b 2 c 3","HGETEX h PXAT 1 FIELDS 1 a","HGETEX h EX 10 FIELDS 2 b c","HGETEX h PERSIST FIELDS 2 b c",
+                "HGETEX h PERSIST FIELDS 2 b c","HGETDEL h FIELDS 2 b c","ZADD z 1 a 2 b 3 c 4 d 5 e","ZMPOP 2 no z MAX COUNT 3","ZPOPMIN z 9","ZADD z 1 a 2 b 3 c 4 d 5 e",
+                "BZMPOP 0 1 z MIN COUNT 9","PFADD p a","PFADD p a","PFADD p b c d e","PFCOUNT p","PFCOUNT p",
+                "PFMERGE p2 p","PFMERGE p2 p","PFADD e1","VADD v VALUES 2 1 2 a","VADD v VALUES 2 1 3 a","VADD v VALUES 2 1 3 b SETATTR {}",
+                "VSETATTR v a ''","VREM v a","VREM v b","SADD ss 1 2 3","SMOVE ss st 1","SORT ss STORE ss2",
+                "SORT nosuch STORE ss2","SINTERSTORE dst nosuch","SADD dst a","SINTERSTORE dst nosuch","SADD dst a","ZUNIONSTORE dst 1 nosuch",
+                "RPUSH l 1 2 3","LTRIM l 5 9","RPUSH l 1 2 3","LMPOP 1 l RIGHT COUNT 9","RPUSH l 1","RPOPLPUSH l l",
+                "RPOPLPUSH l m","SADD i1 1 2 3","SADD i2 1 2 3","SINTERSTORE i1 i1 i2","SET k v","RENAME k k",
+                "EXPIRE i1 0","GETEX k EXAT 1","SET k v","MSET a 1 b 2 a 3","MSETEX 2 a 1 b 2","DELEX a",
+                "SETRANGE k 0 ''","BITOP NOT bn k","BITOP NOT bn nosuch","SETBIT t 100 0","INCRBYFLOAT k2 0","APPEND k3 ''",
+                "APPEND k3 ''","DEL bn","BITOP NOT bn nosuch","BITOP AND bn nosuch none","FLUSHALL"] { count(mut p,x)? }
+        })?
+    }
+}
+test "hash field expiry counts changes rather than internal edits" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for (command, reply, delta) in [
+                ("HSET persist a 1 b 2",":2\r\n",2i64),
+                ("HEXPIRE persist 100 FIELDS 2 a b","*2\r\n:1\r\n:1\r\n",2),
+                ("HPERSIST persist FIELDS 2 a b","*2\r\n:1\r\n:1\r\n",1),
+                ("HPERSIST persist FIELDS 2 a b","*2\r\n:-1\r\n:-1\r\n",0),
+                ("HSET overwrite a 1",":1\r\n",1),
+                ("HEXPIRE overwrite 100 FIELDS 1 a","*1\r\n:1\r\n",1),
+                ("HSET overwrite a 2",":0\r\n",1),
+                ("HEXPIRE overwrite 100 FIELDS 1 a","*1\r\n:1\r\n",1),
+                ("HMSET overwrite a 3","+OK\r\n",1),
+                ("HSET getpersist a 1 b 2",":2\r\n",2),
+                ("HEXPIRE getpersist 100 FIELDS 1 a","*1\r\n:1\r\n",1),
+                ("HGETEX getpersist PERSIST FIELDS 2 a b","*2\r\n$$1\r\n1\r\n$$1\r\n2\r\n",1),
+                ("HGETEX getpersist PERSIST FIELDS 2 a b","*2\r\n$$1\r\n1\r\n$$1\r\n2\r\n",0),
+            ] {
+                let (ours, theirs) = (changes(mut p.ours)?,changes(mut p.theirs)?)
+                bcache.client.same(command,bcache.client.ask(mut p.ours,command)?,reply)
+                bcache.client.same(command,bcache.client.ask(mut p.theirs,command)?,reply)
+                let own_delta = changes(mut p.ours)?-ours
+                let redis_delta = changes(mut p.theirs)?-theirs
+                bcache.client.same(command,"${own_delta}","${delta}")
+                bcache.client.same(command,"${redis_delta}","${delta}")
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "random mixes of commands, transactions and scripts count as many changes as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let r = std.rand.seeded(11)
+            for _ in 0..1200 {
+                let (k,o,m,v) = ("k${r.below(3)}","k${r.below(3)}","m${r.below(6)}","m${r.below(6)}")
+                let x = match r.below(40) {
+                    0 => "RPUSH l${k} ${m} ${v} ${m}", 1 => "LPUSH l${k} ${m}", 2 => "LPOP l${k} ${1+r.below(4)}", 3 => "LTRIM l${k} ${r.below(3)} ${r.below(5)}", 4 => "LREM l${k} 0 ${m}", 5 => "LMOVE l${k} l${o} LEFT RIGHT", 6 => "LMPOP 2 l${k} l${o} LEFT COUNT 2", 7 => "BLPOP l${k} l${o} 0.001",
+                    8 => "SADD s${k} ${m} ${v}", 9 => "SREM s${k} ${m} ${v}", 10 => "SMOVE s${k} s${o} ${m}", 11 => "SINTERSTORE s${k} s${k} s${o}", 12 => "SUNIONSTORE s${k} s${k} s${o}", 13 => "SDIFFSTORE s${k} s${k} s${o}",
+                    14 => "HSET h${k} ${m} 1 ${v} 2", 15 => "HDEL h${k} ${m} ${v}", 16 => "HEXPIRE h${k} 100 FIELDS 2 ${m} ${v}", 17 => "HPERSIST h${k} FIELDS 2 ${m} ${v}", 18 => "HGETDEL h${k} FIELDS 2 ${m} zz", 19 => "HGETEX h${k} EX 100 FIELDS 2 ${m} zz",
+                    20 | 21 => "ZADD z${k} ${r.below(4)} ${m} ${r.below(4)} ${v}", 22 => "ZREM z${k} ${m} ${v}", 23 => "ZPOPMIN z${k} 2", 24 => "ZREMRANGEBYSCORE z${k} 1 2", 25 => "ZUNIONSTORE z${k} 2 z${k} z${o}", 26 => "ZMPOP 2 z${k} z${o} MAX COUNT 2",
+                    27 => "XADD x${k} * a b", 28 => "XGROUP CREATE x${k} g 0", 29 | 30 => "XREADGROUP GROUP g ${m} COUNT 2 STREAMS x${k} x${o} > >", 31 => "XAUTOCLAIM x${k} g ${m} 0 0 COUNT 2", 32 => "XTRIM x${k} MAXLEN 3",
+                    33 => "RENAME l${k} l${o}", 34 => "DEL s${k} h${o}", 35 => "COPY z${k} z${o} REPLACE", 36 => "SORT l${k} ALPHA STORE l${o}", 37 => "PFADD p${k} ${m} ${v}",
+                    38 => "EVAL 'redis.call(\"rpush\",KEYS[1],1,2,3) redis.call(\"ltrim\",KEYS[1],1,1) return redis.call(\"zadd\",KEYS[2],1,\"a\",2,\"b\")' 2 l${k} z${k}", _ => "PFCOUNT p${k}",
+                }
+                // XADD names its entries by the time, which is no matter here.
+                count(mut p,x)?
+            }
+            // INFO on the transaction connection would itself be queued.
+            for port in [p.ports.1, p.ports.0] {
+                let tx = bcache.client.connect(port)?
+                defer bcache.client.close(tx)
+                let observer = bcache.client.connect(port)?
+                defer bcache.client.close(observer)
+                let before = changes(mut observer)?
+                bcache.client.same("MULTI", bcache.client.ask(mut tx, "MULTI")?, "+OK\r\n")
+                for command in ["RPUSH a 1 2 3", "HSET b x 1 y 2", "LMOVE a c LEFT LEFT"] {
+                    bcache.client.same(command, bcache.client.ask(mut tx, command)?, "+QUEUED\r\n")
+                    assert changes(mut observer)? == before
+                }
+                bcache.client.same("EXEC", bcache.client.ask(mut tx, "EXEC")?, "*3\r\n:3\r\n:2\r\n$$1\r\n1\r\n")
+                assert changes(mut observer)? - before == 6
+            }
+        })?
+    }
+}
+
+test "list moves, sorted set moves and dated set members count logical changes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let _ = bcache.client.ask(mut p.ours,"RPUSH list a b c")?
+            let _ = bcache.client.ask(mut p.theirs,"RPUSH list a b c")?
+            for (command, reply, delta) in [
+                ("LMOVEM list target LEFT RIGHT COUNT 2 BULK","*2\r\n$$1\r\na\r\n$$1\r\nb\r\n",2i64),
+                ("LRANGE target 0 -1","*2\r\n$$1\r\na\r\n$$1\r\nb\r\n",0),
+                ("ZADD za 1 x 2 y 3 z",":3\r\n",3),
+                ("ZADD zb 9 q",":1\r\n",1),
+                ("ZMOVE za zb MIN COUNT 2","*2\r\n*2\r\n$$1\r\nx\r\n$$1\r\n1\r\n*2\r\n$$1\r\ny\r\n$$1\r\n2\r\n",4),
+                ("ZADD new_src 1 x 2 y 3 z 4 q",":4\r\n",4),
+                ("ZMOVE new_src single MIN","*1\r\n*2\r\n$$1\r\nx\r\n$$1\r\n1\r\n",2),
+                ("ZRANGE single 0 -1 WITHSCORES","*2\r\n$$1\r\nx\r\n$$1\r\n1\r\n",0),
+                ("ZMOVE new_src multiple MIN COUNT 2","*2\r\n*2\r\n$$1\r\ny\r\n$$1\r\n2\r\n*2\r\n$$1\r\nz\r\n$$1\r\n3\r\n",4),
+                ("ZRANGE new_src 0 -1","*1\r\n$$1\r\nq\r\n",0),
+                ("ZADD same_src 1 x 2 y",":2\r\n",2),
+                ("ZADD same_dst 1 x 9 y",":2\r\n",2),
+                ("ZMOVE same_src same_dst MIN COUNT 2","*2\r\n*2\r\n$$1\r\nx\r\n$$1\r\n1\r\n*2\r\n$$1\r\ny\r\n$$1\r\n2\r\n",3),
+                ("ZRANGE same_dst 0 -1 WITHSCORES","*4\r\n$$1\r\nx\r\n$$1\r\n1\r\n$$1\r\ny\r\n$$1\r\n2\r\n",0),
+                ("SADDEX dated EX 100 MEMBERS 2 a b",":1\r\n",2),
+                ("SREM dated a",":1\r\n",1),
+                ("SREM dated a",":0\r\n",0),
+                ("SEXPIRE dated 0 MEMBERS 1 b","*1\r\n:2\r\n",1),
+                ("EXISTS dated",":0\r\n",0),
+            ] {
+                let (ours, theirs) = (changes(mut p.ours)?,changes(mut p.theirs)?)
+                bcache.client.same(command,bcache.client.ask(mut p.ours,command)?,reply)
+                bcache.client.same(command,bcache.client.ask(mut p.theirs,command)?,reply)
+                let own_delta = changes(mut p.ours)?-ours
+                let redis_delta = changes(mut p.theirs)?-theirs
+                bcache.client.same(command,"${own_delta}","${delta}")
+                bcache.client.same(command,"${redis_delta}","${delta}")
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "geo stores and sorted set removals count members rather than internal edits" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let geo = std.bytes.Bytes.new()
+            let scored = std.bytes.Bytes.new()
+            for i in 0..200 { geo.push_str(" 0 0 m${i}"); scored.push_str(" ${i} ${i}") }
+            let places = geo.view_of().to_str() ?? ""
+            let scores = scored.view_of().to_str() ?? ""
+            for port in [p.ports.1,p.ports.0] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.same("create geo points",bcache.client.ask(mut c,"GEOADD g${places}")?,":200\r\n")
+                bcache.client.same("create scores",bcache.client.ask(mut c,"ZADD z${scores}")?,":200\r\n")
+                for (command, reply, delta) in [
+                    ("GEOSEARCHSTORE d g FROMLONLAT 0 0 BYRADIUS 30000 km",":200\r\n",200i64),
+                    ("ZCARD d",":200\r\n",0),
+                    ("GEORADIUS g 0 0 30000 km STORE d",":200\r\n",200),
+                    ("GEORADIUSBYMEMBER g m0 30000 km STOREDIST d",":200\r\n",200),
+                    ("GEOSEARCHSTORE d no-source FROMLONLAT 0 0 BYRADIUS 1 km",":0\r\n",1),
+                    ("GEOSEARCHSTORE d no-source FROMLONLAT 0 0 BYRADIUS 1 km",":0\r\n",0),
+                    ("GEORADIUS g 0 0 1 km COUNT 1","*1\r\n",0),
+                ] {
+                    let before = changes(mut c)?
+                    let actual = bcache.client.ask(mut c,command)?
+                    if reply == "*1\r\n" { assert std.text.starts_with(actual,reply) }
+                    else { bcache.client.same(command,actual,reply) }
+                    let delta_seen = changes(mut c)?-before
+                    bcache.client.same(command,"${delta_seen}","${delta}")
+                    p.compared += 1
+                }
+                let before = changes(mut c)?
+                for i in 0..151 { bcache.client.same("remove member ${i}",bcache.client.ask(mut c,"ZREM z ${i}")?,":1\r\n") }
+                bcache.client.same("repeat removal",bcache.client.ask(mut c,"ZREM z 150")?,":0\r\n")
+                bcache.client.same("remaining members",bcache.client.ask(mut c,"ZCARD z")?,":49\r\n")
+                let removed = changes(mut c)?-before
+                bcache.client.same("dirty changes while shrinking","${removed}","151")
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "ZMOVEMEMBER counts member edits and excludes key creation, deletion and compaction" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            let source = "ZADD ranked"
+            let batch = "ZMOVEMEMBER ranked existing MEMBERS 180"
+            for i in 0u64..200 {
+                std.text.push(mut source, " ${i} v${i}")
+                if i < 180 { std.text.push(mut batch, " v${i}") }
+            }
+            for (command, expected) in [
+                ("ZADD a 1 x 2 y 3 z", 3i64),
+                ("ZMOVEMEMBER a b MEMBERS 1 x", 2),
+                ("ZMOVEMEMBER a c MEMBERS 2 y z", 4),
+                ("ZADD a 1 x 2 y 3 z", 3),
+                ("ZADD b 8 y", 1),
+                ("ZMOVEMEMBER a b XX MEMBERS 3 x y z", 3),
+                ("ZMOVEMEMBER a b NX MEMBERS 3 z z missing", 2),
+                ("ZRANGE b 0 -1 WITHSCORES", 0),
+                (source, 200),
+                ("ZADD existing 0 v0", 1),
+                (batch, 359),
+                ("ZCARD ranked", 0),
+                ("ZCARD existing", 0),
+            ] {
+                let ours = changes(mut p.ours)?
+                let theirs = changes(mut p.theirs)?
+                let reply = bcache.client.ask(mut p.theirs, command)?
+                bcache.client.same(command, bcache.client.ask(mut p.ours, command)?, reply)
+                let a = changes(mut p.ours)? - ours
+                let b = changes(mut p.theirs)? - theirs
+                bcache.client.same(command, "${b}", "${expected}")
+                bcache.client.same(command, "${a}", "${expected}")
+                p.compared += 1
+            }
+        })?
+    }
+}

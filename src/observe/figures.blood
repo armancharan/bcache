@@ -1,0 +1,689 @@
+namespace bcache;
+
+// The numbers that INFO shows. Each is counted where the thing happens; here they are kept and put into words.
+
+// What the keyspace counts. found, absent: looks at keys. lapsed: keys whose time was up, and of those the ones that nobody asked for.
+// cut_short: searches for lapsed keys that ended before they had seen all. searching: the time these took, in ns. stale: how many of the
+// keys with a date had lapsed when they were looked at, as a moving average, and when that was.
+priv struct Tallies { priv found: u64, priv absent: u64, priv lapsed: u64, priv unasked: u64, priv evicted: u64, priv fields: u64, priv fields_unasked: u64, priv cut_short: u64, priv searching: u64, priv stale: f64, priv stale_at: u64 }
+// One command or subcommand. nanos: its time altogether. times: how often it took how long, see `step_of`, from its first call on.
+priv struct Runs { priv calls: u64, priv nanos: u64, priv refused: u64, priv failed: u64, priv slow: u64, priv slow_sum: u64, priv slow_most: u64, priv times: std.Vec<u64> }
+// What was counted up to a moment, in ms.
+@derive(Copy)
+priv struct Sample { priv at: u64, priv commands: u64, priv flow: bcache.net.Flow }
+// rules: by place in RULES. ended: commands that are over, of which RESETSTAT made `ignored` be forgotten. nanos: their time, without those that ran inside others.
+// words, times: errors by their first word. full: there were too many of those. events, batches, longest: input that was worked off.
+// peak: the most memory, and when. samples: the last ones, oldest first from `next`. flow: what the net counted when the current input came.
+// burnt: processor time in microseconds, of the server and of the processes it started, each as such and in the system.
+// fresh: the net should forget its longest round. round_from, round_burnt, round_written: what was counted when this round began: commands,
+// processor time, and time for the log. most_commands: the most in one round. tended, written: the time for what goes on between
+// commands, and for the log, in ns.
+// raw, base: what the net counted altogether, now and at the last RESETSTAT. passed: the last error inside a script.
+priv struct Figures {
+    // runs: the commands that ran, in the order of their first call. homes: for each rule its place in runs plus one, or 0.
+    priv runs: std.Vec<Runs>, priv homes: std.Vec<u16>, priv ended: u64, priv ignored: u64, priv nanos: u64, priv hits: u64, priv misses: u64,
+    priv errors: u64, priv words: std.SecureMap<std.Vec<u8>,u64>, priv full: bool,
+    priv batches: u64, priv turn: u64, priv turns: u64, priv piped: u64, priv peak: u64, priv peak_at: u64,
+    priv samples: std.Vec<Sample>, priv next: u64, priv flow: bcache.net.Flow, priv raw: bcache.net.Flow, priv base: bcache.net.Flow,
+    priv cut: u64, priv crowded: u64, priv slow: u64, priv slow_sum: u64, priv slow_most: u64, priv dropped: u64,
+    priv fresh: bool, priv round_from: u64, priv round_burnt: u64, priv round_written: u64, priv most_commands: u64, priv tended: u64, priv written: u64,
+    priv twins: u64, priv twin_took: u64, priv began: u64, priv run: str, priv denied: std.Vec<u64>, priv path: str, priv system: str, priv bind: str, priv process: u64, priv pid_path: str, priv burnt: std.Vec<u64>, priv passed: std.Vec<u8>, priv physical: u64, priv folder: str,
+}
+priv const WORDS: u64 = 128 // different errors that are counted
+priv const SAMPLES: u64 = 16
+priv const WATCHES: u64 = 4096 // so many watched keys are looked at one by one
+priv const TIME_STEPS: u64 = 1216 // up to some days
+priv fn no_tallies() -> Tallies { Tallies { found: 0, absent: 0, lapsed: 0, unasked: 0, evicted: 0, fields: 0, fields_unasked: 0, cut_short: 0, searching: 0, stale: 0.0, stale_at: 0 } }
+priv fn searched(mut t: Tallies, looked: u64, late: u64, cut: bool, start: u64) {
+    let end=std.perf.now_ns()
+    t.searching=t.searching+end-start
+    if cut { t.cut_short += 1 }
+    if looked == 0 { return }
+    t.stale=stale_share(t,end)*0.95+late.to_f64()/looked.to_f64()*0.05
+    t.stale_at=end
+}
+// The share fades while nothing lapses, as it does in Redis, which searches ten times a second.
+priv fn stale_share(t: Tallies, at: u64) -> f64 {
+    let times=(at-t.stale_at)/100000000
+    if times > 400 { return 0.0 }
+    let v=t.stale
+    for _ in 0..times { v *= 0.95 }
+    v
+}
+priv fn no_runs() -> Runs { Runs { calls: 0, nanos: 0, refused: 0, failed: 0, slow: 0, slow_sum: 0, slow_most: 0, times: std.Vec.new<u64>() } }
+// Where the counts of a rule are. They begin with its first call, so that an idle server does not hold all of them.
+priv fn runs_of(mut f: Figures, at: u64) -> u64 {
+    if f.homes[at] == 0 { f.runs.push(no_runs()); f.homes[at]=f.runs.len().to_u16() }
+    f.homes[at].to_u64()-1
+}
+priv fn new_figures(seed: std.crypto.SipKey) -> Figures {
+    Figures {
+        runs: std.Vec.new<Runs>(), homes: std.Vec.filled<u16>(RULE_COUNT,0), ended: 0, ignored: 0, nanos: 0, hits: 0, misses: 0, errors: 0, words: std.SecureMap.with_key<std.Vec<u8>,u64>(seed), full: false,
+        batches: 0, turn: 0, turns: 0, piped: 0, peak: 0, peak_at: 0, samples: std.Vec.new<Sample>(), next: 0, flow: bcache.net.no_flow(), raw: bcache.net.no_flow(), base: bcache.net.no_flow(), cut: 0, crowded: 0, passed: std.Vec.new<u8>(),
+        slow: 0, slow_sum: 0, slow_most: 0, dropped: 0, fresh: false, round_from: 0, round_burnt: 0, round_written: 0, most_commands: 0, tended: 0, written: 0, twins: 0, twin_took: 0, began: 0, run: "", denied: std.Vec.filled<u64>(6,0), path: "", system: "", bind: "", process: 0, pid_path: "", burnt: std.Vec.filled<u64>(4,0), physical: 0, folder: "",
+    }
+}
+// CONFIG RESETSTAT. The peak of memory and the refusals of access control stay, as in Redis.
+priv fn reset_figures(mut s: State) {
+    for i in 0..RULE_COUNT { s.f.homes[i]=0 }
+    s.f.runs=std.Vec.new<Runs>()
+    s.k.tallies=no_tallies()
+    s.k.over_time=0
+    s.k.over_since=0
+    s.f.ignored=s.f.ended; s.f.nanos=0; s.f.hits=0; s.f.misses=0
+    s.f.errors=0; s.f.words.clear(); s.f.full=false
+    s.f.batches=0; s.f.turns=0; s.f.piped=0
+    s.f.base=s.f.raw
+    s.f.samples.clear(); s.f.next=0; s.f.flow=bcache.net.since(s.f.raw,s.f.base)
+    s.snap.count=0; s.snap.misses=0; s.snap.checked=0; s.copy.count=0; s.copy.failures=0
+    s.f.fresh=true; s.f.most_commands=0; s.f.tended=0; s.f.written=0; s.f.round_written=0; s.o.starved=0; s.o.starved_rounds=0
+    s.f.slow=0; s.f.slow_sum=0; s.f.slow_most=0; s.f.dropped=0; s.f.cut=0; s.f.crowded=0; s.f.twins=0; s.f.twin_took=0
+}
+
+// ---- counting
+
+// Which step of the histogram a time in nanoseconds belongs to: 64 steps of 1, then 32 for each doubling.
+priv fn step_of(t: u64) -> u64 {
+    if t < 64 { return t }
+    let shift=58-t.leading_zeros()
+    let i=shift*32+(t>>shift)
+    if i < TIME_STEPS { i } else { TIME_STEPS-1 }
+}
+// The longest time in a step.
+priv fn end_of(i: u64) -> u64 { if i < 64 { i } else { let shift=i/32-1; ((i%32+33)<<shift)-1 } }
+priv fn add_run(mut s: State, at: u64, took: u64) {
+    s.f.ended += 1
+    if !s.l.inside && !s.tx.whole { s.f.nanos += took }
+    let timed=s.o.timed
+    let h=runs_of(mut s.f,at)
+    add_call(mut s.f.runs[h],took,timed)
+}
+priv fn add_call(mut r: Runs, took: u64, timed: bool) {
+    r.calls += 1
+    r.nanos += took
+    if !timed { return }
+    // As long as the longest time needs, since most commands are always fast.
+    let i=step_of(took)
+    while r.times.len() <= i { r.times.push(0) }
+    r.times[i] += 1
+}
+// The most memory so far, looked at after every command.
+priv fn new_peak(mut s: State) { s.f.peak=s.k.used; s.f.peak_at=s.k.wall }
+// The rest of what breaks the protocol is not a command.
+priv fn add_wrong(mut s: State) { s.f.piped += 1; add_error(mut s,b"-ERR ") }
+priv fn add_slow(mut s: State, at: u64, us: u64) {
+    s.f.slow += 1
+    s.f.slow_sum += us
+    if us > s.f.slow_most { s.f.slow_most=us }
+    let h=runs_of(mut s.f,at)
+    s.f.runs[h].slow += 1
+    s.f.runs[h].slow_sum += us
+    if us > s.f.runs[h].slow_most { s.f.runs[h].slow_most=us }
+}
+// An error reply, from its first byte on.
+priv fn add_error(mut s: State, r: [u8]) {
+    s.f.errors += 1
+    if s.f.full { return }
+    let end=r.find_byte(1,if r.len() < 32 { r.len() } else { 32 },32)
+    let word=if end < 32 && end < r.len() { owned(r[1..end]) } else { owned(b"ERR") }
+    let had=s.f.words.get_cloned(word) ?? 0
+    if had == 0 && s.f.words.len() >= WORDS { s.f.words.clear(); s.f.full=true; let _ = s.f.words.insert(owned(b"ERRORSTATS_DISABLED"),1); return }
+    let _ = s.f.words.insert(move word,had+1)
+}
+// A script may pass this error through. Keep at most the first 256 bytes of its first line.
+priv fn remember_error(mut f: Figures, reply: [u8]) {
+    let end = reply.find_byte(0, reply.len(), 13)
+    f.passed.push_bytes(reply[0..std.num.min(end, 256)])
+}
+
+// A command answered with an error. before: what `ended` was: when it is the same, the command was refused before it ran.
+priv fn add_fault(mut s: State, r: [u8], d: [u8], a: std.Vec<u64>, n: u64, before: u64) {
+    let .Some(x) = command_in(s,arg(d,a,0)) else { add_error(mut s,r); return }
+    // An error that a script only passes on was counted where it arose.
+    if !x.scripts || s.f.passed.len() == 0 || !r.starts_with(s.f.passed) { add_error(mut s,r) }
+    s.f.passed.clear()
+    if s.l.inside { remember_error(mut s.f, r) }
+    let at=near_rule(s,x,d,a,n)
+    if at == NONE { return }
+    if s.f.ended == before { add_refused(mut s,at) } else { add_failed(mut s,at) }
+}
+priv fn add_refused(mut s: State, at: u64) { let h=runs_of(mut s.f,at); s.f.runs[h].refused += 1 }
+priv fn add_failed(mut s: State, at: u64) { let h=runs_of(mut s.f,at); s.f.runs[h].failed += 1 }
+// A command that made another one fail counts as failed too, as in Redis.
+priv fn blame(mut s: State, name: [u8]) { let at=rule_at(s.who.rules,name); if at != NONE { add_failed(mut s,at) } }
+// A script asked for a command that may not run. why: the error, perhaps without its first word.
+priv fn add_barred(mut s: State, why: [u8], d: [u8], a: std.Vec<u64>, n: u64) {
+    let r=std.bytes.Bytes.new()
+    if why.len() == 0 || why[0] != 45 { r.push_str("-ERR ") }
+    r.push_bytes(why)
+    add_error(mut s,r.view_of())
+    s.f.passed.clear()
+    remember_error(mut s.f, r.view_of())
+    let .Some(x) = command_in(s,arg(d,a,0)) else { return }
+    let at=near_rule(s,x,d,a,n)
+    if at != NONE { add_refused(mut s,at) }
+}
+// Where RULES has the command or its subcommand, whatever the number of its words. NONE for an unknown subcommand.
+priv fn near_rule(s: State, x: Spec, d: [u8], a: std.Vec<u64>, n: u64) -> u64 {
+    let at=s.who.places[x.id]
+    if at == NONE || x.hidden { return NONE }
+    let end=s.who.rules.ends[at]
+    if end == at+1 || n < 2 { return at }
+    let rule = sub_rule(s.who.rules, at, arg(d,a,1))
+    if rule == NONE || server_only(s.who.rules.all[rule].0) { return NONE }
+    rule
+}
+// Which commands count whether they find their keys, see `looks` in Spec.
+priv fn looks_of(name: str) -> u8 {
+    match name {
+        "set" | "bitfield" | "delex" | "bless" => 2,
+        "object" | "xreadgroup" => 1,
+        _ => if counts_misses(name,b"",std.Vec.new<u64>(),0) { 1 } else { 0 },
+    }
+}
+priv fn add_looks(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, found: u64, absent: u64) {
+    if found+absent == 0 || (x.looks == 2 && !counts_misses(name,d,a,n)) { return }
+    s.f.hits += found
+    s.f.misses += absent
+}
+priv fn most_in_round(mut s: State) { if s.f.ended-s.f.round_from > s.f.most_commands { s.f.most_commands=s.f.ended-s.f.round_from } }
+// Before a client's input is worked off. inner: another server of the cluster sent it.
+priv fn add_batch(mut s: State, raw: bcache.net.Flow, now: u64) needs { bcache.net.Mac, std.os.Libc } {
+    let flow=bcache.net.since(raw,s.f.base)
+    s.f.raw=raw
+    s.f.flow=flow
+    s.f.batches += 1
+    if raw.rounds != s.f.turn {
+        s.f.turn=raw.rounds
+        s.f.turns += 1
+        starved_round(mut s,raw.took/1000,(s.f.written-s.f.round_written)/1000)
+        most_in_round(mut s)
+        s.f.round_from=s.f.ended
+        s.f.round_written=s.f.written
+    }
+    if s.k.used > s.f.peak { new_peak(mut s) }
+    let n=s.f.samples.len()
+    if n > 0 && now < s.f.samples[(s.f.next+SAMPLES-1)%SAMPLES].at+100 { return }
+    let (user,system)=bcache.net.burnt()
+    let (twin_user,twin_system)=bcache.net.burnt_by_children()
+    s.f.burnt[0]=user; s.f.burnt[1]=system; s.f.burnt[2]=twin_user; s.f.burnt[3]=twin_system
+    let x=Sample { at: now, commands: s.f.ended, flow }
+    if n < SAMPLES { s.f.samples.push(x); s.f.next=(n+1)%SAMPLES } else { let i=s.f.next; s.f.samples[i]=x; s.f.next=(i+1)%SAMPLES }
+}
+// The sample that rates are measured from: the oldest one of the last 1.6 seconds, or the newest of all.
+priv fn base_sample(s: State, now: u64) -> Sample {
+    let n=s.f.samples.len()
+    let best=Sample { at: now, commands: s.f.ended, flow: s.f.flow }
+    for i in 0..n {
+        let x=s.f.samples[(s.f.next+SAMPLES-1-i%SAMPLES+SAMPLES)%SAMPLES%n]
+        if i > 0 && x.at+100*SAMPLES < now { break }
+        best=x
+    }
+    best
+}
+
+// ---- words
+
+// A fraction with two places, rounded.
+priv fn hundredths(mut t: std.bytes.Bytes, a: u64, b: u64) {
+    // Very large numbers lose their last digits rather than overflow.
+    if a > 9000000000000000 || b > 9000000000000000 { hundredths(mut t,a/1024,b/1024); return }
+    let v=if b == 0 { 0 } else { (a*200+b)/(2*b) }
+    t.push_u64(v/100)
+    let rest=v%100
+    t.push_str(if rest < 10 { ".0" } else { "." })
+    t.push_u64(rest)
+}
+priv fn fraction(mut t: std.bytes.Bytes, name: str, a: u64, b: u64, tail: str) { t.push_str(name); t.push_str(":"); hundredths(mut t,a,b); t.push_str(tail); t.push_str("\r\n") }
+priv fn line_text(mut t: std.bytes.Bytes, name: str, v: str) { t.push_str(name); t.push_str(":"); t.push_str(v); t.push_str("\r\n") }
+priv fn human(mut t: std.bytes.Bytes, name: str, v: u64) {
+    t.push_str(name); t.push_str(":")
+    if v < 1024 { t.push_u64(v); t.push_str("B\r\n"); return }
+    let unit=1024u64
+    let i=0u64
+    while i < 4 && v/1024 >= unit { unit *= 1024; i += 1 }
+    hundredths(mut t,v,unit)
+    t.push_str(match i { 0 => "K", 1 => "M", 2 => "G", 3 => "T", _ => "P" })
+    t.push_str("\r\n")
+}
+priv fn seconds(mut t: std.bytes.Bytes, name: str, us: u64) {
+    t.push_str(name); t.push_str(":"); t.push_u64(us/1000000); t.push_str(".")
+    let rest=us%1000000
+    let digits: u64 = 100000
+    while digits > 1 && rest < digits { t.push_str("0"); digits=digits/10 }
+    t.push_u64(rest); t.push_str("\r\n")
+}
+priv fn thousandths(mut t: std.bytes.Bytes, v: u64) {
+    t.push_u64(v/1000); t.push_str(if v%1000 < 10 { ".00" } else if v%1000 < 100 { ".0" } else { "." }); t.push_u64(v%1000)
+}
+
+// ---- sections
+
+priv const SECTIONS: [str; 18] = ["server","clients","memory","persistence","threads","stats","replication","cpu","hotkeys","modules","commandstats","errorstats","latencystats","cluster","keyspace","keysizes","streams","debug"]
+priv fn wanted(d: [u8], a: std.Vec<u64>, n: u64, section: str) -> bool {
+    let usual=section != "commandstats" && section != "latencystats" && section != "keysizes" && section != "streams" && section != "debug"
+    for i in 1..n {
+        let o=arg(d,a,i)
+        if eq(o,section) || (usual && eq(o,"default")) || (section != "debug" && (eq(o,"all") || eq(o,"everything"))) || (section == "modules" && eq(o,"module_list")) { return true }
+    }
+    n == 1 && usual
+}
+priv fn info(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    reclaim(mut s.k,now)
+    let t=std.bytes.Bytes.with_capacity(4096)
+    for x in SECTIONS {
+        if !wanted(d,a,n,x) { continue }
+        if t.len() > 0 { t.push_str("\r\n") }
+        t.push_str("# "); if x == "cpu" { t.push_str("CPU") } else { t.push_byte(x.byte(0)-32); t.push_str(x[1..x.len]) }; t.push_str("\r\n")
+        match x {
+            "server" => server_info(s,mut t,now),
+            "clients" => clients_info(s,mut t,now),
+            "memory" => memory_info(s,mut t),
+            "persistence" => save_info(s,mut t),
+            "stats" => stats_info(s,mut t,now),
+            "replication" => replication_info(s,mut t),
+            "threads" => { t.push_str("io_thread_0:clients="); t.push_u64(s.present); t.push_str(",reads="); t.push_u64(s.f.flow.reads); t.push_str(",writes="); t.push_u64(s.f.flow.writes); t.push_str("\r\n") }
+            "cpu" => {
+                seconds(mut t,"used_cpu_sys",s.f.burnt[1]); seconds(mut t,"used_cpu_user",s.f.burnt[0])
+                seconds(mut t,"used_cpu_sys_children",s.f.burnt[3]); seconds(mut t,"used_cpu_user_children",s.f.burnt[2])
+                // Redis tells its main thread apart on Linux only. Here one thread does everything.
+                if std.os.linux() { seconds(mut t,"used_cpu_sys_main_thread",s.f.burnt[1]); seconds(mut t,"used_cpu_user_main_thread",s.f.burnt[0]) }
+            }
+            "hotkeys" => if s.o.hot.kept { line_of(mut t,"hotkeys-tracking-active",if s.o.hot.on { 1 } else { 0 }); line_of(mut t,"hotkeys-cmd-cpu-time",s.o.hot.times[2]/1000) },
+            "commandstats" => commands_info(s,mut t),
+            "errorstats" => errors_info(s,mut t),
+            "latencystats" => latency_info(s,mut t),
+            "cluster" => line_of(mut t,"cluster_enabled",if s.c.on { 1 } else { 0 }),
+            "keyspace" => keys_info(s,mut t,now),
+            "keysizes" => sizes_info(mut s,mut t),
+            "streams" => streams_info(mut s,mut t),
+            "debug" => {
+                line_of(mut t,"eventloop_duration_aof_sum",s.f.written/1000)
+                line_of(mut t,"eventloop_duration_cron_sum",s.f.tended/1000)
+                line_of(mut t,"eventloop_duration_max",s.f.flow.longest/1000)
+                line_of(mut t,"eventloop_cmd_per_cycle_max",s.f.most_commands)
+                // The allocator of the system says nothing about its parts, and Lua has none of its own.
+                for x in ["allocated","active","resident","frag_bytes"] { line_of(mut t,"allocator_${x}_lua",0) }
+            }
+            _ => (),
+        }
+    }
+    verbatim(mut out,s.client.proto,t)
+}
+priv fn server_info(s: State, mut t: std.bytes.Bytes, now: u64) {
+    t.push_str("server_name:bcache\r\n")
+    line_text(mut t,"bcache_version",VERSION)
+    // Libraries look here for what a server can do.
+    line_text(mut t,"redis_version",REDIS_VERSION)
+    line_text(mut t,"redis_mode",if s.c.on { "cluster" } else { "standalone" })
+    line_text(mut t,"os",s.f.system)
+    line_of(mut t,"arch_bits",64)
+    line_text(mut t,"monotonic_clock","POSIX clock_gettime")
+    line_text(mut t,"multiplexing_api",if std.os.linux() { "poll" } else { "kqueue" })
+    line_text(mut t,"gcc_version","0.0.0")
+    line_of(mut t,"process_id",s.f.process)
+    line_text(mut t,"process_supervised","no")
+    line_text(mut t,"run_id",s.f.run)
+    line_of(mut t,"tcp_port",if s.r.own > 0 { s.r.own } else { knob(s,"tls-port") })
+    line_of(mut t,"server_time_usec",s.k.wall)
+    let up=if s.f.began == 0 || now < s.f.began { 0 } else { (now-s.f.began)/1000 }
+    line_of(mut t,"uptime_in_seconds",up)
+    line_of(mut t,"uptime_in_days",up/86400)
+    // Nothing here runs by the clock, so the number that was set stands for both.
+    line_text(mut t,"hz",knob_text(s,row_of("hz")))
+    line_text(mut t,"configured_hz",knob_text(s,row_of("hz")))
+    line_of(mut t,"lru_clock",s.k.wall/1000000%16777216)
+    line_text(mut t,"executable",s.f.path)
+    line_text(mut t,"config_file",s.g.file)
+    line_of(mut t,"io_threads_active",0)
+    if s.z.ends_by is .Some(until) { line_of(mut t,"shutdown_in_milliseconds",if until > now { until-now } else { 0 }) }
+    line_of(mut t,"loading",if s.z.filling.on { 1 } else { 0 })
+    if s.r.own > 0 {
+        t.push_str("listener0:name=tcp")
+        for at in std.text.split(s.f.bind," ") { if at != "" { t.push_str(",bind="); t.push_str(at) } }
+        t.push_str(",port="); t.push_u64(s.r.own); t.push_str("\r\n")
+    }
+    let sealed=knob(s,"tls-port")
+    if sealed > 0 {
+        t.push_str("listener1:name=tls")
+        for at in std.text.split(s.f.bind," ") { if at != "" { t.push_str(",bind="); t.push_str(at) } }
+        t.push_str(",port="); t.push_u64(sealed); t.push_str("\r\n")
+    }
+    let path=knob_text(s,row_of("unixsocket"))
+    if path != "" { t.push_str("listener${if sealed > 0 { 2u64 } else { 1 }}:name=unix,bind="); t.push_str(path); t.push_str("\r\n") }
+}
+priv fn watched_names(s: Keyspace) -> u64 { let v=s.watched.len(); for x in s.others { v += x.watched.len() }; v }
+priv struct WatchCounts { clients: u64, keys: u64 }
+
+priv fn watch_counts(s: State) -> WatchCounts {
+    let watching=0u64
+    // A client whose watched key has changed watches nothing any more: its EXEC is lost already.
+    let names=std.SecureMap.with_key<std.Vec<u8>,bool>(s.k.seed)
+    let all=0u64
+    for x in s.tx.sessions { all += x.watches.len() }
+    // With many keys that would take too long, so then the lost ones count too.
+    let exact=all <= WATCHES
+    for i in 0..s.tx.sessions.len() {
+        if s.tx.sessions[i].watches.len() == 0 || (exact && moved_on(s,i)) { continue }
+        watching += 1
+        if !exact { continue }
+        for w in s.tx.sessions[i].watches { let k=std.bytes.Bytes.new(); k.push_u64(w.db); k.push_str(" "); k.push_bytes(w.key.view_of()); let _ = names.put(owned(k.view_of()),true) }
+    }
+    WatchCounts { clients: watching, keys: if exact { names.len() } else { watched_names(s.k) } }
+}
+
+priv fn clients_info(s: State, mut t: std.bytes.Bytes, now: u64) {
+    let others=s.f.flow.inner
+    for x in s.r.peers { if x.step != Step.Greeting { others += 1 } }
+    line_of(mut t,"connected_clients",if s.present > others { s.present-others } else { 0 })
+    line_of(mut t,"active_clients",bcache.net.lively(s.f.flow,now))
+    line_of(mut t,"cluster_connections",s.f.flow.inner)
+    line_of(mut t,"maxclients",s.most)
+    line_of(mut t,"client_recent_max_input_buffer",s.f.flow.most_in)
+    line_of(mut t,"client_recent_max_output_buffer",s.f.flow.most_out)
+    line_of(mut t,"blocked_clients",s.b.live+s.f.flow.waiting)
+    line_of(mut t,"tracking_clients",s.t.on.len())
+    let listening=0u64
+    for x in s.p.clients { if x.id != 0 && (x.names[0].len() > 0 || x.names[1].len() > 0 || x.names[2].len() > 0) { listening += 1 } }
+    line_of(mut t,"pubsub_clients",listening)
+    let watches = watch_counts(s)
+    line_of(mut t,"watching_clients",watches.clients)
+    let timed=0u64
+    for x in s.b.waits { if x.id != 0 && x.until != 0 && x.until != NONE { timed += 1 } }
+    line_of(mut t,"clients_in_timeout_table",timed)
+    line_of(mut t,"total_watched_keys",watches.keys)
+    // One name can stand in a line for each kind of key.
+    let names=std.SecureMap.with_key<std.Vec<u8>, bool>(s.k.seed)
+    for q in s.b.lines.keys_view() { let k=std.Vec.new<u8>(); for i in 1..q.len() { k.push(q[i]) }; let _ = names.put(k,true) }
+    line_of(mut t,"total_blocking_keys",names.len())
+    // Those that also wake a client when the key goes away.
+    let gone=std.SecureMap.with_key<std.Vec<u8>, bool>(s.k.seed)
+    for x in s.b.waits { if x.id != 0 && x.lone { for q in x.queues { let _ = gone.put(q.clone(),true) } } }
+    line_of(mut t,"total_blocking_keys_on_nokey",gone.len())
+}
+priv fn memory_info(s: State, mut t: std.bytes.Bytes) needs { Lua, Outside } {
+    let peak=if s.k.used > s.f.peak { s.k.used } else { s.f.peak }
+    let real=std.perf.rss_bytes() ?? 0
+    line_of(mut t,"used_memory",s.k.used)
+    human(mut t,"used_memory_human",s.k.used)
+    line_of(mut t,"used_memory_rss",real)
+    human(mut t,"used_memory_rss_human",real)
+    line_of(mut t,"used_memory_peak",peak)
+    human(mut t,"used_memory_peak_human",peak)
+    line_of(mut t,"used_memory_peak_time",if peak == s.k.used { s.k.wall/1000000 } else { s.f.peak_at/1000000 })
+    fraction(mut t,"used_memory_peak_perc",s.k.used*100,peak,"%")
+    let aside=overhead(s.k)
+    line_of(mut t,"used_memory_overhead",aside)
+    // The count begins with nothing.
+    line_of(mut t,"used_memory_startup",0)
+    line_of(mut t,"used_memory_dataset",s.k.used-aside)
+    fraction(mut t,"used_memory_dataset_perc",(s.k.used-aside)*100,if s.k.used == 0 { 1 } else { s.k.used },"%")
+    // The allocator of the system gives no figures. Redis shows the same in their place when it is built with that one.
+    line_of(mut t,"allocator_allocated",s.k.used)
+    line_of(mut t,"allocator_active",real)
+    line_of(mut t,"allocator_resident",real)
+    line_of(mut t,"allocator_muzzy",0)
+    line_of(mut t,"total_system_memory",s.f.physical)
+    human(mut t,"total_system_memory_human",s.f.physical)
+    script_info(s,mut t)
+    let most=if s.k.limit == NONE { 0 } else { s.k.limit }
+    line_of(mut t,"maxmemory",most)
+    human(mut t,"maxmemory_human",most)
+    line_text(mut t,"maxmemory_policy",policy_name(s.k))
+    fraction(mut t,"allocator_frag_ratio",1,1,"")
+    line_of(mut t,"allocator_frag_bytes",0)
+    fraction(mut t,"allocator_rss_ratio",1,1,"")
+    line_of(mut t,"allocator_rss_bytes",0)
+    fraction(mut t,"rss_overhead_ratio",1,1,"")
+    line_of(mut t,"rss_overhead_bytes",0)
+    fraction(mut t,"mem_fragmentation_ratio",real,s.k.used,"")
+    if real < s.k.used { t.push_str("mem_fragmentation_bytes:-"); t.push_u64(s.k.used-real); t.push_str("\r\n") } else { line_of(mut t,"mem_fragmentation_bytes",real-s.k.used) }
+    // What waits for followers and the log is never part of used_memory.
+    line_of(mut t,"mem_not_counted_for_evict",0)
+    let (clients,followers)=(s.f.flow.client_load,s.f.flow.follower_load)
+    line_of(mut t,"mem_replication_backlog",s.r.ring.cap())
+    let mine_=s.c.tasks.len() > 0 && s.c.tasks[0].takes
+    line_of(mut t,"mem_cluster_slot_migration_output_buffer",0)
+    line_of(mut t,"mem_cluster_slot_migration_input_buffer",if mine_ { s.c.tasks[0].inbox.buf.cap() } else { 0 })
+    line_of(mut t,"mem_cluster_slot_migration_input_buffer_peak",if mine_ && s.c.tasks[0].inbox.peak > s.c.peak { s.c.tasks[0].inbox.peak } else { s.c.peak })
+    line_of(mut t,"mem_total_replication_buffers",s.r.ring.cap()+followers)
+    // What a leader sends during a whole copy waits in the connection that brings the copy, and is held nowhere else.
+    line_of(mut t,"mem_replica_full_sync_buffer",0)
+    line_of(mut t,"mem_cluster_links",s.f.flow.inner_load)
+    line_of(mut t,"mem_clients_slaves",followers)
+    line_of(mut t,"mem_clients_normal",clients)
+    // Every reply is a copy, so none keeps a value that others use too.
+    line_of(mut t,"mem_clients_normal_shared",0)
+    line_of(mut t,"mem_clients_normal_unshared",0)
+    line_of(mut t,"mem_aof_buffer",s.save.held.len()+s.fx.out.len()-s.save.told)
+    line_of(mut t,"used_memory_hash_templates",0)
+    line_text(mut t,"mem_allocator","libc")
+    line_of(mut t,"mem_overhead_db_hashtable_rehashing",rehashing(s.k))
+    line_of(mut t,"active_defrag_running",0)
+    line_of(mut t,"lazyfree_pending_objects",0)
+    line_of(mut t,"lazyfreed_objects",0)
+}
+priv fn stats_info(s: State, mut t: std.bytes.Bytes, now: u64) {
+    let f=s.f.flow
+    let b=base_sample(s,now)
+    // What came just now makes no rate yet.
+    if now < b.at+100 { b=Sample { at: now, commands: s.f.ended, flow: f } }
+    let gap=if now > b.at { now-b.at } else { 1 }
+    line_of(mut t,"total_connections_received",f.came)
+    line_of(mut t,"total_commands_processed",s.f.ended-s.f.ignored)
+    line_of(mut t,"instantaneous_ops_per_sec",(s.f.ended-b.commands)*1000/gap)
+    line_of(mut t,"total_net_input_bytes",f.input)
+    line_of(mut t,"total_net_output_bytes",f.output)
+    line_of(mut t,"total_net_repl_input_bytes",f.copied_in)
+    line_of(mut t,"total_net_repl_output_bytes",f.copied_out)
+    fraction(mut t,"instantaneous_input_kbps",(f.input-b.flow.input)*1000,gap*1024,"")
+    fraction(mut t,"instantaneous_output_kbps",(f.output-b.flow.output)*1000,gap*1024,"")
+    fraction(mut t,"instantaneous_input_repl_kbps",(f.copied_in-b.flow.copied_in)*1000,gap*1024,"")
+    fraction(mut t,"instantaneous_output_repl_kbps",(f.copied_out-b.flow.copied_out)*1000,gap*1024,"")
+    line_of(mut t,"rejected_connections",f.refused)
+    line_of(mut t,"sync_full",s.r.fulls)
+    line_of(mut t,"sync_partial_ok",s.r.parts)
+    line_of(mut t,"sync_partial_err",s.r.refused)
+    line_of(mut t,"expired_subkeys",s.k.tallies.fields)
+    line_of(mut t,"expired_subkeys_active",s.k.tallies.fields_unasked)
+    line_of(mut t,"expired_keys",s.k.tallies.lapsed)
+    line_of(mut t,"expired_keys_active",s.k.tallies.unasked)
+    fraction(mut t,"expired_stale_perc",(stale_share(s.k.tallies,std.perf.now_ns())*1000000.0).to_u64(),10000,"")
+    line_of(mut t,"expired_time_cap_reached_count",s.k.tallies.cut_short)
+    line_of(mut t,"expire_cycle_cpu_milliseconds",s.k.tallies.searching/1000000)
+    line_of(mut t,"evicted_keys",s.k.tallies.evicted)
+    line_of(mut t,"blessed_keys",blessings(s.k))
+    line_of(mut t,"evicted_clients",s.f.crowded)
+    line_of(mut t,"evicted_scripts",s.f.dropped)
+    let over=if s.k.over_since == 0 { 0 } else { std.perf.now_ns()-s.k.over_since }
+    line_of(mut t,"total_eviction_exceeded_time",(s.k.over_time+over)/1000000)
+    line_of(mut t,"current_eviction_exceeded_time",over/1000000)
+    line_of(mut t,"keyspace_hits",s.f.hits)
+    line_of(mut t,"keyspace_misses",s.f.misses)
+    line_of(mut t,"pubsub_channels",s.p.lines[0].len())
+    line_of(mut t,"pubsub_patterns",s.p.lines[1].len())
+    line_of(mut t,"pubsubshard_channels",s.p.lines[2].len())
+    line_of(mut t,"latest_fork_usec",s.f.twin_took)
+    line_of(mut t,"total_forks",s.f.twins)
+    line_of(mut t,"migrate_cached_sockets",0)
+    line_of(mut t,"slave_expires_tracked_keys",s.r.lent.len())
+    line_of(mut t,"active_defrag_hits",0)
+    line_of(mut t,"active_defrag_misses",0)
+    line_of(mut t,"active_defrag_key_hits",0)
+    line_of(mut t,"active_defrag_key_misses",0)
+    line_of(mut t,"total_active_defrag_time",0)
+    line_of(mut t,"current_active_defrag_time",0)
+    line_of(mut t,"tracking_total_keys",s.t.keys.len())
+    line_of(mut t,"tracking_total_items",s.t.items)
+    line_of(mut t,"tracking_total_prefixes",s.t.casts.len())
+    line_of(mut t,"unexpected_error_replies",s.r.refusals)
+    line_of(mut t,"total_error_replies",s.f.errors)
+    line_of(mut t,"hash_templates",0)
+    line_of(mut t,"hash_template_keys",0)
+    line_of(mut t,"dump_payload_sanitizations",s.snap.checked)
+    line_of(mut t,"total_reads_processed",f.reads)
+    line_of(mut t,"total_writes_processed",f.writes)
+    line_of(mut t,"io_threaded_reads_processed",0)
+    line_of(mut t,"io_threaded_writes_processed",0)
+    line_of(mut t,"io_threaded_total_prefetch_batches",0)
+    line_of(mut t,"io_threaded_total_prefetch_entries",0)
+    line_of(mut t,"client_query_buffer_limit_disconnections",f.swollen)
+    line_of(mut t,"client_output_buffer_limit_disconnections",s.f.cut)
+    line_of(mut t,"reply_buffer_shrinks",f.shrunk)
+    line_of(mut t,"reply_buffer_expands",f.grown)
+    line_of(mut t,"eventloop_cycles",f.rounds)
+    line_of(mut t,"eventloop_duration_sum",f.worked/1000)
+    line_of(mut t,"instantaneous_eventloop_cycles_per_sec",(f.rounds-b.flow.rounds)*1000/gap)
+    line_of(mut t,"instantaneous_eventloop_duration_usec",if f.rounds == b.flow.rounds { 0 } else { (f.worked-b.flow.worked)/1000/(f.rounds-b.flow.rounds) })
+    line_of(mut t,"eventloop_cycles_with_clients_processing",s.f.turns)
+    line_of(mut t,"eventloop_duration_cmd_sum",s.f.nanos/1000)
+    line_of(mut t,"total_client_processing_events",s.f.batches)
+    line_of(mut t,"avg_pipeline_length_sum",s.f.piped)
+    line_of(mut t,"avg_pipeline_length_cnt",s.f.batches)
+    fraction(mut t,"avg_pipeline_length",s.f.piped,s.f.batches,"")
+    line_of(mut t,"slowlog_commands_count",s.f.slow)
+    fraction(mut t,"slowlog_commands_time_ms_max",s.f.slow_most,1000,"")
+    fraction(mut t,"slowlog_commands_time_ms_sum",s.f.slow_sum,1000,"")
+    line_of(mut t,"slow_command_off_cpu_events",s.o.starved)
+    line_of(mut t,"eventloop_off_cpu_events",s.o.starved_rounds)
+    line_of(mut t,"acl_access_denied_auth",s.f.denied[BAD_LOGIN])
+    line_of(mut t,"acl_access_denied_cmd",s.f.denied[BAD_COMMAND])
+    line_of(mut t,"acl_access_denied_key",s.f.denied[BAD_KEY])
+    line_of(mut t,"acl_access_denied_channel",s.f.denied[BAD_CHANNEL])
+    line_of(mut t,"acl_access_denied_tls_cert",s.f.denied[BAD_CERTIFICATE])
+}
+priv fn commands_info(s: State, mut t: std.bytes.Bytes) {
+    for i in 0..RULE_COUNT {
+        if s.f.homes[i] == 0 { continue }
+        let x=s.f.runs[s.f.homes[i].to_u64()-1]
+        if x.calls+x.refused+x.failed == 0 { continue }
+        t.push_str("cmdstat_"); t.push_str(shown_name(s.who.rules.all[i].0))
+        t.push_str(":calls="); t.push_u64(x.calls); t.push_str(",usec="); t.push_u64(x.nanos/1000)
+        t.push_str(",usec_per_call="); hundredths(mut t,x.nanos,x.calls*1000)
+        t.push_str(",rejected_calls="); t.push_u64(x.refused); t.push_str(",failed_calls="); t.push_u64(x.failed)
+        if x.slow > 0 { t.push_str(",slowlog_count="); t.push_u64(x.slow); t.push_str(",slowlog_time_ms_sum="); hundredths(mut t,x.slow_sum,1000); t.push_str(",slowlog_time_ms_max="); hundredths(mut t,x.slow_most,1000) }
+        t.push_str("\r\n")
+    }
+}
+priv fn errors_info(s: State, mut t: std.bytes.Bytes) {
+    let names=std.Vec.new<std.Vec<u8>>()
+    for w in s.f.words.keys_view() { names.push(w.clone()) }
+    names.sort()
+    for w in names {
+        t.push_str("errorstat_")
+        // These would break the line.
+        for c in w { t.push_byte(if c == 35 || c == 58 || c == 10 || c == 13 { 95 } else { c }) }
+        t.push_str(":count="); t.push_u64(s.f.words.get_cloned(w) ?? 0); t.push_str("\r\n")
+    }
+}
+priv fn latency_info(s: State, mut t: std.bytes.Bytes) {
+    if !s.o.timed { return }
+    for i in 0..RULE_COUNT {
+        if s.f.homes[i] == 0 { continue }
+        let h=s.f.homes[i].to_u64()-1
+        let all=0u64
+        for v in s.f.runs[h].times { all += v }
+        if all == 0 { continue }
+        t.push_str("latency_percentiles_usec_"); t.push_str(shown_name(s.who.rules.all[i].0)); t.push_str(":")
+        for j in 0..s.x.shares.len() {
+            let share=s.x.shares[j]
+            if j > 0 { t.push_str(",") }
+            t.push_str("p"); t.push_str(show_share(share)); t.push_str("="); thousandths(mut t,time_at(s.f.runs[h],all,share))
+        }
+        t.push_str("\r\n")
+    }
+}
+// The time in nanoseconds that so many of a hundred calls stayed within.
+priv fn time_at(x: Runs, all: u64, share: f64) -> u64 {
+    let part=(share/100.0*all.to_f64()+0.5).floor().to_u64()
+    let want=if part == 0 { 1 } else { part }
+    let sum=0u64
+    for i in 0..x.times.len() { sum += x.times[i]; if sum >= want { return end_of(i) } }
+    0
+}
+priv fn keys_info(s: State, mut t: std.bytes.Bytes, now: u64) {
+    for i in 0..shelves(s.k) {
+        let all=rows_in(s.k,i)
+        if all == 0 || (s.c.on && i > 0) { continue }
+        let open=i == s.k.db || s.k.others.len() == 0
+        let dated=if open { s.k.cache.dated } else { s.k.others[i].cache.dated }
+        let mean=if dated == 0 { 0 } else { (if open { s.k.cache.dues } else { s.k.others[i].cache.dues })/dated }
+        t.push_str("db"); t.push_u64(i); t.push_str(":keys="); t.push_u64(all)
+        t.push_str(",expires="); t.push_u64(dated)
+        t.push_str(",avg_ttl="); t.push_u64(if mean > now { mean-now } else { 0 })
+        t.push_str(",subexpiry="); t.push_u64(if open { dated_hashes(s.k.dates) } else { dated_hashes(s.k.others[i].dates) })
+        t.push_str("\r\n")
+    }
+}
+priv const MEMORY_KINDS: [(str,u8); 5] = [("lists_sizes",LIST),("sets_sizes",SET),("zsets_sizes",ZSET),("hashes_sizes",HASH),("streams_sizes",STREAM)]
+priv const SIZE_KINDS: [(str,u8); 7] = [("strings_sizes",TEXT),("lists_items",LIST),("sets_items",SET),("zsets_items",ZSET),("hashes_items",HASH),("streams_items",STREAM),("bitmaps_sizes",BITMAP)]
+// How many keys of each kind are how long: in steps that double.
+priv const HISTOGRAM_WIDTH: u64 = 61
+
+priv fn sizes_info(mut s: State, mut t: std.bytes.Bytes) {
+    let by_memory=says_yes(s,"key-memory-histograms")
+    let home=s.k.db
+    for db in 0..shelves(s.k) {
+        if rows_in(s.k,db) == 0 { continue }
+        turn_to(mut s.k,db)
+        let bins=std.Vec.filled<u64>(9*HISTOGRAM_WIDTH,0)
+        let heavy=std.Vec.filled<u64>(if by_memory { 9*HISTOGRAM_WIDTH } else { 0 },0)
+        for i in 0..s.k.cache.rows.len() {
+            let size=size_of(s.k,i)
+            let at=kind(s.k,i).to_u64()*HISTOGRAM_WIDTH+step_for(size)
+            bins[at] += 1
+            if by_memory { let j=kind(s.k,i).to_u64()*HISTOGRAM_WIDTH+step_for(weight(s.k,i)); heavy[j] += 1 }
+        }
+        for (name,want) in SIZE_KINDS { steps_line(mut t,db,"distrib_${name}",bins[want.to_u64()*HISTOGRAM_WIDTH..want.to_u64()*HISTOGRAM_WIDTH+HISTOGRAM_WIDTH]) }
+        if by_memory { for (name,want) in MEMORY_KINDS { steps_line(mut t,db,"distrib_${name}",heavy[want.to_u64()*HISTOGRAM_WIDTH..want.to_u64()*HISTOGRAM_WIDTH+HISTOGRAM_WIDTH]) } }
+    }
+    turn_to(mut s.k,home)
+}
+// One line of such counts, each step by the size that it begins with.
+priv fn steps_line(mut t: std.bytes.Bytes, db: u64, name: str, bins: [u64]) {
+    let first=true
+    for i in 0..bins.len() {
+        if bins[i] == 0 { continue }
+        if first { t.push_str("db"); t.push_u64(db); t.push_str("_"); t.push_str(name); t.push_str(":") } else { t.push_str(",") }
+        first=false
+        if i == 0 { t.push_str("0") } else { t.push_u64(1u64<<((i-1)%10)); t.push_str(["","K","M","G","T","P"][(i-1)/10]) }
+        t.push_str("="); t.push_u64(bins[i])
+    }
+    if !first { t.push_str("\r\n") }
+}
+priv fn step_for(v: u64) -> u64 { if v == 0 { 0 } else { 64-v.leading_zeros() } }
+// stream-stats: how many groups the streams have, and how many pending entries and consumers the groups.
+priv fn streams_info(mut s: State, mut t: std.bytes.Bytes) {
+    if !says_yes(s,"stream-stats") { return }
+    let home=s.k.db
+    for db in 0..shelves(s.k) {
+        if rows_in(s.k,db) == 0 { continue }
+        turn_to(mut s.k,db)
+        let bins=std.Vec.filled<u64>(3*HISTOGRAM_WIDTH,0)
+        for i in 0..s.k.cache.rows.len() {
+            if kind(s.k,i) != STREAM { continue }
+            let at=slot<Streams>(s.k,i).at
+            let j=step_for(s.k.streams[at].names.len)
+            bins[j] += 1
+            for run in s.k.streams[at].names.runs { for g in run {
+                let p=HISTOGRAM_WIDTH+step_for(s.k.streams[at].groups[g].pel.len)
+                bins[p] += 1
+                let c=2*HISTOGRAM_WIDTH+step_for(s.k.streams[at].groups[g].order.len)
+                bins[c] += 1
+            } }
+        }
+        for (j,name) in [(0u64,"streams_cgroups"),(1,"cgroups_pel"),(2,"cgroups_consumers")] { steps_line(mut t,db,"stream_distrib_${name}",bins[j*HISTOGRAM_WIDTH..j*HISTOGRAM_WIDTH+HISTOGRAM_WIDTH]) }
+    }
+    turn_to(mut s.k,home)
+}
+// How many bytes or members a key holds.
+priv fn size_of(s: Keyspace, i: u64) -> u64 {
+    match kind(s,i) {
+        HASH | SET => members(s,slot(s,i)),
+        LIST => length(s,slot(s,i)),
+        ZSET => ranked_count(s,slot(s,i)),
+        STREAM => s.streams[slot<Streams>(s,i).at].len,
+        BITMAP => s.bitmaps[seat_at(s,i)].len,
+        _ => value_of(s.cache,i).len(),
+    }
+}

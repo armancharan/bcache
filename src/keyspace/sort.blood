@@ -1,0 +1,320 @@
+namespace bcache;
+
+// SORT and SORT_RO: the members of a list, a set or a sorted set in order, by themselves or by values kept elsewhere.
+
+priv const NO_VALUE: u64 = NONE // stands for a value that is missing
+// Values one after another, each with where it lies. A missing one has no bytes and says so.
+priv struct Values { priv text: std.Vec<u8>, priv ends: std.Vec<(u64,u64)> }
+priv fn no_values() -> Values { Values { text: std.Vec.new<u8>(), ends: std.Vec.new<(u64,u64)>() } }
+priv fn value_push(mut v: Values, x: [u8]) { let from=v.text.len(); v.text.push_bytes(x); v.ends.push((from,v.text.len())) }
+priv fn value_skip(mut v: Values) { v.ends.push((NO_VALUE,0)) }
+priv fn missing(v: Values, i: u64) -> bool { v.ends[i].0 == NO_VALUE }
+priv fn value_at(v: Values, i: u64) -> [u8] from { v } { if v.ends[i].0 == NO_VALUE { v.text[0..0] } else { v.text[v.ends[i].0..v.ends[i].1] } }
+
+// The members of a list, set or sorted set in their own order, or from the last one back.
+priv fn all_members(s: Keyspace, k: u8, h: u64, back: bool) -> Values {
+    let v=no_values()
+    if k == LIST {
+        let total=length(s,At<Lists> { at: h })
+        if total == 0 { return v }
+        let p=item_spot(s,At<Lists> { at: h },if back { total-1 } else { 0 })
+        for i in 0..total {
+            let digits=no_digits()
+            value_push(mut v,item_value(s,At<Lists> { at: h },p,mut digits))
+            if i+1 < total { p=if back { item_previous(s,At<Lists> { at: h },p) } else { item_next(s,At<Lists> { at: h },p) } }
+        }
+    } else if k == SET {
+        let set = At<Hashes> { at: h }
+        let i = 0u64
+        for _ in 0..members(s, set) {
+            let digits = no_digits()
+            value_push(mut v, member_in(s, set, i, mut digits))
+            i = after(s, set, i)
+        }
+    } else if s.zsets[h].big == 0 {
+        let d=zset_flat(s,At<Zsets> { at: h })
+        let width=zset_width(s,At<Zsets> { at: h })
+        let i=0u64
+        while i < d.len() { value_push(mut v,packed_name(d,width,i)); i=next_member(d,width,i) }
+        if back { let j=v.ends.len(); for x in 0..j/2 { v.ends.swap(x,j-1-x) } }
+    } else {
+        let b=s.zsets[h].big.to_u64()-1
+        for i in all_places(s.rankings[b]) { value_push(mut v,place_name(s.rankings[b],i)) }
+        if back { let j=v.ends.len(); for x in 0..j/2 { v.ends.swap(x,j-1-x) } }
+    }
+    v
+}
+priv fn star_in(pattern: [u8]) -> u64 {
+    for i in 0..pattern.len() { if pattern[i] == 0 { return NONE }; if pattern[i] == 42 { return i } }
+    NONE
+}
+// What a pattern says about a member: the member itself for #, or the text at the key that the pattern makes with the member in
+// place of its first star, or a field of the hash there, whose name follows ->.
+priv fn looked_up(mut s: Keyspace, pattern: [u8], member: [u8], now: u64, mut v: Values) {
+    if pattern.len() > 0 && pattern[0] == 35 && (pattern.len() == 1 || pattern[1] == 0) { value_push(mut v,member); return }
+    let star=star_in(pattern)
+    if star == NONE { value_skip(mut v); return }
+    let arrow=NONE
+    let j=star+1
+    while j+1 < pattern.len() && pattern[j] != 0 { if pattern[j] == 45 && pattern[j+1] == 62 { arrow=j; break }; j += 1 }
+    if arrow != NONE && (arrow+2 >= pattern.len() || pattern[arrow+2] == 0) { arrow=NONE }
+    let k=std.Vec.with_capacity<u8>(pattern.len()+member.len())
+    k.push_bytes(pattern[0..star])
+    k.push_bytes(member)
+    k.push_bytes(pattern[star+1..(if arrow == NONE { pattern.len() } else { arrow })])
+    if s.dates.soonest <= now { fade_key(mut s,k,true,now) }
+    let i=live(mut s,k,now)
+    if i == NONE { tell(mut s,TELL_MISS,"keymiss",k) }
+    if i == NONE || kind(s,i) != (if arrow == NONE { TEXT } else { HASH }) { value_skip(mut v); return }
+    if arrow == NONE { value_push(mut v,value_of(s.cache,i)); return }
+    let h=slot(s,i)
+    let f=find(s,h,pattern[arrow+2..pattern.len()])
+    if f == NONE { value_skip(mut v) } else { value_push(mut v,value_in(s,h,f)) }
+}
+
+// In a cluster, a pattern must name keys in the slot of the sorted key, whatever the member is.
+priv fn other_slots(s: State, pattern: [u8], k: [u8]) -> bool {
+    if !s.c.on { return false }
+    let from=NONE
+    let whole=false
+    for i in 0..pattern.len() {
+        let c=pattern[i]
+        if c == 42 || c == 63 || c == 91 || c == 92 { return true }
+        if whole { continue }
+        if from == NONE { if c == 123 { from=i } } else if c == 125 {
+            if i == from+1 { whole=true } else { return slot_for(s.k.cache.chain,pattern) != slot_for(s.k.cache.chain,k) }
+        }
+    }
+    slot_for(s.k.cache.chain,pattern) != slot_for(s.k.cache.chain,k)
+}
+priv fn put_list(mut s: Keyspace, k: [u8], v: Values, now: u64) {
+    let i=quietly(mut s,k,now)
+    if v.ends.len() == 0 { if i != NONE { drop_at(mut s,i) }; return }
+    let h=if i == NONE { make<Lists>(mut s,k,now) } else { remake<Lists>(mut s,i,now) }
+    for j in 0..v.ends.len() { append_item(mut s,h,value_at(v,j),.Right) }
+    mark(mut s,k)
+}
+
+// The text that each member is to be sorted by, and which one each has. One is kept once, however often its member is in a list.
+priv struct Weights { priv all: Values, priv spots: std.Vec<u64> }
+priv fn weights_of(mut s: Keyspace, pattern: [u8], v: Values, repeats: bool, now: u64) -> Weights {
+    let w=Weights { all: no_values(), spots: std.Vec.with_capacity<u64>(v.ends.len()) }
+    let known=std.SecureMap.with_key<std.Vec<u8>, (u64,bool)>(s.seed)
+    for j in 0..v.ends.len() {
+        if repeats && known.index_of_slice_opt(value_at(v,j)) is .Some(q) {
+            let (place,missed)=known.values_view()[q]
+            if missed { s.tallies.absent += 1 } else { s.tallies.found += 1 }
+            w.spots.push(place)
+            continue
+        }
+        // A hash field can be absent, or the type wrong, even when the key lookup was a hit.
+        let absent=s.tallies.absent
+        looked_up(mut s,pattern,value_at(v,j),now,mut w.all)
+        let last=w.all.ends.len()-1
+        w.spots.push(last)
+        if repeats { let _ = known.put(owned(value_at(v,j)),(last,s.tallies.absent != absent)) }
+    }
+    move w
+}
+// The same values, each with a zero after it, which the system wants to see where a text ends.
+priv fn ended(v: Values) -> Values {
+    let all=no_values()
+    for i in 0..v.ends.len() { if missing(v,i) { value_skip(mut all) } else { value_push(mut all,value_at(v,i)); all.text.push(0) } }
+    all
+}
+priv fn collated(v: Values, x: u64, y: u64) -> std.Ordering needs { Lua } { let c=Lua.collate(value_at(v,x),value_at(v,y)); if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal } }
+
+priv struct SortWords {
+    down: bool, alpha: bool, skip: i64, most: i64, as_is: bool,
+    to: Option<u64>, by: Option<u64>, gets: std.Vec<u64>,
+}
+
+/// Check slots before permissions. GET # needs no lookup but still checks access.
+priv fn pattern_allowed(s: State, name: str, d: [u8], a: std.Vec<u64>, n: u64, at: u64, sorts: bool, mut out: std.bytes.Bytes) -> bool {
+    let pattern = arg(d, a, at)
+    let title = if sorts { "BY" } else { "GET" }
+    let itself = !sorts && pattern.len() == 1 && pattern[0] == '#'
+    if !itself && other_slots(s, pattern, key(d, a, 1)) {
+        out.push_str("-ERR ")
+        out.push_str(title)
+        out.push_str(" option of SORT denied in Cluster mode when keys formed by the pattern may be in different slots.\r\n")
+        return false
+    }
+    if !reads_any_key(s, name, d, a, n) {
+        out.push_str("-ERR ")
+        out.push_str(title)
+        out.push_str(" option of SORT denied due to insufficient ACL permissions.\r\n")
+        return false
+    }
+    true
+}
+
+/// Keep indices into the request. Check every pattern, even if a later BY replaces it.
+priv fn sort_words(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) -> Option<SortWords> {
+    let words = SortWords { down: false, alpha: false, skip: 0, most: -1, as_is: false, to: .None, by: .None, gets: std.Vec.new<u64>() }
+    let i = 2u64
+    while i < n {
+        let w = arg(d, a, i)
+        i += 1
+        if eq(w, "asc") { words.down = false }
+        else if eq(w, "desc") { words.down = true }
+        else if eq(w, "alpha") { words.alpha = true }
+        else if eq(w, "limit") && n - i >= 2 {
+            let .Some(skip) = int(arg(d, a, i)) else { out.push_str(NOT_INT); return .None }
+            let .Some(most) = int(arg(d, a, i + 1)) else { out.push_str(NOT_INT); return .None }
+            words.skip = skip
+            words.most = most
+            i += 2
+        } else if name == "sort" && eq(w, "store") && i < n {
+            words.to = .Some(i)
+            i += 1
+        } else if i < n && (eq(w, "by") || eq(w, "get")) {
+            let sorts = eq(w, "by")
+            if sorts { words.by = .Some(i) } else { words.gets.push(i) }
+            if sorts && star_in(arg(d, a, i)) == NONE { words.as_is = true }
+            else if !pattern_allowed(s, name, d, a, n, i, sorts, mut out) { return .None }
+            i += 1
+        } else { out.push_str(SYNTAX); return .None }
+    }
+    .Some(move words)
+}
+
+/// Visit all weights even after a conversion fails. Each lookup changes the hit counters.
+priv fn numeric_weights(mut k: Keyspace, values: Values, by: Option<u64>, d: [u8], a: std.Vec<u64>, now: u64) -> Option<std.Vec<f64>> {
+    let numbers = std.Vec.with_capacity<f64>(values.ends.len())
+    let bad = false
+    let one = no_values()
+    for j in 0..values.ends.len() {
+        let number: Option<f64> = if by is .Some(i) {
+            one.text.clear()
+            one.ends.clear()
+            looked_up(mut k, arg(d, a, i), value_at(values, j), now, mut one)
+            if missing(one, 0) { .Some(0.0) } else { float(value_at(one, 0)) }
+        } else { float(value_at(values, j)) }
+        match number {
+            .Some(x) => numbers.push(x),
+            .None => { bad = true },
+        }
+    }
+    if bad { .None } else { .Some(move numbers) }
+}
+
+/// Missing weights precede present ones and compare equal to each other.
+priv fn compare_weights(w: Weights, x: u64, y: u64, collates: bool) -> std.Ordering needs { Lua } {
+    let p = w.spots[x]
+    let q = w.spots[y]
+    if p == q { return .Equal }
+    let left = missing(w.all, p)
+    let right = missing(w.all, q)
+    if left && right { return .Equal }
+    if left { return .Less }
+    if right { return .Greater }
+    if collates { collated(w.all, p, q) } else { std.bytes.cmp(value_at(w.all, p), value_at(w.all, q)) }
+}
+
+/// Sort indices so the members and repeated BY values never need to move.
+priv fn sorted_places(mut s: State, v: Values, words: SortWords, d: [u8], a: std.Vec<u64>, kind: u8, now: u64) -> Option<std.Vec<u64>> needs { Lua } {
+    let order = std.Vec.with_capacity<u64>(v.ends.len())
+    for j in 0..v.ends.len() { order.push(j) }
+    if words.as_is { return .Some(move order) }
+    let down = words.down
+    let collates = words.to is .None && s.x.collates
+    if !words.alpha {
+        let .Some(numbers) = numeric_weights(mut s.k, v, words.by, d, a, now) else { return .None }
+        order.sort_by(|x: u64, y: u64| -> std.Ordering {
+            let c = if numbers[x] < numbers[y] { std.Ordering.Less }
+                else if numbers[x] > numbers[y] { std.Ordering.Greater }
+                else { std.bytes.cmp(value_at(v, x), value_at(v, y)) }
+            if down { c.reverse() } else { c }
+        })
+    } else if words.by is .Some(i) {
+        let repeats = kind == LIST && s.k.hears & TELL_MISS == 0
+        let w = weights_of(mut s.k, arg(d, a, i), v, repeats, now)
+        if collates { w.all = ended(w.all) }
+        order.sort_by(|x: u64, y: u64| -> std.Ordering {
+            let c = compare_weights(w, x, y, collates)
+            if down { c.reverse() } else { c }
+        })
+    } else {
+        // STORE always compares bytes so followers obtain the same order.
+        let texts = if collates { ended(v) } else { no_values() }
+        order.sort_by(|x: u64, y: u64| -> std.Ordering {
+            let c = if collates { collated(texts, x, y) } else { std.bytes.cmp(value_at(v, x), value_at(v, y)) }
+            if down { c.reverse() } else { c }
+        })
+    }
+    .Some(move order)
+}
+
+/// Build a list before replacing the destination, which may also be the source.
+priv fn store_sorted(mut s: Keyspace, to: [u8], v: Values, order: [u64], gets: std.Vec<u64>, d: [u8], a: std.Vec<u64>, now: u64, mut out: std.bytes.Bytes) {
+    let picked = no_values()
+    for j in order {
+        if gets.len() == 0 { value_push(mut picked, value_at(v, j)) }
+        else { for g in gets { looked_up(mut s, arg(d, a, g), value_at(v, j), now, mut picked) } }
+        if picked.text.len() > MAX_REPLY { out.push_str(HUGE); return }
+    }
+    let total = picked.ends.len()
+    put_list(mut s, to, picked, now)
+    count(mut out, total)
+}
+
+/// Answer one member at a time, preserving nulls for missing GET values.
+priv fn answer_sorted(mut s: State, v: Values, order: [u64], gets: std.Vec<u64>, d: [u8], a: std.Vec<u64>, now: u64, mut out: std.bytes.Bytes) {
+    let mark = out.len()
+    array(mut out, order.len() * if gets.len() == 0 { 1 } else { gets.len() })
+    for j in order {
+        if gets.len() == 0 { bulk(mut out, value_at(v, j)) }
+        else {
+            let picked = no_values()
+            for g in gets { looked_up(mut s.k, arg(d, a, g), value_at(v, j), now, mut picked) }
+            for i in 0..gets.len() {
+                if missing(picked, i) { nil(mut out, s.client.proto) }
+                else { bulk(mut out, value_at(picked, i)) }
+            }
+            if huge(mut out, mark) { return }
+            if picked.text.len() > MAX_REPLY { out.push_str(HUGE); return }
+            continue
+        }
+        if huge(mut out, mark) { return }
+    }
+}
+
+/// SORT and SORT_RO share parsing and ordering. Only SORT can replace a list.
+priv fn sort_command(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua } {
+    let .Some(words) = sort_words(name, d, a, n, s, mut out) else { return }
+    let row = live(mut s.k, key(d, a, 1), now)
+    // STORE must still replace its destination when the source is missing.
+    if row == NONE && words.to is .None { array(mut out, 0); return }
+    let what = if row == NONE { LIST } else { kind(s.k, row) }
+    if what != LIST && what != SET && what != ZSET { out.push_str(WRONGTYPE); return }
+    // Sets have no intrinsic order. A script or stored result needs a deterministic one.
+    if words.as_is && what == SET && (words.to is .Some(_) || s.l.inside) {
+        words.as_is = false
+        words.alpha = true
+        words.by = .None
+    }
+    let v = if row == NONE { no_values() } else { all_members(s.k, what, seat_at(s.k, row), words.as_is && words.down) }
+    let from = if words.skip < 0 { 0u64 } else if words.skip.to_u64() > v.ends.len() { v.ends.len() } else { words.skip.to_u64() }
+    let end = if words.most < 0 || words.most.to_u64() > v.ends.len() - from { v.ends.len() } else { from + words.most.to_u64() }
+    // all_members already traverses in the requested direction for BY nosort.
+    if words.as_is && words.to is .None && words.gets.len() == 0 {
+        let mark = out.len()
+        array(mut out, end - from)
+        for j in from..end {
+            bulk(mut out, value_at(v, j))
+            if huge(mut out, mark) { return }
+        }
+        return
+    }
+    let .Some(order) = sorted_places(mut s, v, words, d, a, what, now) else {
+        out.push_str("-ERR One or more scores can't be converted into double\r\n")
+        return
+    }
+    if words.to is .Some(i) {
+        store_sorted(mut s.k, key(d, a, i), v, order[from..end], words.gets, d, a, now, mut out)
+    } else {
+        answer_sorted(mut s, v, order[from..end], words.gets, d, a, now, mut out)
+    }
+}
+

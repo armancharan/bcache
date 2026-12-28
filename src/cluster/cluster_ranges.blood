@@ -1,0 +1,38 @@
+namespace bcache;
+
+// Sets of slots, as the ranges that commands name and replies show.
+
+priv fn holds_slot(v: std.Vec<Range>, slot: u64) -> bool { for r in v { if slot >= r.from && slot <= r.to { return true } }; false }
+priv fn overlap(a: std.Vec<Range>, b: std.Vec<Range>) -> bool { for x in a { for y in b { if x.from <= y.to && y.from <= x.to { return true } } }; false }
+priv fn same_spans(a: std.Vec<Range>, b: std.Vec<Range>) -> bool { if a.len() != b.len() { return false }; for i in 0..a.len() { if a[i].from != b[i].from || a[i].to != b[i].to { return false } }; true }
+priv fn same_ranges(v: std.Vec<Range>) -> std.Vec<Range> { let w=std.Vec.new<Range>(); for r in v { w.push(r) }; w }
+// The slot at a place among all of them, or NONE.
+priv fn slot_after(v: std.Vec<Range>, place: u64) -> u64 { let left=place; for r in v { let n=r.to-r.from+1; if left < n { return r.from+left }; left -= n }; NONE }
+priv fn keys_within(s: State, v: std.Vec<Range>) -> u64 { let n=0u64; for r in v { for j in r.from..r.to+1 { n += s.k.cache.chain.counts[j].to_u64() } }; n }
+priv fn show_spans(v: std.Vec<Range>) -> str { let t=""; for r in v { if t.len() > 0 { t.push(" ") }; t.push("${r.from}-${r.to}") }; t }
+// The marked slots as ranges.
+priv fn as_ranges(used: std.Vec<bool>) -> std.Vec<Range> {
+    let all=std.Vec.new<Range>()
+    let x: u64 = 0
+    while x < SLOTS { if !used[x] { x += 1; continue }; let from=x; while x < SLOTS && used[x] { x += 1 }; all.push(Range { from, to: x-1 }) }
+    all
+}
+// Reads pairs of slots from a command. None, with the reply written, when they are wrong.
+priv fn spans_in(d: [u8], a: std.Vec<u64>, n: u64, first: u64, mut out: std.bytes.Bytes) -> Option<std.Vec<Range>> {
+    let v=std.Vec.new<(u64,u64)>()
+    let j=first
+    while j+1 < n {
+        let from=slot_arg(arg(d,a,j),mut out)
+        if from == NONE { return .None }
+        let to=slot_arg(arg(d,a,j+1),mut out)
+        if to == NONE { return .None }
+        v.push((from,to))
+        j += 2
+    }
+    let used=std.Vec.filled<bool>(SLOTS,false)
+    for (from,to) in v {
+        if from > to { say_fault(mut out,"start slot number ${from} is greater than end slot number ${to}"); return .None }
+        for x in from..to+1 { if used[x] { say_fault(mut out,"Slot ${x} specified multiple times"); return .None }; used[x]=true }
+    }
+    .Some(as_ranges(used))
+}

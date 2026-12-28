@@ -1,0 +1,239 @@
+// Numbered databases: answers beside those of a real Redis, and what a log, a snapshot and a follower keep of them.
+namespace bcache.databases;
+
+const LINES: [str; 93] = [
+    "SELECT 0","SELECT 15","SELECT 16","SELECT -1","SELECT x","SELECT 1.5","SELECT 2147483648","SELECT 99999999999999999999","SELECT","SELECT 1 2","SET k fifteen","DBSIZE","SELECT 0","GET k","DBSIZE",
+    "MOVE k 1","SET k zero","MOVE k 0","MOVE k 16","MOVE k -1","MOVE k x","MOVE k","MOVE k 15","MOVE k 1","GET k","SELECT 1","GET k","EXPIRE k 100","MOVE k 2","TTL k","SELECT 2","TTL k",
+    "HSET h a 1 b 2","HEXPIRE h 100 FIELDS 1 a","MOVE h 3","SELECT 3","HTTL h FIELDS 2 a b","COPY h h","COPY h h DB 3","COPY h h DB 4","COPY h h DB 4","COPY h h DB 4 REPLACE","COPY h h REPLACE DB 0","COPY h h DB","COPY h h DB x","COPY h h DB 16","SELECT 4","HTTL h FIELDS 2 a b",
+    "SWAPDB 4 0","HLEN h","SWAPDB 0 0","SWAPDB 0 16","SWAPDB x 0","SWAPDB 0 x","SWAPDB 16 x","SWAPDB 0","SWAPDB -1 0","EXISTS h","FLUSHDB","SELECT 0","EXISTS h","WATCH w","SWAPDB 0 5","MULTI","SELECT 5","SET w 1","GET h","EXEC",
+    "SELECT 0","WATCH h","SWAPDB 5 0","MULTI","PING","EXEC",
+    "FLUSHALL","SET t 1","WATCH t","SWAPDB 0 5","MULTI","PING","EXEC","WATCH t","SWAPDB 5 0","MULTI","PING","EXEC","WATCH t","SWAPDB 3 4","MULTI","PING","EXEC","GET t","DBSIZE"]
+const KEYS: [str; 5] = ["a","b","c","d","e"]
+const NUMBERS: [str; 5] = ["0","1","2","5","15"]
+// A capital stands for a random word: K a key, V a value, D a database.
+const SHAPES: [str; 42] = ["SELECT D","SELECT D","SELECT D","SELECT D","MOVE K D","MOVE K D","MOVE K D","MOVE K D","MOVE K D","MOVE K D","COPY K K DB D","COPY K K DB D REPLACE","COPY K K DB D REPLACE","SWAPDB D D","SWAPDB D D","FLUSHDB","MULTI","EXEC","EXEC","EXEC","WATCH K",
+    "SET K V","GET K","INCR K","APPEND K V","DEL K","RPUSH K V V","LPOP K","LRANGE K 0 -1","HSET K V V","HGET K V","ZADD K 1 V 2 V","ZRANGE K 0 -1","RENAME K K","EXPIRE K 100","PERSIST K","XADD K 5-5 f V","XRANGE K - +","TYPE K","EXISTS K K","COPY K K","EVAL redis.call('select',ARGV[1])redis.call('set',KEYS[1],'s')redis.call('select',ARGV[2])redis.call('rpush',KEYS[1],'s') 1 K D D"]
+fn random_line(mut r: std.rand.Rng) -> str {
+    let shape = bcache.compat.pick(mut r,SHAPES)
+    if std.text.starts_with(shape,"EVAL") {
+        let k = bcache.compat.pick(mut r,KEYS)
+        let a = bcache.compat.pick(mut r,NUMBERS)
+        let b = bcache.compat.pick(mut r,NUMBERS)
+        return "EVAL 'redis.call(\"select\",ARGV[1]) redis.call(\"set\",KEYS[1],\"s\") redis.call(\"select\",ARGV[2]) redis.call(\"rpush\",KEYS[1],\"s\")' 1 ${k} ${a} ${b}"
+    }
+    bcache.compat.filled(mut r,shape,|mut r: std.rand.Rng, w: str| -> str {
+        match w {
+            "K" => bcache.compat.pick(mut r,KEYS)
+            "V" => bcache.compat.pick(mut r,["1","2","x","10"])
+            "D" => bcache.compat.pick(mut r,NUMBERS)
+            _ => w.clone()
+        }
+    })
+}
+
+fn random_lines(seed: u64, n: u64) -> std.Vec<str> {
+    let r = std.rand.seeded(seed)
+    let lines = std.Vec.new<str>()
+    for _ in 0..n {
+        lines.push(random_line(mut r))
+    }
+    lines
+}
+
+test "commands that name databases answer as those of Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] { bcache.compat.both(proto,|mut p: bcache.compat.Pair| -> () { bcache.compat.compare(mut p,"",LINES)? })? }
+    }
+}
+test "random commands in several databases answer as those of Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let lines = random_lines(seed,4000)
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () { bcache.compat.compare(mut p,"seed ${seed}",lines)? })?
+    }
+}
+
+// All that the databases hold, as one text.
+fn all_of(mut c: bcache.client.Client) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let t = ""
+    for d in NUMBERS {
+        let _ = bcache.client.ask(mut c,"SELECT ${d}")?
+        t.push("${d}: ${bcache.client.ask(mut c,"DBSIZE")?}")
+        for i in 0u64..20 { t.push(bcache.client.ask(mut c,"STRLEN n${i*7}")?) }
+        t.push(bcache.client.ask(mut c,"GET z")?)
+        for k in KEYS { for line in ["GET ${k}","LRANGE ${k} 0 -1","HGETALL ${k}","ZRANGE ${k} 0 -1 WITHSCORES","XRANGE ${k} - +"] { let r = bcache.client.ask(mut c,line)?; if !std.text.starts_with(r,"-") { t.push(r) } } }
+    }
+    let _ = bcache.client.ask(mut c,"SELECT 0")?
+    t
+}
+fn change(mut c: bcache.client.Client, mut r: std.rand.Rng, n: u64) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    for _ in 0..n { let _ = bcache.client.ask(mut c,random_line(mut r))? }
+    let _ = bcache.client.ask(mut c,"EXEC")?
+}
+const MANY: str = "EVAL 'for i=0,29999 do redis.call(\"set\",\"n\"..i,string.rep(\"x\",200+i%7)) end return 1' 0"
+// Moves many keys, and databases, one at a time. Those with low numbers are the last that a rewrite or a first copy reaches.
+fn shuffle(mut c: bcache.client.Client, n: u64) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    for i in 0..n {
+        let _ = bcache.client.ask(mut c,"SELECT ${NUMBERS[i%3]}")?
+        let _ = bcache.client.ask(mut c,"MOVE n${i*7} ${NUMBERS[(i/3)%5]}")?
+        if i%20 == 7 { let _ = bcache.client.ask(mut c,"SWAPDB 0 ${NUMBERS[i/20%5]}")? }
+    }
+}
+test "every database survives a restart, by the log, its rewrite, and a snapshot" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let r = std.rand.seeded(seed)
+        let before = ""
+        for turn in 0u64..8 {
+            let snaps = turn >= 6
+            bcache.client.served_with(if snaps { "BC_SNAPSHOT=${dir}/s.rdb" } else { "BC_SAVE=${dir}/log BC_SYNC=always" },|port: u64| -> () {
+                let c = bcache.client.connect(port)?
+                if turn > 0 && turn != 6 { bcache.client.same("start ${turn}",all_of(mut c)?,before) }
+                if turn != 7 { change(mut c,mut r,300)? }
+                // Changes go on while the log is written anew, between databases that it has and has not finished.
+                if turn%2 == 1 && !snaps {
+                    for d in [0u64,2,5] { bcache.client.expect(mut c,[("SELECT ${d}","+OK\r\n"),(MANY,":1\r\n")])? }
+                    let _ = bcache.client.ask(mut c,"BGREWRITEAOF")?
+                    shuffle(mut c,300)?
+                    change(mut c,mut r,300)?
+                    bcache.client.until(mut c,"INFO persistence","aof_rewrite_in_progress:0")?
+                    // One while nothing moves: what comes after it needs no word of its database.
+                    bcache.client.expect(mut c,[("SELECT 5","+OK\r\n"),("SET z 1","+OK\r\n"),("BGREWRITEAOF","+")])?
+                    bcache.client.expect(mut c,[("SET z 2","+OK\r\n")])?
+                    bcache.client.until(mut c,"INFO persistence","aof_rewrite_in_progress:0")?
+                    bcache.client.expect(mut c,[("SET z 3","+OK\r\n"),("DEL a","")])?
+                }
+                before=all_of(mut c)?
+                if snaps { bcache.client.expect(mut c,[("SAVE","+OK\r\n")])? }
+                bcache.client.close(c)
+            })?
+        }
+    }
+}
+test "followers have every database, from the first copy and after it" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let r = std.rand.seeded(seed)
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            change(mut c,mut r,400)?
+            for d in [0u64,2] { bcache.client.expect(mut c,[("SELECT ${d}","+OK\r\n"),(MANY,":1\r\n")])? }
+            bcache.client.served(|other: u64| -> () {
+                let f = bcache.client.connect(other)?
+                bcache.client.expect(mut f,[("REPLICAOF 127.0.0.1 ${port}","+OK\r\n")])?
+                shuffle(mut c,300)?
+                change(mut c,mut r,400)?
+                bcache.client.until(mut f,"INFO replication","master_link_status:up")?
+                for _ in 0..3 {
+                    change(mut c,mut r,300)?
+                    bcache.client.expect(mut c,[("SET w 1","+OK\r\n"),("WAIT 1 5000",":1\r\n")])?
+                    bcache.client.same("the follower",all_of(mut f)?,all_of(mut c)?)
+                }
+                // Another copy while nothing moves: what comes after it needs no word of its database.
+                bcache.client.expect(mut c,[("SELECT 5","+OK\r\n"),("SET z 1","+OK\r\n"),("WAIT 1 5000",":1\r\n")])?
+                bcache.client.expect(mut f,[("REPLICAOF NO ONE","+OK\r\n"),("SET own 1",""),("REPLICAOF 127.0.0.1 ${port}","+OK\r\n")])?
+                bcache.client.until(mut f,"INFO replication","master_link_status:up")?
+                bcache.client.expect(mut c,[("SET z 2","+OK\r\n"),("DEL a",""),("WAIT 1 5000",":1\r\n")])?
+                bcache.client.same("the second copy",all_of(mut f)?,all_of(mut c)?)
+                bcache.client.close(f)
+            })?
+            bcache.client.close(c)
+        })?
+    }
+}
+
+test "a client waits in its own database, and hears of a swap" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let cs = std.Vec.new<bcache.client.Client>()
+            for (db,line) in [(0u64,"BLPOP q 0"),(1,"BLPOP q 0"),(2,"BZPOPMIN q 0"),(3,"XREAD BLOCK 0 STREAMS q 0"),(4,"BLMOVE q to LEFT RIGHT 0")] {
+                let w = bcache.client.connect(port)?
+                bcache.client.expect(mut w,[("SELECT ${db}","+OK\r\n")])?
+                bcache.client.send(w,bcache.client.frame(line))?
+                cs.push(move w)
+            }
+            bcache.client.until(mut c,"INFO clients","blocked_clients:5")?
+            bcache.client.expect(mut c,[("SELECT 9","+OK\r\n"),("RPUSH q x",":1\r\n"),("SELECT 1","+OK\r\n"),("RPUSH q one",":1\r\n"),("SELECT 7","+OK\r\n"),("RPUSH q seven",":1\r\n"),("MOVE q 0",":1\r\n"),("ZADD q 1 m",":1\r\n"),("SWAPDB 2 7","+OK\r\n"),("XADD q 1-1 f v","$$3\r\n1-1\r\n"),("COPY q q DB 3",":1\r\n"),("SELECT 9","+OK\r\n"),("MOVE q 4",":1\r\n")])?
+            for (i,wanted) in [(0u64,"*2\r\n$$1\r\nq\r\n$$5\r\nseven\r\n"),(1,"*2\r\n$$1\r\nq\r\n$$3\r\none\r\n"),(2,"*3\r\n$$1\r\nq\r\n$$1\r\nm\r\n$$1\r\n1\r\n"),(3,"*1\r\n*2\r\n$$1\r\nq\r\n*1\r\n*2\r\n$$3\r\n1-1\r\n*2\r\n$$1\r\nf\r\n$$1\r\nv\r\n"),(4,"$$1\r\nx\r\n")] {
+                bcache.client.same("client ${i}",bcache.client.show(bcache.client.read(mut cs[i])?.view_of()),wanted)
+            }
+            bcache.client.expect(mut c,[("SELECT 4","+OK\r\n"),("LRANGE to 0 -1","*1\r\n$$1\r\nx\r\n"),("SELECT 0","+OK\r\n"),("EXISTS q",":0\r\n")])?
+            for one_of in cs { bcache.client.close(one_of) }
+            bcache.client.close(c)
+        })?
+    }
+}
+
+const SLOW: str = "'redis.call(\"set\",\"s1\",1) for i=1,40000000 do end redis.call(\"select\",5) redis.call(\"set\",\"s2\",2) for i=1,40000000 do end redis.call(\"set\",\"s3\",3) return 1'"
+test "a slow script that changes databases stays apart from what others write meanwhile" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        bcache.client.served_with("BC_SAVE=${dir}/log BC_SYNC=always",|port: u64| -> () {
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port}",|other: u64| -> () {
+                let f = bcache.client.connect(other)?
+                bcache.client.until(mut f,"INFO replication","master_link_status:up")?
+                let c = bcache.client.connect(port)?
+                let o = bcache.client.connect(port)?
+                bcache.client.expect(mut c,[("CONFIG SET busy-reply-threshold 20","+OK\r\n"),("SET k 1","+OK\r\n")])?
+                bcache.client.expect(mut o,[("SELECT 1","+OK\r\n"),("SET gone 1 PX 40","+OK\r\n"),("SET here 1","+OK\r\n")])?
+                bcache.client.expect(mut c,[("SET k 2","+OK\r\n"),("EVAL ${SLOW} 0",":1\r\n"),("SET k 3","+OK\r\n")])?
+                bcache.client.expect(mut o,[("EXISTS gone",":0\r\n"),("SET last 1","+OK\r\n"),("WAIT 1 5000",":1\r\n")])?
+                for who in [port,other] {
+                    let t = bcache.client.connect(who)?
+                    bcache.client.expect(mut t,[("GET s1","$$1\r\n1\r\n"),("GET k","$$1\r\n3\r\n"),("SELECT 5","+OK\r\n"),("GET s2","$$1\r\n2\r\n"),("GET s3","$$1\r\n3\r\n"),("DBSIZE",":2\r\n"),("SELECT 1","+OK\r\n"),("DBSIZE",":2\r\n")])?
+                    bcache.client.close(t)
+                }
+                for x in [c,o,f] { bcache.client.close(x) }
+            })?
+        })?
+        bcache.client.served_with("BC_SAVE=${dir}/log",|port: u64| -> () {
+            let t = bcache.client.connect(port)?
+            bcache.client.expect(mut t,[("GET s1","$$1\r\n1\r\n"),("GET k","$$1\r\n3\r\n"),("SELECT 5","+OK\r\n"),("GET s2","$$1\r\n2\r\n"),("GET s3","$$1\r\n3\r\n"),("DBSIZE",":2\r\n"),("SELECT 1","+OK\r\n"),("DBSIZE",":2\r\n")])?
+            bcache.client.close(t)
+        })?
+    }
+}
+
+// What the server at a port of its own says before it ends, or in half a second.
+fn sayings(settings: str) -> str needs { std.sys.Process } {
+    std.text.trim(bcache.client.run("BC_PORT=$$((20000+$$$$%20000)) ${settings} perl -e 'alarm 3; exec @ARGV' ${bcache.client.BCACHE} 2>&1 >/dev/null"))
+}
+test "a server with too few databases says so, and calls nothing damaged" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        bcache.client.served_with("BC_SAVE=${dir}/log BC_DATABASES=20",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("SELECT 12","+OK\r\n"),("SET k v","+OK\r\n")])?
+            let said = sayings("BC_DATABASES=8 BC_REPLICAOF=127.0.0.1:${port}")
+            bcache.client.same("the follower",said,"replication: 127.0.0.1:${port}: uses database 12, and there are only 8 here. Set BC_DATABASES to 13 or more. Trying again every 30 seconds")
+            bcache.client.expect(mut c,[("INFO nosuch","$$0\r\n\r\n")])?
+            bcache.client.close(c)
+        })?
+        let before = bcache.client.run("cksum <${dir}/log")
+        bcache.client.same("the log",sayings("BC_DATABASES=8 BC_SAVE=${dir}/log"),"BC_SAVE: ${dir}/log uses database 12, and there are only 8 here. Not starting, and the file is unchanged. Set BC_DATABASES to 13 or more.")
+        assert before == bcache.client.run("cksum <${dir}/log")
+        bcache.client.served_with("BC_SAVE=${dir}/log BC_DATABASES=13",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("SELECT 12","+OK\r\n"),("GET k","$$1\r\nv\r\n")])?
+            bcache.client.close(c)
+        })?
+    }
+}
+test "keys and fields lapse on time in databases that nobody opens" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let t = bcache.client.connect(port)?
+            let _ = bcache.client.ask(mut c,"CONFIG SET notify-keyspace-events KEA")?
+            let _ = bcache.client.ask(mut t,"PSUBSCRIBE __keyevent@*__:*expired")?
+            // Set, moved to a later and an earlier date, and swapped with another database while put away.
+            for line in ["SELECT 3","SET a 1 PX 300","SELECT 4","HSET h f 1 g 1","HPEXPIRE h 200 FIELDS 1 f","SET late 1 PX 100","PEXPIRE late 400","SELECT 9","SET b 1 PX 500","SELECT 0","SWAPDB 9 11","SWAPDB 3 4","PING"] { let _ = bcache.client.ask(mut c,line)? }
+            let from = std.sys.Clock.now()
+            let heard = std.Vec.new<str>()
+            for _ in 0..4 { heard.push(bcache.client.show(bcache.client.read(mut t)?.view_of())) }
+            let took = (std.sys.Clock.now()-from)/1000000
+            bcache.client.same("the order",if std.text.contains(heard[0],"@3__:hexpired") && std.text.contains(heard[1],"@4__:expired") && std.text.contains(heard[2],"@3__:expired") && std.text.contains(heard[3],"@11__:expired") { "right" } else { std.text.join(heard," ") },"right")
+            assert took < 900
+            bcache.client.close(c); bcache.client.close(t)
+        })?
+    }
+}

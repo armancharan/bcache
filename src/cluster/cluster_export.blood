@@ -1,0 +1,182 @@
+namespace bcache;
+
+// The old owner of a move: the snapshot, the changes made meanwhile, and the handover. cluster_tasks.blood tells the whole.
+
+// ---- changes while keys are sent
+
+// Whether changes to keys must be noted.
+priv fn sending(s: State) -> bool { s.c.tasks.len() > 0 && !s.c.tasks[0].takes && s.c.tasks[0].stage.notes_changes() }
+priv fn note_change(mut s: State, k: [u8]) {
+    if !sending(s) || !holds_slot(s.c.tasks[0].ranges,slot_for(s.k.cache.chain,k)) { return }
+    let _ = s.c.tasks[0].outbox.dirty.put(owned(k),true)
+}
+
+// ---- sending
+
+/// One round of an export.
+priv fn step_sending(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    let stage=s.c.tasks[0].stage
+    if stage == .Failed { return }
+    let main=s.c.tasks[0].main
+    let side=s.c.tasks[0].side
+    if !stage.at_least(.AllSent) && main.id != 0 { bcache.net.adopt(mut net,main.place,main.id) }
+    if side.id != 0 { bcache.net.adopt(mut net,side.place,side.id) }
+    if (stage is .Pause | .AllSent) && now >= s.c.tasks[0].stopped+s.c.pause {
+        fail_task(mut s,"Write pause timeout during slot handoff: destination did not take ownership within ${s.c.pause} ms.")
+        return
+    }
+    if stage == .AllSent { return }
+    if (stage is .AwaitSide | .Changes) && now > s.c.tasks[0].heard+s.r.silence { fail_task(mut s,"Main channel - Connection timeout"); return }
+    if s.l.busy || stage == .AwaitSide { return }
+    let limit=std.perf.now_ns()+STINT
+    if stage == .Begin && !open_snapshot(mut s,mut net,side,now) { return }
+    // What a command changed is told to those who track, and to the move.
+    tell_trackers(mut s,NONE,NONE)
+    let current=s.c.tasks[0].stage
+    if current != .Pause && breaks(s,OUT_MAIN,current) { snap(mut s,main); return }
+    if current == .Keys { send_keys(mut s,mut net,side,limit,now); return }
+    if !send_changes(mut s,mut net,main,limit,now) { return }
+    if s.c.tasks[0].stage == .Changes { watch_drain(mut s,mut net,main,now) } else { end_stream(mut s,mut net,main) }
+}
+/// Starts the snapshot over the side connection. False when the round ends here.
+priv fn open_snapshot(mut s: State, mut net: bcache.net.Net, side: bcache.net.Call, now: u64) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    if side.id == 0 { return false }
+    if breaks(s,OUT_SIDE,.Begin) { snap(mut s,side); return false }
+    let b=std.bytes.Bytes.new()
+    s.c.tasks[0].total=keys_within(s,s.c.tasks[0].ranges)
+    b.push_str("+SLOTSSNAPSHOT\r\n")
+    b.push_bytes(words(["CLUSTER","SYNCSLOTS","CONF","SNAPSHOT-INFO","${s.c.tasks[0].total}"]).view_of())
+    let v=std.bytes.Bytes.new()
+    pack_libraries(mut v,s)
+    array(mut b,4)
+    word(mut b,"FUNCTION")
+    word(mut b,"RESTORE")
+    bulk(mut b,v.view_of())
+    word(mut b,"REPLACE")
+    b.push_bytes(words(["SELECT","0"]).view_of())
+    let _ = bcache.net.post(mut net,side.place,side.id,b.view_of())
+    s.c.tasks[0].stage=.Keys
+    s.c.tasks[0].beside=.SideOpen
+    s.c.tasks[0].outbox.there=.Gather
+    s.c.tasks[0].outbox.snapped=now
+    retrace(mut s)
+    true
+}
+/// Sends the keys of the snapshot, for as long as this round and the side connection have room.
+priv fn send_keys(mut s: State, mut net: bcache.net.Net, side: bcache.net.Call, limit: u64, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    if breaks(s,OUT_SIDE,.Keys) { snap(mut s,side); return }
+    if s.dbg.rests > 0 && std.perf.now_ns() < s.c.tasks[0].rests { s.c.eager=s.dbg.rests < 100000; return }
+    while bcache.net.owed(net,side) < ASIDE {
+        if s.c.tasks[0].outbox.todo.len() == 0 && !next_slot(mut s) {
+            let _ = bcache.net.post(mut net,side.place,side.id,words(["CLUSTER","SYNCSLOTS","SNAPSHOT-EOF"]).view_of())
+            s.c.tasks[0].stage=.Changes
+            s.c.tasks[0].beside=.Completed
+            s.c.tasks[0].late=true
+            s.c.tasks[0].heard=now
+            return
+        }
+        let b=std.bytes.Bytes.new()
+        while b.len() < 65536 && std.perf.now_ns() < limit {
+            let .Some(k)=s.c.tasks[0].outbox.todo.try_pop() else { break }
+            put_key(mut b,mut s,k,false,now)
+            s.c.tasks[0].done += 1
+            if s.dbg.rests > 0 { break }
+        }
+        if bcache.net.post(mut net,side.place,side.id,b.view_of()) is .None { return }
+        if s.dbg.rests > 0 {
+            s.c.tasks[0].rests=std.perf.now_ns()+s.dbg.rests.to_u64()*1000
+            s.c.eager=s.dbg.rests < 100000
+            return
+        }
+        if std.perf.now_ns() >= limit { s.c.eager=true; return }
+    }
+}
+/// Sends changed keys over the main connection. False when it takes no more, which ends the round.
+priv fn send_changes(mut s: State, mut net: bcache.net.Net, main: bcache.net.Call, limit: u64, now: u64) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    while bcache.net.owed(net,main) < ASIDE {
+        if s.c.tasks[0].outbox.todo.len() == 0 {
+            if s.c.tasks[0].outbox.dirty.len() == 0 { break }
+            let had=std.mem.replace(mut s.c.tasks[0].outbox.dirty,std.SecureMap.with_key<std.Vec<u8>,bool>(s.k.seed))
+            for k in had.keys_view() { s.c.tasks[0].outbox.todo.push(k.clone()) }
+        }
+        let b=std.bytes.Bytes.new()
+        while b.len() < 65536 && std.perf.now_ns() < limit {
+            let .Some(k)=s.c.tasks[0].outbox.todo.try_pop() else { break }
+            put_key(mut b,mut s,k,true,now)
+        }
+        s.c.tasks[0].sent += b.len()
+        if bcache.net.post(mut net,main.place,main.id,b.view_of()) is .None { return false }
+        if std.perf.now_ns() >= limit { s.c.eager=true; break }
+    }
+    true
+}
+/// How many keys wait to be sent again.
+priv fn changes_left(s: State) -> u64 { s.c.tasks[0].outbox.dirty.len()+s.c.tasks[0].outbox.todo.len() }
+/// Lets clients wait once the new owner is close behind, and gives up when it does not get there.
+priv fn watch_drain(mut s: State, mut net: bcache.net.Net, main: bcache.net.Call, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    let left=changes_left(s)
+    let caught=s.c.tasks[0].outbox.there == .Almost
+    if caught && s.c.tasks[0].outbox.applied == 0 { s.c.tasks[0].outbox.applied=now }
+    if !caught { return }
+    let close=left <= FEW && s.c.tasks[0].got+s.c.lag >= s.c.tasks[0].sent
+    if close && s.c.frozen == 0 && s.c.hand == 0 && !s.z.paused && !breaks(s,OUT_MAIN,.Prepare) { begin_pause(mut s,mut net,now); return }
+    let took=s.c.tasks[0].outbox.applied-s.c.tasks[0].outbox.snapped
+    if now > s.c.tasks[0].outbox.applied+(if 2*took > s.c.drain { 2*took } else { s.c.drain }) { fail_task(mut s,"Sync buffer drain timeout"); return }
+    if now >= s.c.tasks[0].next {
+        s.c.tasks[0].next=now+10000
+        let b=words(["PING"])
+        s.c.tasks[0].sent += b.len()
+        let _ = bcache.net.post(mut net,main.place,main.id,b.view_of())
+    }
+}
+priv fn begin_pause(mut s: State, mut net: bcache.net.Net, now: u64) needs { bcache.net.Mac } {
+    s.c.tasks[0].stage=.Pause
+    s.c.tasks[0].stopped=now
+    s.c.tasks[0].outbox.paused=s.k.wall/1000
+    let until=now+s.c.pause+1000
+    s.c.tasks[0].outbox.until=until
+    freeze_writes(mut s,until)
+    bcache.net.hush(mut net,true)
+    s.c.eager=true
+}
+/// Ends the stream once every change has left.
+priv fn end_stream(mut s: State, mut net: bcache.net.Net, main: bcache.net.Call) needs { std.os.Libc, bcache.net.Mac } {
+    if changes_left(s) > 0 || bcache.net.owed(net,main) > 0 { return }
+    if breaks(s,OUT_MAIN,.Pause) { snap(mut s,main); return }
+    let _ = bcache.net.post(mut net,main.place,main.id,words(["CLUSTER","SYNCSLOTS","STREAM-EOF"]).view_of())
+    // From here on only the slots tell how it went: the new owner closes the connection when it takes them.
+    s.c.tasks[0].main=no_call()
+    s.c.tasks[0].side=no_call()
+    s.c.tasks[0].stage=.AllSent
+    retrace(mut s)
+}
+// Finds names to send in the next slot that has any. False when all slots were read.
+priv fn next_slot(mut s: State) -> bool {
+    while s.c.tasks[0].outbox.todo.len() == 0 {
+        let slot=slot_after(s.c.tasks[0].ranges,s.c.tasks[0].outbox.place)
+        if slot == NONE { return false }
+        s.c.tasks[0].outbox.place += 1
+        let i=s.k.cache.chain.heads[slot].to_u64()
+        while i > 0 { s.c.tasks[0].outbox.todo.push(owned(name_of(s.k.cache,i-1))); i=s.k.cache.chain.next[i-1].to_u64() }
+    }
+    true
+}
+// The words that make a key as it is now. again: it was sent before, so one that is gone must go there too.
+priv fn put_key(mut b: std.bytes.Bytes, mut s: State, k: [u8], again: bool, now: u64) {
+    let r=seek(s.k.cache,k)
+    if r == NONE || (past_due(s.k, r, now)) { if again { array(mut b,2); word(mut b,"DEL"); bulk(mut b,k) }; return }
+    let e=std.bytes.Bytes.new()
+    put_payload(mut e,s,r)
+    if e.len() <= MAX_VALUE {
+        // RESTORE REPLACE preserves a previous blessing, even after CLEAR or delete and recreate.
+        if again && !blessed(s.k,k) { deletion(mut b,k) }
+        array(mut b,if again { 6 } else { 5 })
+        word(mut b,"RESTORE"); bulk(mut b,k); word(mut b,"${at_wall(s.k,expiry(s.k,r))}"); bulk(mut b,e.view_of())
+        if again { word(mut b,"REPLACE") }
+        word(mut b,"ABSTTL")
+    } else {
+        array(mut b,2); word(mut b,"DEL"); bulk(mut b,k)
+        exactly(s.k,k,mut b)
+    }
+    if blessed(s.k,k) { array(mut b,4); word(mut b,"BLESS"); word(mut b,"SET"); bulk(mut b,k); word(mut b,"NO-EVICT") }
+}

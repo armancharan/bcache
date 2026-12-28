@@ -1,0 +1,141 @@
+// COMMAND, CONFIG, MEMORY and OBJECT: what they tell about commands and the server, compared with a real Redis.
+namespace bcache.manual_tests;
+
+// One reply in one form: sets and maps in order, and without the entries that bcache leaves out. had: the commands bcache has, each on a line.
+priv struct Part { priv text: str, priv end: u64 }
+fn part(r: str, at: u64, had: str) -> Part {
+    let stop = at
+    while r.byte(stop) != 13 { stop += 1 }
+    let kind = r.byte(at)
+    let head = r[at+1..stop].clone()
+    stop += 2
+    if kind == 36 { let n = std.text.parse_u64(head) ?? 0; return Part { text: r[stop..stop+n].clone(), end: stop+n+2 } }
+    if kind != 42 && kind != 126 && kind != 37 { return Part { text: r[at..stop-2].clone(), end: stop } }
+    let n = std.text.parse_u64(head) ?? 0
+    let v = std.Vec.new<str>()
+    let named = false
+    for _ in 0..n {
+        let a = part(r,stop,had)
+        stop = a.end
+        if kind == 37 {
+            let b = part(r,stop,had)
+            stop = b.end
+            if a.text == "notes" || a.text == "summary" || a.text == "complexity" || a.text == "history" { continue }
+            if std.text.contains(a.text,"|") && !std.text.contains(had,"\n${a.text}\n") { continue }
+            v.push("${a.text}=${b.text}")
+        } else {
+            // Subcommands, each a list that starts with its name.
+            if std.text.starts_with(a.text,"[") && std.text.contains(std.text.split(a.text,", ")[0],"|") {
+                named = true
+                let first = std.text.split(a.text,", ")[0].clone()
+                if !std.text.contains(had,"\n${first[1..first.len()]}\n") { continue }
+            }
+            v.push(a.text)
+        }
+    }
+    if kind != 42 || named { v.sort() }
+    let all = std.text.join(v,", ")
+    Part { text: "[${all}]", end: stop }
+}
+test "COMMAND INFO and DOCS tell of every command what Redis tells" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(3,|mut p: bcache.compat.Pair| -> () {
+            let had = "\n"
+            let names = std.Vec.new<str>()
+            for line in std.text.split(bcache.client.ask(mut p.ours,"COMMAND LIST")?,"\r\n") { if line.len() > 0 && line.byte(0) != 36 && line.byte(0) != 42 { names.push(line.clone()); had = "${had}${line}\n" } }
+            assert names.len() > 400
+            for name in names {
+                for sub in ["INFO","DOCS"] {
+                    let ours = part(bcache.client.ask(mut p.ours,"COMMAND ${sub} ${name}")?,0,had).text
+                    let theirs = part(bcache.client.ask(mut p.theirs,"COMMAND ${sub} ${name}")?,0,had).text
+                    p.compared += 1
+                    if ours != theirs { p.differ.push("${sub} ${name}: ${ours} and ${theirs}") }
+                }
+            }
+        })?
+    }
+}
+test "COMMAND finds the keys that Redis finds, and what is done to them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let asks = std.Vec.new<str>()
+            for one in ["GET a","SET a b","SET a b GET","SET a b IFEQ c","SET a b EX 5 get","SET a","DELEX a","DELEX a IFNE x","BITFIELD a GET u8 0","BITFIELD a OVERFLOW FAIL GET u8 0","BITFIELD a SET u8 0 1","BITFIELD a GET u8",
+                "MSET a 1 b 2","MSET a 1 b","MSETEX 2 a 1 b 2","MSETEX 3 a 1 b 2","SORT a","SORT a BY x GET y STORE d","SORT a STORE d STORE e","SORT a GET STORE d","SORT_RO a BY x","MIGRATE h 1 k 0 5","MIGRATE h 1 '' 0 5 COPY KEYS a b","MIGRATE h 1 '' 0 5 AUTH KEYS KEYS a",
+                "MIGRATE h 1 k 0 5 KEYS a b","GEORADIUS g 0 0 1 m","GEORADIUS g 0 0 1 m STORE a STOREDIST b","GEORADIUSBYMEMBER g m 1 m STORE a","GEORADIUSBYMEMBER g m 1 m STORE","XREAD STREAMS a b 1 2","XREAD COUNT 1 BLOCK 5 STREAMS a 1","XREAD STREAMS a b 1",
+                "XREADGROUP GROUP STREAMS c STREAMS a >","XREADGROUP GROUP g c NOACK STREAMS STREAMS >","EVAL x 0","EVAL x 1 a b","EVAL x 3 a b","EVAL x -1 a","EVALSHA_RO x 1 a","FCALL f 2 a b c","FCALL f x a","ZUNIONSTORE d 2 a b","ZUNIONSTORE d 3 a b","LMPOP 1 a LEFT","LMPOP 0 a LEFT",
+                "BLMPOP 0 2 a b LEFT","PFMERGE d","PFMERGE d a b","PFCOUNT a b","BLPOP a b 0","BLPOP a 0","BITOP AND d a b","OBJECT FREQ a","OBJECT","OBJECT NOSUCH a","XINFO STREAM a","XGROUP CREATE a g 0","MEMORY USAGE a","MEMORY STATS","CONFIG GET a","SSUBSCRIBE a","SPUBLISH a b","PING","NOSUCH a",
+                "HIMPORT SET a b c","HIMPORT PREPARE a b","VADD a VALUES 1 1 e","RENAME a b","COPY a b","LMOVE a b LEFT LEFT","DEL a b","SINTERCARD 2 a b","SINTERCARD 9223372036854775807 a b"] {
+                    asks.push("COMMAND GETKEYS ${one}")
+                    asks.push("COMMAND GETKEYSANDFLAGS ${one}")
+                }
+            bcache.compat.compare(mut p,"keys",asks)?
+        })?
+    }
+}
+test "subcommands without data answer as in Redis" {
+    for proto in [2u64,3] {
+        provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+            bcache.compat.both(proto,|mut p: bcache.compat.Pair| -> () {
+                bcache.compat.compare(mut p,"subcommands",["COMMAND HELP","COMMAND HELP x","COMMAND FOO","COMMAND COUNT x","COMMAND GETKEYS","COMMAND GETKEYSANDFLAGS","COMMAND LIST x","COMMAND LIST FILTERBY","COMMAND LIST FILTERBY FOO x","COMMAND LIST FILTERBY MODULE x",
+                    "COMMAND LIST FILTERBY ACLCAT foo","COMMAND LIST FILTERBY PATTERN xread","COMMAND LIST FILTERBY PATTERN XADD","COMMAND LIST FILTERBY PATTERN 'object|e*'","COMMAND INFO nosuch","COMMAND INFO 'get|foo'","COMMAND DOCS nosuch",
+                    "CONFIG HELP","CONFIG HELP x","CONFIG REWRITE","CONFIG REWRITE x","CONFIG FOO","CONFIG","MEMORY HELP","MEMORY HELP x","MEMORY DOCTOR x","MEMORY PURGE","MEMORY PURGE x","MEMORY STATS x","MEMORY MALLOC-STATS x","MEMORY FOO","MEMORY",
+                    "OBJECT HELP","OBJECT REFCOUNT","OBJECT REFCOUNT none","SET a b","SET n 5","RPUSH l a","OBJECT REFCOUNT a","OBJECT REFCOUNT n","OBJECT REFCOUNT l","OBJECT REFCOUNT a b","CLUSTER LINKS","CLUSTER MYSHARDID","CLUSTER SLOT-STATS ORDERBY KEY-COUNT"])?
+            })?
+        }
+    }
+}
+test "MEMORY STATS agrees with INFO, and MEMORY DOCTOR says what stands out" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert std.text.contains(bcache.client.ask(mut c,"MEMORY DOCTOR")?,"too little")
+            let big = std.text.repeat("v",60000)
+            for i in 0..200 { bcache.client.expect(mut c,[("SET k${i} ${big}","+OK\r\n")])? }
+            let stats = bcache.client.ask(mut c,"MEMORY STATS")?
+            let peak = bcache.client.number_in(bcache.client.ask(mut c,"INFO memory")?, "used_memory_peak")?
+            assert std.text.contains(stats,"peak.allocated\r\n:${peak}\r\n")
+            bcache.client.expect(mut c,[("DBSIZE",":200\r\n")])?
+            assert std.text.contains(stats,"$$10\r\nkeys.count\r\n:200\r\n")
+            assert std.text.contains(stats,"$$15\r\npeak.percentage\r\n$$3\r\n100\r\n")
+            for i in 0..150 { bcache.client.expect(mut c,[("DEL k${i}",":1\r\n")])? }
+            assert std.text.contains(bcache.client.ask(mut c,"MEMORY DOCTOR")?,"too little")
+            for i in 0..60 { bcache.client.expect(mut c,[("SET k${i} ${big}","+OK\r\n")])? }
+            let said = bcache.client.ask(mut c,"MEMORY DOCTOR")?
+            assert std.text.contains(said,"one and a half times")
+            bcache.client.expect(mut c,[("MEMORY MALLOC-STATS","$$45\r\nStats not supported for the current allocator\r\n")])?
+        })?
+    }
+}
+
+test "a list changes encoding when it grows beyond a packed block and shrinks back" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            let large = std.text.repeat("x", 4100)
+            bcache.compat.compare(mut p, "list encoding", [
+                "RPUSH l a b c", "OBJECT ENCODING l", "RPUSH l ${large} ${large}", "OBJECT ENCODING l",
+                "LTRIM l 0 2", "OBJECT ENCODING l", "LRANGE l 0 -1"
+            ])?
+        })?
+    }
+}
+
+test "CLUSTER validates its subcommand before checking the server mode" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            bcache.compat.compare(mut p, "standalone", ["CLUSTER FOO", "CLUSTER KEYSLOT", "CLUSTER KEYSLOT k"])?
+        })?
+    }
+}
+
+test "COMMAND GETKEYS accepts a numeric prefix for the number of keys" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for form in ["GETKEYS","GETKEYSANDFLAGS"] {
+                bcache.compat.compare(mut p,"counted keys",[
+                    "COMMAND ${form} EVAL x 2abc a b", "COMMAND ${form} ZUNION +1 a",
+                    "COMMAND ${form} EVAL x 2 a b", "COMMAND ${form} ZUNION 3 a"
+                ])?
+            }
+        })?
+    }
+}

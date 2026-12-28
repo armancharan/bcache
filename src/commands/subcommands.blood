@@ -1,0 +1,64 @@
+namespace bcache;
+
+priv enum Arity { Exactly { n: u64 }, AtLeast { n: u64 } }
+
+/// Redis command metadata uses zero for an unrestricted count and a negative number for a minimum.
+priv fn takes_count(arity: i64, n: u64) -> bool {
+    if arity == 0 { return true }
+    let count: Arity = if arity < 0 { .AtLeast { n: (0 - arity).to_u64() } } else { .Exactly { n: arity.to_u64() } }
+    match count {
+        .Exactly { n: want } => n == want,
+        .AtLeast { n: want } => n >= want,
+    }
+}
+
+/// Reject a bad child of an indexed command, using the spelling chosen by the caller for HELP.
+priv fn subcommand_fault(w: Access, command_id: u64, d: [u8], a: std.Vec<u64>, n: u64, title: str, mut out: std.bytes.Bytes) -> bool {
+    let whole = w.places[command_id]
+    if n < 2 || whole == NONE { return false }
+    let word = arg(d, a, 1)
+    let rule = sub_rule(w.rules, whole, word)
+    if rule == whole { return false }
+    if rule == NONE {
+        unknown_subcommand(mut out, word, false, if title == "" { called(d, a) } else { title })
+        return true
+    }
+    subcommand_count_fault(w.rules.all[rule].0, w.rules.all[rule].3, n, mut out)
+}
+
+/// Check the signed count before formatting a diagnostic.
+@inline
+priv fn subcommand_count_fault(name: str, arity: i64, n: u64, mut out: std.bytes.Bytes) -> bool {
+    if takes_count(arity, n) { return false }
+    wrong_count(mut out, name)
+    true
+}
+
+/// A direct handler knows the original command name even when reached through a rename.
+priv fn handler_arity(s: State, name: str, d: [u8], a: std.Vec<u64>, n: u64, title: str, mut out: std.bytes.Bytes) -> bool {
+    // serve has already resolved renames. Snapshot replay can enter keyspace directly.
+    let last = s.client.last
+    if !s.fx.replaying && last > 0 && last <= COMMANDS.len() {
+        return subcommand_fault(s.who, last - 1, d, a, n, title, mut out)
+    }
+    let .Some(x) = any_command(s.commands, std.bytes.of_str(name)) else { return false }
+    subcommand_fault(s.who, x.id, d, a, n, title, mut out)
+}
+
+/// The out-of-memory path checks these six families before returning OOM.
+priv fn x_amiss(whole: str, d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) -> bool {
+    match whole { "xgroup" | "xinfo" | "object" | "memory" | "himport" | "bless" => (), _ => return false }
+    let sub = arg(d, a, 1)
+    let prefix = "${whole}|"
+    let seen = false
+    for (name, _, _, arity, _) in RULES {
+        if !std.text.starts_with(name, prefix) {
+            if seen { break }
+            continue
+        }
+        seen = true
+        if eq(sub, name[prefix.len()..]) { return subcommand_count_fault(name, arity, n, mut out) }
+    }
+    unknown_subcommand(mut out, sub, false, called(d, a))
+    true
+}

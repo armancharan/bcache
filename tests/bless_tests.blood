@@ -1,0 +1,172 @@
+// Keys that BLESS protects, and the commands that look inside, as in Redis.
+namespace bcache.compat;
+
+const BLESS_KEYS: [str; 6] = ["a","b","c","d","e","f"]
+const BLESS_EDGES: [str; 97] = ["BLESS","BLESS FOO","BLESS HELP","BLESS SET a","BLESS SET a NO-EVICT","SET a 1","BLESS SET a NOPE","BLESS SET a no-evict","BLESS SET a NO-EVICT","BLESS GET a","BLESS GET none","BLESS GET","BLESS CLEAR a NO-EVICT x",
+    "BLESS SCAN 0","BLESS SCAN x NO-EVICT","BLESS SCAN 0 NOPE","BLESS SCAN 0 NO-EVICT","BLESS SCAN 0 NO-EVICT COUNT","BLESS SCAN 0 NO-EVICT COUNT 0","BLESS SCAN 0 NO-EVICT COUNT x","BLESS SCAN 0 NO-EVICT FOO 1","BLESS SCAN 0 NO-EVICT COUNT 5 x",
+    "BLESS CLEAR a NO-EVICT","BLESS CLEAR a NO-EVICT","BLESS CLEAR none NO-EVICT","COMMAND GETKEYS BLESS SET k NO-EVICT","COMMAND GETKEYSANDFLAGS BLESS CLEAR k NO-EVICT","COMMAND GETKEYS PFDEBUG GETREG k","COMMAND GETKEYS RESTORE-ASKING k 0 x",
+    "MULTI","BLESS SET a NO-EVICT","BLESS GET a","EXEC","EVAL 'return redis.call(\"bless\",\"get\",KEYS[1])' 1 a","EVAL_RO 'return redis.call(\"bless\",\"set\",KEYS[1],\"no-evict\")' 1 a",
+    "SET s v","BLESS SET s NO-EVICT","WATCH s","BLESS SET s NO-EVICT","MULTI","GET s","EXEC","WATCH s","BLESS CLEAR s NO-EVICT","MULTI","GET s","EXEC",
+    "MODULE","MODULE LIST","MODULE LIST x","MODULE FOO","MODULE LOAD","MODULE HELP","PFDEBUG GETREG","PFDEBUG GETREG none","PFDEBUG FOO a","PFADD h a b c d","PFDEBUG ENCODING h","PFDEBUG DECODE h","PFDEBUG FOO h","PFDEBUG TODENSE h","PFDEBUG TODENSE h","PFDEBUG ENCODING h","PFDEBUG DECODE h","PFDEBUG GETREG h",
+    "PFDEBUG SIMD off","PFADD i a b c","PFDEBUG GETREG i","PFDEBUG ENCODING i","LPUSH l x","PFDEBUG DECODE l","LOLWUT VERSION x","RESTORE-ASKING q 0 bad","RESTORE-ASKING q","PFSELFTEST x","PFSELFTEST",
+    "SET v some EX 1000","EVAL 'return redis.call(\"restore-asking\",KEYS[1],0,redis.call(\"dump\",KEYS[2]))' 2 w v","GET w","TTL w","EVAL 'return redis.call(\"restore-asking\",KEYS[1],0,redis.call(\"dump\",KEYS[2]))' 2 w v","GET w","TTL w","EVAL 'return redis.call(\"restore-asking\",KEYS[1],0,redis.call(\"dump\",KEYS[2]),\"replace\")' 2 w v","GET w","TTL w","EVAL 'return redis.call(\"restore-asking\",KEYS[1],99999999999999,redis.call(\"dump\",KEYS[2]),\"replace\",\"absttl\")' 2 w v","GET w","TTL w","EVAL 'return redis.call(\"restore-asking\",KEYS[1],0,redis.call(\"dump\",KEYS[2]),\"replace\",\"idletime\",1000)' 2 w v","GET w","TTL w","OBJECT IDLETIME w","CONFIG SET maxmemory-policy allkeys-lfu","EVAL 'return redis.call(\"restore-asking\",KEYS[1],0,redis.call(\"dump\",KEYS[2]),\"replace\",\"freq\",99)' 2 w v","OBJECT FREQ w","CONFIG SET maxmemory-policy noeviction"]
+fn bless_line(mut r: std.rand.Rng) -> str {
+    let k = pick(mut r,BLESS_KEYS)
+    let o = pick(mut r,BLESS_KEYS)
+    match r.below(30) {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 => "BLESS SET ${k} NO-EVICT", 7 => "BLESS CLEAR ${k} NO-EVICT", 8 => "SELECT ${r.below(3)}",
+        9 => "SET ${k} ${r.below(9)}", 10 => "DEL ${k}", 11 => "RENAME ${k} ${o}", 12 => "RENAMENX ${k} ${o}", 13 => "COPY ${k} ${o}", 14 => "COPY ${k} ${o} REPLACE", 15 => "COPY ${k} ${o} DB ${r.below(3)} REPLACE",
+        16 => "MOVE ${k} ${r.below(3)}", 17 => "SWAPDB ${r.below(3)} ${r.below(3)}", 18 => "SADD ${k} 1 2", 19 => "SREM ${k} 1 2", 20 => "SINTERSTORE ${k} ${o} ${o}", 21 => "RPUSH ${k} 1", 22 => "LPOP ${k}", 23 => "RPOPLPUSH ${k} ${o}",
+        24 => "GETDEL ${k}", 25 => "EXPIRE ${k} ${pick(mut r,["0","1000"])}", 26 => "SORT ${o} BY x STORE ${k}", 27 => "ZDIFFSTORE ${k} 2 ${o} ${o}", 28 => "MSET ${k} 1 ${o} 2",
+        _ => if r.below(4) == 0 { "FLUSHDB" } else { "EVAL 'redis.call(\"set\",KEYS[1],1) return redis.call(\"bless\",\"set\",KEYS[1],\"no-evict\")' 1 ${k}" },
+    }
+}
+
+test "BLESS and the commands that look inside answer as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for protocol in 2..4 { both(protocol,|mut p: Pair| -> () { compare(mut p,"edges of BLESS",BLESS_EDGES)? })? }
+    }
+}
+
+test "keys keep and lose their blessing as in Redis, over random commands" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let r = std.rand.seeded(seed)
+            let all: std.Vec<str> = std.Vec.new()
+            for _ in 0..1500 { all.push(bless_line(mut r)); let k = pick(mut r,BLESS_KEYS); all.push("BLESS GET ${k}") }
+            for db in 0..3 { all.push("SELECT ${db}"); for k in BLESS_KEYS { all.push("BLESS GET ${k}") } }
+            compare(mut p,"blessings ${seed}",all)?
+            assert blessed_count(mut p.ours)? == blessed_count(mut p.theirs)?
+        })?
+    }
+}
+fn blessed_count(mut c: bcache.client.Client) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.client.required(bcache.client.ask(mut c,"INFO stats")?, "blessed_keys")?
+}
+fn used_now(mut c: bcache.client.Client) -> u64 needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.client.number_in(bcache.client.ask(mut c,"INFO memory")?, "used_memory")?
+}
+
+test "blessed keys stay under every policy, and writes may pass the limit by a quarter for them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            for policy in ["allkeys-lru","allkeys-lfu","allkeys-lrm","allkeys-random","volatile-lru","volatile-lfu","volatile-lrm","volatile-random","volatile-ttl","noeviction"] {
+                for dated in [true,false] {
+                    let said: std.Vec<str> = std.Vec.new()
+                    for ours in [true,false] {
+                        let c = if ours { bcache.client.connect(p.ports.0)? } else { bcache.client.connect(p.ports.1)? }
+                        let t: str = ""
+                        for one in ["CONFIG SET maxmemory 0","FLUSHALL","CONFIG SET maxmemory-policy ${policy}"] { let _ = bcache.client.ask(mut c,one)? }
+                        let big = std.text.repeat("y",1000)
+                        for i in 0..500 { let _ = bcache.client.ask(mut c,"SET b${i} ${big}${if dated { " EX 100000" } else { "" }}")?; let _ = bcache.client.ask(mut c,"BLESS SET b${i} NO-EVICT")? }
+                        let used = used_now(mut c)?
+                        let small = std.text.repeat("z",100)
+                        let steps = ["CONFIG SET maxmemory ${used*100/115}","SET within ${small}","BLESS CLEAR b0 NO-EVICT","CONFIG SET maxmemory ${used*100/140}","SET past ${small}","BLESS SET within NO-EVICT","CONFIG SET maxmemory 0"]
+                        for one in steps { std.text.push(mut t,bcache.client.ask(mut c,one)?[0..4]) }
+                        let kept: u64 = 0
+                        for i in 1..500 { if bcache.client.ask(mut c,"EXISTS b${i}")? == ":1\r\n" { kept = kept+1 } }
+                        std.text.push(mut t," ${kept}")
+                        // Without their blessing they go like any other.
+                        for i in 0..500 { let _ = bcache.client.ask(mut c,"BLESS CLEAR b${i} NO-EVICT")? }
+                        let _ = bcache.client.ask(mut c,"CONFIG SET maxmemory ${used-200000}")?
+                        std.text.push(mut t,bcache.client.ask(mut c,"SET after v")?)
+                        said.push(move t)
+                        bcache.client.close(c)
+                    }
+                    bcache.client.same("${policy}, ${if dated { "with" } else { "without" }} dates",said[0],said[1])
+                    assert std.text.contains(said[0]," 499")
+                }
+            }
+            compare(mut p,"after that",["CONFIG SET maxmemory 0","FLUSHALL","BLESS SCAN 0 NO-EVICT"])?
+        })?
+    }
+}
+
+// Which keys are blessed in the first three databases.
+fn blessings_at(port: u64) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    let all: str = ""
+    for db in 0..3 { for k in BLESS_KEYS { let _ = bcache.client.ask(mut c,"SELECT ${db}")?; for one in ["TYPE ${k}","BLESS GET ${k}"] { std.text.push(mut all,bcache.client.ask(mut c,one)?) } } }
+    bcache.client.close(c)
+    all
+}
+fn bless_work(port: u64, seed: u64) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    let r = std.rand.seeded(seed)
+    for _ in 0..400 { let _ = bcache.client.ask(mut c,bless_line(mut r))? }
+    for one in ["SELECT 0","SET a 1","BLESS SET a NO-EVICT","SET b 1"] { let _ = bcache.client.ask(mut c,one)? }
+    bcache.client.close(c)
+}
+
+test "blessings reach followers, the log, its rewrite and a snapshot" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let lead = bcache.replication.server("BC_SAVE=${dir}/log BC_SNAPSHOT=${dir}/snap")?
+        defer bcache.client.stop(move lead)
+        bcache.client.ready(lead.port)?
+        bless_work(lead.port,seed)?
+        let near = bcache.replication.server("BC_REPLICAOF='127.0.0.1 ${lead.port}'")?
+        defer bcache.client.stop(move near)
+        let far = bcache.client.launch(bcache.replication.REDIS)?
+        defer bcache.client.stop(move far)
+        for s in [near.port,far.port] { bcache.client.ready(s)? }
+        let n = bcache.client.connect(near.port)?
+        let f = bcache.client.connect(far.port)?
+        let _ = bcache.client.ask(mut f,"REPLICAOF 127.0.0.1 ${lead.port}")?
+        bcache.replication.up(mut n)?
+        bcache.replication.up(mut f)?
+        bless_work(lead.port,seed+1)?
+        let c = bcache.client.connect(lead.port)?
+        assert bcache.client.ask(mut c,"WAIT 2 5000")? == ":2\r\n"
+        let all = blessings_at(lead.port)?
+        assert std.text.contains(all,"NO-EVICT")
+        bcache.client.same("bcache follows",blessings_at(near.port)?,all)
+        bcache.client.same("Redis follows",blessings_at(far.port)?,all)
+        assert bcache.client.ask(mut c,"SAVE")? == "+OK\r\n"
+        bcache.save.crash(lead)
+        let again = bcache.replication.server("BC_SAVE=${dir}/log")?
+        defer bcache.client.stop(move again)
+        bcache.client.ready(again.port)?
+        bcache.client.same("the log",blessings_at(again.port)?,all)
+        let a = bcache.client.connect(again.port)?
+        bcache.save.rewrite(mut a)?
+        bcache.save.crash(again)
+        let last = bcache.replication.server("BC_SAVE=${dir}/log")?
+        defer bcache.client.stop(move last)
+        bcache.client.ready(last.port)?
+        bcache.client.same("the log after a rewrite",blessings_at(last.port)?,all)
+        let snap = bcache.replication.server("BC_SNAPSHOT=${dir}/snap")?
+        defer bcache.client.stop(move snap)
+        bcache.client.ready(snap.port)?
+        bcache.client.same("the snapshot",blessings_at(snap.port)?,all)
+        let _ = bcache.client.ask(mut f,"REPLICAOF NO ONE")?
+        let _ = bcache.client.ask(mut n,"REPLICAOF 127.0.0.1 ${far.port}")?
+        bcache.replication.up(mut n)?
+        bless_work(far.port,seed+2)?
+        assert bcache.client.ask(mut f,"WAIT 1 5000")? == ":1\r\n"
+        bcache.client.same("Redis leads",blessings_at(near.port)?,blessings_at(far.port)?)
+    }
+}
+
+test "BLESS tells the events of Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let said: std.Vec<str> = std.Vec.new()
+            compare(mut p,"letters",["CONFIG SET notify-keyspace-events KEA"])?
+            let l = bcache.client.connect(p.ports.0)?
+            let m = bcache.client.connect(p.ports.1)?
+            let _ = bcache.client.ask(mut l,"PSUBSCRIBE *")?
+            let _ = bcache.client.ask(mut m,"PSUBSCRIBE *")?
+            compare(mut p,"events",["SET a 1","BLESS SET a NO-EVICT","BLESS SET a NO-EVICT","BLESS GET a","BLESS CLEAR a NO-EVICT","BLESS CLEAR a NO-EVICT","BLESS SET none NO-EVICT","PFADD h a","PFDEBUG TODENSE h","PUBLISH end end"])?
+            for ours in [true,false] {
+                let all: str = ""
+                while !std.text.contains(all,"end\r\n$$3\r\nend") { std.text.push(mut all,bcache.client.show((if ours { bcache.client.read(mut l)? } else { bcache.client.read(mut m)? }).view_of())) }
+                said.push(move all)
+            }
+            bcache.client.same("events",said[0],said[1])
+            assert std.text.contains(said[1],"unbless")
+            bcache.client.close(l)
+            bcache.client.close(m)
+        })?
+    }
+}

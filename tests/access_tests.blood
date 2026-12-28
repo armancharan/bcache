@@ -1,0 +1,466 @@
+// Users and access rules, against a real Redis: what rules mean, what they stop, and what happens to clients when they change.
+namespace bcache.access;
+
+const COMMANDS: [str; 92] = ["XNACK a g FAIL IDS 1 1-1","XCFGSET a IDMP-MAXSIZE 5","XIDMPRECORD a p i 1-1","XADD a IDMP p i * f v","XREADGROUP GROUP g c CLAIM 0 STREAMS a >","LMOVEM a b LEFT LEFT","ZMOVE a b MIN","ZMOVEMEMBER a b MEMBERS 1 c","BZMOVE a b MIN 0.01","BLMOVEM a b LEFT LEFT 0.01","HIMPORT PREPARE a b","HIMPORT SET a b c","HIMPORT DISCARD a","HIMPORT DISCARDALL","SADDEX a MEMBERS 1 x","SEXPIRE a 5 MEMBERS 1 x","STTL a MEMBERS 1 x","SPERSIST a MEMBERS 1 x","SUNIONCARD 2 a b","SDIFFCARD 2 b a","DELEX a","DIGEST a","INCREX a","BITFIELD a SET u8 0 1","BITFIELD_RO a GET u8 0","LCS a b","MSETEX 2 a 1 b 2","SUBSTR a 0 1","VADD a VALUES 1 1 x","VSIM a ELE x","VREM a x","ARSET a 1 x","ARGET a 1","ARDEL a 1","ARGREP a - + EXACT x","SORT a ALPHA","SORT a ALPHA STORE b","SORT a ALPHA GET x1","SORT_RO a ALPHA BY *","SORT b ALPHA GET # STORE a","GEORADIUS a 1 2 3 km STORE b","GEOSEARCHSTORE b a FROMLONLAT 1 1 BYRADIUS 1 km","GEOADD a 1 2 x","PFMERGE a b","PFCOUNT a b","GET a","SET a 1","set b 1 get","MSET a 1 b 2","DEL a b","RENAME a b","COPY a x1","LMOVE a b LEFT RIGHT","ZUNIONSTORE a 2 b x1","ZUNION 2 a b","SINTERSTORE a b x1","BITOP AND a b x1","XREADGROUP GROUP g c STREAMS a b > >",
+    "XGROUP CREATE a g 0","XINFO STREAM a","OBJECT ENCODING a","MEMORY USAGE a","EXPIRE a 5","STRLEN a","BLPOP a b 0.01","BLMPOP 0.01 2 a b LEFT","PUBLISH a m","SUBSCRIBE a b","PSUBSCRIBE a*","UNSUBSCRIBE a","SPUBLISH b m","SSUBSCRIBE a",
+    "CONFIG GET maxmemory","CLIENT ID","CLIENT LIST","ACL WHOAMI","ACL SETUSER z","FLUSHALL","KEYS *","EXEC","MIGRATE h 1 a 0 5","MIGRATE h 1 '' 0 5 AUTH keys KEYS a b","RESTORE a 0 x","DUMP a","SELECT 0","BITFIELD a","BITFIELD a GET u8 0","BITFIELD a GET u8 0 OVERFLOW SAT get u8 1","BITFIELD a GET u8 0 SET u8 0 1","BITFIELD a INCRBY u8 0 0","BITFIELD a GET u8","BITFIELD_RO a GET u8 0"]
+const NAMES: [str; 27] = ["get","SET","bitfield","mset","del","rename","copy","lmove","blpop","zunion","xgroup","xgroup|create","xinfo|stream","object","memory|usage","publish","subscribe","config","config|get","client|id","CLIENT","acl|whoami","geoadd","debug","function|load","vadd","migrate"]
+const PATTERNS: [str; 9] = ["a","b","a*","*","?","x[12]","[^a]","''","\\x5ca"]
+fn one(mut dice: std.rand.Rng, list: [str]) -> str { list[dice.below(list.len)].clone() }
+fn rule(mut dice: std.rand.Rng) -> str {
+    match dice.below(14) {
+        0 => "+${one(mut dice,NAMES)}", 1 => "+${one(mut dice,NAMES)}", 2 => "-${one(mut dice,NAMES)}",
+        3 => "+@${one(mut dice,["read","write","keyspace","list","all","dangerous","fast","connection","nogroup"])}", 4 => "-@${one(mut dice,["read","write","admin","dangerous","slow","pubsub","all"])}",
+        5 => "~${one(mut dice,PATTERNS)}", 6 => "%R~${one(mut dice,PATTERNS)}", 7 => "%W~${one(mut dice,PATTERNS)}", 8 => "&${one(mut dice,PATTERNS)}",
+        9 => one(mut dice,["allkeys","resetkeys","allchannels","resetchannels","allcommands","nocommands","%~a","%X~a","bogus","''"]),
+        10 => one(mut dice,["on","off","nopass","resetpass",">one","<one",">two","reset","clearselectors","skip-sanitize-payload","sanitize-payload","#abc","!abc","<none"]),
+        11 => one(mut dice,["+select|0","+select|a","+config|nope","+config|get|x","+get|a","+nope|x","+select|"]),
+        12 => one(mut dice,["(~a +get)","(%R~* +@read)","(~a","+set)","(on)","(+nope)","(&* +publish)","()"]),
+        _ => one(mut dice,["+@all","~*","&*","-@all"]),
+    }
+}
+test "rules mean the same as in Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2+seed%2,|mut p: bcache.compat.Pair| -> () {
+            let dice = std.rand.seeded(seed)
+            for _ in 0..12 {
+                let t: std.Vec<str> = std.Vec.new()
+                t.push("ACL DELUSER u v")
+                t.push("ACL SETUSER u +@all ~a*")
+                for _ in 0..12 {
+                    let s = "ACL SETUSER ${one(mut dice,["u","v"])}"
+                    for _ in 0..1+dice.below(3) { s = "${s} ${rule(mut dice)}" }
+                    t.push(s)
+                    for u in ["u","v"] { t.push("ACL GETUSER ${u}"); for c in COMMANDS { if c != "EXEC" { t.push("ACL DRYRUN ${u} ${c}") } } }
+                    t.push("ACL LIST"); t.push("ACL USERS")
+                }
+                bcache.compat.compare(mut p,"seed ${seed}",t)?
+            }
+        })?
+    }
+}
+test "ACL answers as Redis does" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for protocol in [2u64,3] {
+            bcache.compat.both(protocol,|mut p: bcache.compat.Pair| -> () {
+                // One by one: Redis leaves out the reply to a login that fails when more commands came with it.
+                for c in ["ACL","ACL nope","ACL WHOAMI","ACL WHOAMI x","ACL LIST","ACL LIST x","ACL USERS","ACL GETUSER default","ACL GETUSER none","ACL GETUSER","ACL CAT","ACL CAT nope","ACL CAT read x","ACL HELP","ACL GENPASS 0","ACL GENPASS 4097","ACL GENPASS x","ACL GENPASS 1 2",
+                    "ACL SETUSER","ACL SETUSER 'a b'","ACL SETUSER 'a\\x00b'","ACL SETUSER ''","ACL GETUSER ''","ACL DELUSER ''","ACL DELUSER","ACL DELUSER default","ACL DELUSER none default","ACL DELUSER none","ACL LOG","ACL LOG x","ACL LOG 1 2","ACL LOG -1","ACL LOG RESET","ACL SETUSER u (+get","ACL GETUSER u",
+                    "ACL SETUSER u ( +get ~a ) ( +set","ACL SETUSER u ( +get ~a ) (+set)","ACL GETUSER u","ACL SETUSER u on >one >two","ACL SETUSER u <none","ACL DRYRUN u","ACL DRYRUN none get a","ACL DRYRUN u nope","ACL DRYRUN u get","ACL DRYRUN u config","ACL DRYRUN u config nope","ACL DRYRUN u xinfo stream","ACL DRYRUN u get a b",
+                    "AUTH u three","AUTH u one","ACL WHOAMI","AUTH u two","GET a","GET b","SET b 1","SET a 1","PING","AUTH default x","ACL WHOAMI","ACL SETUSER u off","AUTH u one","CLIENT KILL USER none","CLIENT KILL USER u",
+                    "HELLO ${protocol} AUTH u one","HELLO ${protocol} AUTH none one","ACL WHOAMI"] { bcache.compat.compare(mut p,"",[c.clone()])? }
+                for group in ["read","write","keyspace","string","connection","dangerous","pubsub","blocking","transaction"] {
+                    // Redis has more commands, and lists them in no order.
+                    let ours = std.text.split(bcache.client.ask(mut p.ours,"ACL CAT ${group}")?,"\r\n")
+                    let theirs = "\r\n${bcache.client.ask(mut p.theirs,"ACL CAT ${group}")?}"
+                    assert ours.len() > 7
+                    for i in 1..ours.len() { if i%2 == 0 { assert "${ours[i]} ${std.text.contains(theirs,"\r\n${ours[i]}\r\n")}" == "${ours[i]} true" } }
+                }
+                let a = bcache.client.ask(mut p.ours,"ACL GENPASS")?
+                let b = bcache.client.ask(mut p.ours,"ACL GENPASS")?
+                assert a.len == 71 && a != b && bcache.client.ask(mut p.ours,"ACL GENPASS 5")?.len == 8 && bcache.client.ask(mut p.ours,"ACL GENPASS 4096")?.len == 1033
+            })?
+        }
+    }
+}
+// Commands sent for real by a user with these rules are refused exactly when Redis refuses them.
+const RULED: [str; 11] = ["+@all","+@all ~a*","+@all ~a* ~x* &a*","+@all %R~a %W~b &*","+@all -@dangerous ~* &a","+@read +@connection ~*","+@write %W~* &b","~* &* +get +config|get +client|id +select|0","+@all -get -config -client|list ~* &*","~a +get (~b +set) (%R~* +copy &a +publish)","-@all"]
+test "what rules stop is stopped" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(3,|mut p: bcache.compat.Pair| -> () {
+            for rules in RULED {
+                let t: std.Vec<str> = std.Vec.new()
+                for c in ["AUTH default x","FLUSHALL","RPUSH a v w","ACL SETUSER u reset on nopass ${rules}","AUTH u x"] { t.push(c.clone()) }
+                for c in COMMANDS {
+                    // What says something about this server, or would wait or close.
+                    if c == "CLIENT ID" || c == "CLIENT LIST" || std.text.starts_with(c,"MIGRATE") || std.text.starts_with(c,"DUMP") || c == "CONFIG GET maxmemory" || std.text.starts_with(c,"MEMORY") || std.text.starts_with(c,"OBJECT") { t.push("ACL DRYRUN u ${c}"); continue }
+                    if std.text.contains(c,"SUBSCRIBE a") { t.push("MULTI"); t.push(c.clone()); t.push("DISCARD"); continue }
+                    t.push(c.clone())
+                }
+                for c in ["XINFO STREAM","XGROUP CREATE a","XGROUP","OBJECT ENCODING","MEMORY USAGE","CONFIG GET","CLIENT NOPE","GET","XREAD STREAMS","XREAD COUNT 1","EXEC","MULTI","GET a","SET b 1","CONFIG GET nope","EXEC","MULTI","GET a","EXEC","MULTI","XINFO STREAM","EXEC","DISCARD","RESET","ACL WHOAMI"] { t.push(c.clone()) }
+                bcache.compat.compare(mut p,rules,t)?
+            }
+        })?
+    }
+}
+fn both_ask(mut p: bcache.compat.Pair, mut a: bcache.client.Client, mut b: bcache.client.Client, what: str, commands: [str]) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    for c in commands {
+        let x = bcache.client.ask(mut a,c)?
+        let y = bcache.client.ask(mut b,c)?
+        p.compared += 1
+        if x != y { p.differ.push("${what}, ${c}: ${bcache.client.short(x)} is not ${bcache.client.short(y)}") }
+    }
+}
+// What a connection still gets, or that it was closed.
+fn left_over(mut c: bcache.client.Client) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    try { bcache.client.show(bcache.client.read(mut c)?.view_of()) } catch { bcache.client.Lost.Closed | bcache.client.Lost.Reset => "closed", other => { fail other } }
+}
+test "rules that change take hold at once" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let (x,y) = p.ports
+            for (what,first,change,after) in [
+                ("between MULTI and EXEC",["MULTI","SET a 1","GET a","PUBLISH c m","CONFIG GET nope","PING"],"ACL SETUSER u -set ~nothing resetchannels -config",["EXEC","GET a","PING","PING","PING","PING"]),
+                ("a transaction that logs in",["MULTI","ACL WHOAMI","AUTH default x","SET q 1","ACL WHOAMI","EXEC"],"PING",["ACL WHOAMI","GET q","AUTH u x","GET q","ACL WHOAMI","MULTI"]),
+                ("the password",["PING","ACL WHOAMI","GET a","PING","PING","PING"],"ACL SETUSER u resetpass >new",["GET a","AUTH u old","AUTH u new","GET a","PING","PING"]),
+                ("a user turned off",["PING","ACL WHOAMI","GET a","PING","PING","PING"],"ACL SETUSER u off",["GET a","AUTH u x","ACL WHOAMI","PING","PING","PING"]),
+                ("reset",["PING","ACL WHOAMI","GET a","PING","PING","PING"],"ACL SETUSER u reset",["GET a","PING","AUTH u x","PING","PING","PING"]),
+                ("less in one transaction",["MULTI","ACL SETUSER u -get","GET a","ACL SETUSER u +get","GET a","EXEC"],"PING",["GET a","PING","PING","PING","PING","PING"]),
+            ] {
+                let a = bcache.client.connect(x)?
+                let b = bcache.client.connect(y)?
+                bcache.compat.tell(mut p,["FLUSHALL","ACL SETUSER u reset on nopass +@all ~* &*"])?
+                both_ask(mut p,mut a,mut b,what,["AUTH u x"])?
+                both_ask(mut p,mut a,mut b,what,first)?
+                bcache.compat.compare(mut p,what,[change.clone()])?
+                both_ask(mut p,mut a,mut b,what,after)?
+                bcache.client.close(a); bcache.client.close(b)
+            }
+            // Someone who waits: the rules count when the command goes on, not only when it came.
+            for (change,wake) in [("ACL SETUSER u -blpop","RPUSH a v"),("ACL SETUSER u resetkeys ~b","RPUSH a v"),("ACL SETUSER u off","RPUSH a v"),("ACL DELUSER u","RPUSH a v")] {
+                let a = bcache.client.connect(x)?
+                let b = bcache.client.connect(y)?
+                bcache.compat.tell(mut p,["FLUSHALL","ACL SETUSER u reset on nopass +@all ~* &*"])?
+                both_ask(mut p,mut a,mut b,change,["AUTH u x"])?
+                bcache.client.send(a,bcache.client.frame("BLPOP a 5"))?; bcache.client.send(b,bcache.client.frame("BLPOP a 5"))?
+                bcache.client.await_field(mut p.ours, "INFO clients", "blocked_clients", "1", 100, 10)?
+                bcache.client.await_field(mut p.theirs, "INFO clients", "blocked_clients", "1", 100, 10)?
+                bcache.compat.compare(mut p,change,[change.clone(),wake.clone(),"LRANGE a 0 -1"])?
+                p.compared += 1
+                let got = left_over(mut a)?
+                let wanted = left_over(mut b)?
+                if got != wanted { p.differ.push("waiting, ${change}: ${got} is not ${wanted}") }
+                bcache.client.close(a); bcache.client.close(b)
+            }
+            // Someone who listens, and someone who goes on working.
+            for (change,stays) in [("ACL SETUSER u resetchannels &a*",true),("ACL SETUSER u resetchannels &a* &p*",true),("ACL SETUSER u resetchannels &a",false),("ACL SETUSER u resetchannels &p*",false),("ACL SETUSER u ~x",true),("ACL SETUSER u resetchannels (&a* +get)",true),("ACL DELUSER u",false),("ACL SETUSER v resetchannels",true)] {
+                let a = bcache.client.connect(x)?
+                let b = bcache.client.connect(y)?
+                bcache.compat.tell(mut p,["ACL SETUSER u reset on nopass +@all ~* &*","ACL SETUSER v on nopass allchannels"])?
+                let listens = if std.text.contains(change,"&a ") || std.text.ends_with(change,"&a") { "PSUBSCRIBE a*" } else { "SUBSCRIBE ab" }
+                both_ask(mut p,mut a,mut b,change,["AUTH u x",listens.clone()])?
+                bcache.compat.compare(mut p,change,[change.clone(),"PUBLISH ab m"])?
+                let got = left_over(mut a)?
+                bcache.client.same("listening, ${change}",got,left_over(mut b)?)
+                assert "${change} ${got != "closed"}" == "${change} ${stays}"
+                bcache.client.close(a); bcache.client.close(b)
+            }
+        })?
+    }
+}
+// Where Redis answers with what is wrong with the command, bcache says no: it cannot tell which keys are meant.
+test "commands whose keys cannot be found are refused to those with rules for keys" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("ACL SETUSER u on nopass +@all ~a","+OK\r\n"),("ZUNION 5 a","-ERR syntax error"),("AUTH u x","+OK\r\n"),("ZUNION 5 a","-NOPERM"),("ZUNION x a","-NOPERM"),("BLMPOP 0 9 a LEFT","-NOPERM"),("XREAD STREAMS","-ERR wrong number"),("XREAD COUNT 1 b","-NOPERM"),("ZUNION 1 a","*0\r\n")])?
+        })?
+    }
+}
+test "clients of users that are deleted go, and nobody else" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("ACL SETUSER u on nopass +@all ~* &*","+OK\r\n"),("ACL SETUSER v on nopass +@all ~* &*","+OK\r\n"),("SET k 1","+OK\r\n")])?
+            let u = bcache.client.connect(port)?
+            let v = bcache.client.connect(port)?
+            let idle = bcache.client.connect(port)?
+            let own = bcache.client.connect(port)?
+            bcache.client.expect(mut u,[("AUTH u x","+OK\r\n"),("GET k","$$1")])?
+            bcache.client.expect(mut v,[("AUTH v x","+OK\r\n"),("GET k","$$1")])?
+            assert std.text.contains(bcache.client.ask(mut c,"CLIENT LIST")?," user=u ")
+            // The same name later is somebody else.
+            bcache.client.expect(mut c,[("ACL DELUSER u",":1\r\n"),("ACL SETUSER u on nopass +@all ~*","+OK\r\n"),("GET k","$$1")])?
+            assert left_over(mut u)? == "closed"
+            bcache.client.expect(mut v,[("GET k","$$1")])?
+            bcache.client.expect(mut idle,[("GET k","$$1")])?
+            // Commands sent along with one's own end do not run.
+            bcache.client.expect(mut own,[("AUTH u x","+OK\r\n")])?
+            bcache.client.send(own,bcache.client.frames(["ACL DELUSER u","SET k stolen"]))?
+            assert left_over(mut own)? == ":1\r\n"
+            assert left_over(mut own)? == "closed"
+            bcache.client.expect(mut c,[("GET k","$$1\r\n1\r\n"),("CLIENT KILL USER v",":1\r\n")])?
+            assert left_over(mut v)? == "closed"
+        })?
+    }
+}
+test "a password set later is asked of new clients" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("CONFIG SET requirepass one","+OK\r\n"),("CONFIG GET requirepass","*2\r\n$$11\r\nrequirepass\r\n$$3\r\none\r\n"),("GET k","$$-1")])?
+            let d = bcache.client.connect(port)?
+            bcache.client.expect(mut d,[("GET k","-NOAUTH"),("PING","-NOAUTH"),("AUTH two","-WRONGPASS"),("ACL WHOAMI","-NOAUTH"),("AUTH one","+OK\r\n"),("GET k","$$-1"),("RESET","+RESET\r\n"),("GET k","-NOAUTH"),("AUTH default one","+OK\r\n"),("ACL SETUSER default >two <one","+OK\r\n")])?
+            let e = bcache.client.connect(port)?
+            bcache.client.expect(mut e,[("AUTH one","-WRONGPASS"),("HELLO 2 AUTH default two","*14"),("ACL SETUSER default off","+OK\r\n")])?
+            let f = bcache.client.connect(port)?
+            bcache.client.expect(mut f,[("AUTH two","-WRONGPASS"),("GET k","-NOAUTH")])?
+            bcache.client.expect(mut e,[("CONFIG SET requirepass ''","+OK\r\n"),("ACL SETUSER default on","+OK\r\n")])?
+            bcache.client.expect(mut f,[("AUTH two","-ERR AUTH <password> called without any password"),("PING","-NOAUTH"),("AUTH default anything","+OK\r\n"),("PING","+PONG\r\n")])?
+        })?
+    }
+}
+// The log without what differs from one server to the next.
+fn plain_log(told: str) -> str {
+    let lines = std.text.split(told,"\r\n")
+    let out = ""
+    let hide = false
+    for l in lines {
+        if std.text.starts_with(l,"$$") { continue }
+        std.text.push(mut out,if hide { "." } else { l })
+        std.text.push(mut out," ")
+        hide = l == "age-seconds" || l == "client-info" || std.text.starts_with(l,"timestamp")
+    }
+    out
+}
+test "ACL LOG tells what was refused, to whom" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let (x,y) = p.ports
+            let a = bcache.client.connect(x)?
+            let b = bcache.client.connect(y)?
+            bcache.compat.compare(mut p,"",["ACL SETUSER u on >x +@all -get -config|set ~a &a"])?
+            both_ask(mut p,mut a,mut b,"",["CLIENT SETNAME me","AuTh u y","AUTH nobody x","hello 2 auth u z","AUTH u x","GET a","GET a","SET b 1","SET b 1","SET c 1","MULTI","SET b 1","DISCARD","PUBLISH b 1","CONFIG SET maxmemory 5","GET a","MGET a q r"])?
+            let ours = bcache.client.ask(mut p.ours,"ACL LOG 100")?
+            let theirs = bcache.client.ask(mut p.theirs,"ACL LOG 100")?
+            bcache.client.same("ACL LOG",plain_log(ours),plain_log(theirs))
+            assert std.text.contains(ours," name=me ") && std.text.contains(ours," user=u ") && std.text.contains(ours,"age-seconds")
+            assert !std.text.contains(ours,"\n\r\n") && !std.text.contains(theirs,"\n\r\n")
+            bcache.client.same("ACL LOG 2",plain_log(bcache.client.ask(mut p.ours,"ACL LOG 2")?),plain_log(bcache.client.ask(mut p.theirs,"ACL LOG 2")?))
+            for i in 0..200 { both_ask(mut p,mut a,mut b,"",["SET z${i} 1"])? }
+            bcache.client.same("ACL LOG 1000",plain_log(bcache.client.ask(mut p.ours,"ACL LOG 1000")?),plain_log(bcache.client.ask(mut p.theirs,"ACL LOG 1000")?))
+            bcache.compat.compare(mut p,"",["ACL LOG RESET","ACL LOG"])?
+        })?
+    }
+}
+
+fn refused(settings: str, wanted: str) needs { std.sys.Process, std.test.Asserts } {
+    let said = bcache.save.refusal(settings)
+    assert "${std.text.contains(said,wanted) && std.text.ends_with(said,"exit 1\n")} ${said}" == "true ${said}"
+}
+/// A new folder with a users file, written the way people write them by hand.
+fn users_folder() -> str needs { std.sys.Process } {
+    let dir = bcache.save.folder()
+    let _ = bcache.client.run("cd ${dir}; printf '\\n  user bob on >secret ~a* resetchannels &c (~b +get) +@all -debug -keys +select|0  \\nuser alice off\\n' > users")
+    dir
+}
+
+/// The command for a Redis that takes its users from the file in a folder.
+fn redis_with_users(dir: str) -> str {
+    "${bcache.client.REDIS} ${dir} --aclfile ${dir}/users"
+}
+
+fn add_and_save_users(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.client.expect(mut c,[("ACL SETUSER new on >pw ~* +@all","+OK\r\n"),("ACL SETUSER default >top","+OK\r\n"),("MULTI","+OK\r\n"),("ACL SAVE","+QUEUED\r\n"),("EXEC","*1\r\n-ERR Command not allowed"),("ACL SAVE","+OK\r\n")])?
+}
+
+test "users come from a file, and Redis reads the same file" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = users_folder()
+        let r = bcache.client.launch(redis_with_users(dir))?
+        let wanted = try { bcache.client.ready(r.port)?; let theirs = bcache.client.connect(r.port)?; bcache.client.ask(mut theirs,"ACL LIST")? } catch { _ => "Redis did not start" }
+        bcache.client.stop(move r)
+        bcache.client.served_with("BC_USERS=${dir}/users",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.same("ACL LIST",bcache.client.ask(mut c,"ACL LIST")?,wanted)
+            let b = bcache.client.connect(port)?
+            bcache.client.expect(mut b,[("AUTH bob secret","+OK\r\n"),("GET ab","$$-1"),("GET c","-NOPERM")])?
+        })?
+    }
+}
+test "ACL SAVE writes the users file, and Redis reads it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = users_folder()
+        bcache.client.served_with("BC_USERS=${dir}/users",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let gone = bcache.client.connect(port)?
+            add_and_save_users(mut c)?
+            bcache.client.expect(mut gone,[("AUTH new pw","+OK\r\n"),("GET z","$$-1")])?
+            let saved = bcache.client.ask(mut c,"ACL LIST")?
+            assert bcache.client.run("ls ${dir}") == "users\n"
+            assert !std.text.contains(bcache.client.run("cat ${dir}/users"),"top")
+            let q = bcache.client.launch(redis_with_users(dir))?
+            defer bcache.client.stop(move q)
+            bcache.client.ready(q.port)?
+            let u = bcache.client.connect(q.port)?
+            bcache.client.expect(mut u,[("AUTH default top","+OK\r\n")])?
+            bcache.client.same("Redis's ACL LIST",bcache.client.ask(mut u,"ACL LIST")?,saved)
+        })?
+    }
+}
+test "ACL LOAD changes nothing for a bad file, and otherwise takes hold at once" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = users_folder()
+        bcache.client.served_with("BC_USERS=${dir}/users",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let b = bcache.client.connect(port)?
+            let gone = bcache.client.connect(port)?
+            bcache.client.expect(mut b,[("AUTH bob secret","+OK\r\n")])?
+            add_and_save_users(mut c)?
+            bcache.client.expect(mut gone,[("AUTH new pw","+OK\r\n")])?
+            let saved = bcache.client.ask(mut c,"ACL LIST")?
+            // A file with a mistake changes nothing. One without `new` sends its clients away, and the others get their new rules.
+            let _ = bcache.client.run("cd ${dir}; cp users good; printf 'user bob on nopass +nonsense\\nuser bob\\nbob\\n' > users")
+            let said = bcache.client.ask(mut c,"ACL LOAD")?
+            assert std.text.starts_with(said,"-ERR ${dir}/users:1: Error in applying operation '+nonsense': Unknown command or category name in ACL.")
+            bcache.client.same("after a bad file",bcache.client.ask(mut c,"ACL LIST")?,saved)
+            let _ = bcache.client.run("cd ${dir}; printf 'user default on nopass ~* &* +@all\\nuser bob on >other ~c +@all\\n' > users")
+            bcache.client.expect(mut c,[("ACL LOAD","+OK\r\n"),("ACL USERS","*2\r\n")])?
+            bcache.client.expect(mut b,[("GET ab","-NOPERM"),("GET c","$$-1"),("ACL WHOAMI","$$3\r\nbob")])?
+            assert left_over(mut gone)? == "closed"
+            let _ = bcache.client.run("chmod 500 ${dir}")
+            bcache.client.expect(mut c,[("ACL SAVE","-ERR There was an error trying to save the ACLs")])?
+            let _ = bcache.client.run("chmod 700 ${dir}")
+        })?
+    }
+}
+test "bad users files and settings are refused" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        for (text,wanted) in [("user bob on >secret +nope","'+nope': Unknown command"),("bob on","should start with user keyword"),("user bob\\nuser bob","Duplicate user"),("user bob (+get","Unmatched parenthesis"),("user bob on nonsense","Syntax error")] {
+            let _ = bcache.client.run("printf '${text}\\n' > ${dir}/bad")
+            refused("BC_USERS=${dir}/bad",wanted)
+        }
+        // Passwords are not repeated in messages.
+        let _ = bcache.client.run("printf 'user bob <hunter2\\n' > ${dir}/bad")
+        assert !std.text.contains(bcache.save.refusal("BC_USERS=${dir}/bad"),"hunter2")
+        refused("BC_USERS=${dir}/none","No such file")
+        refused("BC_LINK_USER=x","needs BC_LINK_PASSWORD")
+        refused("BC_BIND=0.0.0.0","needs BC_PASSWORD or BC_USERS")
+        let _ = bcache.client.run("printf 'user bob on >secret\\n' > ${dir}/open")
+        refused("BC_BIND=0.0.0.0 BC_USERS=${dir}/open","needs no password")
+    }
+}
+test "a users file silent about the default user leaves BC_PASSWORD in force" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let _ = bcache.client.run("printf 'user bob on >secret\\n' > ${dir}/open")
+        bcache.client.served_with("BC_PASSWORD=top BC_USERS=${dir}/open",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("GET k","-NOAUTH"),("AUTH top","+OK\r\n"),("ACL LOAD","+OK\r\n"),("GET k","$$-1")])?
+            let d = bcache.client.connect(port)?
+            bcache.client.expect(mut d,[("GET k","-NOAUTH")])?
+        })?
+    }
+}
+test "servers can log in to each other as a user made for it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let _ = bcache.client.run("printf 'user default off\\nuser app on >app ~* &* +@all -@admin\\nuser link on >link +psync +replconf +ping\\n' > ${dir}/users")
+        let settings = "BC_USERS=${dir}/users BC_LINK_USER=link BC_LINK_PASSWORD=link"
+        bcache.client.served_with(settings,|port: u64| -> () {
+            bcache.client.served_with("${settings} BC_REPLICAOF=127.0.0.1:${port}",|other: u64| -> () {
+                let c = bcache.client.connect(port)?
+                let f = bcache.client.connect(other)?
+                bcache.client.expect(mut c,[("SET k 1","-NOAUTH"),("AUTH link link","+OK\r\n"),("SET k 1","-NOPERM"),("AUTH app app","+OK\r\n"),("SET k 1","+OK\r\n"),("WAIT 1 5000",":1\r\n"),("MULTI","+OK\r\n"),("INCR k","+QUEUED\r\n"),("RPUSH l a","+QUEUED\r\n"),("EXEC","*2\r\n"),("WAIT 1 5000",":1\r\n"),("REPLICAOF NO ONE","-NOPERM")])?
+                bcache.client.expect(mut f,[("AUTH app app","+OK\r\n"),("GET k","$$1\r\n2\r\n"),("LLEN l",":1\r\n"),("SET k 1","-READONLY")])?
+            })?
+        })?
+    }
+}
+
+test "no rule but its full name lets a user speak as a server" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        bcache.client.served_on(.Cluster,"BC_BIND=127.0.0.1 BC_CLUSTER_PROTECTED=no BC_CLUSTER=${dir}/n",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let slots = bcache.client.ask(mut c,"CLUSTER ADDSLOTSRANGE 0 16383")?
+            assert slots == "+OK\r\n"
+            let before = bcache.client.ask(mut c,"CLUSTER MYID")?
+            for rules in ["+@all ~* &* -debug","+@all ~a* &*","+@all ~* resetchannels","+@slow +@dangerous +@admin +@write +@keyspace ~* &*","+cluster ~* &*","+cluster|syncslots -cluster +cluster ~* &*","-@all +get ~* &* (+@all ~* resetchannels)"] {
+                bcache.client.expect(mut c,[("ACL SETUSER u reset on nopass ${rules}","+OK\r\n")])?
+                let u = bcache.client.connect(port)?
+                bcache.client.expect(mut u,[("AUTH u x","+OK\r\n")])?
+                for sent in ["TRIMSLOTS RANGES 1 0 1","CLUSTER SYNCSLOTS SYNC ${std.text.repeat("f",40)} 0 1","cluster syncslots snapshot-eof"] {
+                    let got = bcache.client.ask(mut u,sent)?
+                    assert "${rules}, ${bcache.client.short(sent)}: ${std.text.starts_with(got,"-NOPERM")}" == "${rules}, ${bcache.client.short(sent)}: true"
+                }
+                bcache.client.close(u)
+            }
+            bcache.client.expect(mut c,[("ACL SETUSER u reset on nopass +trimslots +cluster|syncslots ~a","+OK\r\n"),("ACL DRYRUN u trimslots ranges 1 0 1","+OK\r\n"),("ACL DRYRUN u cluster syncslots x","+OK\r\n"),("AUTH 'internal connection' ${std.text.repeat("0",40)}","-WRONGPASS invalid internal password\r\n"),("CLUSTER SYNCSLOTS SNAPSHOT-EOF","-ERR CLUSTER SYNCSLOTS subcommands are only allowed for internal clients\r\n")])?
+            bcache.client.close(c)
+            c=bcache.client.connect(port)?
+            assert bcache.client.ask(mut c,"CLUSTER MYID")? == before
+            assert std.text.contains(bcache.client.ask(mut c,"CLUSTER NODES")?," 0-16383")
+        })?
+    }
+}
+test "a user with limits cannot have BC_PASSWORD sent to an address of their choice" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        for (settings,sent,wanted) in [("BC_PASSWORD=top","REPLICAOF 127.0.0.1 1","-NOPERM This would send BC_PASSWORD"),("BC_PASSWORD=top BC_BIND=127.0.0.1 BC_CLUSTER_PROTECTED=no BC_CLUSTER=${dir}/a","CLUSTER MEET 127.0.0.1 1","-NOPERM This would send BC_PASSWORD"),
+            ("BC_PASSWORD=top BC_LINK_PASSWORD=link","REPLICAOF 127.0.0.1 1","+OK\r\n"),("BC_PASSWORD=top BC_LINK_PASSWORD=link BC_BIND=127.0.0.1 BC_CLUSTER_PROTECTED=no BC_CLUSTER=${dir}/b","CLUSTER MEET 127.0.0.1 1","+OK\r\n"),("X=1","REPLICAOF 127.0.0.1 1","+OK\r\n")] {
+                bcache.client.served_with(settings,|port: u64| -> () {
+                    let c = bcache.client.connect(port)?
+                    if std.text.contains(settings,"PASSWORD") { bcache.client.expect(mut c,[("AUTH top","+OK\r\n")])? }
+                    bcache.client.expect(mut c,[("ACL SETUSER u on nopass +replicaof +cluster","+OK\r\n")])?
+                    let u = bcache.client.connect(port)?
+                    bcache.client.expect(mut u,[("AUTH u x","+OK\r\n"),(sent.clone(),wanted.clone()),("GET a","-NOPERM")])?
+                })?
+            }
+    }
+}
+test "a subscription lasts as long as the user who made it may make it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(3,|mut p: bcache.compat.Pair| -> () {
+            let (x,y) = p.ports
+            for (change,stays) in [("ACL SETUSER v resetchannels",false),("ACL SETUSER v resetchannels &other",false),("ACL SETUSER v resetchannels &secret &other",true),("ACL SETUSER v -get",true),("ACL SETUSER u resetchannels",false),("ACL SETUSER u resetchannels &other",true),("ACL DELUSER v",false),("ACL DELUSER u",false)] {
+                let a = bcache.client.connect(x)?
+                let b = bcache.client.connect(y)?
+                bcache.compat.tell(mut p,["ACL SETUSER u reset on nopass +@all ~* &*","ACL SETUSER v reset on nopass +@all ~* &*"])?
+                for c in ["HELLO 3 AUTH u u"] { let _ = bcache.client.ask(mut a,c)?; let _ = bcache.client.ask(mut b,c)? }
+                both_ask(mut p,mut a,mut b,change,["SUBSCRIBE other","AUTH v v","SUBSCRIBE secret"])?
+                bcache.compat.compare(mut p,change,[change.clone(),"PUBLISH secret leak"])?
+                let got = left_over(mut a)?
+                bcache.client.same(change,got,left_over(mut b)?)
+                assert "${change} ${got != "closed"}" == "${change} ${stays}"
+                bcache.client.close(a); bcache.client.close(b)
+            }
+            // One who waits is not taken for the listener who wakes them.
+            let a = bcache.client.connect(x)?
+            let b = bcache.client.connect(y)?
+            bcache.client.send(a,bcache.client.frame("BLPOP L 5"))?; bcache.client.send(b,bcache.client.frame("BLPOP L 5"))?
+            bcache.client.await_field(mut p.ours, "INFO clients", "blocked_clients", "1", 100, 10)?
+            bcache.client.await_field(mut p.theirs, "INFO clients", "blocked_clients", "1", 100, 10)?
+            bcache.compat.compare(mut p,"waking",["SUBSCRIBE x","RPUSH L v","LLEN L"])?
+            bcache.client.same("the one who waits",left_over(mut a)?,left_over(mut b)?)
+        })?
+    }
+}
+test "servers of a cluster can log in to each other as a user made for it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let _ = bcache.client.run("printf 'user default off\\nuser app on >app ~* &* +@all\\nuser link on >link +psync +replconf +ping\\n' > ${dir}/users")
+        let settings = "BC_BIND=127.0.0.1 BC_CLUSTER_PROTECTED=no BC_USERS=${dir}/users BC_LINK_USER=link BC_LINK_PASSWORD=link BC_CLUSTER_TIMEOUT=1000"
+        bcache.client.served_on(.Cluster,"${settings} BC_CLUSTER=${dir}/a",|port: u64| -> () {
+            bcache.client.served_on(.Cluster,"${settings} BC_CLUSTER=${dir}/b",|other: u64| -> () {
+                let a = bcache.client.connect(port)?
+                let b = bcache.client.connect(other)?
+                bcache.client.expect(mut a,[("AUTH app app","+OK\r\n"),("CLUSTER ADDSLOTSRANGE 0 16383","+OK\r\n"),("CLUSTER MEET 127.0.0.1 ${other}","+OK\r\n")])?
+                bcache.client.expect(mut b,[("AUTH app app","+OK\r\n")])?
+                bcache.client.until(mut b,"CLUSTER INFO","cluster_state:ok")?
+                let id = bcache.client.ask(mut a,"CLUSTER MYID")?
+                bcache.client.expect(mut b,[("CLUSTER REPLICATE ${id[5..45]}","+OK\r\n"),("READONLY","+OK\r\n"),("SUBSCRIBE c","*3\r\n")])?
+                bcache.client.expect(mut a,[("SET k 1","+OK\r\n"),("WAIT 1 5000",":1\r\n"),("PUBLISH c m",":")])?
+                assert std.text.contains(left_over(mut b)?,"message")
+            })?
+        })?
+    }
+}
+
+test "a server without data stays under 1.6 MB, and one with limits for its users too" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = bcache.client.launch(bcache.client.BCACHE.clone())?
+        let (idle,limited) = try {
+            bcache.client.ready(s.port)?
+            let idle = bcache.client.footprint(s.pid)?
+            let c = bcache.client.connect(s.port)?
+            for w in ["ACL SETUSER u on nopass ~a* +@read","AUTH u x","GET a","GET b"] { let _ = bcache.client.ask(mut c,w)? }
+            let limited = bcache.client.footprint(s.pid)?
+            (idle,limited)
+        } catch { _ => (0u64,0u64) }
+        bcache.client.stop(move s)
+        assert idle > 0 && idle < 1600000
+        assert limited > 0 && limited < 1700000
+    }
+}

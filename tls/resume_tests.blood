@@ -1,0 +1,194 @@
+/// Who may come back to a session, and who has to go through a whole handshake. The hellos are made here, with binders of their own;
+/// tests/tls_tests.blood lets OpenSSL come back.
+namespace tls
+
+priv const RST_NOW: i64 = 1800000000
+priv const RST_ID: [u8; 32] = [0x5a; 32]
+priv struct RstCase {
+    priv older: bool = false
+    /// What the connection asks for, and what the session was made under.
+    priv auth: ClientAuth = ClientAuth.Required
+    priv was: ClientAuth = ClientAuth.Required
+    priv leaf: Option<CatLeaf> = .Some(CatLeaf {})
+    /// Seconds ago.
+    priv age: i64 = 10
+    priv now: i64 = RST_NOW
+    priv mode: u8 = 1
+    priv sha384: bool = false
+    /// A bit of the binder, or of the hello after the binder was made.
+    priv flip: Option<u64> = .None
+    priv binder_flip: bool = false
+    priv first: [u8; 32] = [1; 32]
+    priv no_roots: bool = false
+    priv extended: bool = true
+    priv ticket: bool = true
+    priv suite: u16 = 0xc02b
+}
+priv fn rst_past(c: RstCase) -> Past fails { CertWriteError } {
+    let shown: Option<Shown> = .None
+    if c.leaf is .Some(l) { let der = cat_leaf(l)?; shown = .Some(shown_of(der.view_of(), [std.bytes.Span { off: 0, len: der.len().to_u32() }])) }
+    let n: u64 = if c.older || c.sha384 { 48 } else { 32 }
+    let secret = std.bytes.Bytes.new()
+    for _ in 0..n { secret.push_byte(7) }
+    let kind: PastKind = if c.older { PastKind.Older { suite: OlderSuite.EcdsaAes128 } } else { PastKind.Newer { suite: if c.sha384 { CipherSuite.Aes256GcmSha384 } else { CipherSuite.Aes128GcmSha256 } } }
+    Past { id: RST_ID, kind, secret, auth: c.was, shown, born: (RST_NOW - c.age) * 1000000000, lasting: 300 }
+}
+priv fn rst_newer(c: RstCase) -> std.bytes.Bytes {
+    let modes = sht_append_ext(sht_hello().view_of(), hs_ext_code(.PskModes), [1, c.mode])
+    let list = std.bytes.Bytes.new()
+    push_be16(mut list, 76)
+    for id in [c.first, RST_ID] { push_be16(mut list, 32); list.push_bytes(id); past_push32(mut list, 99) }
+    let n: u64 = 32
+    push_be16(mut list, 66)
+    for _ in 0..2 { list.push_byte(32); for _ in 0..n { list.push_byte(0) } }
+    let msg = sht_append_ext(modes.view_of(), hs_ext_code(.PreSharedKey), list.view_of())
+    let cut: u64 = msg.len() - 68
+    let t = Sha2.new(HashAlg.Sha256)
+    t.update(msg.view_of()[0..cut])
+    let digest: [u8; 32] = [0; 32]
+    t.finish_into(mut digest)
+    tls.internal.disarm_sha2(move t)
+    let nothing: [u8; 32] = [0; 32]
+    hash_into(HashAlg.Sha256, "", mut nothing)
+    // Written out here, so that the test does not lean on what it tests.
+    let (zeros, early, key, fin, mac): ([u8; 32], [u8; 32], [u8; 32], [u8; 32], [u8; 32]) = ([0; 32], [0; 32], [0; 32], [0; 32], [0; 32])
+    hkdf_extract(HashAlg.Sha256, zeros, [7u8; 32], mut early)
+    hkdf_expand_label(HashAlg.Sha256, early, "res binder", nothing, mut key)
+    hkdf_expand_label(HashAlg.Sha256, key, "finished", "", mut fin)
+    hmac_into(HashAlg.Sha256, fin, digest, mut mac)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(msg.view_of()[0..msg.len() - 32])
+    out.push_bytes(mac)
+    if c.binder_flip { out.set(out.len() - 1, out.byte(out.len() - 1) ^ 1) }
+    if c.flip is .Some(at) { out.set(at, out.byte(at) ^ 1) }
+    out
+}
+priv fn rst_older(c: RstCase) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_CLIENT_HELLO)
+    let body = hs_open_len(mut out, 3)
+    push_be16(mut out, OLD_VERSION)
+    out.push_bytes([3u8; 32])
+    let id = hs_open_len(mut out, 1)
+    out.push_bytes(if c.ticket { c.first } else { RST_ID })
+    hs_close_len(mut out, id, 1)
+    push_be16(mut out, 2)
+    push_be16(mut out, c.suite)
+    out.push_bytes([1u8, 0])
+    let exts = hs_open_len(mut out, 2)
+    push_be16(mut out, hs_ext_code(.SignatureAlgorithms))
+    out.push_bytes([0u8, 4, 0, 2, 4, 3])
+    push_be16(mut out, hs_ext_code(.SupportedGroups))
+    out.push_bytes([0u8, 4, 0, 2, 0, 29])
+    if c.extended { push_be16(mut out, OLD_EXTENDED_MASTER); push_be16(mut out, 0) }
+    if c.ticket { push_be16(mut out, OLD_TICKET); push_be16(mut out, 32); out.push_bytes(RST_ID) }
+    hs_close_len(mut out, exts, 2)
+    hs_close_len(mut out, body, 3)
+    out
+}
+/// What a server makes of the hello: "back" with the place of the name in 1.3, "whole", or why it ends. After that, who its client is.
+priv fn rst_run(c: RstCase) -> str fails { ServerConfigError, CertWriteError, CertRejected } {
+    let leaf = cat_leaf(CatLeaf { usage: 1, name: "server", to: 1900000000 })?
+    let roots = cat_roots()?
+    let past = rst_past(c)?
+    let listener = TlsServer.from_config(ServerConfig { identities: [ServerIdentity { chain: [leaf], key: ServerKey.p256(XWT_LEAF_KEY)? }], ignore_sni: true, client_roots: if c.no_roots { .None } else { .Some(roots) } })?
+    defer listener.close()
+    let (rx, tx) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    push_plain_record(RecordKind.Handshake, 0x0301, (if c.older { rst_older(c) } else { rst_newer(c) }).view_of(), mut rx)
+    let named = offered_sessions(rx.view_of())
+    if !named.contains(RST_ID) { return "not found" }
+    if c.older {
+        let hs = listener.older_resuming(OlderRules {}, hex32(SHT_SERVER_SEED), c.auth, hs_at(c.now), .Some(past), 300)
+        let on = try { hs.step(mut rx, mut tx)? } catch { err => { return std.text.show(err) } }
+        match move on {
+            OlderServerProgress.NeedMore { hs: h } => {
+                let who = if h.client is .Some(p) { p.common_name ?? "?" } else { "nobody" }
+                let said = if h.back { "back ${who}" } else { "whole ${who}" }
+                h.abort()
+                said
+            }
+            OlderServerProgress.Established { session, .. } => { session.abort(); "done" }
+        }
+    } else {
+        let hs = listener.handshake_resuming(hex32(SHT_SERVER_SEED), c.auth, hs_at(c.now), .Some(past), 300)
+        let on = try { hs.step(mut rx, mut tx)? } catch { err => { return std.text.show(err) } }
+        // The names are the last extension of the answer, when it takes one.
+        let end: u64 = 5 + be16(tx.view_of(), 3).to_u64()
+        let took: bool = tx.view_of()[end - 6..end - 2].eq([0u8, 41, 0, 2])
+        match move on {
+            ServerProgress.NeedMore { hs: h } => {
+                let ServerHandshake { state } = h
+                match state {
+                    ServerHandshakeState.WaitClientHello { hello } => { srv_end_hello(move hello); "waits" }
+                    ServerHandshakeState.WaitClientFinished { flight } => {
+                        let who = if flight.client is .Some(p) { p.common_name ?? "?" } else { "nobody" }
+                        // Whoever did not come back still owes what this connection asks for.
+                        let owes = flight.wait == SrvWait.Certificate
+                        let said = if took && owes { "asked again" } else if took { "back ${tx.byte(end - 1)} ${who}" } else if owes == (c.auth != ClientAuth.None) { "whole ${who}" } else { "let in" }
+                        srv_wipe_flight(mut flight)
+                        srv_disarm_flight(move flight)
+                        said
+                    }
+                }
+            }
+            ServerProgress.Established { session, .. } => { session.abort(); "done" }
+        }
+    }
+}
+test "a client comes back in 1.3 only with the right name, binder, settings and certificate" {
+    assert rst_run(RstCase {})? == "back 1 alice"
+    assert rst_run(RstCase { first: RST_ID })? == rst_newer_rule()
+    assert rst_run(RstCase { auth: ClientAuth.Optional, was: ClientAuth.Optional, leaf: .None })? == "back 1 nobody"
+    assert rst_run(RstCase { auth: ClientAuth.None, was: ClientAuth.None, leaf: .None, no_roots: true })? == "back 1 nobody"
+    // Made when less was asked, or when something else was.
+    assert rst_run(RstCase { was: ClientAuth.Optional })? == "whole nobody"
+    assert rst_run(RstCase { was: ClientAuth.None, leaf: .None })? == "whole nobody"
+    assert rst_run(RstCase { auth: ClientAuth.None })? == "whole nobody"
+    assert rst_run(RstCase { leaf: .None })? == "whole nobody"
+    // Time: the session's, and the certificate's in the meantime. A clock that went back makes nothing younger.
+    assert rst_run(RstCase { age: 299 })? == "back 1 alice"
+    assert rst_run(RstCase { age: 300 })? == "whole nobody"
+    assert rst_run(RstCase { age: -1 })? == "whole nobody"
+    assert rst_run(RstCase { leaf: .Some(CatLeaf { to: RST_NOW }) })? == "back 1 alice"
+    assert rst_run(RstCase { leaf: .Some(CatLeaf { to: RST_NOW - 1 }) })? == "whole nobody"
+    // Authorities that went, and certificates that never were good.
+    assert rst_run(RstCase { no_roots: true })? == "whole nobody"
+    assert rst_run(RstCase { leaf: .Some(CatLeaf { issuer: XWT_LEAF_KEY }) })? == "whole nobody"
+    assert rst_run(RstCase { leaf: .Some(CatLeaf { usage: 1 }) })? == "whole nobody"
+    // Without a new exchange of shares, and with a secret of another hash.
+    assert rst_run(RstCase { mode: 0 })? == "whole nobody"
+    assert rst_run(RstCase { sha384: true })? != "back 1 alice"
+}
+priv fn rst_newer_rule() -> str { std.text.show(Error.Protocol { rule: Rule.BadFinished, at: Phase.ClientHello }) }
+test "a hello that was changed after its binder was made ends the connection" {
+    assert rst_run(RstCase { binder_flip: true })? == rst_newer_rule()
+    // The client's random, and the age of the ticket.
+    assert rst_run(RstCase { flip: .Some(10) })? == rst_newer_rule()
+    let len = rst_newer(RstCase {}).len()
+    assert rst_run(RstCase { flip: .Some(len - 70) })? == rst_newer_rule()
+    // Not even the binder of a name that means nothing here is free, as far as it is part of what is read.
+    assert rst_run(RstCase { flip: .Some(len - 40) })? == "back 1 alice"
+}
+test "a client comes back in 1.2 by ticket or by session ID" {
+    for ticket in [true, false] {
+        assert rst_run(RstCase { older: true, ticket })? == "back alice"
+        assert rst_run(RstCase { older: true, ticket, auth: ClientAuth.Optional, was: ClientAuth.Optional, leaf: .None })? == "back nobody"
+        assert rst_run(RstCase { older: true, ticket, was: ClientAuth.Optional })? == "whole nobody"
+        assert rst_run(RstCase { older: true, ticket, leaf: .None })? == "whole nobody"
+        assert rst_run(RstCase { older: true, ticket, age: 300 })? == "whole nobody"
+        assert rst_run(RstCase { older: true, ticket, leaf: .Some(CatLeaf { to: RST_NOW - 1 }) })? == "whole nobody"
+        assert rst_run(RstCase { older: true, ticket, no_roots: true })? == "whole nobody"
+        assert rst_run(RstCase { older: true, ticket, suite: 0xc02c })? == "whole nobody"
+        // RFC 7627 §5.3.
+        assert rst_run(RstCase { older: true, ticket, extended: false })? == std.text.show(Error.Protocol { rule: Rule.MissingExtension, at: Phase.ClientHello })
+    }
+}
+test "names are found only in a hello that is whole" {
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    push_plain_record(RecordKind.Handshake, 0x0301, rst_newer(RstCase {}).view_of(), mut a)
+    push_plain_record(RecordKind.Handshake, 0x0301, rst_older(RstCase {}).view_of(), mut b)
+    assert offered_sessions(a.view_of()).contains([1; 32]) && offered_sessions(a.view_of()).contains(RST_ID)
+    assert offered_sessions(b.view_of()) == [[1; 32], RST_ID]
+    for n in 0..a.len() { assert offered_sessions(a.view_of()[0..n]).len() == 0 }
+    assert offered_sessions("GET / HTTP/1.0").len() == 0
+}

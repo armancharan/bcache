@@ -1,0 +1,47 @@
+/// Times calls to a cache inside this program. No network, no protocol and one task, so these numbers cannot be compared
+/// with those of a server.
+namespace embedded;
+
+const KEYS: u64 = 100000;
+const CALLS: u64 = 1000000;
+
+// Prints the median of five runs, in nanoseconds per call.
+fn timed(what: str, run: || -> () fails E) needs { std.sys.Clock, std.sys.Stdio } fails { E } {
+    let took=std.Vec.new<u64>()
+    for _ in 0..5 {
+        let start=std.sys.Clock.now()
+        run()?
+        took.push((std.sys.Clock.now()-start)/CALLS)
+    }
+    took.sort()
+    std.sys.Stdio.eprintln("${what}: ${took[2]} ns (${took[0]} to ${took[4]})")
+}
+
+fn main() needs { std.sys.Host } fails { bcache.Error } { all()? }
+fn all() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bcache.Error } {
+    // Made beforehand, so that making them is not timed. Read in an order that the processor cannot foresee.
+    let names=std.Vec.with_capacity<str>(KEYS)
+    for i in 0..KEYS { names.push("key:${i}") }
+    let r=std.rand.seeded(7)
+    let order=std.Vec.with_capacity<u64>(CALLS)
+    for _ in 0..CALLS { order.push(r.below(KEYS)) }
+    let value=std.text.repeat("v",100)
+    let c=bcache.Cache.open(bcache.Config {})?
+    std.sys.Stdio.eprintln("${KEYS} keys with values of 100 bytes, ${CALLS} calls in random order, median of 5")
+    timed("set") { for i in order { c.set(names[i],value)? } }?
+    timed("get") { for i in order { let _ = c.get(names[i])? } }?
+    let into=std.bytes.Bytes.with_capacity(100)
+    timed("get_into") { for i in order { into.clear(); let _ = c.get_into(names[i],mut into)? } }?
+    timed("exists") { for i in order { let _ = c.exists(names[i]) } }
+    timed("set_for") { for i in order { c.set_for(names[i],value,std.time.seconds(60))? } }?
+    timed("incr") { for i in order { let _ = c.incr("count",1)? } }?
+    timed("hset") { for i in order { let _ = c.hset("hash",names[i],value)? } }?
+    timed("hget") { for i in order { let _ = c.hget("hash",names[i])? } }?
+    let score: f64 = 0.0
+    timed("zadd, a new score each time") { for i in order { score=score+1.5; let _ = c.zadd("board",names[i],score)? } }?
+    timed("rpush, lpop") { for i in order { let _ = c.rpush("queue",names[i])?; let _ = c.lpop("queue")? } }?
+    provide { bcache.Embedded(bcache.Config {}) } {
+        timed("Store.set, behind a lock") { for i in order { bcache.Store.set(names[i],value)? } }?
+        timed("Store.get, behind a lock") { for i in order { let _ = bcache.Store.get(names[i])? } }?
+    }
+}

@@ -1,0 +1,1073 @@
+namespace bcache;
+
+// Users, what each may do, and the check that commands of clients pass: AUTH, ACL, and the file of BC_USERS.
+
+priv const MAY_READ: u64 = 1
+priv const MAY_WRITE: u64 = 2
+// A user's rules, or one set of them in brackets. What one set allows is allowed.
+// allowed: whether each place in RULES can be run. future: "+@all" came last, so commands not known yet can be too.
+// firsts: first arguments that let a command run which is not allowed as a whole. words: the rules, as ACL LIST gives them.
+priv struct Grant {
+    priv all_keys: bool, priv all_channels: bool, priv all_commands: bool, priv future: bool,
+    priv allowed: std.Vec<bool>, priv firsts: std.Vec<(u64,std.Vec<u8>)>,
+    priv keys: std.Vec<(u64,std.Vec<u8>)>, priv channels: std.Vec<std.Vec<u8>>, priv words: std.Vec<std.Vec<u8>>,
+}
+// id: counts up and is never reused, so that a new user of the same name is another one. open: takes any password.
+priv struct Account {
+    priv id: u64, priv name: std.Vec<u8>, priv on: bool, priv open: bool, priv lax: bool,
+    priv secrets: std.Vec<str>, priv parts: std.Vec<Grant>,
+    priv far: bool, // from the command line or an included file, which config-rewrite-source-aware leaves to them
+}
+// Something that was refused, for ACL LOG.
+priv struct Refusal {
+    priv times: u64, priv why: u64, priv inside: u8, priv object: std.Vec<u8>, priv user: std.Vec<u8>, priv client: u64, priv line: str, priv fresh: bool,
+    priv id: u64, priv began: u64, priv last: u64,
+}
+// users: the default one first. places: a command's place in the rules.
+// gone: users whose clients must go. stop: the event loop has something to do before the next command. leave: this client goes.
+// link_user, link_word: what this server says to others. link_set: whether link_word was given, and is not BC_PASSWORD.
+priv struct Access {
+    priv users: std.Vec<Account>, priv serial: u64, priv rules: Rules, priv places: std.Vec<u64>,
+    priv log: std.Vec<Refusal>, priv logged: u64, priv gone: std.Vec<u64>, priv stop: bool, priv leave: bool,
+    priv path: str, priv word: str, priv link_user: str, priv link_word: str, priv link_set: bool, priv dice: std.Vec<u8>, priv drawn: u64,
+    priv most: u64, priv lent: bool, // acllog-max-len, and whether new users may use every channel
+}
+priv const LOG_OBJECT: u64 = 1024 // bytes of a name that the log keeps
+priv const DEFAULT_USER: u64 = 1
+priv const BAD_COMMAND: u64 = 1
+priv const BAD_KEY: u64 = 2
+priv const BAD_CHANNEL: u64 = 3
+priv const BAD_LOGIN: u64 = 4
+priv const BAD_CERTIFICATE: u64 = 5
+priv const NOT_KNOWN: str = "Unknown command or category name in ACL"
+priv const NOT_READ: str = "Syntax error"
+
+// RULES, read once at the start: using the constant itself would copy all of it onto the stack.
+// ends: for each place, where its subcommands end.
+priv struct Rules { priv all: std.Vec<(str,u64,str,i64,bool)>, priv ends: std.Vec<u64> }
+priv fn new_rules() -> Rules {
+    let all=std.Vec.with_capacity<(str,u64,str,i64,bool)>(RULE_COUNT)
+    for (name,groups,said,most,have) in RULES { all.push((name.clone(),groups,said.clone(),most,have)) }
+    let ends=std.Vec.with_capacity<u64>(RULE_COUNT)
+    for i in 0..all.len() {
+        let j=i+1
+        while j < all.len() && sub_of(all[j].0,all[i].0) { j += 1 }
+        ends.push(j)
+    }
+    Rules { all: move all, ends: move ends }
+}
+priv fn new_access(c: Commands, secret: str) -> Access {
+    let rules=new_rules()
+    let places=std.Vec.with_capacity<u64>(c.specs.len())
+    for x in c.specs { places.push(rule_at(rules,std.bytes.of_str(command_name(x)))) }
+    let w=Access {
+        users: std.Vec.new<Account>(), serial: DEFAULT_USER, rules: move rules, places: move places, log: std.Vec.new<Refusal>(), logged: 0, gone: std.Vec.new<u64>(), stop: false, leave: false,
+        path: "", word: secret.clone(), link_user: "", link_word: secret.clone(), link_set: false, dice: std.Vec.new<u8>(), drawn: 0, most: 128, lent: false,
+    }
+    w.users.push(first_user(w.rules,secret))
+    w
+}
+priv fn sub_of(name: str, whole: str) -> bool { name.len > whole.len+1 && std.text.starts_with(name,whole) && name.byte(whole.len) == 124 }
+// Where RULES has this name, or NONE.
+priv fn rule_at(t: Rules, name: [u8]) -> u64 { for i in 0..t.all.len() { if eq(name,t.all[i].0) { return i } }; NONE }
+priv fn new_part() -> Grant {
+    Grant { all_keys: false, all_channels: false, all_commands: false, future: false, allowed: std.Vec.filled<bool>(RULE_COUNT,false), firsts: std.Vec.new<(u64,std.Vec<u8>)>(),
+        keys: std.Vec.new<(u64,std.Vec<u8>)>(), channels: std.Vec.new<std.Vec<u8>>(), words: std.Vec.new<std.Vec<u8>>() }
+}
+priv fn new_user(name: [u8], id: u64) -> Account {
+    let parts=std.Vec.new<Grant>()
+    parts.push(new_part())
+    Account { id, name: owned(name), on: false, open: false, lax: false, secrets: std.Vec.new<str>(), parts: move parts, far: false }
+}
+// A user that ACL SETUSER makes. acl-pubsub-default says whether it starts with all channels.
+priv fn fresh_user(name: [u8], lent: bool) -> Account {
+    let u=new_user(name,0)
+    if lent { u.parts[0].all_channels=true }
+    u
+}
+priv fn first_user(t: Rules, secret: str) -> Account {
+    let u=new_user(b"default",DEFAULT_USER)
+    for op in ["+@all","~*","&*","on"] { let _ = alter(mut u,t,false,std.bytes.of_str(op)) }
+    set_only_word(mut u,secret)
+    u
+}
+// The password of a user who has one at most: "" for none.
+priv fn set_only_word(mut u: Account, secret: str) {
+    u.secrets=std.Vec.new<str>()
+    u.open=secret.len == 0
+    if !u.open { u.secrets.push(fingerprint(as_given(secret).view_of())) }
+}
+// Passwords and names for other servers may hold any bytes, and settings are text. A value that is not UTF-8 is kept as text in which
+// characters that nobody uses, U+10FF80 to U+10FFFF, stand for the bytes 128 to 255.
+priv fn stands_in(v: [u8], i: u64) -> bool { i+3 < v.len() && v[i] == 244 && v[i+1] == 143 && (v[i+2] == 190 || v[i+2] == 191) }
+priv fn as_kept(v: [u8]) -> str {
+    let plain=(v.to_str() ?? "").len == v.len()
+    for i in 0..v.len() { if stands_in(v,i) { plain=false } }
+    if plain { return std.text.from_utf8_lossy(v) }
+    let b=std.bytes.Bytes.new()
+    for c in v { if c < 128 { b.push_byte(c) } else { b.push_byte(244); b.push_byte(143); b.push_byte(190+((c>>6)&1)); b.push_byte(128+(c&63)) } }
+    b.into_str_lossy()
+}
+priv fn as_given(kept: str) -> std.bytes.Bytes {
+    let v=std.bytes.of_str(kept)
+    let b=std.bytes.Bytes.with_capacity(v.len())
+    let i=0u64
+    while i < v.len() { if stands_in(v,i) { b.push_byte(128+64*(v[i+2]-190)+(v[i+3]&63)); i += 4 } else { b.push_byte(v[i]); i += 1 } }
+    b
+}
+priv fn any_bytes(name: str) -> bool { name == "requirepass" || name == "masteruser" || name == "masterauth" }
+priv fn fingerprint(word: [u8]) -> str { hex_of(std.crypto.sha256(word)) }
+priv fn hex_of(d: [u8]) -> str {
+    let digits="0123456789abcdef"
+    let b=std.bytes.Bytes.with_capacity(2*d.len())
+    for c in d { b.push_byte(digits.byte((c/16).to_u64())); b.push_byte(digits.byte((c%16).to_u64())) }
+    b.to_str() ?? ""
+}
+priv fn has_blank(d: [u8]) -> bool { for c in d { if c == 32 || c == 0 || (c > 8 && c < 14) { return true } }; false }
+priv fn small(d: [u8]) -> std.Vec<u8> { let v=std.Vec.with_capacity<u8>(d.len()); for c in d { v.push(lower(c)) }; v }
+
+// ---- rules
+
+// What servers of a cluster say to each other. It can remove keys, so only a rule with its full name allows it, and
+// neither a group, nor +cluster, nor +@all with something taken away does.
+priv fn server_only(name: str) -> bool { name == "cluster|syncslots" || name == "trimslots" }
+// Lets a command and its subcommands run, or not.
+priv fn permit(mut x: Grant, t: Rules, at: u64, on: bool) {
+    for i in at..t.ends[at] { x.allowed[i]=on && (i == at || !server_only(t.all[i].0)) }
+    if !on { x.all_commands=false }
+    let left=std.Vec.new<(u64,std.Vec<u8>)>()
+    for (place,word) in x.firsts { if place != at { left.push((place,word.clone())) } }
+    x.firsts=move left
+}
+// Adds a rule to those shown, in place of older ones about the same command, group or subcommand.
+priv fn say_rule(mut x: Grant, on: bool, typed: [u8]) {
+    let rule=small(typed)
+    let left=std.Vec.new<std.Vec<u8>>()
+    for w in x.words {
+        let old=w[1..w.len()]
+        if old.len() >= rule.len() && old[0..rule.len()] == rule.view_of() && (old.len() == rule.len() || old[rule.len()] == 124) { continue }
+        left.push(w.clone())
+    }
+    let v=std.Vec.new<u8>()
+    v.push(if on { 43 } else { 45 })
+    for c in rule { v.push(c) }
+    left.push(move v)
+    x.words=move left
+}
+// Applies one rule about keys, channels or commands. Why it cannot, or "".
+priv fn shape(mut x: Grant, t: Rules, op: [u8]) -> str {
+    if eq(op, "allkeys") || eq(op, "~*") { x.all_keys = true; x.keys.clear(); return "" }
+    if eq(op, "resetkeys") { x.all_keys = false; x.keys.clear(); return "" }
+    if eq(op, "allchannels") || eq(op, "&*") { x.all_channels = true; x.channels.clear(); return "" }
+    if eq(op, "resetchannels") { x.all_channels = false; x.channels.clear(); return "" }
+    let all = eq(op, "allcommands") || eq(op, "+@all")
+    if all || eq(op, "nocommands") || eq(op, "-@all") { set_all_commands(mut x, t, all); return "" }
+    if op.len() == 0 { return NOT_READ }
+    match op[0] {
+        '~' | '%' => add_key_pattern(mut x, op),
+        '&' => add_channel_pattern(mut x, op[1..op.len()]),
+        '+' => set_named(mut x, t, op[1..op.len()], true),
+        '-' => set_named(mut x, t, op[1..op.len()], false),
+        _ => NOT_READ,
+    }
+}
+priv fn set_all_commands(mut x: Grant, t: Rules, on: bool) {
+    x.allowed = std.Vec.filled<bool>(RULE_COUNT, on)
+    for i in 0..RULE_COUNT { if server_only(t.all[i].0) { x.allowed[i] = false } }
+    x.all_commands = on
+    x.future = on
+    x.firsts.clear()
+    x.words.clear()
+}
+/// The rights that a key rule gives and where its pattern starts. "~" gives both; "%R~", "%W~" and "%RW~" name theirs.
+priv fn key_rights(op: [u8]) -> Option<(u64,u64)> {
+    if op[0] == '~' { return .Some((MAY_READ | MAY_WRITE, 1u64)) }
+    let rights = 0u64
+    let at = 1u64
+    while at < op.len() && op[at] != '~' {
+        let one = match lower(op[at]) { 'r' => MAY_READ, 'w' => MAY_WRITE, _ => 0u64 }
+        if one == 0 || rights & one != 0 { return .None }
+        rights = rights | one
+        at += 1
+    }
+    if rights == 0 { return .None }
+    .Some((rights, if at < op.len() { at + 1 } else { at }))
+}
+priv fn add_key_pattern(mut x: Grant, op: [u8]) -> str {
+    if x.all_keys { return "Adding a pattern after the * pattern (or the 'allkeys' flag) is not valid and does not have any effect. Try 'resetkeys' to start with an empty list of patterns" }
+    let .Some((rights, at)) = key_rights(op) else { return NOT_READ }
+    let pattern = op[at..op.len()]
+    if has_blank(pattern) { return NOT_READ }
+    for i in 0..x.keys.len() {
+        if x.keys[i].1.view_of() == pattern {
+            let had = x.keys[i].0
+            x.keys[i] = (had | rights, owned(pattern))
+            return ""
+        }
+    }
+    x.keys.push((rights, owned(pattern)))
+    ""
+}
+priv fn add_channel_pattern(mut x: Grant, pattern: [u8]) -> str {
+    if x.all_channels { return "Adding a pattern after the * pattern (or the 'allchannels' flag) is not valid and does not have any effect. Try 'resetchannels' to start with an empty list of channels" }
+    if has_blank(pattern) { return NOT_READ }
+    for c in x.channels { if c.view_of() == pattern { return "" } }
+    x.channels.push(owned(pattern))
+    ""
+}
+/// Allows or takes away what follows a "+" or a "-": a group, a command, a subcommand or a first word.
+priv fn set_named(mut x: Grant, t: Rules, name: [u8], on: bool) -> str {
+    if name.len() > 0 && name[0] == '@' { return set_group(mut x, t, name, on) }
+    let bar = NONE
+    for i in 0..name.len() { if name[i] == '|' { bar = i } }
+    if on && bar != NONE {
+        let whole = rule_at(t, name[0..bar])
+        if whole == NONE { return NOT_KNOWN }
+        if std.text.contains(t.all[whole].0, "|") { return "Allowing first-arg of a subcommand is not supported" }
+        let first = name[bar+1..name.len()]
+        if first.len() == 0 || has_blank(first) { return NOT_READ }
+        // Commands without subcommands take a first word. For the others the name is that of a subcommand.
+        if t.ends[whole] == whole + 1 {
+            allow_first_word(mut x, whole, first)
+            say_rule(mut x, true, name)
+            return ""
+        }
+    }
+    let at = rule_at(t, name)
+    if at == NONE { return NOT_KNOWN }
+    permit(mut x, t, at, on)
+    say_rule(mut x, on, name)
+    ""
+}
+priv fn set_group(mut x: Grant, t: Rules, name: [u8], on: bool) -> str {
+    let group = group_bit(name[1..name.len()])
+    if group == 0 { return NOT_KNOWN }
+    for i in 0..RULE_COUNT {
+        if t.all[i].1 & group != 0 && !(on && server_only(t.all[i].0)) { permit(mut x, t, i, on) }
+    }
+    say_rule(mut x, on, name)
+    ""
+}
+priv fn allow_first_word(mut x: Grant, whole: u64, first: [u8]) {
+    for (place, word) in x.firsts { if place == whole && word.view_of() == small(first).view_of() { return } }
+    x.firsts.push((whole, small(first)))
+}
+priv fn group_bit(name: [u8]) -> u64 { let bit: u64 = 1; for g in CATEGORIES { if eq(name,g) { return bit }; bit *= 2 }; 0 }
+// Applies one rule of ACL SETUSER. Why it cannot, or "". A user is only changed as a copy, which counts when all rules hold.
+priv fn alter(mut u: Account, t: Rules, lent: bool, op: [u8]) -> str {
+    if op.len() == 0 { return "" }
+    if eq(op,"on") { u.on=true; return "" }
+    if eq(op,"off") { u.on=false; return "" }
+    if eq(op,"skip-sanitize-payload") { u.lax=true; return "" }
+    if eq(op,"sanitize-payload") { u.lax=false; return "" }
+    if eq(op,"nopass") || eq(op,"resetpass") { u.open=eq(op,"nopass"); u.secrets.clear(); return "" }
+    if op[0] == '>' || op[0] == '#' || op[0] == '<' || op[0] == '!' { return change_secret(mut u,op) }
+    if op[0] == '(' && op[op.len()-1] == ')' { return add_selector(mut u,t,lent,op[1..op.len()-1]) }
+    if eq(op,"clearselectors") { while u.parts.len() > 1 { let _ = u.parts.try_pop() }; return "" }
+    if eq(op,"reset") {
+        let fresh=new_user(u.name.view_of(),u.id)
+        fresh.parts[0].all_channels=lent
+        u=move fresh
+        return ""
+    }
+    shape(mut u.parts[0],t,op)
+}
+/// Adds or removes one password. ">" and "<" name the password itself, "#" and "!" its hash.
+priv fn change_secret(mut u: Account, op: [u8]) -> str {
+    let adds = op[0] == '>' || op[0] == '#'
+    let hashed = op[0] == '#' || op[0] == '!'
+    let word = op[1..op.len()]
+    if hashed && !is_secret_hash(word) { return "The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters" }
+    let secret = if hashed { std.text.from_utf8_lossy(word) } else { fingerprint(word) }
+    let left = std.Vec.new<str>()
+    for s in u.secrets { if s != secret { left.push(s.clone()) } }
+    let had = left.len() != u.secrets.len()
+    if adds {
+        if !had { u.secrets.push(move secret) }
+        u.open = false
+        return ""
+    }
+    if !had { return "The password you are trying to remove from the user does not exist" }
+    u.secrets = move left
+    ""
+}
+priv fn is_secret_hash(word: [u8]) -> bool {
+    if word.len() != 64 { return false }
+    for c in word { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+/// Adds one more set of rules, given in brackets. It counts only when all of its rules hold.
+priv fn add_selector(mut u: Account, t: Rules, lent: bool, inner: [u8]) -> str {
+    let x = new_part()
+    x.all_channels = lent
+    let at = 0u64
+    while at < inner.len() {
+        if has_blank(inner[at..at+1]) { at += 1; continue }
+        let from = at
+        while at < inner.len() && !has_blank(inner[at..at+1]) {
+            if inner[at] == '"' || inner[at] == '\'' { return NOT_READ }
+            at += 1
+        }
+        let why = shape(mut x, t, inner[from..at])
+        if why != "" { return why }
+    }
+    u.parts.push(move x)
+    ""
+}
+// Rules in brackets may come as several words. None, with the place of the first of them, when no word closes them.
+priv fn join_brackets(ops: std.Vec<std.Vec<u8>>) -> (std.Vec<std.Vec<u8>>,u64) {
+    let all=std.Vec.new<std.Vec<u8>>()
+    let open=NONE
+    let one=std.Vec.new<u8>()
+    for i in 0..ops.len() {
+        let v=ops[i].view_of()
+        if open == NONE {
+            if v.len() > 0 && v[0] == 40 && v[v.len()-1] != 41 { open=i; one=owned(v) } else { all.push(owned(v)) }
+            continue
+        }
+        one.push(32)
+        for c in v { one.push(c) }
+        if v.len() > 0 && v[v.len()-1] == 41 { all.push(std.mem.replace(mut one,std.Vec.new<u8>())); open=NONE }
+    }
+    (move all,open)
+}
+
+// ---- what a user looks like
+
+priv fn show_keys(x: Grant) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    if x.all_keys { b.push_str("~*"); return b }
+    for (rights,pattern) in x.keys {
+        if b.len() > 0 { b.push_str(" ") }
+        b.push_str(if rights == MAY_READ { "%R~" } else if rights == MAY_WRITE { "%W~" } else { "~" })
+        b.push_bytes(pattern.view_of())
+    }
+    b
+}
+priv fn show_channels(x: Grant) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    if x.all_channels { b.push_str("&*"); return b }
+    for pattern in x.channels { if b.len() > 0 { b.push_str(" ") }; b.push_str("&"); b.push_bytes(pattern.view_of()) }
+    b
+}
+priv fn show_commands(x: Grant) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    b.push_str(if x.future { "+@all" } else { "-@all" })
+    for w in x.words { b.push_str(" "); b.push_bytes(w.view_of()) }
+    b
+}
+priv fn show_part(mut b: std.bytes.Bytes, x: Grant) {
+    let k=show_keys(x)
+    if k.len() > 0 { b.push_bytes(k.view_of()); b.push_str(" ") }
+    if !x.all_channels { b.push_str("resetchannels ") }
+    let c=show_channels(x)
+    if c.len() > 0 { b.push_bytes(c.view_of()); b.push_str(" ") }
+    let w=show_commands(x)
+    b.push_bytes(w.view_of())
+}
+priv fn show_user(u: Account) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    b.push_str("user "); b.push_bytes(u.name.view_of())
+    b.push_str(if u.on { " on " } else { " off " })
+    if u.open { b.push_str("nopass ") }
+    b.push_str(if u.lax { "skip-sanitize-payload " } else { "sanitize-payload " })
+    for s in u.secrets { b.push_str("#"); b.push_str(s); b.push_str(" ") }
+    for i in 0..u.parts.len() {
+        if i > 0 { b.push_str(" (") }
+        show_part(mut b,u.parts[i])
+        if i > 0 { b.push_str(")") }
+    }
+    b
+}
+// The places of the users, by name.
+priv fn by_name(w: Access) -> std.Vec<u64> {
+    let order = std.Vec.with_capacity<u64>(w.users.len())
+    for i in 0..w.users.len() { order.push(i) }
+    order.sort_by(|x: u64, y: u64| -> std.Ordering {
+        std.bytes.cmp(w.users[x].name.view_of(), w.users[y].name.view_of())
+    })
+    order
+}
+priv fn user_named(w: Access, name: [u8]) -> u64 { for i in 0..w.users.len() { if w.users[i].name.view_of() == name { return i } }; NONE }
+priv fn user_at(w: Access, id: u64) -> u64 { for i in 0..w.users.len() { if w.users[i].id == id { return i } }; NONE }
+
+// ---- who a client is
+
+// Whether nothing is refused to this user.
+priv fn unbound(u: Account) -> bool { u.parts[0].all_keys && u.parts[0].all_channels && u.parts[0].all_commands }
+// Whether a client that has said nothing yet can go on without a password.
+priv fn ajar(w: Access) -> bool { w.users[0].open && w.users[0].on }
+// Makes the running client this user, as when its input arrives.
+priv fn become_user(mut s: State, id: u64, entered: bool) {
+    s.client.user=id
+    s.client.entered=entered
+    settle_client(mut s)
+}
+// Someone new is the default user, or the one that its certificate names when tls-auth-clients-user says so.
+priv fn welcome(mut s: State, named: Option<str>) {
+    let open=ajar(s.who)
+    become_user(mut s,DEFAULT_USER,open)
+    if !(named is .Some(_)) || knob_text(s,row_of("tls-auth-clients-user")) != "CN" { return }
+    let name=named ?? ""
+    let at=user_named(s.who,std.bytes.of_str(name))
+    if at != NONE && s.who.users[at].on { let id=s.who.users[at].id; become_user(mut s,id,true) }
+    else { note_refusal(mut s,.Certificate,std.bytes.of_str(""),std.bytes.of_str(name)) }
+}
+// Reads again what the running client may do.
+priv fn settle_client(mut s: State) {
+    let at=user_at(s.who,s.client.user)
+    if at == NONE { s.client.entered=false }
+    s.client.free=at != NONE && s.client.entered && unbound(s.who.users[at])
+}
+// Runs a command that this server makes up itself while it carries out one that was allowed.
+priv fn run_inside(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    let free=s.client.free
+    let entered=s.client.entered
+    s.client.free=true
+    s.client.entered=true
+    let inside=s.o.inside
+    s.o.inside=true
+    let _ = serve(d,a,n,mut s,mut out,now)
+    s.o.inside=inside
+    s.client.free=free
+    s.client.entered=entered
+}
+// Lets the client in when the password is right. A wrong one changes nothing. asked: the command as it was typed.
+priv fn admit(name: [u8], word: [u8], asked: [u8], mut s: State) -> bool {
+    let at=user_named(s.who,name)
+    let secret=fingerprint(word)
+    let good=false
+    if at != NONE && s.who.users[at].on {
+        if s.who.users[at].open { good=true }
+        for i in 0..s.who.users[at].secrets.len() { if std.crypto.ct_eq(secret,s.who.users[at].secrets[i]) { good=true } }
+    }
+    if !good { note_refusal(mut s,.Login,asked,name); return false }
+    let id=s.who.users[at].id
+    become_user(mut s,id,true)
+    true
+}
+priv fn auth(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    if n > 3 { out.push_str(SYNTAX); return }
+    // The name with which servers of a Redis cluster know each other. No user can have it.
+    if n == 3 && eq(arg(d,a,1),"internal connection") {
+        // It opens nothing but the words of a move of slots, see `syncslots`.
+        if s.c.on { s.client.inner=std.crypto.ct_eq(fingerprint(arg(d,a,2)),fingerprint(letters(s.c.secret).view_of())); out.push_str(if s.client.inner { "+OK\r\n" } else { "-WRONGPASS invalid internal password\r\n" }) } else { say_fault(mut out,"Cannot authenticate as an internal connection on non-cluster instances") }
+        return
+    }
+    if n == 2 && s.who.users[0].open {
+        out.push_str("-ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?\r\n")
+        return
+    }
+    out.push_str(if (if n == 3 { admit(arg(d,a,1),arg(d,a,2),arg(d,a,0),mut s) } else { admit(b"default",arg(d,a,1),arg(d,a,0),mut s) }) { "+OK\r\n" } else { WRONGPASS })
+}
+// True, with the reply written, when a client with limits names a server to talk to and that would tell it the
+// password of the default user.
+priv fn would_tell(s: State, mut out: std.bytes.Bytes) -> bool {
+    if s.client.free || s.who.link_set || s.who.link_word.len == 0 { return false }
+    out.push_str("-NOPERM This would send BC_PASSWORD to that address. Set BC_LINK_PASSWORD, or use a user without limits\r\n")
+    true
+}
+// What this server says first to another one, or nothing.
+priv fn greeting(s: State) -> std.bytes.Bytes {
+    if s.who.link_word.len == 0 { return std.bytes.Bytes.new() }
+    let b=std.bytes.Bytes.new()
+    let user=as_given(s.who.link_user)
+    let word=as_given(s.who.link_word)
+    array(mut b,if user.len() == 0 { 2 } else { 3 })
+    bulk(mut b,b"AUTH")
+    if user.len() > 0 { bulk(mut b,user.view_of()) }
+    bulk(mut b,word.view_of())
+    b
+}
+
+// ---- the check
+
+@derive(Copy)
+priv enum Denial { Command, Key { at: u64 }, Channel { at: u64 } }
+@derive(Copy)
+priv enum Verdict { Allowed, NoSubcommand, WrongCount { rule: u64 }, Denied { reason: Denial, rule: u64 } }
+
+priv enum LogReason { Policy(Denial), Login, Certificate }
+
+/// The order also determines which failure wins when no selector grants access.
+priv fn denial_code(denial: Denial) -> u64 {
+    match denial {
+        .Command => BAD_COMMAND,
+        .Key { .. } => BAD_KEY,
+        .Channel { .. } => BAD_CHANNEL,
+    }
+}
+
+/// A command denial has no offending argument.
+priv fn denial_argument(denial: Denial) -> u64 {
+    match denial {
+        .Command => 0,
+        .Key { at } | .Channel { at } => at,
+    }
+}
+
+/// For the same reason, report the argument furthest along the command.
+priv fn denial_further(previous: Denial, next: Denial) -> Denial {
+    let old = denial_code(previous)
+    let new = denial_code(next)
+    if new > old || (new == old && denial_argument(next) > denial_argument(previous)) { next } else { previous }
+}
+
+/// Commands are logged by name, other failures by the offending key or channel.
+priv fn log_denial(mut s: State, reason: Denial, rule: u64, d: [u8], a: std.Vec<u64>, user: [u8]) {
+    let at = denial_argument(reason)
+    if reason is .Command {
+        note_refusal(mut s, .Policy(reason), std.bytes.of_str(s.who.rules.all[rule].0), user)
+    } else {
+        note_refusal(mut s, .Policy(reason), if at == 0 { d[0..0] } else { arg(d, a, at) }, user)
+    }
+}
+priv fn rights_in(said: str) -> u64 { (if std.text.contains(said,"r") { MAY_READ } else { 0 })|(if std.text.contains(said,"w") { MAY_WRITE } else { 0 }) }
+/// Resolve a command's second word only when its rules list subcommands.
+priv fn sub_rule(rules: Rules, whole: u64, word: [u8]) -> u64 {
+    let end = rules.ends[whole]
+    if end == whole + 1 { return whole }
+    let start = rules.all[whole].0.len() + 1
+    for i in whole + 1..end {
+        if rules.all[i].0.len() != start + word.len() { continue }
+        if eq(word, rules.all[i].0[start..]) { return i }
+    }
+    NONE
+}
+
+/// Whether one pattern of the set grants the key with all the rights needed.
+@inline
+priv fn grants_key(g: Grant, need: u64, key: [u8]) -> bool {
+    for (rights, pattern) in g.keys {
+        if rights & need == need && covers(pattern.view_of(), key) { return true }
+    }
+    false
+}
+/// Whether the set allows the first word of the command on its own, where no rule lets the whole command run.
+@inline
+priv fn allows_first_word(g: Grant, rule: u64, whole: u64, d: [u8], a: std.Vec<u64>, n: u64) -> bool {
+    if n <= 1 || rule != whole { return false }
+    for (place, word) in g.firsts {
+        if place == rule && small(arg(d, a, 1)).view_of() == word.view_of() { return true }
+    }
+    false
+}
+/// The place of the first key that the set does not grant.
+@inline
+priv fn first_refused_key(g: Grant, keys: std.Vec<(u64,u64)>, d: [u8], a: std.Vec<u64>) -> Option<u64> {
+    for (i, need) in keys {
+        if !grants_key(g, need, arg(d, a, i)) { return .Some(i) }
+    }
+    .None
+}
+/// The place of the first channel that the set does not grant.
+@inline
+priv fn first_refused_channel(g: Grant, name: str, d: [u8], a: std.Vec<u64>, n: u64) -> Option<u64> {
+    let last = match name { "publish" | "spublish" => 2u64, "subscribe" | "ssubscribe" | "psubscribe" => n, _ => 1u64 }
+    for i in 1..last {
+        if !hears(g, arg(d, a, i), name == "psubscribe") { return .Some(i) }
+    }
+    .None
+}
+// What a client may do with a command, by a user's rules: the first set of them that lets it pass, or how far it came.
+priv fn verdict_on(w: Access, u: Account, name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64) -> Verdict {
+    let whole = w.places[x.id]
+    // A command without a place here is refused to everyone who is not free to do anything.
+    if whole == NONE { return .Denied { reason: .Command, rule: 0 } }
+    let rule = if n > 1 { sub_rule(w.rules, whole, arg(d, a, 1)) } else { whole }
+    if rule == NONE { return .NoSubcommand }
+    // Count words before looking up keys.
+    if n < x.min || !takes_count(w.rules.all[rule].3, n) { return .WrongCount { rule } }
+    let worst = Denial.Command
+    // These say who a client is, so everybody has them.
+    let always = name == "auth" || name == "hello" || name == "quit" || name == "reset"
+    // Keys are listed only for users with limits on keys, and once for all their sets.
+    let keys = std.Vec.new<(u64,u64)>()
+    let listed = false
+    for p in 0..u.parts.len() {
+        if !always && (!u.parts[p].all_commands || server_only(w.rules.all[rule].0)) && !u.parts[p].allowed[rule] && !allows_first_word(u.parts[p], rule, whole, d, a, n) { continue }
+        if !u.parts[p].all_keys {
+            if !listed { keys = keys_touched(name, x, w.rules.all[rule].2, d, a, n); listed = true }
+            // Commands with keys are not let through on trust when none of the keys could be found. Scripts may
+            // have none, and what they do is looked at command by command.
+            if keys.len() == 0 && w.rules.all[rule].2 != "" && !x.scripts {
+                worst = denial_further(worst, .Key { at: 0 })
+                continue
+            }
+            if first_refused_key(u.parts[p], keys, d, a) is .Some(at) {
+                worst = denial_further(worst, .Key { at })
+                continue
+            }
+        }
+        if !u.parts[p].all_channels {
+            if first_refused_channel(u.parts[p], name, d, a, n) is .Some(at) {
+                worst = denial_further(worst, .Channel { at })
+                continue
+            }
+        }
+        return .Allowed
+    }
+    .Denied { reason: worst, rule }
+}
+// True for a client whose rules let it run this and read any key at all.
+priv fn reads_any_key(s: State, name: str, d: [u8], a: std.Vec<u64>, n: u64) -> bool {
+    if s.client.free { return true }
+    let at=user_at(s.who,s.client.user)
+    let .Some(x) = command(s.commands,arg(d,a,0)) else { return false }
+    if at == NONE { return false }
+    let whole=s.who.places[x.id]
+    for p in 0..s.who.users[at].parts.len() {
+        if whole == NONE || (!s.who.users[at].parts[p].all_commands && !s.who.users[at].parts[p].allowed[whole]) { continue }
+        if s.who.users[at].parts[p].all_keys { return true }
+        let any=false
+        for (rights,pattern) in s.who.users[at].parts[p].keys { if rights&MAY_READ != 0 && pattern.view_of() == b"*" { any=true } }
+        if !any { continue }
+        // The same set of rules must also cover the keys named, the one to store at among them.
+        let keys=keys_touched(name,x,s.who.rules.all[whole].2,d,a,n)
+        if first_refused_key(s.who.users[at].parts[p],keys,d,a) is .None { return true }
+    }
+    false
+}
+// Redis matches an empty name with an empty pattern only, and not with a star.
+priv fn covers(pattern: [u8], name: [u8]) -> bool { if name.len() == 0 { pattern.len() == 0 } else { matches(pattern,name) } }
+// A pattern to subscribe to must be one of the user's own, letter for letter.
+priv fn hears(x: Grant, channel: [u8], pattern: bool) -> bool {
+    if x.all_channels { return true }
+    for c in x.channels { if (if pattern { c.view_of() == channel } else { covers(c.view_of(),channel) }) { return true } }
+    false
+}
+priv fn refusal_text(w: Access, u: Account, why: Denial, rule: u64, object: [u8]) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    b.push_str("User "); b.push_bytes(u.name.view_of())
+    if why is .Command { b.push_str(" has no permissions to run the '"); b.push_str(shown_name(w.rules.all[rule].0)); b.push_str("' command"); return b }
+    b.push_str(" has no permissions to access the '"); b.push_bytes(object); b.push_str(if why is .Key { .. } { "' key" } else { "' channel" })
+    b
+}
+// True, with the reply written, for a command that the client's user may not run.
+priv fn barred(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) -> bool {
+    // A server that knows the secret of the cluster is no user. It may say this and nothing more.
+    if s.client.inner && name == "cluster" && n > 2 && eq(arg(d,a,1),"syncslots") { return false }
+    let at=user_at(s.who,s.client.user)
+    if at == NONE { spoil(mut s); out.push_str(NOAUTH); return true }
+    let (denial,rule)=match verdict_on(s.who,s.who.users[at],name,x,d,a,n) {
+        .Allowed => return false,
+        .WrongCount { rule } => { spoil(mut s); wrong_count(mut out,s.who.rules.all[rule].0); return true },
+        .NoSubcommand => { spoil(mut s); unknown_subcommand(mut out,arg(d,a,1),false,called(d,a)); return true },
+        .Denied { reason, rule } => (reason,rule),
+    }
+    let who=s.who.users[at].name.clone()
+    log_denial(mut s, denial, rule, d, a, who)
+    if s.tx.whole { refuse_at_exec(denial,mut out) } else { refuse_denied(name,at,denial,rule,mut s,mut out) }
+    true
+}
+// The reply for a command of a transaction that the rules allowed when it was queued and no longer allow.
+priv fn refuse_at_exec(denial: Denial, mut out: std.bytes.Bytes) {
+    out.push_str("-NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: ")
+    out.push_str(match denial {
+        .Command => "no permission to execute the command or subcommand",
+        .Key { .. } => "no permission to touch the specified keys",
+        .Channel { .. } => "no permission to access one of the channels used as arguments",
+    })
+    out.push_str("\r\n")
+}
+// A refused EXEC drops its transaction. Any other refused command spoils the transaction it was to join.
+priv fn refuse_denied(name: str, at: u64, denial: Denial, rule: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let why = std.bytes.Bytes.new()
+    why.push_str("NOPERM ")
+    let words = denial_words(s.who, s.who.users[at], denial, rule)
+    why.push_bytes(words.view_of())
+    if name == "exec" {
+        let i = mine(s)
+        if i != NONE { let _ = finish(mut s, i) }
+        out.push_str("-EXECABORT Transaction discarded because of: ")
+    } else {
+        spoil(mut s)
+        out.push_str("-")
+    }
+    quote(mut out, why.view_of(), NONE)
+    out.push_str("\r\n")
+}
+/// What a client is told about a refusal. Keys and channels are not named.
+priv fn denial_words(w: Access, u: Account, denial: Denial, rule: u64) -> std.bytes.Bytes {
+    if denial is .Command { return refusal_text(w, u, denial, rule, b"") }
+    let b = std.bytes.Bytes.new()
+    b.push_str(if denial is .Key { .. } { "No permissions to access a key" } else { "No permissions to access a channel" })
+    b
+}
+
+// ---- ACL LOG
+
+priv fn note_refusal(mut s: State, reason: LogReason, object: [u8], user: [u8]) {
+    let why = match reason {
+        .Policy(denial) => denial_code(denial),
+        .Login => BAD_LOGIN,
+        .Certificate => BAD_CERTIFICATE,
+    }
+    s.f.denied[why] += 1
+    let now=s.k.wall/1000
+    let inside=if s.l.inside { 2u8 } else if s.tx.whole || waiting(s) { 1u8 } else { 0u8 }
+    let name=owned(object[0..(if object.len() > LOG_OBJECT { LOG_OBJECT } else { object.len() })])
+    let who=owned(user[0..(if user.len() > LOG_OBJECT { LOG_OBJECT } else { user.len() })])
+    let id=s.client.id
+    s.who.stop=true
+    let found=NONE
+    // The newest comes last here.
+    let n=s.who.log.len()
+    for back in 0..(if n < 10 { n } else { 10 }) {
+        let i=n-1-back
+        if found == NONE && s.who.log[i].why == why && s.who.log[i].inside == inside && gone_by(now,s.who.log[i].last) <= 60000 && s.who.log[i].object.view_of() == name.view_of() && s.who.log[i].user.view_of() == who.view_of() { found=i }
+    }
+    if found != NONE {
+        let x=s.who.log[found].clone()
+        x.times += 1; x.last=now; x.client=id; x.fresh=true
+        for i in found+1..n { s.who.log[i-1]=s.who.log[i].clone() }
+        s.who.log[n-1]=move x
+        return
+    }
+    s.who.log.push(Refusal { times: 1, why, inside, object: move name, user: move who, client: id, line: "", fresh: true, id: s.who.logged, began: now, last: now })
+    s.who.logged += 1
+    trim_log(mut s)
+}
+priv fn trim_log(mut s: State) { while s.who.log.len() > s.who.most { let _ = s.who.log.try_remove(0) } }
+priv fn show_log(s: State, most: u64, mut out: std.bytes.Bytes) {
+    let n=if most < s.who.log.len() { most } else { s.who.log.len() }
+    let proto=s.client.proto
+    let now=s.k.wall/1000
+    array(mut out,n)
+    for back in 0..n {
+        let i=s.who.log.len()-1-back
+        pairs(mut out,proto,10)
+        text(mut out,"count"); count(mut out,s.who.log[i].times)
+        text(mut out,"reason"); text(mut out,match s.who.log[i].why { BAD_COMMAND => "command", BAD_KEY => "key", BAD_CHANNEL => "channel", BAD_CERTIFICATE => "tls-cert", _ => "auth" })
+        text(mut out,"context"); text(mut out,match s.who.log[i].inside { 0 => "toplevel", 1 => "multi", _ => "lua" })
+        text(mut out,"object"); bulk(mut out,s.who.log[i].object.view_of())
+        text(mut out,"username"); bulk(mut out,s.who.log[i].user.view_of())
+        text(mut out,"age-seconds")
+        let old=gone_by(now,s.who.log[i].last)
+        let age="${old/1000}"
+        if old%1000 > 0 { let part="${1000+old%1000}"; age="${age}.${part[1..4]}"; while age.byte(age.len-1) == 48 { age=age[0..age.len-1].clone() } }
+        let digits: [u8] = age
+        double_reply(mut out, proto, digits)
+        text(mut out,"client-info"); text(mut out,s.who.log[i].line)
+        text(mut out,"entry-id"); count(mut out,s.who.log[i].id)
+        text(mut out,"timestamp-created"); count(mut out,s.who.log[i].began)
+        text(mut out,"timestamp-last-updated"); count(mut out,s.who.log[i].last)
+    }
+}
+
+// ---- ACL
+
+// True, with the reply written, for an ACL command with the wrong number of words.
+priv fn acl(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    if handler_arity(s, "acl", d, a, n, "", mut out) { return }
+    match lowered(arg(d,a,1)) {
+        "whoami" => { let at=user_at(s.who,s.client.user); if at == NONE { nil(mut out,s.client.proto) } else { bulk(mut out,s.who.users[at].name.view_of()) } }
+        "users" => { array(mut out,s.who.users.len()); for i in by_name(s.who) { bulk(mut out,s.who.users[i].name.view_of()) } }
+        "list" => { array(mut out,s.who.users.len()); for i in by_name(s.who) { let t=show_user(s.who.users[i]); bulk(mut out,t.view_of()) } }
+        "getuser" => { let at=user_named(s.who,arg(d,a,2)); if at == NONE { nil(mut out,s.client.proto) } else { show_details(s.who.users[at],s.client.proto,mut out) } }
+        "setuser" => set_user(d,a,n,mut s,mut out),
+        "deluser" => delete_users(d,a,n,mut s,mut out),
+        "cat" => show_categories(d,a,n,s,mut out),
+        "genpass" => generate_password(d,a,n,mut s,mut out),
+        "log" => answer_log(d,a,n,mut s,mut out),
+        "dryrun" => dry_run(d,a,n,s,mut out),
+        "load" | "save" => queue_users_file(d,a,mut s,mut out),
+        _ => acl_help(d,a,mut out),
+    }
+}
+priv fn delete_users(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    for i in 2..n {
+        if same(arg(d,a,i), "default") { say_fault(mut out, "The 'default' user cannot be removed"); return }
+    }
+    let went = 0u64
+    for i in 2..n {
+        let at = user_named(s.who, arg(d,a,i))
+        if at == NONE { continue }
+        let id = s.who.users[at].id
+        try { let _ = s.who.users.remove(at)?; () } catch { _ => () }
+        s.who.gone.push(id)
+        s.who.stop = true
+        trim_listeners(mut s, id)
+        went += 1
+    }
+    settle_client(mut s)
+    count(mut out, went)
+}
+/// ACL CAT: the names of all categories, or the commands of one of them.
+priv fn show_categories(d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    if n == 2 {
+        array(mut out, CATEGORIES.len)
+        for g in CATEGORIES { text(mut out, g) }
+        return
+    }
+    if n > 3 { unknown_subcommand(mut out, arg(d,a,1), true, called(d,a)); return }
+    let bit = group_bit(arg(d,a,2))
+    if bit == 0 {
+        out.push_str("-ERR Unknown category '")
+        quote(mut out, arg(d,a,2), 128)
+        out.push_str("'\r\n")
+        return
+    }
+    let found = std.Vec.new<str>()
+    for (name, groups, _, _, have) in s.who.rules.all {
+        if have && groups & bit != 0 && !std.text.contains(name, "bcache") { found.push(name.clone()) }
+    }
+    array(mut out, found.len())
+    for name in found { text(mut out, name) }
+}
+priv fn generate_password(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    if n > 3 { unknown_subcommand(mut out, arg(d,a,1), true, called(d,a)); return }
+    let bits = 256i64
+    if n == 3 {
+        let .Some(v) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+        bits = v
+    }
+    if bits < 1 || bits > 4096 {
+        say_fault(mut out, "ACL GENPASS argument must be the number of bits for the output password, a positive number up to 4096")
+        return
+    }
+    let t = random_text(mut s.who, ((bits + 3) / 4).to_u64())
+    text(mut out, t)
+}
+/// ACL LOG: shows the newest refusals, or forgets all of them.
+priv fn answer_log(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    if n > 3 { unknown_subcommand(mut out, arg(d,a,1), true, called(d,a)); return }
+    if n == 3 && eq(arg(d,a,2), "reset") {
+        s.who.log = std.Vec.new<Refusal>()
+        out.push_str("+OK\r\n")
+        return
+    }
+    let most = 10i64
+    if n == 3 {
+        let .Some(v) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+        most = v
+    }
+    show_log(s, if most < 0 { 0 } else { most.to_u64() }, mut out)
+}
+// ACL LOAD and SAVE work on the file for users once the replies before theirs are written.
+priv fn queue_users_file(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes) {
+    if s.who.path == "" { say_fault(mut out, "There is no file for users. Start the server with BC_USERS set to a file name"); return }
+    if s.tx.whole { say_fault(mut out, "Command not allowed inside a transaction"); return }
+    s.asks.push(new_query(if eq(arg(d,a,1), "load") { Asked.Load } else { Asked.Keep }, .Some(out.len())))
+}
+priv fn acl_help(d: [u8], a: std.Vec<u64>, mut out: std.bytes.Bytes) {
+    say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","CAT [<category>]","    List all commands that belong to <category>, or all command categories","    when no category is specified.",
+        "DELUSER <username> [<username> ...]","    Delete a list of users.","DRYRUN <username> <command> [<arg> ...]","    Returns whether the user can execute the given command without executing the command.",
+        "GETUSER <username>","    Get the user's details.","GENPASS [<bits>]","    Generate a secure 256-bit user password. The optional `bits` argument can","    be used to specify a different size.",
+        "LIST","    Show users details in config file format.","LOAD","    Reload users from the ACL file.","LOG [<count> | RESET]","    Show the ACL log entries.","SAVE","    Save the current config to the ACL file.",
+        "SETUSER <username> <attribute> [<attribute> ...]","    Create or modify a user with the specified attributes.","USERS","    List all the registered usernames.","WHOAMI","    Return the current connection username.","HELP","    Print this help."])
+}
+priv fn show_details(u: Account, proto: u64, mut out: std.bytes.Bytes) {
+    pairs(mut out,proto,6)
+    text(mut out,"flags"); unordered(mut out,proto,if u.open { 3 } else { 2 })
+    text(mut out,if u.on { "on" } else { "off" }); if u.open { text(mut out,"nopass") }; text(mut out,if u.lax { "skip-sanitize-payload" } else { "sanitize-payload" })
+    text(mut out,"passwords"); array(mut out,u.secrets.len()); for s in u.secrets { text(mut out,s) }
+    show_rules(u.parts[0],mut out)
+    text(mut out,"selectors"); array(mut out,u.parts.len()-1)
+    for i in 1..u.parts.len() { pairs(mut out,proto,3); show_rules(u.parts[i],mut out) }
+}
+priv fn show_rules(x: Grant, mut out: std.bytes.Bytes) {
+    let w=show_commands(x); text(mut out,"commands"); bulk(mut out,w.view_of())
+    let k=show_keys(x); text(mut out,"keys"); bulk(mut out,k.view_of())
+    let c=show_channels(x); text(mut out,"channels"); bulk(mut out,c.view_of())
+}
+priv fn set_user(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let name=arg(d,a,2)
+    if has_blank(name) { say_fault(mut out,"Usernames can't contain spaces or null characters"); return }
+    let ops=std.Vec.new<std.Vec<u8>>()
+    for i in 3..n { ops.push(owned(arg(d,a,i))) }
+    let (rules,open)=join_brackets(ops)
+    if open != NONE { out.push_str("-ERR Unmatched parenthesis in acl selector starting at '"); quote(mut out,ops[open].view_of(),NONE); out.push_str("'.\r\n"); return }
+    let at=user_named(s.who,name)
+    let u=if at == NONE { fresh_user(name,s.who.lent) } else { s.who.users[at].clone() }
+    for op in rules {
+        let why=alter(mut u,s.who.rules,s.who.lent,op.view_of())
+        if why != "" { out.push_str("-ERR Error in ACL SETUSER modifier '"); quote(mut out,op.view_of(),NONE); out.push_str("': "); out.push_str(why); out.push_str("\r\n"); return }
+    }
+    if at == NONE { s.who.serial += 1; u.id=s.who.serial; s.who.users.push(move u) }
+    else { let id=u.id; s.who.users[at]=move u; trim_listeners(mut s,id) }
+    settle_client(mut s)
+    out.push_str("+OK\r\n")
+}
+priv fn dry_run(d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    let at=user_named(s.who,arg(d,a,2))
+    if at == NONE { out.push_str("-ERR User '"); quote(mut out,arg(d,a,2),NONE); out.push_str("' not found\r\n"); return }
+    let rest=std.Vec.new<u64>()
+    for i in 6..2*n { rest.push(a[i]) }
+    let v=if command(s.commands,arg(d,a,3)) is .Some(x) {
+        verdict_on(s.who,s.who.users[at],command_name(x),x,d,rest,n-3)
+    } else { Verdict.NoSubcommand }
+    match v {
+        .Allowed => out.push_str("+OK\r\n"),
+        .WrongCount { rule } => wrong_count(mut out,s.who.rules.all[rule].0),
+        .NoSubcommand => { out.push_str("-ERR Command '"); quote(mut out,arg(d,a,3),NONE); out.push_str("' not found\r\n") },
+        .Denied { reason, rule } => {
+            let arg_at=denial_argument(reason)
+            let t=refusal_text(s.who,s.who.users[at],reason,rule,if arg_at == 0 { d[0..0] } else { arg(d,rest,arg_at) })
+            bulk(mut out,t.view_of())
+        },
+    }
+}
+// Closes the clients with a subscription made as this user, which the user may not make any more.
+priv fn trim_listeners(mut s: State, id: u64) {
+    let now=user_at(s.who,id)
+    for i in 0..s.p.clients.len() {
+        if s.p.clients[i].id == 0 || s.p.clients[i].cut { continue }
+        let fine=true
+        for kind in 0u64..3 {
+            for j in 0..s.p.clients[i].names[kind].len() {
+                if s.p.clients[i].names[kind].values_view()[j]>>32 != id { continue }
+                if now == NONE || !user_hears(s.who.users[now],s.p.clients[i].names[kind].keys_view()[j].view_of(),kind) { fine=false }
+            }
+        }
+        if fine { continue }
+        s.who.stop=true
+        if s.p.clients[i].id == s.client.id { s.who.leave=true } else { pub_cut(mut s,i) }
+    }
+}
+priv fn user_hears(u: Account, name: [u8], kind: u64) -> bool { for p in u.parts { if hears(p,name,kind == PUB_PATTERN) { return true } }; false }
+// Hexadecimal digits that nobody can guess, from a secret drawn at the start.
+priv fn random_text(mut w: Access, size: u64) -> str {
+    let out=""
+    while out.len < size {
+        w.drawn += 1
+        let note="password ${w.drawn}"
+        let more=hex_of(std.crypto.hmac_sha256(w.dice.view_of(),std.bytes.of_str(note)))
+        out.push(more)
+    }
+    out[0..size].clone()
+}
+
+// ---- after commands, in the event loop
+
+// Writes down who was refused, and closes the clients of users that are gone. True when the running client must go too.
+priv fn see_out(mut s: State, mut net: bcache.net.Net, now: u64) -> bool needs { bcache.net.Mac, std.os.Libc } {
+    if !s.who.stop { return false }
+    s.who.stop=false
+    for e in 0..s.who.log.len() {
+        if !s.who.log[e].fresh { continue }
+        s.who.log[e].fresh=false
+        for i in 1..bcache.net.places(net) {
+            if bcache.net.id_of(net,i) != s.who.log[e].client { continue }
+            if bcache.net.seen(net,i) is .Some(c) {
+                let line=std.bytes.Bytes.new()
+                client_line(s,c,.None,mut line,now)
+                s.who.log[e].line=std.text.trim(std.text.from_utf8_lossy(line.view_of()))
+            }
+        }
+    }
+    let leaves=s.who.leave
+    s.who.leave=false
+    let gone=std.mem.replace(mut s.who.gone,std.Vec.new<u64>())
+    if gone.len() == 0 { return leaves }
+    for i in 1..bcache.net.places(net) {
+        let theirs=bcache.net.user_of(net,i)
+        for id in gone { if theirs == id { if i == bcache.net.place(net) { leaves=true } else { let c=bcache.net.id_of(net,i); bcache.net.dismiss(mut net,i,c) } } }
+    }
+    leaves
+}
+
+// ---- the file
+
+priv fn blank_end(c: u8) -> bool { c == 32 || c == 9 || c == 13 || c == 10 }
+priv fn trimmed(v: [u8]) -> [u8] from { v } {
+    let i: u64 = 0
+    let j=v.len()
+    while i < j && blank_end(v[i]) { i += 1 }
+    while j > i && blank_end(v[j-1]) { j -= 1 }
+    v[i..j]
+}
+priv fn parts_of(v: [u8], by: u8) -> std.Vec<std.Vec<u8>> {
+    let all=std.Vec.new<std.Vec<u8>>()
+    let from: u64 = 0
+    for i in 0..v.len()+1 { if i == v.len() || v[i] == by { all.push(owned(trimmed(v[from..i]))); from=i+1 } }
+    all
+}
+// The users in a file of `user <name> <rules>` lines, and what is wrong with it.
+priv fn read_users(w: Access, path: str, text: [u8]) -> (std.Vec<Account>,str) {
+    let found=std.Vec.new<Account>()
+    let wrong=""
+    let n: u64 = 0
+    for line in parts_of(text,10) {
+        n += 1
+        if line.len() == 0 { continue }
+        let say=parts_of(line.view_of(),32)
+        if say[0].view_of() != b"user" || say.len() < 2 { wrong.push("${path}:${n} should start with user keyword followed by the username. "); continue }
+        let name=say[1].view_of()
+        let shown=std.text.from_utf8_lossy(name)
+        if has_blank(name) { wrong.push("${path}:${n}: username '${shown}' contains invalid characters. "); continue }
+        let twice=false
+        for u in found { if u.name.view_of() == name { twice=true } }
+        if twice { wrong.push("WARNING: Duplicate user '${shown}' found on line ${n}. "); continue }
+        let ops=std.Vec.new<std.Vec<u8>>()
+        for i in 2..say.len() { ops.push(say[i].clone()) }
+        let (rules,open)=join_brackets(ops)
+        if open != NONE { wrong.push("${path}:${n}: Unmatched parenthesis in selector definition."); continue }
+        let u=fresh_user(name,w.lent)
+        for op in rules {
+            let why=alter(mut u,w.rules,w.lent,op.view_of())
+            if why != "" { let rule=if op[0] == 62 || op[0] == 60 { "(a password)" } else { std.text.from_utf8_lossy(op.view_of()) }; wrong.push("${path}:${n}: Error in applying operation '${rule}': ${why}. ") }
+        }
+        found.push(move u)
+    }
+    (move found,wrong)
+}
+priv fn whole_file(path: str, mut text: std.bytes.Bytes) -> i32 needs { std.os.Libc, Disk, bcache.net.Mac } {
+    try {
+        let fd=std.os.Libc.open(path,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)?
+        let code=try {
+            let size=Disk.lseek(fd,0,2)?.to_u64()
+            text=std.bytes.Bytes.zeroed(size)
+            fetch(fd,mut text,0,size)
+        } catch { std.os.Errno { code: c } => c }
+        let _ = bcache.net.Mac.close(fd)
+        code
+    } catch { std.os.Errno { code: c } => c }
+}
+// Takes the users from the file, all of them or none. What is wrong, or "".
+priv fn load_users(mut s: State) -> str needs { std.os.Libc, Disk, bcache.net.Mac } {
+    let text=std.bytes.Bytes.new()
+    let path=s.who.path.clone()
+    let code=whole_file(path,mut text)
+    if code != 0 { return "Error loading ACLs, opening file '${path}': ${reason(code)}" }
+    let (found,wrong)=read_users(s.who,path,text.view_of())
+    if wrong != "" { return wrong }
+    // A file that does not say who the default user is leaves the one of BC_PASSWORD.
+    let first=first_user(s.who.rules,s.who.word)
+    let rest=std.Vec.new<Account>()
+    for each in found {
+        let u=each.clone()
+        let at=user_named(s.who,u.name.view_of())
+        if u.name.view_of() == b"default" { u.id=DEFAULT_USER; first=move u; continue }
+        if at != NONE { u.id=s.who.users[at].id } else { s.who.serial += 1; u.id=s.who.serial }
+        rest.push(move u)
+    }
+    let old=std.mem.replace(mut s.who.users,std.Vec.new<Account>())
+    s.who.users.push(move first)
+    for u in rest { s.who.users.push(u.clone()) }
+    for u in old { if user_at(s.who,u.id) == NONE { s.who.gone.push(u.id); s.who.stop=true } }
+    for u in old { trim_listeners(mut s,u.id) }
+    settle_client(mut s)
+    ""
+}
+priv fn keep_users(s: State) -> i32 needs { std.os.Libc, bcache.net.Mac } {
+    let t=std.bytes.Bytes.new()
+    for i in by_name(s.who) { let u=show_user(s.who.users[i]); t.push_bytes(u.view_of()); t.push_str("\n") }
+    let name="${s.who.path}.new"
+    let code=try {
+        let given=MODE
+        let old=try { std.os.Libc.open(s.who.path,std.os.O_RDONLY|std.os.O_CLOEXEC,0u32)? } catch { std.os.Errno { code: _ } => -1 }
+        if old >= 0 { given=mode(old)?; let _ = bcache.net.Mac.close(old) }
+        try { std.os.Libc.unlink(name)?; () } catch { std.os.Errno { code: _ } => () }
+        let fd=std.os.Libc.open(name,std.os.O_WRONLY|std.os.O_CREAT|std.os.O_EXCL|std.os.O_CLOEXEC,given)?
+        let (_,bad)=pour(fd,t.view_of())
+        if bad == 0 { try { to_disk(fd)?; () } catch { std.os.Errno { code: c } => { bad=c } } }
+        let _ = bcache.net.Mac.close(fd)
+        if bad != 0 { fail std.os.Errno { code: bad } }
+        std.os.Libc.rename(name,s.who.path)?
+        folder_to_disk(s.who.path)?
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+    if code != 0 { bcache.net.say("BC_USERS: cannot write ${s.who.path}: ${reason(code)}\n") }
+    code
+}

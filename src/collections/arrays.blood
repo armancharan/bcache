@@ -1,0 +1,798 @@
+namespace bcache;
+
+// Arrays: values at places from 0 to 18446744073709551614, most of which may be empty. The filled places are kept in order,
+// in blocks of about 1,000 bytes. An entry is the distance from the place before it, the value's length, and the value, so a
+// run of neighbours takes two bytes each beyond the values, and a gap of any size takes a few more. Pages hold the blocks.
+
+priv const ARRAY_BYTES: u64 = 1000 // a block with more than this, and more than one value, is split
+priv const ARRAY_BLOCKS: u64 = 256 // the most blocks in a page
+priv const ARRAY_BLOCK_COST: u64 = 48
+priv const ARRAY_PAGE_COST: u64 = 24
+priv const ARRAY_REPLY: u64 = 1000000 // the most places in one reply
+priv const BAD_PLACE: str = "-ERR invalid array index\r\n"
+
+// first, last: the places of its first and last value.
+priv struct ArrayBlock { first: u64, last: u64, count: u64, data: std.Vec<u8> }
+// turned: the place that ARINSERT or ARRING filled last, or NONE.
+priv struct Array { pages: std.Vec<std.Vec<ArrayBlock>>, count: u64, turned: u64, bytes: u64, edits: u64 }
+// One value: its place, where its entry starts, and where the value itself is.
+@derive(Copy)
+priv struct ArrayEntry { place: u64, at: u64, from: u64, to: u64 }
+@derive(Copy)
+priv struct ArraySpot { page: u64, block: u64 }
+
+priv fn new_array() -> Array { Array { pages: std.Vec.new<std.Vec<ArrayBlock>>(), count: 0, turned: NONE, bytes: 0, edits: 0 } }
+priv fn no_block() -> ArrayBlock { ArrayBlock { first: 0, last: 0, count: 0, data: std.Vec.new<u8>() } }
+priv fn array_bytes(t: Array) -> u64 {
+    let n=block(t.pages.cap()*ARRAY_PAGE_COST)
+    for page in t.pages { n=n+block(page.cap()*ARRAY_BLOCK_COST); for b in page { n=n+block(b.data.cap()) } }
+    n
+}
+// Numbers of seven bits a byte, the lowest first.
+priv fn push_varint(mut v: std.Vec<u8>, x: u64) { let n=x; while n >= 128 { v.push((n&127|128).to_u8()); n=n>>7 }; v.push(n.to_u8()) }
+priv fn varint_size(x: u64) -> u64 { let n=x; let k=1u64; while n >= 128 { n=n>>7; k += 1 }; k }
+priv fn entry_at(d: [u8], at: u64, before: u64) -> ArrayEntry {
+    let i=at
+    let gap=0u64
+    let shift=0u64
+    while d[i] >= 128 { gap=gap|(d[i]&127).to_u64()<<shift; shift += 7; i += 1 }
+    gap=gap|d[i].to_u64()<<shift
+    i += 1
+    let n=0u64
+    shift=0
+    while d[i] >= 128 { n=n|(d[i]&127).to_u64()<<shift; shift += 7; i += 1 }
+    n=n|d[i].to_u64()<<shift
+    i += 1
+    ArrayEntry { place: before+gap, at, from: i, to: i+n }
+}
+priv fn push_entry(mut v: std.Vec<u8>, gap: u64, value: [u8]) { push_varint(mut v,gap); push_varint(mut v,value.len()); v.push_bytes(value) }
+priv fn entries_of(b: ArrayBlock) -> std.Vec<ArrayEntry> {
+    let all=std.Vec.with_capacity<ArrayEntry>(b.count)
+    let at=0u64
+    let place=b.first
+    while at < b.data.len() { let e=entry_at(b.data,at,place); all.push(e); place=e.place; at=e.to }
+    all
+}
+// The block that has a place, or would: the last that starts at it or before, or else the first.
+priv fn block_for(t: Array, place: u64) -> ArraySpot {
+    let low=0u64
+    let high=t.pages.len()
+    while low < high { let mid=(low+high)/2; if t.pages[mid][0].first <= place { low=mid+1 } else { high=mid } }
+    let page=if low == 0 { 0 } else { low-1 }
+    low=0
+    high=t.pages[page].len()
+    while low < high { let mid=(low+high)/2; if t.pages[page][mid].first <= place { low=mid+1 } else { high=mid } }
+    ArraySpot { page, block: if low == 0 { 0 } else { low-1 } }
+}
+priv fn array_len(t: Array) -> u64 { if t.count == 0 { return 0 }; let p=t.pages.len()-1; t.pages[p][t.pages[p].len()-1].last+1 }
+// The next place for ARINSERT, or NONE when there is none.
+priv fn array_next(t: Array) -> u64 { if t.turned == NONE { 0 } else { t.turned+1 } }
+
+// ---- changing one
+
+priv fn put_in<T>(mut v: std.Vec<T>, i: u64, move x: T) { try { v.insert(i,move x)? } catch { std.NotFound { .. } => {} } }
+priv fn add_block(mut t: Array, spot: ArraySpot, move b: ArrayBlock) {
+    let p=spot.page
+    let before=if p < t.pages.len() { block(t.pages[p].cap()*ARRAY_BLOCK_COST) } else { 0 }
+    let held=block(t.pages.cap()*ARRAY_PAGE_COST)
+    let cost=block(b.data.cap())
+    if p == t.pages.len() { t.pages.push(std.Vec.new<ArrayBlock>()) }
+    put_in(mut t.pages[p],spot.block,move b)
+    let extra=0u64
+    if t.pages[p].len() > ARRAY_BLOCKS {
+        // At the end of the array pages stay full; elsewhere both halves get room.
+        let keep=if p+1 == t.pages.len() && spot.block+1 == t.pages[p].len() { ARRAY_BLOCKS } else { ARRAY_BLOCKS/2 }
+        let turned=std.Vec.new<ArrayBlock>()
+        while t.pages[p].len() > keep { match t.pages[p].try_pop() { .Some(x) => turned.push(move x), .None => {} } }
+        let half=std.Vec.with_capacity<ArrayBlock>(turned.len())
+        while turned.try_pop() is .Some(x) { half.push(move x) }
+        extra=block(half.cap()*ARRAY_BLOCK_COST)
+        put_in(mut t.pages,p+1,move half)
+    }
+    t.bytes=t.bytes+cost+extra+block(t.pages[p].cap()*ARRAY_BLOCK_COST)+block(t.pages.cap()*ARRAY_PAGE_COST)-before-held
+}
+priv fn cut_block(mut t: Array, spot: ArraySpot) {
+    let b=t.pages[spot.page].remove(spot.block) ?? no_block()
+    t.count -= b.count
+    t.bytes=t.bytes-block(b.data.cap())
+    if t.pages[spot.page].len() == 0 {
+        let page=t.pages.remove(spot.page) ?? std.Vec.new<ArrayBlock>()
+        t.bytes=t.bytes-block(page.cap()*ARRAY_BLOCK_COST)
+    }
+}
+// Gives a block other contents, in two blocks when they are too much for one.
+priv fn refill_block(mut t: Array, spot: ArraySpot, first: u64, last: u64, count: u64, move data: std.Vec<u8>) {
+    let p=spot.page
+    let i=spot.block
+    t.count=t.count+count-t.pages[p][i].count
+    t.bytes=t.bytes-block(t.pages[p][i].data.cap())
+    if data.len() <= ARRAY_BYTES || count == 1 {
+        t.bytes=t.bytes+block(data.cap())
+        t.pages[p][i]=ArrayBlock { first, last, count, data: move data }
+        return
+    }
+    let at=0u64
+    let place=first
+    let n=0u64
+    let e=entry_at(data,0,first)
+    loop {
+        place=e.place; at=e.to; n += 1
+        if at >= data.len()/2 || n+1 == count { break }
+        e=entry_at(data,at,place)
+    }
+    let left=owned(data[0..at])
+    let next=entry_at(data,at,place)
+    let right=std.Vec.with_capacity<u8>(data.len()-at)
+    push_entry(mut right,0,data[next.from..next.to])
+    right.push_bytes(data[next.to..data.len()])
+    t.bytes=t.bytes+block(left.cap())
+    t.pages[p][i]=ArrayBlock { first, last: place, count: n, data: move left }
+    add_block(mut t,ArraySpot { page: p, block: i+1 },ArrayBlock { first: next.place, last, count: count-n, data: move right })
+}
+priv fn block_with(place: u64, value: [u8]) -> ArrayBlock {
+    let data=std.Vec.with_capacity<u8>(1+varint_size(value.len())+value.len())
+    push_entry(mut data,0,value)
+    ArrayBlock { first: place, last: place, count: 1, data: move data }
+}
+// True when the place was empty.
+priv fn array_put(mut t: Array, place: u64, value: [u8]) -> bool {
+    if t.count == 0 { add_block(mut t,ArraySpot { page: 0, block: 0 },block_with(place,value)); t.count=1; return true }
+    let spot=block_for(t,place)
+    let p=spot.page
+    let i=spot.block
+    let last=t.pages[p][i].last
+    let first=t.pages[p][i].first
+    let held=t.pages[p][i].data.len()
+    if place > last {
+        let need=held+varint_size(place-last)+varint_size(value.len())+value.len()
+        if need > ARRAY_BYTES { add_block(mut t,ArraySpot { page: p, block: i+1 },block_with(place,value)); t.count += 1; return true }
+        let cap=t.pages[p][i].data.cap()
+        if need > cap {
+            // Twice the room each time, in sizes that the allocator does not round up.
+            let room=24u64
+            while room < need { room=if room == 24 { 56 } else if room < 488 { room*2+8 } else { ARRAY_BYTES } }
+            let v=std.Vec.with_capacity<u8>(room)
+            v.push_bytes(t.pages[p][i].data)
+            t.pages[p][i].data=move v
+            t.bytes=t.bytes+block(t.pages[p][i].data.cap())-block(cap)
+        }
+        push_entry(mut t.pages[p][i].data,place-last,value)
+        t.pages[p][i].last=place
+        t.pages[p][i].count += 1
+        t.count += 1
+        return true
+    }
+    let count=t.pages[p][i].count
+    let data=std.Vec.with_capacity<u8>(held+value.len()+12)
+    if place < first {
+        push_entry(mut data,0,value)
+        let e=entry_at(t.pages[p][i].data,0,first)
+        push_entry(mut data,first-place,t.pages[p][i].data[e.from..e.to])
+        data.push_bytes(t.pages[p][i].data[e.to..held])
+        refill_block(mut t,spot,place,last,count+1,move data)
+        return true
+    }
+    let before=first
+    let e=entry_at(t.pages[p][i].data,0,first)
+    while e.place < place { before=e.place; e=entry_at(t.pages[p][i].data,e.to,e.place) }
+    if e.place == place {
+        if e.to-e.from == value.len() {
+            for j in 0..value.len() { t.pages[p][i].data[e.from+j]=value[j] }
+            return false
+        }
+        data.push_bytes(t.pages[p][i].data[0..e.at])
+        push_entry(mut data,place-before,value)
+        data.push_bytes(t.pages[p][i].data[e.to..held])
+        refill_block(mut t,spot,first,last,count,move data)
+        return false
+    }
+    data.push_bytes(t.pages[p][i].data[0..e.at])
+    push_entry(mut data,place-before,value)
+    push_entry(mut data,e.place-place,t.pages[p][i].data[e.from..e.to])
+    data.push_bytes(t.pages[p][i].data[e.to..held])
+    refill_block(mut t,spot,first,last,count+1,move data)
+    true
+}
+// Empties the places from low to high, and says how many were filled.
+priv fn array_cut(mut t: Array, low: u64, high: u64) -> u64 {
+    let had=t.count
+    while t.count > 0 {
+        let spot=block_for(t,low)
+        if t.pages[spot.page][spot.block].last < low {
+            spot.block += 1
+            if spot.block == t.pages[spot.page].len() { spot=ArraySpot { page: spot.page+1, block: 0 } }
+            if spot.page == t.pages.len() { break }
+        }
+        let first=t.pages[spot.page][spot.block].first
+        let last=t.pages[spot.page][spot.block].last
+        if first > high { break }
+        if first >= low && last <= high { cut_block(mut t,spot); continue }
+        let all=entries_of(t.pages[spot.page][spot.block])
+        let data=std.Vec.with_capacity<u8>(t.pages[spot.page][spot.block].data.len()+10)
+        let start=NONE
+        let end=0u64
+        let count=0u64
+        for e in all {
+            if e.place >= low && e.place <= high { continue }
+            if start == NONE { start=e.place; end=e.place }
+            push_entry(mut data,e.place-end,t.pages[spot.page][spot.block].data[e.from..e.to])
+            end=e.place
+            count += 1
+        }
+        if count == all.len() { break }
+        let fit=owned(data)
+        refill_block(mut t,spot,start,end,count,move fit)
+        join_blocks(mut t,spot)
+        if last > high { break }
+    }
+    had-t.count
+}
+// Puts a block that got small together with the next one of its page.
+priv fn join_blocks(mut t: Array, spot: ArraySpot) {
+    let p=spot.page
+    let i=spot.block
+    if i+1 >= t.pages[p].len() { return }
+    let size=t.pages[p][i].data.len()
+    let more=t.pages[p][i+1].data.len()
+    if size+more+10 > ARRAY_BYTES/2 { return }
+    let next=t.pages[p].remove(i+1) ?? no_block()
+    t.bytes=t.bytes-block(next.data.cap())
+    t.count -= next.count
+    let data=std.Vec.with_capacity<u8>(size+more+10)
+    data.push_bytes(t.pages[p][i].data)
+    let e=entry_at(next.data,0,next.first)
+    push_entry(mut data,next.first-t.pages[p][i].last,next.data[e.from..e.to])
+    data.push_bytes(next.data[e.to..next.data.len()])
+    let first=t.pages[p][i].first
+    let count=t.pages[p][i].count+next.count
+    refill_block(mut t,spot,first,next.last,count,move data)
+}
+
+// ---- reading
+
+// Reads places in any order, remembering the block it read last.
+priv struct ArrayReader { spot: ArraySpot, entries: std.Vec<ArrayEntry> }
+priv fn new_reader() -> ArrayReader { ArrayReader { spot: ArraySpot { page: NONE, block: 0 }, entries: std.Vec.new<ArrayEntry>() } }
+// Finds the value at a place. False when it is empty; otherwise the entry is e and it is in the reader's block.
+priv fn array_find(t: Array, mut r: ArrayReader, place: u64) -> Option<ArrayEntry> {
+    if t.count == 0 { return .None }
+    let fits=r.spot.page != NONE && t.pages[r.spot.page][r.spot.block].first <= place && t.pages[r.spot.page][r.spot.block].last >= place
+    if !fits {
+        let spot=block_for(t,place)
+        if t.pages[spot.page][spot.block].first > place || t.pages[spot.page][spot.block].last < place { return .None }
+        r.spot=spot
+        r.entries=entries_of(t.pages[spot.page][spot.block])
+    }
+    let low=0u64
+    let high=r.entries.len()
+    while low < high { let mid=(low+high)/2; if r.entries[mid].place < place { low=mid+1 } else { high=mid } }
+    if low < r.entries.len() && r.entries[low].place == place { .Some(r.entries[low]) } else { .None }
+}
+priv fn reply_place(t: Array, mut r: ArrayReader, place: u64, mut out: std.bytes.Bytes, proto: u64) {
+    match array_find(t,mut r,place) {
+        .Some(e) => bulk(mut out,t.pages[r.spot.page][r.spot.block].data[e.from..e.to]),
+        .None => nil(mut out,proto),
+    }
+}
+// Walks the filled places from one to another, in either direction, and gives each with its value until `each` says false.
+priv fn array_walk(t: Array, from: u64, to: u64, each: |u64, [u8]| -> bool) {
+    if t.count == 0 { return }
+    let back=from > to
+    let low=if back { to } else { from }
+    let high=if back { from } else { to }
+    let spot=block_for(t,from)
+    loop {
+        let first=t.pages[spot.page][spot.block].first
+        let last=t.pages[spot.page][spot.block].last
+        if (back && last < low) || (!back && first > high) { return }
+        if last >= low && first <= high {
+            let all=entries_of(t.pages[spot.page][spot.block])
+            for j in 0..all.len() {
+                let e=all[if back { all.len()-1-j } else { j }]
+                if e.place < low || e.place > high { continue }
+                if !each(e.place,t.pages[spot.page][spot.block].data[e.from..e.to]) { return }
+            }
+        }
+        if back {
+            if spot.block > 0 { spot.block -= 1 } else { if spot.page == 0 { return }; spot=ArraySpot { page: spot.page-1, block: t.pages[spot.page-1].len()-1 } }
+        } else {
+            spot.block += 1
+            if spot.block == t.pages[spot.page].len() { if spot.page+1 == t.pages.len() { return }; spot=ArraySpot { page: spot.page+1, block: 0 } }
+        }
+    }
+}
+
+// ---- for the log, copies and snapshots
+
+// Writes what an array holds from a place on, and says where to go on: NONE at the end.
+priv fn array_portion(mut out: std.bytes.Bytes, k: [u8], t: Array, from: u64) -> u64 {
+    let inner=std.bytes.Bytes.new()
+    let n=0u64
+    let next=NONE
+    array_walk(t,from,NONE-1,|place, value| -> bool {
+        if n == GROUP || inner.len() >= PIECE { next=place; return false }
+        bulk(mut inner,place_text(place).view_of())
+        bulk(mut inner,value)
+        n += 1
+        true
+    })
+    array(mut out,2+2*n)
+    word(mut out,"ARMSET"); bulk(mut out,k)
+    out.push_bytes(inner.view_of())
+    if next == NONE && t.turned != NONE { array(mut out,3); word(mut out,"ARSEEK"); bulk(mut out,k); bulk(mut out,place_text(t.turned+1).view_of()) }
+    next
+}
+priv fn place_text(x: u64) -> std.bytes.Bytes { let b=std.bytes.Bytes.with_capacity(20); b.push_u64(x); b }
+priv fn copy_array(mut s: Keyspace, from: At<Arrays>, to: At<Arrays>) {
+    let t=s.arrays[from.at].clone()
+    t.bytes=array_bytes(t)
+    let before=s.arrays[to.at].bytes
+    s.arrays[to.at]=move t
+    array_changed(mut s,to,before)
+}
+priv fn array_changed(mut s: Keyspace, h: At<Arrays>, before: u64) {
+    s.edits += 1
+    s.arrays[h.at].edits=s.edits
+    reweigh(mut s,before,s.arrays[h.at].bytes)
+}
+
+// ---- commands
+
+// A place as Redis reads one, which takes what C's strtoull takes.
+// Redis parses array indexes as zero-terminated decimal strings.
+priv fn place_of(d: [u8]) -> Option<u64> { unsigned_word(d[0..d.find_byte(0,d.len(),0)]) }
+priv fn place_arg(d: [u8], mut out: std.bytes.Bytes) -> Option<u64> {
+    match place_of(d) { .Some(x) if x != NONE => .Some(x), _ => { out.push_str(BAD_PLACE); .None } }
+}
+// A number that may be more than clients can take as an integer.
+priv fn wide(mut out: std.bytes.Bytes, proto: u64, x: u64) {
+    if x <= 9223372036854775807 { count(mut out,x) }
+    else if proto == 3 { out.push_str("("); out.push_u64(x); out.push_str("\r\n") }
+    else { bulk(mut out,place_text(x).view_of()) }
+}
+priv fn array_there(mut s: Keyspace, k: [u8], h: At<Arrays>, now: u64) -> At<Arrays> { if lacks(h) { make<Arrays>(mut s,k,now) } else { h } }
+// Records a successful write and removes an array made empty by it.
+priv fn finish_array_write(mut s: Keyspace, k: [u8], h: At<Arrays>, before: u64) {
+    array_changed(mut s, h, before)
+    if s.arrays[h.at].count == 0 { drop(mut s, k) }
+}
+
+// Writes the next value and advances the insertion position, wrapping for rings.
+priv fn put_array_next(mut t: Array, value: [u8], ring: Option<u64>) {
+    let next = array_next(t)
+    let to = match ring { .Some(size) => next % size, .None => next }
+    let _ = array_put(mut t, to, value)
+    t.turned = to
+}
+
+priv fn arset(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(first) = place_arg(arg(d, a, 2), mut out) else { return }
+    if n - 4 > NONE - 1 - first { out.push_str("-ERR array index overflow\r\n"); return }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    h = array_there(mut s.k, k, h, now)
+    let before = s.k.arrays[h.at].bytes
+    let had = s.k.arrays[h.at].count
+    for j in 3..n { let _ = array_put(mut s.k.arrays[h.at], first + (j - 3), arg(d, a, j)) }
+    count(mut out, s.k.arrays[h.at].count - had)
+    finish_array_write(mut s.k, k, h, before)
+}
+
+priv fn armset(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    if n % 2 != 0 { wrong_count(mut out, "armset"); return }
+    let j = 2u64
+    while j < n {
+        if place_arg(arg(d, a, j), mut out) == .None { return }
+        j += 2
+    }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    h = array_there(mut s.k, k, h, now)
+    let before = s.k.arrays[h.at].bytes
+    let had = s.k.arrays[h.at].count
+    j = 2
+    while j < n {
+        let _ = array_put(mut s.k.arrays[h.at], place_of(arg(d, a, j)) ?? 0, arg(d, a, j + 1))
+        j += 2
+    }
+    count(mut out, s.k.arrays[h.at].count - had)
+    finish_array_write(mut s.k, k, h, before)
+}
+
+priv fn arinsert(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if !lacks(h) {
+        let t = s.k.arrays[h.at].turned
+        if t != NONE && (t >= NONE - 1 || n - 2 > NONE - 1 - t) {
+            out.push_str("-ERR insert index overflow\r\n")
+            return
+        }
+    }
+    h = array_there(mut s.k, k, h, now)
+    let before = s.k.arrays[h.at].bytes
+    for j in 2..n { put_array_next(mut s.k.arrays[h.at], arg(d, a, j), .None) }
+    wide(mut out, s.client.proto, s.k.arrays[h.at].turned)
+    finish_array_write(mut s.k, k, h, before)
+}
+
+priv fn arring(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(x) = int(arg(d, a, 2)) else { out.push_str("-ERR invalid size\r\n"); return }
+    if x <= 0 { out.push_str("-ERR size must be positive\r\n"); return }
+    let ring = x.to_u64()
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    h = array_there(mut s.k, k, h, now)
+    let before = s.k.arrays[h.at].bytes
+    array_resize(mut s.k.arrays[h.at], ring)
+    for j in 3..n { put_array_next(mut s.k.arrays[h.at], arg(d, a, j), .Some(ring)) }
+    wide(mut out, s.client.proto, s.k.arrays[h.at].turned)
+    finish_array_write(mut s.k, k, h, before)
+}
+
+priv fn arseek(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(first) = place_of(arg(d, a, 2)) else { out.push_str(BAD_PLACE); return }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if lacks(h) { count(mut out, 0); return }
+    let before = s.k.arrays[h.at].bytes
+    s.k.arrays[h.at].turned = if first == 0 { NONE } else { first - 1 }
+    count(mut out, 1)
+    finish_array_write(mut s.k, k, h, before)
+}
+
+priv fn ardel(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let j = 2u64
+    while j < n {
+        if place_arg(arg(d, a, j), mut out) == .None { return }
+        j += 1
+    }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if lacks(h) { count(mut out, 0); return }
+    let before = s.k.arrays[h.at].bytes
+    let gone = 0u64
+    for j in 2..n {
+        let place = place_of(arg(d, a, j)) ?? 0
+        gone = gone + array_cut(mut s.k.arrays[h.at], place, place)
+    }
+    wide(mut out, s.client.proto, gone)
+    if gone == 0 { return }
+    finish_array_write(mut s.k, k, h, before)
+}
+
+priv fn ardelrange(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    if n % 2 != 0 { wrong_count(mut out, "ardelrange"); return }
+    let j = 2u64
+    while j < n {
+        if place_arg(arg(d, a, j), mut out) == .None { return }
+        j += 1
+    }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if lacks(h) { count(mut out, 0); return }
+    let before = s.k.arrays[h.at].bytes
+    let gone = 0u64
+    j = 2
+    while j < n {
+        let first = place_of(arg(d, a, j)) ?? 0
+        let second = place_of(arg(d, a, j + 1)) ?? 0
+        let from = if first < second { first } else { second }
+        let to = if first < second { second } else { first }
+        gone = gone + array_cut(mut s.k.arrays[h.at], from, to)
+        j += 2
+    }
+    wide(mut out, s.client.proto, gone)
+    if gone == 0 { return }
+    finish_array_write(mut s.k, k, h, before)
+}
+
+// Before a ring gets another size, or goes on after it was filled past its end, what it holds is laid out again: the values
+// from the newest back to the first empty place, oldest first, from place 0 on.
+priv fn array_resize(mut t: Array, ring: u64) {
+    let span=array_len(t)
+    if span == 0 || ring == span { return }
+    let keep=ring
+    if ring > span {
+        if t.turned == NONE || t.turned+1 >= span { return }
+        keep=span
+    }
+    let place=if t.turned == NONE { span-1 } else { t.turned%span }
+    let found=std.Vec.new<std.Vec<u8>>()
+    let r=new_reader()
+    while found.len() < keep {
+        let .Some(e) = array_find(t,mut r,place) else { break }
+        found.push(owned(t.pages[r.spot.page][r.spot.block].data[e.from..e.to]))
+        place=if place == 0 { span-1 } else { place-1 }
+    }
+    let edits=t.edits
+    let fresh=new_array()
+    for j in 0..found.len() { let _ = array_put(mut fresh,j,found[found.len()-1-j]) }
+    if found.len() > 0 { fresh.turned=found.len()-1 }
+    fresh.edits=edits
+    t=move fresh
+}
+priv fn arget(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    let .Some(place) = place_arg(arg(d, a, 2), mut out) else { return }
+    let proto = s.client.proto
+    if lacks(h) { nil(mut out, proto); return }
+    let r = new_reader()
+    let mark = out.len()
+    reply_place(s.k.arrays[h.at], mut r, place, mut out, proto)
+    let _ = huge(mut out, mark)
+}
+
+priv fn armget(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    let proto = s.client.proto
+    for j in 2..n { if place_arg(arg(d, a, j), mut out) == .None { return } }
+    let mark = out.len()
+    array(mut out, n - 2)
+    let r = new_reader()
+    for j in 2..n {
+        if lacks(h) { nil(mut out, proto) }
+        else { reply_place(s.k.arrays[h.at], mut r, place_of(arg(d, a, j)) ?? 0, mut out, proto) }
+        if huge(mut out, mark) { return }
+    }
+}
+
+priv fn argetrange(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(from) = place_arg(arg(d, a, 2), mut out) else { return }
+    let .Some(to) = place_arg(arg(d, a, 3), mut out) else { return }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    let proto = s.client.proto
+    let len = (if from > to { from - to } else { to - from }) + 1
+    if len > ARRAY_REPLY { out.push_str("-ERR range exceeds maximum of 1000000 items\r\n"); return }
+    let mark = out.len()
+    array(mut out, len)
+    let r = new_reader()
+    for j in 0..len {
+        if lacks(h) { nil(mut out, proto) }
+        else { reply_place(s.k.arrays[h.at], mut r, if from > to { from - j } else { from + j }, mut out, proto) }
+        if out.len() - mark > MAX_REPLY { out.truncate(mark); out.push_str("-ERR reply exceeds 1 GB\r\n"); return }
+    }
+}
+
+priv fn arscan(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(from) = place_arg(arg(d, a, 2), mut out) else { return }
+    let .Some(to) = place_arg(arg(d, a, 3), mut out) else { return }
+    let limit = NONE
+    if n == 6 {
+        if !eq(arg(d, a, 4), "limit") { out.push_str(SYNTAX); return }
+        let .Some(x) = int(arg(d, a, 5)) else { out.push_str(NOT_INT); return }
+        if x <= 0 { out.push_str("-ERR LIMIT must be positive\r\n"); return }
+        limit = x.to_u64()
+    } else if n != 4 { wrong_count(mut out, "arscan"); return }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if lacks(h) { array(mut out, 0); return }
+    array_pairs(s.k.arrays[h.at], from, to, limit, true, mut out, s.client.proto, |_| -> bool { true })
+}
+
+@derive(Copy, Eq)
+priv enum ArrayOp { Sum, Min, Max, And, Or, Xor, Used, Match }
+
+priv fn array_operation(word: [u8]) -> Option<ArrayOp> {
+    if eq(word, "sum") { return .Some(.Sum) }
+    if eq(word, "min") { return .Some(.Min) }
+    if eq(word, "max") { return .Some(.Max) }
+    if eq(word, "and") { return .Some(.And) }
+    if eq(word, "or") { return .Some(.Or) }
+    if eq(word, "xor") { return .Some(.Xor) }
+    if eq(word, "used") { return .Some(.Used) }
+    if eq(word, "match") { return .Some(.Match) }
+    .None
+}
+
+priv fn arop(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(from) = place_arg(arg(d, a, 2), mut out) else { return }
+    let .Some(to) = place_arg(arg(d, a, 3), mut out) else { return }
+    let .Some(what) = array_operation(arg(d, a, 4)) else { out.push_str("-ERR unknown operation\r\n"); return }
+    if what == ArrayOp.Match {
+        if n != 6 { out.push_str("-ERR MATCH requires a value argument\r\n"); return }
+    } else if n != 5 { wrong_count(mut out, "arop"); return }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    let proto = s.client.proto
+    if lacks(h) {
+        if what == ArrayOp.Match || what == ArrayOp.Used { count(mut out, 0) }
+        else { nil(mut out, proto) }
+        return
+    }
+    array_op(what, s.k.arrays[h.at], from, to, arg(d, a, n - 1), mut out, proto)
+}
+
+priv fn arlastitems(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(x) = int(arg(d, a, 2)) else { out.push_str("-ERR invalid COUNT\r\n"); return }
+    if x <= 0 { array(mut out, 0); return }
+    if n == 4 {
+        if !eq(arg(d, a, 3), "rev") { out.push_str(SYNTAX); return }
+    } else if n != 3 { wrong_count(mut out, "arlastitems"); return }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if lacks(h) { array(mut out, 0); return }
+    let proto = s.client.proto
+    let len = array_len(s.k.arrays[h.at])
+    let limit = x.to_u64()
+    if limit > len { limit = len }
+    if limit > s.k.arrays[h.at].count && limit > ARRAY_REPLY {
+        out.push_str("-ERR count exceeds maximum of 1000000 items\r\n")
+        return
+    }
+    let last = s.k.arrays[h.at].turned
+    if last >= len { last = len - 1 }
+    // The oldest of them comes first, unless REV turns that round.
+    let reverse = n == 4
+    let place = if reverse { last } else { if last + 1 >= limit { last + 1 - limit } else { len - (limit - last - 1) } }
+    let mark = out.len()
+    array(mut out, limit)
+    let r = new_reader()
+    for _ in 0..limit {
+        reply_place(s.k.arrays[h.at], mut r, place, mut out, proto)
+        if out.len() - mark > MAX_REPLY { out.truncate(mark); out.push_str("-ERR reply exceeds 1 GB\r\n"); return }
+        place = if reverse { if place == 0 { len - 1 } else { place - 1 } } else { if place == len - 1 { 0 } else { place + 1 } }
+    }
+}
+
+priv fn arinfo(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    if n > 3 || (n == 3 && !eq(arg(d, a, 2), "full")) { out.push_str(SYNTAX); return }
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if lacks(h) { out.push_str(NO_KEY); return }
+    array_info(s.k.arrays[h.at], n == 3, mut out, s.client.proto)
+}
+
+priv fn arlen(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if lacks(h) { count(mut out, 0); return }
+    wide(mut out, s.client.proto, array_len(s.k.arrays[h.at]))
+}
+
+priv fn arcount(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if lacks(h) { count(mut out, 0); return }
+    count(mut out, s.k.arrays[h.at].count)
+}
+
+priv fn arnext(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let .Some(h) = open<Arrays>(mut s.k, k, now, mut out) else { return }
+    if lacks(h) { count(mut out, 0); return }
+    let x = array_next(s.k.arrays[h.at])
+    if x == NONE { nil(mut out, s.client.proto) }
+    else { wide(mut out, s.client.proto, x) }
+}
+
+// Replies with the filled places between two, and with their values when asked, as far as `fits` takes them.
+priv fn array_pairs(t: Array, from: u64, to: u64, limit: u64, values: bool, mut out: std.bytes.Bytes, proto: u64, fits: |[u8]| -> bool) {
+    let inner=std.bytes.Bytes.new()
+    let n=0u64
+    array_walk(t,from,to,|place, value| -> bool {
+        if !fits(value) { return true }
+        if values { array(mut inner,2) }
+        wide(mut inner,proto,place)
+        if values { bulk(mut inner,value) }
+        n += 1
+        n < limit && inner.len() <= MAX_REPLY
+    })
+    if inner.len() > MAX_REPLY { out.push_str("-ERR reply exceeds 1 GB\r\n"); return }
+    array(mut out,n)
+    out.push_bytes(inner.view_of())
+}
+priv fn array_op(what: ArrayOp, t: Array, from: u64, to: u64, match_with: [u8], mut out: std.bytes.Bytes, proto: u64) {
+    match what {
+        .Used | .Match => {
+            let hits = 0u64
+            array_walk(t, from, to, |_, value| -> bool {
+                if what == ArrayOp.Used || value == match_with { hits += 1 }
+                true
+            })
+            count(mut out, hits)
+        }
+        .And | .Or | .Xor => array_bits(what, t, from, to, mut out, proto),
+        .Sum | .Min | .Max => array_numbers(what, t, from, to, mut out, proto),
+    }
+}
+
+priv fn array_integer(value: [u8]) -> Option<i64> {
+    if int(value) is .Some(x) { return .Some(x) }
+    let .Some(v) = number(value) else { return .None }
+    if v != v || v < -9223372036854775808.0 || v > 9223372036854775807.0 { return .None }
+    .Some(if v >= 9223372036854775807.0 { i64.MAX } else { v.to_i64() })
+}
+
+priv fn array_bits(op: ArrayOp, t: Array, from: u64, to: u64, mut out: std.bytes.Bytes, proto: u64) {
+    let bits = 0i64
+    let any = false
+    array_walk(t, from, to, |_, value| -> bool {
+        let .Some(x) = array_integer(value) else { return true }
+        bits = if !any { x } else if op == ArrayOp.And { bits & x } else if op == ArrayOp.Or { bits | x } else { bits ^ x }
+        any = true
+        true
+    })
+    if any { integer(mut out, bits) } else { nil(mut out, proto) }
+}
+
+priv fn array_numbers(op: ArrayOp, t: Array, from: u64, to: u64, mut out: std.bytes.Bytes, proto: u64) {
+    let result = 0.0
+    let any = false
+    array_walk(t, from, to, |_, value| -> bool {
+        let v = match int(value) {
+            .Some(x) => x.to_f64(),
+            .None => { let .Some(x) = number(value) else { return true }; x }
+        }
+        if !any { result = v }
+        else if op == ArrayOp.Sum { result += v }
+        else if (op == ArrayOp.Min && v < result) || (op == ArrayOp.Max && v > result) { result = v }
+        any = true
+        true
+    })
+    if any { bulk(mut out, seventeen(result).view_of()) } else { nil(mut out, proto) }
+}
+// A number as C prints it with %.17g.
+priv fn seventeen(x: f64) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.new()
+    if x != x { out.push_str("nan"); return out }
+    if x < 0.0 || (x == 0.0 && x.to_bits() != 0) { out.push_str("-") }
+    let size=x.abs()
+    if size > 1.7976931348623157e308 { out.push_str("inf"); return out }
+    if size == 0.0 { out.push_str("0"); return out }
+    let sci=std.text.fmt_f64_sci(size,16)
+    let b=std.bytes.of_str(sci)
+    let e=b.len()
+    for i in 0..b.len() { if b[i] == 101 { e=i } }
+    let power=0i64
+    let down=false
+    for c in b[e+1..b.len()] { if c == 45 { down=true } else if c != 43 { power=power*10+(c-48).to_i64() } }
+    if down { power=0-power }
+    let digits=std.bytes.Bytes.new()
+    for c in b[0..e] { if c != 46 { digits.push_byte(c) } }
+    while digits.len() > 1 && digits.byte(digits.len()-1) == 48 { digits.truncate(digits.len()-1) }
+    let n=digits.len()
+    if power < -4 || power >= 17 {
+        out.push_byte(digits.byte(0))
+        if n > 1 { out.push_str("."); out.push_bytes(digits.view_range(1,n)) }
+        out.push_str(if power < 0 { "e-" } else { "e+" })
+        let far=(if power < 0 { 0-power } else { power }).to_u64()
+        if far < 10 { out.push_str("0") }
+        out.push_u64(far)
+    } else if power < 0 {
+        out.push_str("0.")
+        for _k in 0i64..(-1-power) { out.push_byte(48) }
+        out.push_bytes(digits)
+    } else {
+        let lead=power.to_u64()+1
+        if n <= lead { out.push_bytes(digits); for _ in n..lead { out.push_byte(48) } }
+        else { out.push_bytes(digits.view_range(0,lead)); out.push_str("."); out.push_bytes(digits.view_range(lead,n)) }
+    }
+    out
+}
+// The first three fields mean what they do in Redis. The others tell how the array is laid out, which differs: slices are
+// blocks, the directory is made of pages, and a slice is dense when it has no empty place in it.
+priv fn array_info(t: Array, full: bool, mut out: std.bytes.Bytes, proto: u64) {
+    let blocks=0u64
+    let dense=0u64
+    let dense_values=0u64
+    for page in t.pages { for b in page { blocks += 1; if b.last-b.first+1 == b.count { dense += 1; dense_values += b.count } } }
+    pairs(mut out,proto,if full { 12 } else { 7 })
+    text(mut out,"count"); count(mut out,t.count)
+    text(mut out,"len"); wide(mut out,proto,array_len(t))
+    text(mut out,"next-insert-index"); let next=array_next(t); wide(mut out,proto,if next == NONE { 0 } else { next })
+    text(mut out,"slices"); count(mut out,blocks)
+    text(mut out,"directory-size"); count(mut out,t.pages.len())
+    text(mut out,"super-dir-entries"); count(mut out,0)
+    text(mut out,"slice-size"); count(mut out,ARRAY_BYTES)
+    if !full { return }
+    text(mut out,"dense-slices"); count(mut out,dense)
+    text(mut out,"sparse-slices"); count(mut out,blocks-dense)
+    text(mut out,"avg-dense-size"); score(mut out,proto,if dense == 0 { 0.0 } else { dense_values.to_f64()/dense.to_f64() })
+    text(mut out,"avg-dense-fill"); score(mut out,proto,if dense == 0 { 0.0 } else { 1.0 })
+    text(mut out,"avg-sparse-size"); score(mut out,proto,if dense == blocks { 0.0 } else { (t.count-dense_values).to_f64()/(blocks-dense).to_f64() })
+}
+priv fn is_whole(t: std.bytes.Bytes) -> bool { for c in t.view_of() { if c == 46 || c == 101 { return false } }; true }

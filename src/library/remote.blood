@@ -1,0 +1,381 @@
+/// The way to a cache on a server, with the calls of `bcache.Store`. It works with bcache and with Redis.
+namespace bcache;
+
+pub struct Server {
+    /// A name or an address.
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 6379,
+    pub password: str = "",
+    pub user: str = "", // the default user unless set
+    /// Connections kept open while nobody uses them. More are opened when more tasks ask at once.
+    pub keep: u64 = 8,
+    /// How long to wait for a connection, and for the replies to one call.
+    pub timeout: std.time.Duration = std.time.seconds(5),
+}
+
+// One connection. got holds what has arrived; it is empty between calls.
+priv struct Wire { fd: i32, poll: std.sys.Poller, got: std.bytes.Bytes }
+priv struct Wires { to: Server, idle: std.Vec<Wire> }
+
+
+// ---- Connections ----
+
+priv fn hang_up(move w: Wire) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.close(mut w.poll) ?? ()
+    std.sys.Net.close(std.os.from_raw(w.fd)) ?? ()
+}
+priv fn lost(sent: bool) -> Error { Error.Network { sent } }
+
+// Waits until there is something to read, or also room to write. False when the time is over.
+priv fn ready(mut w: Wire, writing: bool, end: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now=std.sys.Clock.now()
+    if now >= end { return false }
+    let events=std.Vec.new<std.sys.PollEvent>()
+    if writing { std.sys.Poll.modify(mut w.poll,w.fd,std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable).with(.Writable))? }
+    let _ = std.sys.Poll.wait(mut w.poll,mut events,.Some(end-now))?
+    if writing { std.sys.Poll.modify(mut w.poll,w.fd,std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable))? }
+    true
+}
+priv enum Took { Some, Nothing, End }
+priv fn receive(mut w: Wire) -> Took needs { std.sys.Net } {
+    let fd=std.os.from_raw(w.fd)
+    let n=try { std.sys.Net.recv_upto(fd,mut w.got,262144)?.to_i64() } catch { e => if would_wait(e) { -1 } else { 0 } }
+    let _ = std.os.into_raw(move fd)
+    if n > 0 { Took.Some } else if n == 0 { Took.End } else { Took.Nothing }
+}
+priv fn would_wait(e: std.sys.IoError) -> bool {
+    if e.kind is .WouldBlock { return true }
+    e.is_interrupted()
+}
+
+priv fn dial(to: Server, end: u64) -> Wire needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let places=if ip_of(to.host) is .Some(_) { std.Vec.from_fn<str>(1,|_i: u64| -> str { to.host.clone() }) } else { try { std.sys.Dns.resolve(to.host)? } catch { _ => fail lost(false) } }
+    for place in places {
+        let .Some(ip) = ip_of(place) else { continue }
+        let now=std.sys.Clock.now()
+        if now >= end { break }
+        let left=end-now
+        let wait=std.os.Timespec { sec: (left/1000000000).to_i64(), nsec: (left%1000000000).to_i64() }
+        let raw=try { std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip,to.port),.Some(wait))?) } catch { _ => -1 }
+        if raw < 0 { continue }
+        let w=try { wire(raw)? } catch { _ => { std.sys.Net.close(std.os.from_raw(raw)) ?? (); fail lost(false) } }
+        if to.password != "" {
+            let hello=std.bytes.Bytes.new()
+            if to.user == "" { ask(mut hello,"AUTH",[to.password]) } else { ask(mut hello,"AUTH",[to.user,to.password]) }
+            let answer=try { exchange(mut w,hello,1,end)? } catch { _ => { hang_up(move w); fail lost(false) } }
+            if answer[0] is .Failed(why) { let said=why.clone(); hang_up(move w); fail Error.Refused { why: said } }
+        }
+        return w
+    }
+    fail lost(false)
+}
+priv fn ip_of(place: str) -> std.Option<std.sys.IpAddr> { try { .Some(std.sys.IpAddr.parse(place)?) } catch { std.Malformed { .. } => .None } }
+priv fn wire(raw: i32) -> Wire needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd=std.os.from_raw(raw)
+    let problem: std.Option<std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd,true)?; .None } catch { e => .Some(e) }
+    let _ = std.os.into_raw(move fd)
+    if problem is .Some(e) { fail e }
+    let poll=std.sys.Poll.open()?
+    try { std.sys.Poll.register(mut poll,raw,std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable))? }
+    catch { e => { std.sys.Poll.close(mut poll) ?? (); fail e } }
+    Wire { fd: raw, poll: move poll, got: std.bytes.Bytes.new() }
+}
+
+// ---- Calls ----
+
+priv fn ask(mut out: std.bytes.Bytes, name: str, rest: [[u8]]) {
+    array(mut out,rest.len()+1)
+    word(mut out,name)
+    for x in rest { bulk(mut out,x) }
+}
+priv fn decimal_of(x: i64) -> std.bytes.Bytes { let t=std.bytes.Bytes.with_capacity(20); t.push_i64(x); t }
+
+// Sends commands and reads as many replies. Reads while it sends: a server that cannot get rid of its replies stops
+// reading. Any failure leaves the connection unusable.
+priv fn exchange(mut w: Wire, commands: std.bytes.Bytes, count: u64, end: u64) -> std.Vec<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let sent: u64 = 0
+    let seen=Reading { at: 0, left: count }
+    loop {
+        if std.sys.Clock.now() >= end { fail lost(sent > 0) }
+        if sent < commands.len() {
+            let fd=std.os.from_raw(w.fd)
+            let n=try { std.sys.Net.send_from(fd,commands,sent)?.to_i64() } catch { e => if would_wait(e) { 0 } else { -1 } }
+            let _ = std.os.into_raw(move fd)
+            if n < 0 { fail lost(true) }
+            sent += n.to_u64()
+        }
+        match receive(mut w) {
+            Took.End => fail lost(true),
+            Took.Some => { if !read_on(mut seen,w.got) { fail lost(true) } }
+            Took.Nothing => {
+                let more=try { ready(mut w,sent < commands.len(),end)? } catch { _ => false }
+                if !more { fail lost(true) }
+            }
+        }
+        if seen.left == 0 { break }
+    }
+    let replies=std.Vec.with_capacity<Reply>(count)
+    let at: u64 = 0
+    for _ in 0..count { replies.push(reply_at(w.got,mut at)) }
+    // Nobody asked for anything after the last reply.
+    if at != w.got.len() { fail lost(true) }
+    if w.got.cap() > 1048576 { w.got=std.bytes.Bytes.new() } else { w.got.clear() }
+    replies
+}
+
+// How far whole frames reach. left: frames still to come. Kept between arrivals, so that nothing is read twice.
+priv struct Reading { at: u64, left: u64 }
+// False when the bytes are not replies.
+priv fn read_on(mut r: Reading, d: [u8]) -> bool {
+    while r.left > 0 {
+        let .Some(end) = line_end(d,r.at) else { return true }
+        let kind=d[r.at]
+        if kind == '$' || kind == '*' {
+            let .Some(n) = int(d[r.at+1..end]) else { return false }
+            if kind == '*' { if n > 0 { r.left += n.to_u64() }; r.at=end+2 }
+            else if n < 0 { r.at=end+2 }
+            else { if d.len() < end+4+n.to_u64() { return true }; r.at=end+4+n.to_u64() }
+        } else if kind == '+' || kind == '-' || kind == ':' { r.at=end+2 } else { return false }
+        r.left -= 1
+    }
+    true
+}
+priv fn line_end(d: [u8], from: u64) -> std.Option<u64> {
+    let i=from
+    while i+1 < d.len() { if d[i] == 13 && d[i+1] == 10 { return .Some(i) }; i += 1 }
+    .None
+}
+// The reply that starts at `at`, which is known to be whole.
+priv fn reply_at(d: [u8], mut at: u64) -> Reply {
+    let end=line_end(d,at) ?? at
+    let kind=d[at]
+    let rest=d[at+1..end]
+    at=end+2
+    if kind == '+' { return Reply.Bytes(owned(rest)) }
+    if kind == '-' { return Reply.Failed(std.text.from_utf8_lossy(rest)) }
+    let n=int(rest) ?? -1
+    if kind == ':' { return Reply.Whole(n) }
+    if n < 0 { return Reply.Missing }
+    if kind == '*' {
+        let all=std.Vec.new<Reply>()
+        for _ in 0..n.to_u64() { all.push(reply_at(d,mut at)) }
+        return Reply.Many(move all)
+    }
+    let from=at
+    at=from+n.to_u64()+2
+    Reply.Bytes(owned(d[from..from+n.to_u64()]))
+}
+
+priv fn idle_wire(held: std.sync.Shared<std.sync.Mutex<Wires>>) -> std.Option<Wire> {
+    let got: std.Option<Wire>=.None
+    std.sync.Shared.with_mutex<Wires, ()>(held, |mut p: Wires| { got=try { .Some(p.idle.pop()?) } catch { std.NotFound { .. } => .None } })
+    got
+}
+@derive(Copy, Eq)
+priv enum CallKind { Read, Write, Batch, Counter }
+
+// The server must accept MULTI before it receives any writes for the counter.
+priv fn begin_count(mut w: Wire, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let start=std.bytes.Bytes.new()
+    ask(mut start,"MULTI",[])
+    let replies=exchange(mut w,start,1,end)?
+    let .Bytes(ok) = checked(replies.pop() ?? Reply.Missing)? else { fail Error.Refused { why: "expected OK from MULTI" } }
+    if !same(ok,"OK") { fail Error.Refused { why: "expected OK from MULTI" } }
+}
+
+// Only reads can be retried. A raw batch may leave the connection in another database or transaction.
+priv fn talk(held: std.sync.Shared<std.sync.Mutex<Wires>>, commands: std.bytes.Bytes, count: u64, kind: CallKind) -> std.Vec<Reply> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let to=std.sync.Shared.with_mutex<Wires, Server>(held, |mut p: Wires| -> Server { p.to.clone() })
+    let end=std.sys.Clock.now()+to.timeout.ns.to_u64()
+    loop {
+        let kept=idle_wire(held)
+        let used=kept.is_some()
+        let w=match move kept { .Some(x) => x, .None => dial(to,end)? }
+        // A kept connection has nothing to say. When it does, the server has closed it, or it cannot be trusted.
+        if used && !(receive(mut w) is .Nothing) { hang_up(move w); continue }
+        let failed: std.Option<Error> = .None
+        let replies=try {
+            if kind == .Counter { begin_count(mut w,end)? }
+            exchange(mut w,commands,count,end)?
+        } catch { e => { failed=.Some(e); std.Vec.new<Reply>() } }
+        if failed is .Some(e) {
+            hang_up(move w)
+            // It may have closed between the test and the call.
+            if used && kind == .Read && std.sys.Clock.now() < end { continue }
+            fail e
+        }
+        // An unsuccessful EXEC might leave this connection inside MULTI.
+        if kind == .Batch || (kind == .Counter && !(replies[count-1] is .Many(_))) {
+            hang_up(move w)
+            return replies
+        }
+        let extra=std.sync.Shared.with_mutex<Wires, std.Option<Wire>>(held, |mut p: Wires| -> std.Option<Wire> { if p.idle.len() < p.to.keep { p.idle.push(w); .None } else { .Some(w) } })
+        if move extra is .Some(x) { hang_up(x) }
+        return replies
+    }
+}
+priv fn ask_one(held: std.sync.Shared<std.sync.Mutex<Wires>>, name: str, rest: [[u8]], again: bool) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out=std.bytes.Bytes.new()
+    ask(mut out,name,rest)
+    let replies=talk(held,out,1,if again { .Read } else { .Write })?
+    checked(replies.pop() ?? Reply.Missing)?
+}
+priv fn close_all(held: std.sync.Shared<std.sync.Mutex<Wires>>) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let kept=idle_wire(held)
+        match move kept { .Some(w) => hang_up(w), .None => break }
+    }
+}
+
+// ---- Replies ----
+
+// An error of the server as the one that an embedded cache would give.
+priv fn checked(move r: Reply) -> Reply fails { Error } {
+    if r is .Failed(why) {
+        if why.starts_with("WRONGTYPE") { fail Error.WrongKind }
+        if why.starts_with("OOM") { fail Error.Full }
+        if why.contains("not an integer") || why.contains("would overflow") || why.contains("not a valid float") || why.contains("not a number") { fail Error.NotNumber }
+        fail Error.Refused { why: why.clone() }
+    }
+    r
+}
+priv fn odd<T>() -> T fails { Error } { fail Error.Refused { why: "an unexpected kind of reply" } }
+priv fn as_bytes(r: Reply) -> std.Option<std.Vec<u8>> fails { Error } { match r { .Missing => .None, .Bytes(x) => .Some(x.clone()), _ => odd<std.Option<std.Vec<u8>>>()? } }
+priv fn as_text(r: Reply) -> std.Option<str> fails { Error } {
+    let .Some(x) = as_bytes(r)? else { return .None }
+    .Some(try { std.text.from_utf8_slice(x)? } catch { std.Malformed { .. } => fail Error.Encoding })
+}
+priv fn as_whole(r: Reply) -> i64 fails { Error } { match r { .Whole(n) => n, _ => odd<i64>()? } }
+priv fn as_count(r: Reply) -> u64 fails { Error } { as_whole(r)?.to_u64() }
+priv fn as_flag(r: Reply) -> bool fails { Error } { as_whole(r)? > 0 }
+priv fn as_rest(r: Reply) -> std.Option<std.time.Duration> fails { Error } { let n=as_whole(r)?; if n < 0 { .None } else { .Some(std.time.millis(n)) } }
+priv fn as_maybe_score(r: Reply) -> std.Option<f64> fails { Error } {
+    let .Some(x) = as_bytes(r)? else { return .None }
+    let .Some(v) = float(x) else { return odd<std.Option<f64>>()? }
+    .Some(v)
+}
+priv fn as_score(r: Reply) -> f64 fails { Error } { match as_maybe_score(r)? { .Some(v) => v, .None => odd<f64>()? } }
+priv fn as_items(r: Reply) -> std.Vec<std.Vec<u8>> fails { Error } {
+    let .Many(all) = r else { return odd<std.Vec<std.Vec<u8>>>()? }
+    let items=std.Vec.with_capacity<std.Vec<u8>>(all.len())
+    for x in all { let .Bytes(b) = x else { return odd<std.Vec<std.Vec<u8>>>()? }; items.push(b.clone()) }
+    items
+}
+priv fn as_pairs(r: Reply) -> std.Vec<(std.Vec<u8>,std.Vec<u8>)> fails { Error } {
+    let flat=as_items(r)?
+    if flat.len()%2 != 0 { return odd<std.Vec<(std.Vec<u8>,std.Vec<u8>)>>()? }
+    let pairs=std.Vec.with_capacity<(std.Vec<u8>,std.Vec<u8>)>(flat.len()/2)
+    for i in 0..flat.len()/2 { pairs.push((flat[i*2].clone(),flat[i*2+1].clone())) }
+    pairs
+}
+priv fn as_scored(r: Reply) -> std.Vec<Scored> fails { Error } {
+    let flat=as_items(r)?
+    if flat.len()%2 != 0 { return odd<std.Vec<Scored>>()? }
+    let found=std.Vec.with_capacity<Scored>(flat.len()/2)
+    for i in 0..flat.len()/2 {
+        let .Some(score) = float(flat[i*2+1]) else { return odd<std.Vec<Scored>>()? }
+        found.push(Scored { member: flat[i*2].clone(), score })
+    }
+    found
+}
+
+// ---- The layer ----
+
+priv fn no_wires(to: Server) -> std.sync.Shared<std.sync.Mutex<Wires>> {
+    std.sync.Shared.new_mutex<Wires>(Wires { to: to.clone(), idle: std.Vec.new<Wire>() })
+}
+/// The cache is on a server. Connections are opened when they are needed and kept, and one that the server closed is
+/// replaced. A call that changes something is never sent twice: when its reply is lost it fails with
+/// `Error.Network { sent: true }`.
+pub layer Remote(to: Server): Store, Raw needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let held: std.sync.Shared<std.sync.Mutex<Wires>> = no_wires(to);
+    defer close_all(held)
+    fn batch(commands: [std.Vec<str>]) -> std.Vec<Reply> fails { Error } { send_batch(held,commands)? }
+    fn get_many(keys: [[u8]]) -> std.Vec<std.Option<std.Vec<u8>>> fails { Error } { ask_many(held,keys)? }
+    fn set_many(pairs: [(str,str)]) fails { Error } { tell_many(held,pairs)? }
+    fn set(key: [u8], value: [u8]) fails { Error } { let _ = ask_one(held,"SET",[key,value],false)? }
+    fn set_for(key: [u8], value: [u8], ttl: std.time.Duration) fails { Error } {
+        match ms_until(ttl) { .Some(ms) => { let _ = ask_one(held,"SET",[key,value,"PX",decimal_of(ms.to_i64())],false)? }, .None => { let _ = ask_one(held,"DEL",[key],false)? } }
+    }
+    fn expire(key: [u8], ttl: std.time.Duration) -> bool fails { Error } {
+        match ms_until(ttl) { .Some(ms) => as_flag(ask_one(held,"PEXPIRE",[key,decimal_of(ms.to_i64())],false)?)?, .None => as_flag(ask_one(held,"DEL",[key],false)?)? }
+    }
+    fn count_for(key: [u8], ttl: std.time.Duration) -> i64 fails { Error } { count_there(held,key,ttl)? }
+    fn get(key: [u8]) -> std.Option<std.Vec<u8>> fails { Error } { as_bytes(ask_one(held,"GET",[key],true)?)? }
+    fn get_text(key: [u8]) -> std.Option<str> fails { Error } { as_text(ask_one(held,"GET",[key],true)?)? }
+    fn delete(key: [u8]) -> bool fails { Error } { as_flag(ask_one(held,"DEL",[key],false)?)? }
+    fn exists(key: [u8]) -> bool fails { Error } { as_flag(ask_one(held,"EXISTS",[key],true)?)? }
+    fn ttl(key: [u8]) -> std.Option<std.time.Duration> fails { Error } { as_rest(ask_one(held,"PTTL",[key],true)?)? }
+    fn incr(key: [u8], by: i64) -> i64 fails { Error } { as_whole(ask_one(held,"INCRBY",[key,decimal_of(by)],false)?)? }
+    fn hget(key: [u8], field: [u8]) -> std.Option<std.Vec<u8>> fails { Error } { as_bytes(ask_one(held,"HGET",[key,field],true)?)? }
+    fn hset(key: [u8], field: [u8], value: [u8]) -> bool fails { Error } { as_flag(ask_one(held,"HSET",[key,field,value],false)?)? }
+    fn hdel(key: [u8], field: [u8]) -> bool fails { Error } { as_flag(ask_one(held,"HDEL",[key,field],false)?)? }
+    fn hlen(key: [u8]) -> u64 fails { Error } { as_count(ask_one(held,"HLEN",[key],true)?)? }
+    fn hgetall(key: [u8]) -> std.Vec<(std.Vec<u8>,std.Vec<u8>)> fails { Error } { as_pairs(ask_one(held,"HGETALL",[key],true)?)? }
+    fn hincr(key: [u8], field: [u8], by: i64) -> i64 fails { Error } { as_whole(ask_one(held,"HINCRBY",[key,field,decimal_of(by)],false)?)? }
+    fn lpush(key: [u8], value: [u8]) -> u64 fails { Error } { as_count(ask_one(held,"LPUSH",[key,value],false)?)? }
+    fn rpush(key: [u8], value: [u8]) -> u64 fails { Error } { as_count(ask_one(held,"RPUSH",[key,value],false)?)? }
+    fn lpop(key: [u8]) -> std.Option<std.Vec<u8>> fails { Error } { as_bytes(ask_one(held,"LPOP",[key],false)?)? }
+    fn rpop(key: [u8]) -> std.Option<std.Vec<u8>> fails { Error } { as_bytes(ask_one(held,"RPOP",[key],false)?)? }
+    fn llen(key: [u8]) -> u64 fails { Error } { as_count(ask_one(held,"LLEN",[key],true)?)? }
+    fn lrange(key: [u8], first: i64, last: i64) -> std.Vec<std.Vec<u8>> fails { Error } { as_items(ask_one(held,"LRANGE",[key,decimal_of(first),decimal_of(last)],true)?)? }
+    fn sadd(key: [u8], member: [u8]) -> bool fails { Error } { as_flag(ask_one(held,"SADD",[key,member],false)?)? }
+    fn srem(key: [u8], member: [u8]) -> bool fails { Error } { as_flag(ask_one(held,"SREM",[key,member],false)?)? }
+    fn sismember(key: [u8], member: [u8]) -> bool fails { Error } { as_flag(ask_one(held,"SISMEMBER",[key,member],true)?)? }
+    fn scard(key: [u8]) -> u64 fails { Error } { as_count(ask_one(held,"SCARD",[key],true)?)? }
+    fn smembers(key: [u8]) -> std.Vec<std.Vec<u8>> fails { Error } { as_items(ask_one(held,"SMEMBERS",[key],true)?)? }
+    fn zadd(key: [u8], member: [u8], score: f64) -> bool fails { Error } { if score.is_nan() { fail Error.NotNumber }; as_flag(ask_one(held,"ZADD",[key,score_text(score),member],false)?)? }
+    fn zincr(key: [u8], member: [u8], by: f64) -> f64 fails { Error } { if by.is_nan() { fail Error.NotNumber }; as_score(ask_one(held,"ZINCRBY",[key,score_text(by),member],false)?)? }
+    fn zrem(key: [u8], member: [u8]) -> bool fails { Error } { as_flag(ask_one(held,"ZREM",[key,member],false)?)? }
+    fn zscore(key: [u8], member: [u8]) -> std.Option<f64> fails { Error } { as_maybe_score(ask_one(held,"ZSCORE",[key,member],true)?)? }
+    fn zcard(key: [u8]) -> u64 fails { Error } { as_count(ask_one(held,"ZCARD",[key],true)?)? }
+    fn zrange(key: [u8], first: i64, last: i64) -> std.Vec<Scored> fails { Error } { as_scored(ask_one(held,"ZRANGE",[key,decimal_of(first),decimal_of(last),"WITHSCORES"],true)?)? }
+    fn zrevrange(key: [u8], first: i64, last: i64) -> std.Vec<Scored> fails { Error } { as_scored(ask_one(held,"ZREVRANGE",[key,decimal_of(first),decimal_of(last),"WITHSCORES"],true)?)? }
+}
+priv fn send_batch(held: std.sync.Shared<std.sync.Mutex<Wires>>, commands: [std.Vec<str>]) -> std.Vec<Reply> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out=std.bytes.Bytes.new()
+    let count: u64 = 0
+    for words in commands {
+        if words.len() == 0 { continue }
+        array(mut out,words.len())
+        for w in words { bulk(mut out,w) }
+        count += 1
+    }
+    if count == 0 { return std.Vec.new<Reply>() }
+    talk(held,out,count,.Batch)?
+}
+priv fn ask_many(held: std.sync.Shared<std.sync.Mutex<Wires>>, keys: [[u8]]) -> std.Vec<std.Option<std.Vec<u8>>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let found=std.Vec.with_capacity<std.Option<std.Vec<u8>>>(keys.len())
+    if keys.len() == 0 { return found }
+    let out=std.bytes.Bytes.new()
+    array(mut out,keys.len()+1)
+    word(mut out,"MGET")
+    for k in keys { bulk(mut out,k) }
+    let replies=talk(held,out,1,.Read)?
+    let .Many(all) = checked(replies.pop() ?? Reply.Missing)? else { return odd<std.Vec<std.Option<std.Vec<u8>>>>()? }
+    for x in all { found.push(as_bytes(x)?) }
+    found
+}
+priv fn tell_many(held: std.sync.Shared<std.sync.Mutex<Wires>>, pairs: [(str,str)]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if pairs.len() == 0 { return }
+    let out=std.bytes.Bytes.new()
+    array(mut out,pairs.len()*2+1)
+    word(mut out,"MSET")
+    for (k,v) in pairs { bulk(mut out,k); bulk(mut out,v) }
+    let replies=talk(held,out,1,.Write)?
+    let _ = checked(replies.pop() ?? Reply.Missing)?
+}
+// Both steps in one transaction, so that the counter cannot end between them and come back without an end.
+priv fn count_there(held: std.sync.Shared<std.sync.Mutex<Wires>>, key: [u8], ttl: std.time.Duration) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let .Some(ms) = ms_until(ttl) else { fail Error.Refused { why: NO_LIFETIME } }
+    let out=std.bytes.Bytes.new()
+    ask(mut out,"SET",[key,"0","PX",decimal_of(ms.to_i64()),"NX"])
+    ask(mut out,"INCR",[key])
+    ask(mut out,"EXEC",[])
+    let replies=talk(held,out,3,.Counter)?
+    for i in 0..2 { let _ = checked(replies[i].clone())? }
+    let .Many(done) = checked(replies.pop() ?? Reply.Missing)? else { return odd<i64>()? }
+    if done.len() != 2 { return odd<i64>()? }
+    let _ = checked(done[0].clone())?
+    as_whole(checked(done[1].clone())?)?
+}

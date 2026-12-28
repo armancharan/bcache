@@ -1,0 +1,398 @@
+namespace bcache;
+
+// The conditions of VSIM ... FILTER: numbers, text, lists and fields of an element's JSON, joined by operators. A condition
+// is turned into steps that take what they work on from a pile, and those run once for each element that is considered.
+
+/// An operator of a condition.
+@derive(Copy)
+priv enum Join { Power, AtLeast, AtMost, Equal, Unequal, And, Or, Not, In, Open, Close, Times, Over, Rest, Plus, Minus, Above, Below }
+
+priv enum FilterTerm { Real(f64), Words(std.Vec<u8>), Field(std.Vec<u8>), Many(std.Vec<FilterTerm>), Nothing, Join(Join) }
+priv struct Filter { steps: std.Vec<FilterTerm> }
+/// How far into a condition, or into an element's JSON, reading has come.
+priv struct FilterText { at: u64 }
+/// Why a condition cannot be read: `at` says from where to quote it.
+priv struct BadFilter { priv at: u64 }
+
+// How each operator is written. The longest that fits is taken.
+priv const JOINS: [(str, Join); 21] = [
+    ("**", Join.Power), (">=", Join.AtLeast), ("<=", Join.AtMost), ("==", Join.Equal), ("!=", Join.Unequal), ("&&", Join.And),
+    ("||", Join.Or), ("and", Join.And), ("not", Join.Not), ("or", Join.Or), ("in", Join.In), ("(", Join.Open), (")", Join.Close),
+    ("!", Join.Not), ("*", Join.Times), ("/", Join.Over), ("%", Join.Rest), ("+", Join.Plus), ("-", Join.Minus),
+    (">", Join.Above), ("<", Join.Below),
+]
+priv const JSON_DEPTH: u64 = 1000
+
+/// How tightly an operator holds on to what stands beside it.
+priv fn binds(op: Join) -> u64 {
+    match op {
+        .Open | .Close => 7,
+        .Not => 6,
+        .Power => 5,
+        .Times | .Over | .Rest => 4,
+        .Plus | .Minus => 3,
+        .AtLeast | .AtMost | .Equal | .Unequal | .In | .Above | .Below => 2,
+        .And => 1,
+        .Or => 0,
+    }
+}
+priv fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+priv fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn is_letter(c: u8) -> bool { let x=c|32; x >= 97 && x <= 122 }
+priv fn in_field(c: u8) -> bool { is_letter(c) || is_digit(c) || c == 95 || c == 45 }
+priv fn is_sign(c: u8) -> bool { c == 43 || c == 45 || c == 42 || c == 37 || c == 47 || c == 33 || c == 40 || c == 41 || c == 60 || c == 62 || c == 61 || c == 124 || c == 38 }
+priv fn over_spaces(d: [u8], mut r: FilterText) { while r.at < d.len() && is_space(d[r.at]) { r.at += 1 } }
+
+priv fn filter_number(d: [u8], mut r: FilterText) -> Option<FilterTerm> {
+    let from = r.at
+    while r.at < d.len() && (is_digit(d[r.at]) || d[r.at] == 46 || lower(d[r.at]) == 101 || (r.at == from && d[r.at] == 45)) {
+        r.at += 1
+    }
+    if r.at - from > 255 { return .None }
+    match number(d[from..r.at]) {
+        .Some(x) => .Some(.Real(x)),
+        .None => .None,
+    }
+}
+
+// Text between quotes. What a backslash stands before stays as it is written.
+priv fn filter_words(d: [u8], mut r: FilterText) -> Option<FilterTerm> {
+    let end = d[r.at]
+    r.at += 1
+    let from = r.at
+    while r.at < d.len() {
+        if d[r.at] == 92 && r.at + 1 < d.len() {
+            r.at += 2
+            continue
+        }
+        if d[r.at] == end {
+            r.at += 1
+            return .Some(.Words(owned(d[from..r.at - 1])))
+        }
+        r.at += 1
+    }
+    .None
+}
+
+priv fn filter_list(d: [u8], mut r: FilterText) -> Option<FilterTerm> {
+    let all = std.Vec.new<FilterTerm>()
+    r.at += 1
+    loop {
+        over_spaces(d, mut r)
+        if r.at < d.len() && d[r.at] == 93 {
+            r.at += 1
+            return .Some(.Many(move all))
+        }
+        if r.at >= d.len() { return .None }
+        let term: Option<FilterTerm> = if is_digit(d[r.at]) || d[r.at] == 45 { filter_number(d, mut r) }
+        else if d[r.at] == 34 || d[r.at] == 39 { filter_words(d, mut r) }
+        else { .None }
+        let .Some(x) = term else { return .None }
+        all.push(move x)
+        over_spaces(d, mut r)
+        if r.at < d.len() && d[r.at] == 93 { continue }
+        if r.at == d.len() || d[r.at] != 44 { return .None }
+        r.at += 1
+    }
+}
+
+priv fn filter_joint(d: [u8], mut r: FilterText) -> Option<FilterTerm> {
+    let from = r.at
+    // Up to 5 are enough to know every word, and "null" only stands alone.
+    while r.at < d.len() && r.at < from + 5 && (is_letter(d[r.at]) || is_sign(d[r.at])) { r.at += 1 }
+    if same(d[from..r.at], "null") { return .Some(.Nothing) }
+    let best = 0u64
+    let op = Join.Or
+    for (word, join) in JOINS {
+        if word.len() > best && word.len() <= r.at - from && same(d[from..from + word.len()], word) {
+            best = word.len()
+            op = join
+        }
+    }
+    if best == 0 {
+        while r.at < d.len() && (is_letter(d[r.at]) || is_sign(d[r.at])) { r.at += 1 }
+        return .None
+    }
+    r.at = from + best
+    .Some(.Join(op))
+}
+
+// A field: a point and then the name. As in Redis, a point at the very end is a field that no element has.
+priv fn filter_field(d: [u8], mut r: FilterText) -> FilterTerm {
+    let from = r.at + 1
+    r.at = from
+    while r.at < d.len() && in_field(d[r.at]) { r.at += 1 }
+    .Field(owned(d[from..r.at]))
+}
+
+/// The terms of a condition, in the order they are written.
+priv fn read_terms(d: [u8]) -> std.Vec<FilterTerm> fails { BadFilter } {
+    let r = FilterText { at: 0 }
+    let terms = std.Vec.new<FilterTerm>()
+    let signed = true // a minus after a value takes away; elsewhere it belongs to the number behind it
+    loop {
+        over_spaces(d, mut r)
+        if r.at == d.len() { break }
+        let c = d[r.at]
+        let next = if r.at + 1 < d.len() { d[r.at + 1] } else { 0 }
+        let term: Option<FilterTerm> = if is_digit(c) || (signed && c == 45 && is_digit(next)) { filter_number(d, mut r) }
+        else if c == 34 || c == 39 { filter_words(d, mut r) }
+        else if c == 46 && (in_field(next) || r.at + 1 == d.len()) { .Some(filter_field(d, mut r)) }
+        else if c == 91 { filter_list(d, mut r) }
+        else if is_letter(c) || is_sign(c) { filter_joint(d, mut r) }
+        else { .None }
+        let .Some(x) = term else { fail BadFilter { at: if r.at >= d.len() { 0 } else { r.at } } }
+        signed = if x is .Join(op) { !(op is .Close) } else { false }
+        terms.push(move x)
+    }
+    move terms
+}
+
+// Moves the operator that waits last to the steps. False when the pile holds too little for it.
+priv fn apply_waiting(mut steps: std.Vec<FilterTerm>, mut waiting: std.Vec<Join>, mut pile: u64) -> bool {
+    let .Some(op) = waiting.try_pop() else { return false }
+    let takes = if op is .Not { 1u64 } else { 2 }
+    if op is .Open || pile < takes { return false }
+    steps.push(.Join(op))
+    pile = pile - takes + 1
+    true
+}
+
+/// Puts each operator behind what it works on, so that the terms can be run with a pile.
+priv fn operators_behind(terms: std.Vec<FilterTerm>) -> std.Vec<FilterTerm> fails { BadFilter } {
+    let steps = std.Vec.new<FilterTerm>()
+    let waiting = std.Vec.new<Join>()
+    let pile = 0u64
+    for x in terms {
+        let .Join(op) = x else {
+            steps.push(x.clone())
+            pile += 1
+            continue
+        }
+        if op is .Open {
+            waiting.push(op)
+            continue
+        }
+        if op is .Close {
+            while waiting.len() > 0 && !(waiting[waiting.len() - 1] is .Open) {
+                if !apply_waiting(mut steps, mut waiting, mut pile) { fail BadFilter { at: 0 } }
+            }
+            if waiting.try_pop() is .None { fail BadFilter { at: 0 } }
+            continue
+        }
+        while waiting.len() > 0 {
+            let top = waiting[waiting.len() - 1]
+            if top is .Open || binds(top) < binds(op) || (op is .Power && binds(top) == binds(op)) { break } // powers go from the right
+            if !apply_waiting(mut steps, mut waiting, mut pile) { fail BadFilter { at: 0 } }
+        }
+        waiting.push(op)
+    }
+    while waiting.len() > 0 {
+        if !apply_waiting(mut steps, mut waiting, mut pile) { fail BadFilter { at: 0 } }
+    }
+    if pile != 1 { fail BadFilter { at: 0 } }
+    move steps
+}
+
+/// Reads a condition, which ends at its first NUL.
+priv fn read_filter(all: [u8]) -> Filter fails { BadFilter } {
+    let end = 0u64
+    while end < all.len() && all[end] != 0 { end += 1 }
+    let terms = read_terms(all[0..end])?
+    Filter { steps: operators_behind(terms)? }
+}
+
+// ---- running one
+
+// Text counts as the number it spells, and anything else as 0.
+priv fn as_real(x: FilterTerm) -> f64 {
+    match x {
+        .Real(v) => v,
+        .Words(v) => {
+            if v.len() >= 256 { return 0.0 }
+            let from=0u64
+            while from < v.len() && is_space(v[from]) { from += 1 }
+            let to=from
+            while to < v.len() && v[to] != 0 { to += 1 }
+            let word=v[from..to]
+            // The filter's numeric conversion keeps NaN. The shared numeric parser rejects it.
+            if number(word) is .Some(n) { n }
+            else if eq(word,"nan") || eq(word,"+nan") || eq(word,"-nan") { std.f64.NAN }
+            else { 0.0 }
+        }
+        _ => 0.0,
+    }
+}
+priv fn as_true(x: FilterTerm) -> bool { match x { .Real(v) => v != 0.0, .Words(v) => v.len() > 0, .Nothing => false, _ => true } }
+priv fn alike_terms(a: FilterTerm, b: FilterTerm) -> bool {
+    if a is .Words(x) { if b is .Words(y) { return x == y } }
+    if a is .Nothing || b is .Nothing { return a is .Nothing && b is .Nothing }
+    as_real(a) == as_real(b)
+}
+priv fn is_among(a: FilterTerm, b: FilterTerm) -> bool {
+    if b is .Many(all) { for x in all { if alike_terms(a,x) { return true } }; return false }
+    if a is .Words(x) { if b is .Words(y) { return x.len() == 0 || std.bytes.find(y,0,y.len(),x) < y.len() } }
+    false
+}
+// What is left of a divided by b, with the sign of a, as C's fmod has it.
+priv fn leftover(a: f64, b: f64) -> f64 {
+    if a-a != 0.0 || b != b || b == 0.0 { return std.f64.NAN }
+    if b-b != 0.0 { return a }
+    let x=a.abs()
+    let y=b.abs()
+    // The largest doubling of y that fits, and then each half of it, taken away exactly.
+    let z=y
+    while z <= x/2.0 { z *= 2.0 }
+    while x >= y { if x >= z { x -= z }; z=z/2.0 }
+    if a < 0.0 || (a == 0.0 && 1.0/a < 0.0) { x*(-1.0) } else { x }
+}
+priv fn truth(yes: bool) -> f64 { if yes { 1.0 } else { 0.0 } }
+
+priv fn worked_out(op: Join, a: FilterTerm, b: FilterTerm) -> f64 {
+    match op {
+        .Power => std.f64.pow(as_real(a), as_real(b)),
+        .Times => as_real(a) * as_real(b),
+        .Over => as_real(a) / as_real(b),
+        .Rest => leftover(as_real(a), as_real(b)),
+        .Plus => as_real(a) + as_real(b),
+        .Minus => as_real(a) - as_real(b),
+        .Above => truth(as_real(a) > as_real(b)),
+        .AtLeast => truth(as_real(a) >= as_real(b)),
+        .Below => truth(as_real(a) < as_real(b)),
+        .AtMost => truth(as_real(a) <= as_real(b)),
+        .Equal => truth(alike_terms(a, b)),
+        .Unequal => truth(!alike_terms(a, b)),
+        .In => truth(is_among(a, b)),
+        .And => truth(as_true(a) && as_true(b)),
+        // `meets` works out `not` itself, and brackets never become steps.
+        .Or | .Not | .Open | .Close => truth(as_true(a) || as_true(b)),
+    }
+}
+
+// What a step of the condition or a field has given. step: a constant's place in the condition, so that a long one is not
+// copied for each element, or NONE: the value is in `made`.
+priv struct Piled { priv step: u64, priv made: FilterTerm }
+priv fn piled_true(f: Filter, x: Piled) -> bool { if x.step == NONE { as_true(x.made) } else { as_true(f.steps[x.step]) } }
+priv fn piled_work(f: Filter, op: Join, a: Piled, b: Piled) -> f64 { if a.step == NONE { piled_half(f,op,a.made,b) } else { piled_half(f,op,f.steps[a.step],b) } }
+priv fn piled_half(f: Filter, op: Join, a: FilterTerm, b: Piled) -> f64 { if b.step == NONE { worked_out(op,a,b.made) } else { worked_out(op,a,f.steps[b.step]) } }
+priv fn piled(move x: FilterTerm) -> Piled { Piled { step: NONE, made: move x } }
+// Whether an element with this JSON meets the condition. One without a field that the condition names does not.
+priv fn meets(f: Filter, json: [u8]) -> bool {
+    let pile=std.Vec.with_capacity<Piled>(8)
+    for i in 0..f.steps.len() {
+        match f.steps[i] {
+            .Field(name) => { match json_field(json,name) { .Some(v) => pile.push(piled(move v)), .None => return false } }
+            .Join(op) => {
+                let b=pile.try_pop() ?? piled(.Nothing)
+                if op is .Not { pile.push(piled(.Real(if piled_true(f,b) { 0.0 } else { 1.0 }))); continue }
+                let a=pile.try_pop() ?? piled(.Nothing)
+                pile.push(piled(.Real(piled_work(f,op,a,b))))
+            }
+            _ => pile.push(Piled { step: i, made: .Nothing }),
+        }
+    }
+    let last=pile.try_pop() ?? piled(.Nothing)
+    piled_true(f,last)
+}
+
+// ---- JSON
+
+priv fn json_digit(c: u8) -> bool { is_digit(c) || c == 45 || c == 43 || c == 46 || lower(c) == 101 }
+// Past the text that starts here. False when it does not end.
+priv fn json_past_words(d: [u8], mut r: FilterText) -> bool {
+    if r.at >= d.len() || d[r.at] != 34 { return false }
+    r.at += 1
+    while r.at < d.len() {
+        if d[r.at] == 92 { r.at += 2; continue }
+        r.at += 1
+        if d[r.at-1] == 34 { return true }
+    }
+    false
+}
+priv fn json_starts(d: [u8], at: u64, word: str) -> bool { at+word.len() <= d.len() && same(d[at..at+word.len()],word) }
+// Past any value.
+priv fn json_past(d: [u8], mut r: FilterText) -> bool {
+    if r.at >= d.len() { return false }
+    let c=d[r.at]
+    if c == 34 { return json_past_words(d,mut r) }
+    if c == 123 || c == 91 {
+        // As in Redis, only brackets of the first one's kind count.
+        let end=c+2
+        let deep=0u64
+        while r.at < d.len() {
+            let x=d[r.at]
+            if x == 34 { if !json_past_words(d,mut r) { return false }; continue }
+            r.at += 1
+            if x == c { deep += 1 }
+            if x == end { deep -= 1; if deep == 0 { return true } }
+        }
+        return false
+    }
+    for word in ["true","false","null"] { if json_starts(d,r.at,word) { r.at += word.len(); return true } }
+    let from=r.at
+    while r.at < d.len() && json_digit(d[r.at]) { r.at += 1 }
+    r.at > from
+}
+priv fn json_value(d: [u8], mut r: FilterText, deep: u64) -> Option<FilterTerm> {
+    over_spaces(d,mut r)
+    if r.at >= d.len() || deep >= JSON_DEPTH { return .None }
+    let c=d[r.at]
+    let from=r.at
+    if c == 34 {
+        if !json_past_words(d,mut r) || r.at > d.len() { return .None }
+        let v=std.Vec.new<u8>()
+        let i=from+1
+        while i < r.at-1 {
+            if d[i] == 92 { i += 1; v.push(match d[i] { 110 => 10, 114 => 13, 116 => 9, x => x }) } else { v.push(d[i]) }
+            i += 1
+        }
+        return .Some(.Words(move v))
+    }
+    if c == 91 {
+        let all=std.Vec.new<FilterTerm>()
+        r.at += 1
+        over_spaces(d,mut r)
+        if r.at < d.len() && d[r.at] == 93 { r.at += 1; return .Some(.Many(move all)) }
+        loop {
+            let .Some(x) = json_value(d,mut r,deep+1) else { return .None }
+            all.push(move x)
+            over_spaces(d,mut r)
+            if r.at >= d.len() { return .None }
+            r.at += 1
+            if d[r.at-1] == 93 { return .Some(.Many(move all)) }
+            if d[r.at-1] != 44 { return .None }
+        }
+    }
+    for (word,worth) in [("true",1.0f64),("false",0.0f64),("null",0.0f64)] {
+        if json_starts(d,r.at,word) {
+            r.at += word.len()
+            if r.at < d.len() && !is_space(d[r.at]) && d[r.at] != 44 && d[r.at] != 93 && d[r.at] != 125 { return .None }
+            return .Some(if word == "null" { .Nothing } else { .Real(worth) })
+        }
+    }
+    if !is_digit(c) && c != 45 && c != 43 { return .None }
+    // Redis copies at most 255 bytes of a JSON number before converting it.
+    while r.at < d.len() && r.at-from < 255 && json_digit(d[r.at]) { r.at += 1 }
+    match number(d[from..r.at]) { .Some(x) => .Some(.Real(x)), .None => .None }
+}
+// The value of a field of the outermost object. An object as a value counts as none.
+priv fn json_field(d: [u8], name: [u8]) -> Option<FilterTerm> {
+    let r = FilterText { at: 0 }
+    over_spaces(d,mut r)
+    if name.len() == 0 || r.at >= d.len() || d[r.at] != 123 { return .None }
+    loop {
+        r.at += 1
+        over_spaces(d,mut r)
+        let from=r.at+1
+        if !json_past_words(d,mut r) || r.at > d.len() { return .None }
+        let found=d[from..r.at-1] == name
+        over_spaces(d,mut r)
+        if r.at >= d.len() || d[r.at] != 58 { return .None }
+        r.at += 1
+        over_spaces(d,mut r)
+        if found { return json_value(d,mut r,0) }
+        if !json_past(d,mut r) { return .None }
+        over_spaces(d,mut r)
+        if r.at >= d.len() || d[r.at] != 44 { return .None }
+    }
+}

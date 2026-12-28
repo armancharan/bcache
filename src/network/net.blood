@@ -1,0 +1,1631 @@
+// Socket transport. Each connection keeps its incomplete commands between reads.
+namespace bcache.net;
+priv const SPARE: u64 = 32 // files for all but clients, at the least
+priv const W: u64 = 128 // clients that may wait for a slot at once: a whole pool can reconnect together
+priv const BUF: u64 = 65536
+// The most room for replies that a connection keeps once they are sent. More goes to whoever needs it next.
+priv const KEPT: u64 = 4096
+// Bytes written at once, input kept for a client that waits, and unsent replies after which no more commands of a client run.
+priv const HIGH: u64 = 1048576
+// Input that is still taken from a client that does not read its replies. Libraries send a whole pipeline before they
+// read, so both sides would wait for each other if it were not.
+priv const BACKLOG: u64 = 268435456
+priv const LINGER: u64 = 2000 // ms to keep discarding input after the last reply to a protocol error
+// ms a new client may wait for a slot before it is refused. macOS was seen to report the close of a
+// connection with much unread input about 105 or 335 ms late, to a plain Python server too, so a client
+// that reconnects at once needs longer.
+priv const GRACE: u64 = 400
+priv const STALL: u64 = 10000 // ms a closing connection may go without its peer taking any reply bytes
+priv const DEAF: u64 = 100 // milliseconds without accepting once the system is out of files
+// Event tags outside the slot range identify the cluster bus, TLS listeners and feeds.
+priv const BUS: u64 = 18446744073709551615
+priv const GATE: u64 = 9223372036854775807
+priv const FEED: u64 = 9223372036854775806
+priv const LINUX: bool = std.os.linux()
+// Values that the standard library does not name.
+priv const MSG_PEEK: i32 = 2
+priv const RLIMIT_NOFILE: i32 = if std.os.linux() { 7 } else { 8 }
+priv const SIG_IGN: u64 = 1
+priv const CLOCK_REALTIME: i32 = 0
+pub const LONGEST: u64 = 512 // bytes in a password
+priv const SO_KEEPALIVE: i32 = if std.os.linux() { 9 } else { 8 }
+priv const TCP_KEEPALIVE: i32 = if std.os.linux() { 4 } else { 16 } // Linux calls it TCP_KEEPIDLE
+priv const QUIET: i32 = 300 // seconds without traffic before a connection is probed
+
+priv const SHARE: u64 = 4194304 // most bytes sent to one client before the others get a turn
+pub const CLOSE: u64 = 18446744073709551615 // instead of a count of bytes used: a protocol error
+
+@derive(Copy)
+@repr(C)
+priv struct Limit { cur: u64, max: u64 }
+// Times in seconds and microseconds, of which the last may take only half a word, and much that is not used here.
+@repr(C)
+pub struct Usage { user: i64, user_part: i64, system: i64, system_part: i64, rest: [i64; 14] }
+// The calls the standard library does not offer in this form.
+// What the system fills in: an entry of a folder and where it put it, and the two ends of a pipe.
+@repr(C)
+pub struct Entry { pub b: [u8; 2048] }
+@repr(C)
+pub struct Next { pub at: u64 }
+@repr(C)
+pub struct Ends { pub from: i32, pub to: i32 }
+pub extern service Mac {
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn poll(mut fds: [std.os.PollFd], wait: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue";
+    fn kevent64(queue: i32, changes: [std.os.Kevent64], mut events: [std.os.Kevent64], flags: u32, mut wait: std.os.Timespec) -> i32 fails { std.os.Errno } = "kevent64";
+    fn close(fd: i32) -> i32 = "close";
+    fn signal(sig: i32, handler: u64) -> u64 = "signal";
+    fn getrusage(who: i32, mut r: Usage) -> i32 = "getrusage";
+    fn getrlimit(what: i32, mut r: Limit) -> i32 fails { std.os.Errno } = "getrlimit";
+    fn setrlimit(what: i32, r: Limit) -> i32 fails { std.os.Errno } = "setrlimit";
+    fn clock(id: i32, mut t: std.os.Timespec) -> i32 = "clock_gettime";
+    fn uname(mut names: [u8]) -> i32 = "uname";
+    fn sysconf(what: i32) -> i64 = "sysconf";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn if_nametoindex(name: std.ffi.CStr) -> u32 = "if_nametoindex";
+    fn getentropy(mut buf: [u8]) -> i32 fails { std.os.Errno } = "getentropy";
+    fn opendir(path: std.ffi.CStr) -> u64 = "opendir";
+    fn readdir_r(dir: u64, mut entry: Entry, mut next: Next) -> i32 = "readdir_r";
+    fn closedir(dir: u64) -> i32 = "closedir";
+    fn pipe(mut ends: Ends) -> i32 = "pipe";
+    fn socketpair(domain: i32, kind: i32, protocol: i32, mut ends: Ends) -> i32 = "socketpair";
+}
+
+// EofSeen: the peer finished sending. Send the queue, then close.
+// Error: protocol error. Send the queue and discard input, because closing with unread input resets the
+// connection and destroys replies in flight. Then Last: our side is shut; discard until the peer
+// closes. Every closing connection is dropped when the time in `until` passes, so clients that
+// never read cannot hold their slots: they go STALL to 2*STALL after they last take any bytes.
+@derive(Copy, Eq)
+priv enum Phase { Open, EofSeen, Error, Last }
+// How far a command that has not fully arrived was read, so that a long one is read only once.
+pub struct Parse {
+    pub args: Vec<u64>, // where each argument starts and ends, from the command's start
+    pub at: u64,
+    pub todo: u64, // arguments still to read; 0: read from the command's start
+    pub need: u64, // bytes needed before reading can go on; 0: nothing is unfinished
+}
+pub fn parse() -> Parse { Parse { args: Vec.with_capacity<u64>(0), at: 0, todo: 0, need: 0 } }
+// Who is at the other end. One value, so that a connection cannot be two of these at once.
+//  Client: whoever connected.          Follower: a server that copies this one.
+//  Member: whoever connected to the port for servers.   Call: one that this server connected to.
+//  Task: one that this server connected to, to get slots from it.
+//  Leader: the server that this one copies.          making: nothing can be written to it yet.
+@derive(Copy, Eq)
+priv enum Role { Client, Follower, Member, Call { making: bool }, Task { making: bool }, Leader { making: bool } }
+// Whether this server made the connection.
+priv fn Role.ours(r: Role) -> bool { match r { Role.Call { .. } | Role.Task { .. } | Role.Leader { .. } => true, _ => false } }
+// Whether what comes is not the words of a client, and its reader takes what it can use.
+priv fn Role.raw(r: Role) -> bool { r == Role.Member || r.ours() }
+// Whether a client at the other end may be made to wait: servers never are.
+priv fn Role.client(r: Role) -> bool { r == Role.Client }
+// Whether it is between servers of a cluster, and not one that copies.
+priv fn Role.bus(r: Role) -> bool { match r { Role.Member | Role.Call { .. } => true, _ => false } }
+priv fn Role.making(r: Role) -> bool { match r { Role.Call { making } | Role.Task { making } | Role.Leader { making } => making, _ => false } }
+priv fn Role.made(r: Role) -> Role { match r { Role.Call { .. } => Role.Call { making: false }, Role.Task { .. } => Role.Task { making: false }, Role.Leader { .. } => Role.Leader { making: false }, _ => r } }
+priv struct Slot {
+    held: std.bytes.Bytes, // input that waits: a command that has not fully arrived, or whole ones when `more`
+    need: u64, // bytes `held` needs before it is worth reading again
+    parse: Parse, // how far the command in `held` was read
+    weight: u64, // what `held` and `parse` count for in the total
+    stirred: u64, // the eighth of a second in which it last sent something, for `stir`
+    load: u64, // the same with `out`, as it was last counted in `flow`
+    room: u64, // what `out` had room for then
+    more: bool, // whole commands may remain in `held`
+    withheld: bool, // what comes next waits until the net is no longer hushed
+    out: std.bytes.Bytes, // unsent replies from `off`. Bounded by HIGH plus the replies to one batch.
+    off: u64,
+    phase: Phase,
+    until: u64,
+    left: u64, // bytes the kernel still had to deliver when `until` was set
+    proto: u64, // reply format chosen by HELLO
+    db: u64, // the database chosen by SELECT
+    id: u64, // counts up from 1 and is never reused
+    name: std.bytes.Bytes, // chosen by the client; empty: none
+    entered: bool, // has given the password
+    user: u64, // who it is, or 0 until its first command
+    fd: i32, // -1 when the slot is empty
+    line: u64, // of an encrypted connection, or 0
+    owed: u64, // sealed bytes that the system did not take yet
+    revents: i16, // what the system reported since the last turn
+    watched: i16, // what the system was asked to report
+    listed: bool, // is in `turn`
+    owes: bool, // is in `owing`
+    closing: bool, // is in `closing`
+    doubt: bool, // a held reply reports a change that may not last
+    parked: u64, // what its waiting command goes by, or 0. Commands after that one stay in `held`.
+    addr: At, // the other end's address
+    door: u64, // and its port
+    over: bool, // it finished sending while too many replies wait, so what it sent still has to run
+    muted: bool, // what is for it waits, since another process writes to it
+    role: Role,
+    marks: u64, // what the client asked for that later commands depend on
+    library: std.bytes.Bytes, version: std.bytes.Bytes, // what it says it is written with
+    kept: bool, // it asked with NO-EVICT to stay
+    still: bool, // NO-TOUCH: what it reads does not count as used
+    quiet: u64, // CLIENT REPLY: whether replies are dropped, see `quiet` in clients.blood
+    slow: u64, // since when too much waits for it, or 0
+    got: u64, sent: u64, reads: u64, // bytes from and to it, and how often something came
+    runs: u64, batches: u64, piped: u64, // commands it finished, and what it sent at once: how often, and how many commands in all
+    born: u64, used: u64, last: u64, // when it came and last sent a command, and which command that was
+}
+@derive(Copy)
+priv struct Waiter { fd: i32, by: u64, addr: At, door: u64, sealed: bool }
+// What a copy of this process writes for a connection, `end` of a pipe. Only this process may seal, and so it passes it on.
+@derive(Copy)
+priv struct Feed { end: i32, place: u64, id: u64 }
+@derive(Copy)
+pub struct Gone { pub id: u64, pub parked: u64 }
+pub struct Net {
+    priv slots: Vec<Slot>, // slot 0 stands for all that listens; the rest are added as clients come
+    priv doors: Vec<Door>, priv path: str, // what listens, and where the socket in the file system is
+    priv guarded: bool, priv source: Option<At>, // see guard and leave_from
+    priv most: u64, // clients served at once
+    priv turn: Vec<u64>, // the slots that need attention this round
+    priv at: u64, // the next one in `turn`
+    priv free: Vec<u64>, // empty slots
+    priv spare: std.bytes.Bytes, // empty room for replies that no connection uses now
+    priv closing: Vec<u64>, // slots with a deadline
+    priv owing: Vec<u64>, // slots that `settle` has to visit: every one with a reply that waits or is in doubt
+    priv ready: std.bytes.Bytes, // short replies of this round, which go out together
+    priv answered: Vec<Answer>, // whose they are
+    priv departed: Vec<Gone>, // clients that went, or can run no more commands
+    priv alarm: u64, // when `next` must return even without input, or 0
+    priv deaf: u64, // when to accept again after running out of files, or 0
+    priv queue: i32,
+    priv changes: Vec<std.os.Kevent64>,
+    priv events: Vec<std.os.Kevent64>,
+    priv polls: Vec<std.os.PollFd>,
+    priv buf: std.bytes.Bytes, // what the current client just sent, when none of its input was waiting
+    priv size: u64,
+    priv big: bool, // the input to run is the client's `held`, not `buf`
+    priv held: u64, // memory for input that waits, over all clients
+    priv room: u64, // the most that `held` may reach
+    priv line: u64, // how many may wait for a slot
+    priv waiting: Vec<Waiter>, // accepted clients that wait for a slot, oldest first, and when each is refused
+    priv cur: u64,
+    priv last: u64, // the newest client's id
+    priv link: u64, // the slot of the connection this server made to the one it copies, or 0
+    priv called: u64, // the signal that told it to end, or 0
+    priv hushed: bool, // clients that sent a write wait
+    priv rounds: bool, // `next` returns after every round
+    // holding: replies wait for release. over: the round has been reported. bound: see bound.
+    priv holding: bool, priv over: bool, priv bound: i64,
+    // woke: when this round began, in ns. tops, second: see `crest`.
+    priv woke: u64, priv tops: Vec<(u64,u64)>, priv second: u64,
+    priv polled: u64, // when the last poll began; closes after this may not be known yet
+    priv flow: Flow,
+    priv buses: Vec<i32>, // where other servers connect
+    priv rung: bool, // one of them does
+    priv cap: u64, // clients served at once, `most` or fewer
+    priv most_input: u64, // client-query-buffer-limit
+    pub wall: bcache.secure.Wall, // what encrypted connections need
+    priv feeds: Vec<Feed>, priv carrying: u64, // the line of the connection that `exchange` keeps, or 0
+    priv knock: bool, // someone is at a door for encrypted connections
+    priv probe: i32, // seconds without traffic before a new connection is probed, or 0
+}
+/// A client that is not another server. left: bytes that wait for it. slow: since when that is a lot. used: when it last sent something.
+@derive(Copy)
+pub struct Guest { pub place: u64, pub id: u64, pub left: u64, pub slow: u64, pub used: u64, pub parked: bool }
+pub fn guests(t: Net) -> Vec<Guest> {
+    let l=Vec.new<Guest>()
+    for i in 1..t.slots.len() {
+        let x=t.slots[i]
+        if x.fd < 0 || !x.role.client() || x.phase != Phase.Open { continue }
+        l.push(Guest { place: i, id: x.id, left: pending(x), slow: x.slow, used: if x.used > x.born { x.used } else { x.born }, parked: x.parked != 0 })
+    }
+    l
+}
+/// What is held for a client that may be disconnected: its input, its replies and its names. parked: what its waiting command goes by. kept: it asked to stay.
+@derive(Copy)
+pub struct Load { pub place: u64, pub id: u64, pub load: u64, pub parked: u64, pub kept: bool }
+pub fn loads(t: Net) -> Vec<Load> {
+    let l=Vec.new<Load>()
+    for i in 1..t.slots.len() {
+        let x=t.slots[i]
+        if x.fd >= 0 && x.role.client() { l.push(Load { place: i, id: x.id, load: x.weight+x.out.cap()+x.name.cap()+x.library.cap()+x.version.cap(), parked: x.parked, kept: x.kept }) }
+    }
+    l
+}
+pub fn mark_slow(mut t: Net, i: u64, since: u64) { t.slots[i].slow=since }
+/// Apply client-query-buffer-limit to incoming requests.
+pub fn heed_limits(mut t: Net, most_input: u64) { t.most_input=most_input }
+/// Takes on tcp-keepalive and maxclients. Clients that are here already stay.
+pub fn probe(mut t: Net, after: u64, most: u64) { t.cap=most; t.probe=(if after > 32767 { 32767 } else { after }).to_i32() }
+// What the net counted since it started. came: connections taken. copied: bytes between a server and its followers, which are part
+// of the others. reads, writes: calls that moved something. swollen: closed because their input took too much. inner: connections of the cluster now. waiting: clients that a pause holds up now. client_load, follower_load, inner_load: bytes held for them now, and for the connections of the cluster.
+// worked: the time of all rounds without the waiting, took and longest: that of the last one and of the longest, in ns.
+// most_in, most_out: see `crest`. grown, shrunk: how often the room for the replies of a client did that.
+// lively: see `stir`.
+@derive(Copy)
+pub struct Flow { pub came: u64, pub refused: u64, pub input: u64, pub output: u64, pub copied_in: u64, pub copied_out: u64, pub reads: u64, pub writes: u64, pub swollen: u64, pub rounds: u64, pub inner: u64, pub waiting: u64, pub client_load: u64, pub follower_load: u64, pub inner_load: u64, pub worked: u64, pub took: u64, pub longest: u64, pub most_in: u64, pub most_out: u64, pub grown: u64, pub shrunk: u64, pub lively: u64, pub lively_at: u64 }
+pub fn no_flow() -> Flow { Flow { came: 0, refused: 0, input: 0, output: 0, copied_in: 0, copied_out: 0, reads: 0, writes: 0, swollen: 0, rounds: 0, inner: 0, waiting: 0, client_load: 0, follower_load: 0, inner_load: 0, worked: 0, took: 0, longest: 0, most_in: 0, most_out: 0, grown: 0, shrunk: 0, lively: 0, lively_at: 0 } }
+pub fn flow(t: Net) -> Flow { t.flow }
+/// What was counted after `base`.
+pub fn since(x: Flow, base: Flow) -> Flow {
+    Flow {
+        came: x.came-base.came, refused: x.refused-base.refused, input: x.input-base.input, output: x.output-base.output, copied_in: x.copied_in-base.copied_in, copied_out: x.copied_out-base.copied_out,
+        reads: x.reads-base.reads, writes: x.writes-base.writes, swollen: x.swollen-base.swollen, rounds: x.rounds-base.rounds, inner: x.inner, waiting: x.waiting, client_load: x.client_load, follower_load: x.follower_load, inner_load: x.inner_load, worked: x.worked-base.worked, took: x.took, longest: x.longest, most_in: x.most_in, most_out: x.most_out, grown: x.grown-base.grown, shrunk: x.shrunk-base.shrunk, lively: x.lively, lively_at: x.lively_at,
+    }
+}
+@derive(Copy)
+pub enum Io { Moved { n: u64 }, Later, Failed }
+
+priv fn clock(id: i32) -> std.os.Timespec needs { Mac } {
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    Mac.clock(id,mut t)
+    t
+}
+/// The processor time this process has used, in microseconds: its own, and that of the system for it.
+pub fn burnt() -> (u64,u64) needs { Mac } { burnt_by(0) }
+/// The same for the processes it started and saw end.
+pub fn burnt_by_children() -> (u64,u64) needs { Mac } { burnt_by(-1) }
+priv fn burnt_by(whom: i32) -> (u64,u64) needs { Mac } {
+    let r=Usage { user: 0, user_part: 0, system: 0, system_part: 0, rest: [0; 14] }
+    Mac.getrusage(whom,mut r)
+    ((r.user*1000000+(r.user_part&0xffffffff)).to_u64(),(r.system*1000000+(r.system_part&0xffffffff)).to_u64())
+}
+/// The system's name, release and machine.
+pub fn system() -> str needs { Mac } {
+    let b=std.bytes.Bytes.zeroed(4096)
+    let part: u64 = if LINUX { 65 } else { 256 }
+    if Mac.uname(mut b.slice_mut(0,4096)) < 0 { return "" }
+    let out=""
+    for i in [0u64,2,4] {
+        if i > 0 { out.push(" ") }
+        let end=b.view_of().find_byte(i*part,(i+1)*part,0)
+        let word=std.bytes.Bytes.new()
+        word.push_bytes(b.view_range(i*part,end))
+        out.push(word.into_str_lossy())
+    }
+    out
+}
+/// The memory of this computer, in bytes.
+pub fn physical() -> u64 needs { Mac } {
+    let pages=Mac.sysconf(if LINUX { 85 } else { 200 })
+    let size=Mac.sysconf(if LINUX { 30 } else { 29 })
+    if pages <= 0 || size <= 0 { 0 } else { pages.to_u64()*size.to_u64() }
+}
+pub fn ms() -> u64 needs { Mac } { let t = clock(std.os.CLOCK_MONOTONIC); (t.sec*1000+t.nsec/1000000).to_u64() }
+// The time of day in microseconds since 1970. It can jump, so deadlines are kept in ms().
+pub fn wall() -> u64 needs { Mac } { let t = clock(CLOCK_REALTIME); (t.sec*1000000+t.nsec/1000).to_u64() }
+priv fn close(fd: i32) needs { Mac } { Mac.close(fd); () }
+// Whether the system can do nothing for a connection just now. Without memory for the network it is tried again, too: the client did nothing wrong.
+priv fn is_passing(code: i32) -> bool { code == std.os.EAGAIN || code == std.os.ENOBUFS || code == std.os.ENOMEM }
+priv fn later(code: i32) -> Io { if is_passing(code) || code == std.os.EINTR { Io.Later } else { Io.Failed } }
+pub fn take(fd: i32, mut b: [u8]) -> Io needs { std.os.Libc } {
+    try { Io.Moved { n: std.os.Libc.read(fd,mut b)?.to_u64() } } catch { std.os.Errno { code } => later(code) }
+}
+// Whether a client left without sending anything.
+priv fn gone(fd: i32) -> bool needs { Mac } {
+    let c: [u8; 1] = [0; 1]
+    let r = try { Io.Moved { n: Mac.recv(fd,mut c,MSG_PEEK)?.to_u64() } } catch { std.os.Errno { code } => later(code) }
+    match r { Io.Moved { n } => n == 0, Io.Later => false, Io.Failed => true }
+}
+// A zero interval leaves keepalive disabled for client connections.
+priv fn tune_socket(fd: i32, probe: i32) needs { std.os.Libc } {
+    option(fd, 6, std.os.TCP_NODELAY, 1)
+    if probe > 0 {
+        option(fd, std.os.SOL_SOCKET, SO_KEEPALIVE, 1)
+        option(fd, 6, TCP_KEEPALIVE, probe)
+    }
+}
+
+priv fn option(fd: i32, level: i32, name: i32, value: i32) needs { std.os.Libc } {
+    try { std.os.Libc.setsockopt(fd,level,name,std.os.SockOpt { value: value },4)?; () } catch { std.os.Errno { code: _ } => () }
+}
+priv fn nonblocking(fd: i32) needs { std.os.Libc } {
+    try { std.os.Libc.fcntl(fd,std.os.F_SETFL,std.os.O_NONBLOCK)?; () } catch { std.os.Errno { code: _ } => () }
+}
+// Bytes written that the peer's system has not acknowledged.
+priv fn undelivered(fd: i32) -> u64 needs { std.os.Libc } {
+    let v = std.os.SockValue { bytes: [0; 128] }
+    let z = std.os.SockLen { len: 4 }
+    try {
+        if std.os.linux() { std.os.Libc.ioctl(fd,std.os.TIOCOUTQ,mut v)?; () } else { std.os.Libc.getsockopt(fd,std.os.SOL_SOCKET,std.os.SO_NWRITE,mut v,mut z)?; () }
+        std.os.SockValue.load_u32_le(v,0).to_u64()
+    } catch { std.os.Errno { code: _ } => 0 }
+}
+// Bytes accepted by the kernel now, or Failed when the connection has failed.
+pub fn push(fd: i32, p: [u8]) -> Io needs { std.os.Libc } {
+    let d: u64 = 0
+    while d < p.len() && d < SHARE {
+        let to = if p.len()-d > HIGH { d+HIGH } else { p.len() }
+        let k = try { std.os.Libc.write(fd,p[d..to])? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if is_passing(code) { break }
+                return Io.Failed
+            }
+        }
+        if k <= 0 { return Io.Failed }
+        d+=k.to_u64()
+    }
+    Io.Moved { n: d }
+}
+
+// Clears the replies of a connection, which are sent. One of them after another can use the same room.
+priv fn empty(mut t: Net, i: u64) {
+    t.slots[i].out.clear()
+    t.slots[i].off=0
+    if t.slots[i].out.cap() <= KEPT { return }
+    let room=std.mem.replace(mut t.slots[i].out,std.bytes.Bytes.new())
+    if room.cap() <= BUF && room.cap() > t.spare.cap() { t.spare=move room }
+}
+priv fn pending(s: Slot) -> u64 { s.out.len()-s.off+s.owed }
+// `take` and `push` for a connection that may be encrypted.
+priv fn hear(mut t: Net, i: u64) -> Io needs { std.os.Libc, bcache.net.Mac } {
+    let (fd,line)=(t.slots[i].fd,t.slots[i].line)
+    if line == 0 { return take(fd,mut t.buf.slice_mut(0,BUF)) }
+    let r=bcache.secure.read(mut t.wall,line,fd,mut t.buf.slice_mut(0,BUF))
+    t.slots[i].owed=bcache.secure.owed(t.wall,line)
+    if t.slots[i].owed > 0 { owe(mut t,i) }
+    r
+}
+priv fn speak(mut t: Net, i: u64, p: [u8]) -> Io needs { std.os.Libc, bcache.net.Mac } {
+    let (fd,line)=(t.slots[i].fd,t.slots[i].line)
+    if line == 0 { return push(fd,p) }
+    let r=bcache.secure.write(mut t.wall,line,fd,p)
+    t.slots[i].owed=bcache.secure.owed(t.wall,line)
+    if t.slots[i].owed > 0 { owe(mut t,i) }
+    r
+}
+// Counts the memory for input that waits.
+priv fn weigh(mut t: Net, i: u64) {
+    let now = t.slots[i].held.cap()+t.slots[i].parse.args.cap()*8
+    t.held=t.held-t.slots[i].weight+now
+    t.slots[i].weight=now
+    load(mut t,i)
+}
+// Counts what is held for a connection, with others of its kind.
+priv fn load(mut t: Net, i: u64) {
+    let now = if t.slots[i].fd < 0 { 0 } else { t.slots[i].weight+t.slots[i].out.cap() }
+    let was = t.slots[i].load
+    let room = t.slots[i].out.cap()
+    if room != t.slots[i].room {
+        if t.slots[i].room > 0 && room > t.slots[i].room { t.flow.grown += 1 } else if room > 0 && room < t.slots[i].room { t.flow.shrunk += 1 }
+        t.slots[i].room=room
+    }
+    if now == was { return }
+    top(mut t,i)
+    t.slots[i].load=now
+    if t.slots[i].role == Role.Follower { t.flow.follower_load=t.flow.follower_load+now-was } else if t.slots[i].role == Role.Client { t.flow.client_load=t.flow.client_load+now-was } else if t.slots[i].role.bus() { t.flow.inner_load=t.flow.inner_load+now-was }
+}
+// The most input and output that waited for one client in each of the last seconds. A client that stays as it is counts in all of them,
+// so once a second each is looked at.
+const TOPS: u64 = 8
+priv fn crest(mut t: Net) {
+    let now = t.woke/1000000000
+    if now == t.second { return }
+    for k in 1..TOPS+1 { if t.second+k <= now { t.tops[(t.second+k)%TOPS]=(0,0) } }
+    t.second=now
+    t.flow.most_in=0
+    t.flow.most_out=0
+    for (a,b) in t.tops { if a > t.flow.most_in { t.flow.most_in=a }; if b > t.flow.most_out { t.flow.most_out=b } }
+    for i in 1..t.slots.len() { top(mut t,i) }
+}
+priv fn top(mut t: Net, i: u64) {
+    if t.slots[i].fd < 0 || t.slots[i].role.bus() { return }
+    let (held,room) = (t.slots[i].held.cap(),t.slots[i].out.cap())
+    let k = t.second%TOPS
+    let (a,b) = t.tops[k]
+    if held <= a && room <= b { return }
+    t.tops[k]=(if held > a { held } else { a },if room > b { room } else { b })
+    if held > t.flow.most_in { t.flow.most_in=held }
+    if room > t.flow.most_out { t.flow.most_out=room }
+}
+/// CONFIG RESETSTAT also ends the search for the longest round.
+pub fn forget_longest(mut t: Net) { t.flow.longest=0 }
+// Forgets a client's input.
+priv fn release(mut t: Net, i: u64) {
+    t.slots[i].held=std.bytes.Bytes.new()
+    t.slots[i].parse=parse()
+    t.slots[i].need=0
+    t.slots[i].more=false
+    weigh(mut t,i)
+}
+priv fn depart(mut t: Net, i: u64) { let s = Gone { id: t.slots[i].id, parked: t.slots[i].parked }; t.slots[i].parked=0; t.departed.push(s) }
+priv fn list(mut t: Net, i: u64) { if !t.slots[i].listed { t.slots[i].listed=true; t.turn.push(i) } }
+priv fn owe(mut t: Net, i: u64) { if !t.slots[i].owes { t.slots[i].owes=true; t.owing.push(i) } }
+priv fn due(mut t: Net, i: u64, wait: u64) needs { Mac } {
+    t.slots[i].until=ms()+wait
+    if !t.slots[i].closing { t.slots[i].closing=true; t.closing.push(i) }
+}
+priv fn drop(mut t: Net, i: u64) needs { Mac, std.os.Libc } {
+    if t.slots[i].line != 0 { bcache.secure.farewell(mut t.wall,t.slots[i].line,t.slots[i].fd); bcache.secure.end(mut t.wall,t.slots[i].line) }
+    if t.feeds.len() > 0 { stop_feed(mut t,i) }
+    close(t.slots[i].fd)
+    t.slots[i].fd=-1
+    t.slots[i].revents=0
+    t.slots[i].watched=0
+    t.free.push(i)
+    if i == t.link { t.link=0 } else { depart(mut t,i) }
+    release(mut t,i)
+    if t.slots[i].role.bus() { t.flow.inner -= 1 }
+    if t.slots[i].withheld { t.flow.waiting -= 1 }
+    empty(mut t,i)
+    // The next client starts with nothing of this one but the buffer. The slot may still be in `turn`, `closing` and `owing`.
+    let next = fresh(-1)
+    let old = std.mem.replace(mut t.slots[i],move next)
+    let Slot { out, id, listed, owes, closing, until, left, .. } = move old
+    t.slots[i].out=move out
+    t.slots[i].id=id
+    t.slots[i].listed=listed
+    t.slots[i].owes=owes
+    t.slots[i].closing=closing
+    t.slots[i].until=until
+    t.slots[i].left=left
+}
+priv fn extend(mut t: Net, i: u64) needs { Mac, std.os.Libc } {
+    due(mut t,i,STALL)
+    t.slots[i].left=undelivered(t.slots[i].fd)
+}
+priv fn went(mut t: Net, i: u64, n: u64) {
+    t.slots[i].sent += n
+    if n == 0 || t.slots[i].role.bus() { return }
+    t.flow.output += n
+    t.flow.writes += 1
+    if t.slots[i].role == Role.Follower { t.flow.copied_out += n }
+}
+// On macOS, large reallocs can leave old mappings resident after free.
+// Call only for bytes in hand, never for a length promised by a peer.
+@inline(always)
+pub fn room_for_bytes(mut b: std.bytes.Bytes, more: u64) {
+    if !LINUX && b.cap() >= HIGH && b.len()+more > b.cap() { grow_large(mut b,more) }
+}
+@cold
+priv fn grow_large(mut b: std.bytes.Bytes, more: u64) {
+    let next=std.bytes.Bytes.with_capacity(std.num.max(2*b.cap(),b.len()+more))
+    next.push_bytes(b.view_of())
+    b=move next
+}
+priv fn append_bytes(mut b: std.bytes.Bytes, part: [u8]) {
+    room_for_bytes(mut b,part.len())
+    b.push_bytes(part)
+}
+priv fn arrived(mut t: Net, i: u64, n: u64) {
+    t.slots[i].got += n
+    t.slots[i].reads += 1
+    if t.slots[i].role.bus() { return }
+    t.flow.input += n
+    t.flow.reads += 1
+    if i == t.link { t.flow.copied_in += n }
+}
+priv fn flush(mut t: Net, i: u64) needs { Mac, std.os.Libc } {
+    if t.slots[i].muted { if t.slots[i].owed > 0 && !(speak(mut t,i,"") is Io.Moved) { drop(mut t,i) }; return }
+    let out = std.mem.replace(mut t.slots[i].out,std.bytes.Bytes.new())
+    let owed = t.slots[i].owed
+    let r = speak(mut t,i,out.view_range(t.slots[i].off,out.len()))
+    t.slots[i].out=move out
+    if r is Io.Moved { n } {
+        went(mut t,i,n)
+        if (n > 0 || t.slots[i].owed != owed) && t.slots[i].phase != Phase.Open { extend(mut t,i) }
+        t.slots[i].off+=n
+        if t.slots[i].off == t.slots[i].out.len() { empty(mut t,i); load(mut t,i) }
+    } else { drop(mut t,i) }
+}
+// A client whose reply is in `ready`: its slot and number, and where the reply starts and ends.
+@derive(Copy)
+priv struct Answer { slot: u64, id: u64, from: u64, to: u64 }
+priv const READY: u64 = 65536 // the most bytes of replies that wait for the end of a round
+/// Whether replies wait for the end of the round.
+pub fn others_wait(t: Net) -> bool { t.answered.len() > 0 }
+/// Sends the short replies of this round.
+pub fn send_ready(mut t: Net) needs { Mac, std.os.Libc } {
+    if t.answered.len() == 0 { return }
+    let all=std.mem.replace(mut t.answered,Vec.new<Answer>())
+    let ready=std.mem.replace(mut t.ready,std.bytes.Bytes.new())
+    for x in all {
+        let i=x.slot
+        if t.slots[i].fd < 0 || t.slots[i].id != x.id { continue }
+        if speak(mut t,i,ready.view_range(x.from,x.to)) is Io.Moved { n } {
+            went(mut t,i,n)
+            if n == x.to-x.from { continue }
+            append_bytes(mut t.slots[i].out,ready.view_range(x.from+n,x.to))
+            owe(mut t,i)
+            load(mut t,i)
+            list(mut t,i)
+        } else { drop(mut t,i) }
+    }
+    // The room stays for the next round.
+    all.clear()
+    ready.clear()
+    t.answered=move all
+    t.ready=move ready
+}
+// Keeps a short reply for the end of the round, so that the first client is not answered long before the last, nor asks again
+// before the others were served. Alone in its round, a client is answered at once.
+priv fn keep_ready(mut t: Net, i: u64, p: [u8]) -> bool {
+    if p.len() == 0 || p.len() > KEPT || t.ready.len()+p.len() > READY || t.holding || t.slots[i].muted || pending(t.slots[i]) != 0 { return false }
+    if t.at >= t.turn.len() && t.answered.len() == 0 { return false }
+    let from=t.ready.len()
+    append_bytes(mut t.ready,p)
+    t.answered.push(Answer { slot: i, id: t.slots[i].id, from, to: from+p.len() })
+    true
+}
+priv fn send_or_queue(mut t: Net, i: u64, mut p: std.bytes.Bytes) needs { Mac, std.os.Libc } {
+    // What the client is owed from before comes first.
+    if t.answered.len() > 0 { send_ready(mut t); if t.slots[i].fd < 0 { return } }
+    let from: u64 = 0
+    if !t.holding && !t.slots[i].muted && pending(t.slots[i]) == 0 {
+        if speak(mut t,i,p) is Io.Moved { n } { from=n; went(mut t,i,n) } else { drop(mut t,i); return }
+        if from == p.len() { return }
+        // Long replies are handed over rather than copied.
+        if p.len()-from > BUF {
+            std.mem.swap(mut t.slots[i].out,mut p)
+            t.slots[i].off=from
+            owe(mut t,i)
+            load(mut t,i)
+            return
+        }
+    }
+    let off = t.slots[i].off
+    t.slots[i].out.consume(off)
+    t.slots[i].off=0
+    if t.slots[i].out.cap() == 0 && p.len()-from > KEPT { std.mem.swap(mut t.slots[i].out,mut t.spare) }
+    append_bytes(mut t.slots[i].out,p.view_range(from,p.len()))
+    owe(mut t,i)
+    load(mut t,i)
+}
+// Moves a closing connection on once its replies are sent.
+priv fn finish(mut t: Net, i: u64) needs { Mac, std.os.Libc } {
+    if pending(t.slots[i]) > 0 || t.slots[i].phase == Phase.Last { return }
+    let fd = t.slots[i].fd
+    if t.slots[i].line != 0 { bcache.secure.farewell(mut t.wall,t.slots[i].line,fd) }
+    let shut = t.slots[i].phase != Phase.EofSeen && try { std.os.Libc.shutdown(fd,std.os.SHUT_WR)?; true } catch { std.os.Errno { code: _ } => false }
+    if !shut { drop(mut t,i); return }
+    t.slots[i].phase=Phase.Last
+    due(mut t,i,LINGER)
+}
+
+pub fn say(s: str) needs { std.os.Libc } {
+    try { std.os.eprint(s)? } catch { std.os.Errno { code: _ } => () }
+}
+// Each client takes an open file. The system may grant fewer than it is asked for, without saying so.
+priv fn enough_files(files: u64) -> bool needs { Mac } {
+    let r = Limit { cur: 0, max: 0 }
+    let known = try { Mac.getrlimit(RLIMIT_NOFILE,mut r)?; true } catch { std.os.Errno { code: _ } => false }
+    if !known || r.cur >= files { return true }
+    r.cur=files
+    let raised = try { Mac.setrlimit(RLIMIT_NOFILE,r)?; true } catch { std.os.Errno { code: _ } => false }
+    if !raised { return false }
+    try { Mac.getrlimit(RLIMIT_NOFILE,mut r)?; r.cur >= files } catch { std.os.Errno { code: _ } => false }
+}
+
+// A setting from the environment, or the fallback when it is not set. Empty when it is unreadable.
+pub fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    try { std.sys.Env.var_strict(name)? ?? fallback } catch { _ => "" }
+}
+// Whether the environment has it at all.
+pub fn is_set(name: str) -> bool needs { std.sys.Env } { try { std.sys.Env.var_strict(name)? is .Some(_) } catch { _ => true } }
+// The password in BC_PASSWORD, empty when none is set. None when it is set to something unusable, so
+// that a mistake never leaves the server open.
+pub fn password() -> Option<str> needs { std.sys.Env } {
+    let v = try { std.sys.Env.var_strict("BC_PASSWORD")? } catch { _ => return Option.None }
+    let .Some(s) = v else { return Option.Some { value: "" } }
+    if s.len == 0 || s.len > LONGEST { Option.None } else { Option.Some { value: s } }
+}
+// The port in BC_PORT, or 0 when it is not a port this server may use. 0 is what turns it off, when there is one for encrypted connections.
+pub fn port(usual: u64) -> u64 needs { std.sys.Env } {
+    let v = std.text.parse_u64(setting("BC_PORT","${usual}")) ?? 0
+    if v < 1024 || v > 65535 { 0 } else { v }
+}
+// Clients served at once, or 0 when the setting is unusable.
+pub fn clients() -> u64 needs { std.sys.Env } {
+    let v = std.text.parse_u64(setting("BC_CLIENTS","10000")) ?? 0
+    if v > 50000 { 0 } else { v }
+}
+priv fn fresh(fd: i32) -> Slot {
+    Slot { line: 0, owed: 0, held: std.bytes.Bytes.new(), withheld: false, need: 0, parse: parse(), weight: 0, stirred: 0, load: 0, room: 0, more: false, out: std.bytes.Bytes.new(), off: 0, phase: Phase.Open, until: 0, left: 0, proto: 2, db: 0, id: 0, name: std.bytes.Bytes.new(), addr: ANYWHERE, door: 0, over: false, muted: false, role: Role.Client, marks: 0, library: std.bytes.Bytes.new(), version: std.bytes.Bytes.new(), kept: false, still: false, quiet: 0, slow: 0, got: 0, sent: 0, reads: 0, runs: 0, batches: 0, piped: 0, born: 0, used: 0, last: 0, user: 0, entered: false, fd: fd, revents: 0, watched: 0, listed: false, owes: false, closing: false, doubt: false, parked: 0 }
+}
+// Starts listening, or says why it cannot.
+pub fn start(o: Opening) -> Option<Net> needs { Mac, std.os.Libc, std.sys.Dns } {
+    Mac.signal(std.os.SIGPIPE,SIG_IGN) // SO_NOSIGPIPE cannot be set on a socket whose peer reset it before accept
+    let most=o.most
+    let line=W
+    if !enough_files(most+W+16) {
+        if !o.plain { say("bcache needs an open-file limit of ${most+W+16} (ulimit -n), or a lower BC_CLIENTS\n"); return Option.None }
+        // Redis sets 32 files aside, and takes fewer clients when that is too many.
+        line=16
+        let files=most+SPARE
+        while files > SPARE && !enough_files(files) { files=if files > 16 { files-16 } else { 0 } }
+        let r=Limit { cur: 0, max: 0 }
+        try { Mac.getrlimit(RLIMIT_NOFILE,mut r)?; () } catch { std.os.Errno { code: _ } => () }
+        if r.cur <= SPARE { say("Your current 'ulimit -n' of ${r.cur} is not enough for the server to start. Please increase your open file limit to at least ${most+SPARE}. Exiting.\n"); return Option.None }
+        if r.cur-SPARE < most {
+            most=r.cur-SPARE
+            say("You requested maxclients of ${o.most} requiring at least ${o.most+SPARE} max file descriptors.\nServer can't set maximum open files to ${o.most+SPARE} because the system allows ${r.cur}.\nCurrent maximum open files is ${r.cur}. maxclients has been reduced to ${most} to compensate for low ulimit. If you need higher maxclients increase 'ulimit -n'.\n")
+        }
+    }
+    let first=no_doors()
+    let wrong=open_doors(mut first,o.binds,o.port,o.tls,o.backlog,o.plain)
+    if wrong != "" { if o.plain { say("Failed listening on port ${if wrong == "tls" { o.tls } else { o.port }} (${wrong}), aborting.\n") }; return Option.None }
+    if o.path != "" {
+        let fd=try { listen_in(o.path,o.perm,o.backlog)? } catch { std.os.Errno { code } => { say("Failed opening Unix socket: bind: ${text_of_error(code)}\nFailed listening on port 0 (unix), aborting.\n"); return Option.None } }
+        first.list.push(Door { fd, tcp: false, sealed: false, at: At.Local, port: 0 })
+    }
+    let doors=std.mem.replace(mut first.list,Vec.new<Door>())
+    if doors.len() == 0 { say("Configured to not listen anywhere, exiting.\n"); return Option.None }
+    let queue: i32 = -1
+    if !LINUX {
+        queue=try { Mac.kqueue()? } catch { std.os.Errno { code: _ } => -1 }
+        if queue < 0 { say("kqueue: no open files are left\n"); return Option.None }
+    }
+    let slots = Vec.new<Slot>()
+    slots.push(fresh(-1))
+    let net = Net { line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, polled: 0, holding: false, over: false, bound: -1 }
+    want(mut net,0,std.os.POLLIN)
+    Option.Some { value: net }
+}
+
+/// Closes nothing but the encrypted lines, whose keys are wiped.
+pub fn end(move t: Net) { let Net { wall, .. } = t; bcache.secure.close(move wall) }
+
+
+// A slot for a new client, or 0. When every slot is in use, the longest-lingering finished client gives way.
+priv fn vacant(mut t: Net) -> u64 needs { Mac, std.os.Libc } {
+    // The servers of the cluster do not count.
+    let servers=t.flow.inner+if t.link != 0 { 1 } else { 0 }
+    let here=t.slots.len()-1-t.free.len()-servers
+    if here < t.cap {
+        let i: u64 = 0
+        if t.free.len() > 0 { i=t.free.pop() ?? 0 } else if t.slots.len() <= t.most+servers { t.slots.push(fresh(-1)); i=t.slots.len()-1 }
+        if i > 0 { return i }
+    }
+    let j: u64 = 0
+    for k in 0..t.closing.len() {
+        let i = t.closing[k]
+        if t.slots[i].fd >= 0 && t.slots[i].phase == Phase.Last && (j == 0 || t.slots[i].until < t.slots[j].until) { j=i }
+    }
+    if j > 0 { drop(mut t,j); let _ = t.free.pop() ?? 0 }
+    j
+}
+// Forgets the first k waiting clients.
+priv fn forget(mut t: Net, k: u64) {
+    if k == 0 { return }
+    for i in k..t.waiting.len() { t.waiting[i-k]=t.waiting[i] }
+    let n = t.waiting.len()-k
+    t.waiting.truncate(n)
+}
+// Gives slots to waiting clients, oldest first. One that has left must not use up a slot, because
+// each would hold it for a whole round while the clients behind run out of time.
+priv fn seat(mut t: Net) needs { Mac, std.os.Libc } {
+    let k: u64 = 0
+    while k < t.waiting.len() {
+        let fd = t.waiting[k].fd
+        if gone(fd) { close(fd); k+=1; continue }
+        let j = vacant(mut t)
+        if j == 0 { break }
+        t.slots[j].fd=fd
+        t.slots[j].addr=t.waiting[k].addr
+        t.slots[j].door=t.waiting[k].door
+        if t.waiting[k].sealed { t.slots[j].line=bcache.secure.take_in(mut t.wall,j,false) }
+        t.slots[j].revents=0
+        t.slots[j].watched=0
+        list(mut t,j)
+        t.last += 1
+        t.flow.came += 1
+        t.slots[j].id=t.last
+        t.slots[j].born=ms()
+        t.slots[j].used=t.slots[j].born
+        // Without a line it would be served in the clear.
+        if t.waiting[k].sealed && t.slots[j].line == 0 { drop(mut t,j) }
+        k+=1
+    }
+    forget(mut t,k)
+}
+// Forgets waiting clients that left without sending anything, wherever they are in the list, to make
+// room in it. One that sent something first looks like one that finished sending and still wants its
+// reply, so it keeps its place until its turn or its deadline.
+priv fn sweep(mut t: Net) needs { Mac } {
+    let m: u64 = 0
+    for i in 0..t.waiting.len() {
+        let c = t.waiting[i]
+        if gone(c.fd) { close(c.fd) } else { t.waiting[m]=c; m+=1 }
+    }
+    t.waiting.truncate(m)
+}
+priv fn accept(fd: i32, mut a: std.os.SockAddrIn) -> i32 needs { std.os.Libc } {
+    let z = std.os.SockLen { len: STORAGE }
+    // -2 when the process or the system has no open files left: 24 is EMFILE and 23 is ENFILE.
+    try { std.os.Libc.accept(fd,mut a,mut z)? } catch { std.os.Errno { code } => if code == 24 || code == 23 { -2 } else { -1 } }
+}
+// A new connection: in, in line, or away.
+priv fn admit(mut t: Net, x: Arrival, now: u64) needs { Mac, std.os.Libc } {
+    let s = x.fd
+    nonblocking(s)
+    let no = unwelcome(t.guarded,x.at)
+    if no != "" { turn_away(s,x.sealed,no); t.flow.refused += 1; return }
+    tune_socket(s, t.probe)
+    if gone(s) { close(s); return }
+    if t.waiting.len() >= t.line { sweep(mut t) }
+    if t.waiting.len() >= t.line { turn_away(s,x.sealed,crowded(t)); t.flow.refused += 1; return }
+    t.waiting.push(Waiter { fd: s, by: now+GRACE, addr: x.at, door: x.port, sealed: x.sealed })
+    seat(mut t)
+}
+// Takes new connections and seats those it can, oldest first. The rest wait for GRACE, because news of
+// a close can arrive just after the client that replaces it. Each has its own deadline, so clients that
+// arrive together are refused together.
+priv fn join(mut t: Net) needs { Mac, std.os.Libc } {
+    let now = ms()
+    seat(mut t)
+    for d in 0..t.doors.len() {
+        let sealed = t.doors[d].sealed
+        if !(if sealed { t.knock } else { t.slots[0].revents&std.os.POLLIN != 0 }) { continue }
+        // A handshake takes far longer than all else, so few are begun at once. The others stay with the system.
+        for _ in 0..(if sealed { t.wall.terms.per_round } else { W }) {
+            let a = no_address()
+            let s = accept(t.doors[d].fd,mut a)
+            if s == -2 { t.deaf=now+DEAF; want(mut t,0,0) }
+            if s < 0 { break }
+            let (at,from) = read_address(a)
+            admit(mut t,Arrival { fd: s, at, port: from, sealed },now)
+        }
+    }
+    // A close may be waiting to be seen, so only a poll that began after the deadline settles it.
+    let k: u64 = 0
+    while k < t.waiting.len() && t.waiting[k].by <= t.polled { turn_away(t.waiting[k].fd,t.waiting[k].sealed,crowded(t)); t.flow.refused += 1; k+=1 }
+    forget(mut t,k)
+}
+// Tells the system what to report about a slot. Changes go out with the next wait.
+priv fn change(mut t: Net, i: u64, had: i16, events: i16, bit: i16, filter: i16) {
+    if had&bit == events&bit { return }
+    let fd = t.slots[i].fd.to_u64()
+    t.changes.push(std.os.Kevent64 { ident: fd, filter: filter, flags: if events&bit != 0 { 1 } else { 2 }, udata: i })
+}
+priv fn want(mut t: Net, i: u64, events: i16) {
+    if i > 0 && t.slots[i].fd < 0 { return }
+    let had = t.slots[i].watched
+    if had == events { return }
+    t.slots[i].watched=events
+    if LINUX { return }
+    if i == 0 {
+        for d in t.doors { t.changes.push(std.os.Kevent64 { ident: d.fd.to_u64(), filter: -1, flags: if events&std.os.POLLIN != 0 { 1 } else { 2 }, udata: if d.sealed { GATE } else { 0 } }) }
+        return
+    }
+    change(mut t,i,had,events,std.os.POLLIN,-1)
+    change(mut t,i,had,events,std.os.POLLOUT,-2)
+}
+// Input that already waits here is run before more is read.
+priv fn report(mut t: Net, i: u64, bits: i16) {
+    if i > 0 && t.slots[i].fd < 0 { return }
+    let b = if t.slots[i].more && !stopped(t,i) && !choked(t,i) { bits&~std.os.POLLIN } else { bits }
+    if b == 0 { return }
+    t.slots[i].revents=t.slots[i].revents|b
+    if i > 0 { list(mut t,i) }
+}
+// Waits until a connection needs attention, or for `wait` milliseconds unless it is negative. One wait
+// reports every slot, so a close that came before it is always seen.
+priv fn attention(mut t: Net, wait: i64) needs { Mac } {
+    if LINUX {
+        t.polls.clear()
+        for i in 0..t.slots.len() { t.polls.push(std.os.PollFd { fd: t.slots[i].fd, events: t.slots[i].watched, revents: 0 }) }
+            for d in t.doors { t.polls.push(std.os.PollFd { fd: d.fd, events: t.slots[0].watched, revents: 0 }) }
+            for d in t.buses { t.polls.push(std.os.PollFd { fd: d, events: std.os.POLLIN, revents: 0 }) }
+            for f in t.feeds { t.polls.push(std.os.PollFd { fd: if t.slots[f.place].owed > 0 { -1 } else { f.end }, events: std.os.POLLIN, revents: 0 }) }
+            let n = try { Mac.poll(mut t.polls,wait.to_i32())? } catch { std.os.Errno { code: _ } => 0 }
+            if n <= 0 { return }
+            for i in 0..t.polls.len() {
+                let bits = t.polls[i].revents
+                if bits == 0 { continue }
+                let k = if i < t.slots.len() { 0 } else { i-t.slots.len() }
+                if i < t.slots.len() { report(mut t,i,bits) } else if k < t.doors.len() { if t.doors[k].sealed { t.knock=true } else { report(mut t,0,bits) } } else if k < t.doors.len()+t.buses.len() { t.rung=true }
+            }
+        return
+    }
+    while t.events.len() < 2*t.slots.len()+2+t.doors.len()+t.buses.len()+t.feeds.len() { t.events.push(std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }) }
+    let ts = if wait < 0 { std.os.Timespec { sec: 86400, nsec: 0 } } else { std.os.Timespec { sec: wait/1000, nsec: wait%1000*1000000 } }
+    // An interrupted wait has already made its changes.
+    let n = try { Mac.kevent64(t.queue,t.changes,mut t.events,0,mut ts)? } catch { std.os.Errno { code: _ } => 0 }
+    t.changes.clear()
+    for k in 0..n.to_u64() {
+        // 0x4000 marks a change that failed. One that stops a report can be ignored.
+        let flags = t.events[k].flags
+        if flags&16384 != 0 && flags&1 == 0 { continue }
+        if t.events[k].filter == -6 { t.called=t.events[k].ident; continue }
+        let i = t.events[k].udata
+        if i == BUS { t.rung=true; continue }
+        if i == GATE { t.knock=true; continue }
+        if i == FEED { continue } // it is looked at in every round
+        let bits = if t.events[k].filter == -1 { std.os.POLLIN } else { std.os.POLLOUT }
+        report(mut t,i,bits)
+    }
+}
+priv fn sooner(wait: i64, rest: i64) -> i64 { if wait < 0 || rest < wait { rest } else { wait } }
+// Starts a round: takes new clients, drops overdue ones, and waits until a connection needs attention.
+priv fn round(mut t: Net) needs { Mac, std.os.Libc } {
+    let wait = take_new(mut t)
+    wait = expire_closing(mut t, wait)
+    wait = expire_handshakes(mut t, wait)
+    if t.feeds.len() > 0 { feed(mut t) }
+    wait = settle_interest(mut t, wait)
+    if t.bound >= 0 && (wait < 0 || t.bound < wait) { wait=t.bound }
+    if t.alarm > 0 {
+        let now = ms()
+        wait=sooner(wait,if t.alarm > now { (t.alarm-now).to_i64() } else { 0 })
+    }
+    time_round(mut t, wait)
+}
+
+priv fn take_new(mut t: Net) -> i64 needs { Mac, std.os.Libc } {
+    // Accept after the round's clients, so one that closed before reconnecting has left its slot.
+    if t.waiting.len() > 0 || t.slots[0].revents != 0 || t.knock { join(mut t) }
+    t.slots[0].revents=0
+    if t.rung { t.rung=false; answer_bus(mut t) }
+    t.knock=false
+    t.at=0
+    let wait: i64 = -1
+    if t.waiting.len() > 0 {
+        let now = ms()
+        let by = t.waiting[0].by
+        wait=if by > now { (by-now).to_i64() } else { 0 }
+    }
+    if t.deaf > 0 {
+        let now = ms()
+        if now >= t.deaf { t.deaf=0; want(mut t,0,std.os.POLLIN) } else { wait=sooner(wait,(t.deaf-now).to_i64()) }
+    }
+    wait
+}
+
+priv fn expire_closing(mut t: Net, delay: i64) -> i64 needs { Mac, std.os.Libc } {
+    let wait = delay
+    let k: u64 = 0
+    while k < t.closing.len() {
+        let i = t.closing[k]
+        let phase = t.slots[i].phase
+        if t.slots[i].fd < 0 || phase == Phase.Open { t.slots[i].closing=false; let _ = t.closing.swap_remove(k) ?? 0; continue }
+        let now = ms()
+        if now >= t.slots[i].until {
+            // Slow readers can drain the kernel's buffer for longer than STALL before write succeeds again.
+            if phase == Phase.Last || undelivered(t.slots[i].fd) >= t.slots[i].left {
+                drop(mut t,i)
+                if t.waiting.len() > 0 { wait=0 }
+                continue
+            }
+            extend(mut t,i)
+        }
+        wait=sooner(wait,(t.slots[i].until-now).to_i64())
+        k+=1
+    }
+    wait
+}
+
+priv fn expire_handshakes(mut t: Net, delay: i64) -> i64 needs { Mac, std.os.Libc } {
+    let wait = delay
+    bcache.secure.tidy(mut t.wall)
+    if t.wall.busy() {
+        loop {
+            let (late,left) = bcache.secure.late(mut t.wall,ms())
+            let .Some(i) = late else { if left >= 0 { wait=sooner(wait,left) }; break }
+            drop(mut t,i)
+        }
+    }
+    wait
+}
+
+priv fn settle_interest(mut t: Net, delay: i64) -> i64 {
+    let wait = delay
+    // Only a slot that had a turn can want something new. Those with more to run keep their place.
+    let kept: u64 = 0
+    for k in 0..t.turn.len() {
+        let i = t.turn[k]
+        t.slots[i].listed=false
+        if t.slots[i].fd < 0 { continue }
+        let phase = t.slots[i].phase
+        let unsent = pending(t.slots[i])
+        let parked = stopped(t,i)
+        let choked = choked(t,i)
+        // A parked client is still read, to notice when it leaves, until much of its input waits.
+        let take = if !t.slots[i].role.client() { phase == Phase.Open } else if phase == Phase.Open { if choked { !t.slots[i].over && t.slots[i].held.len() < BACKLOG && t.held < t.room/2 } else { !parked || t.slots[i].held.len() < HIGH } } else { phase != Phase.EofSeen }
+        let events: i16 = 0
+        if take && t.slots[i].more && !parked && !choked {
+            events=t.slots[i].watched&std.os.POLLIN
+            t.slots[i].listed=true
+            t.turn[kept]=i
+            kept+=1
+            wait=0
+        } else if take { events=std.os.POLLIN }
+        // Words wait for the end of a handshake, and then only what the handshake itself has to say goes out.
+        if t.slots[i].owed > 0 || unsent > 0 && !t.slots[i].muted && (t.slots[i].line == 0 || t.slots[i].role.making() || bcache.secure.open(t.wall,t.slots[i].line)) { events=events|std.os.POLLOUT }
+        want(mut t,i,events)
+    }
+    t.turn.truncate(kept)
+    wait
+}
+
+priv fn time_round(mut t: Net, wait: i64) needs { Mac } {
+    t.polled=ms()
+    let end = std.perf.now_ns()
+    if t.woke > 0 {
+        t.flow.took=end-t.woke
+        t.flow.worked += t.flow.took
+        if t.flow.took > t.flow.longest { t.flow.longest=t.flow.took }
+    }
+    attention(mut t,wait)
+    t.woke=std.perf.now_ns()
+    crest(mut t)
+}
+// Whether a client left so many replies unread that no more of its commands run for now.
+priv fn choked(t: Net, i: u64) -> bool { t.slots[i].role.client() && pending(t.slots[i]) >= HIGH }
+// Attends to one connection. True when it has input to run.
+priv fn attend(mut t: Net, i: u64) -> bool needs { Mac, std.os.Libc } {
+    let fd = t.slots[i].fd
+    let revents = t.slots[i].revents
+    t.slots[i].revents=0
+    if revents != 0 { t.slots[i].role=t.slots[i].role.made() }
+    let parked = stopped(t,i)
+    let more = t.slots[i].more && !parked
+    if fd < 0 || (revents == 0 && !more) { return false }
+    if revents != 0 && pending(t.slots[i]) > 0 {
+        flush(mut t,i)
+        if t.slots[i].fd < 0 { return false }
+    }
+    let readable = revents&~std.os.POLLOUT != 0
+    let phase = t.slots[i].phase
+    if phase != Phase.Open {
+        if phase != Phase.EofSeen && readable {
+            match hear(mut t,i) {
+                Io.Moved { n } => { arrived(mut t,i,n); if n == 0 { t.slots[i].phase=Phase.EofSeen } }
+                Io.Later => ()
+                Io.Failed => { drop(mut t,i); return false }
+            }
+        }
+        finish(mut t,i)
+        return false
+    }
+    if t.slots[i].role.raw() {
+        if more { t.slots[i].more=false; t.big=true; return true }
+        return readable && gather(mut t,i)
+    }
+    let choked = choked(t,i)
+    if more && !choked { t.big=true; return true }
+    if !readable { return false }
+    match hear(mut t,i) {
+        Io.Moved { n } => {
+            arrived(mut t,i,n)
+            if n > 0 {
+                t.big=parked || choked || t.slots[i].held.len() > 0
+                t.size=n
+                if !t.big { return true }
+                append_bytes(mut t.slots[i].held,t.buf.view_range(0,n))
+                weigh(mut t,i)
+                // As Redis, without a word.
+                if t.slots[i].held.len() > t.most_input { t.flow.swollen += 1; drop(mut t,i); return false }
+                if (parked || choked) && t.held <= t.room { t.slots[i].more=true; return false }
+                if t.held <= t.room { return t.slots[i].held.len() >= t.slots[i].need }
+                let p=std.bytes.Bytes.new()
+                p.push_str("-OOM command not allowed when used memory > 'maxmemory'.\r\n")
+                t.flow.swollen += 1
+                send_or_queue(mut t,i,mut p)
+                if t.slots[i].fd >= 0 { give_up(mut t,i) }
+                return false
+            }
+            if choked && t.slots[i].more { t.slots[i].over=true; return false }
+            // The peer finished sending but may still be reading.
+            if pending(t.slots[i]) > 0 && !t.slots[i].muted { release(mut t,i); t.slots[i].phase=Phase.EofSeen; depart(mut t,i); extend(mut t,i) } else { drop(mut t,i) }
+        }
+        Io.Later => ()
+        Io.Failed => drop(mut t,i)
+    }
+    false
+}
+// Reads what came from another server. True once `held` has as much as was asked for.
+priv fn gather(mut t: Net, i: u64) -> bool needs { Mac, std.os.Libc } {
+    for _ in 0..16 {
+        match hear(mut t,i) {
+            Io.Moved { n } => {
+                if n == 0 { drop(mut t,i); return false }
+                arrived(mut t,i,n)
+                append_bytes(mut t.slots[i].held,t.buf.view_range(0,n))
+                if n < BUF && t.slots[i].line == 0 { break }
+            }
+            Io.Later => break
+            Io.Failed => { drop(mut t,i); return false }
+        }
+    }
+    t.big=true
+    t.slots[i].held.len() >= t.slots[i].need
+}
+// Stops running a client's commands. The replies so far still go out before the close.
+priv fn give_up(mut t: Net, i: u64) needs { Mac, std.os.Libc } {
+    release(mut t,i)
+    t.slots[i].phase=Phase.Error
+    depart(mut t,i)
+    extend(mut t,i)
+    finish(mut t,i)
+}
+// Waits for a connection with input to run, and makes it the current one.
+// Between rounds it returns false when the alarm is due, and after hold it always does.
+pub fn next(mut t: Net) -> bool needs { Mac, std.os.Libc } {
+    loop {
+        if t.at >= t.turn.len() {
+            send_ready(mut t)
+            if !t.over && (t.holding || t.rounds || t.called != 0 || (t.alarm > 0 && ms() >= t.alarm)) { t.over=true; return false }
+            t.over=false
+            t.flow.rounds += 1
+            round(mut t)
+            continue
+        }
+        let i = t.turn[t.at]
+        t.at+=1
+        t.cur=i
+        if attend(mut t,i) { return true }
+    }
+}
+// From here on replies wait for settle.
+pub fn hold(mut t: Net, v: bool) { t.holding=v }
+pub fn holds(t: Net) -> bool { t.holding }
+pub fn doubt(mut t: Net) { let i = t.cur; t.slots[i].doubt=true; owe(mut t,i) }
+// Sends the replies held. With `kept` false, connections in doubt are closed without theirs: their
+// changes were made but may not last, so neither success nor an error would be true.
+// Other servers go first, so that a follower is sent a change before its client hears that it was made.
+pub fn settle(mut t: Net, kept: bool) needs { Mac, std.os.Libc } {
+    let all=std.mem.replace(mut t.owing,Vec.new<u64>())
+    for i in all { if (t.slots[i].role == Role.Follower || t.slots[i].role == Role.Member) && t.slots[i].fd >= 0 && pending(t.slots[i]) > 0 && !t.slots[i].role.making() && t.slots[i].phase == Phase.Open { flush(mut t,i) } }
+    for i in all {
+        t.slots[i].owes=false
+        if t.slots[i].doubt { if kept { t.slots[i].doubt=false } else { drop(mut t,i) } }
+        if t.slots[i].fd < 0 || pending(t.slots[i]) == 0 { continue }
+        if !t.slots[i].role.making() {
+            flush(mut t,i)
+            if t.slots[i].fd >= 0 && t.slots[i].phase != Phase.Open { finish(mut t,i) }
+            if t.slots[i].fd < 0 || pending(t.slots[i]) == 0 { continue }
+            list(mut t,i)
+        }
+        owe(mut t,i)
+    }
+}
+// The longest the next round may wait for input, in ms, or -1.
+pub fn bound(mut t: Net, wait: i64) { t.bound=wait }
+// The current connection's input, its reply format, id and name, and the answer to it.
+pub fn input(t: Net) -> [u8] { if t.big { t.slots[t.cur].held.view_of() } else { t.buf.view_range(0,t.size) } }
+pub fn held(t: Net) -> u64 { t.held }
+// Sets how much memory input that waits may take.
+pub fn allow(mut t: Net, room: u64) { t.room=room }
+// Puts back how far the current client's command was read.
+pub fn resume(mut t: Net, mut x: Parse) {
+    x.todo=0
+    if t.slots[t.cur].parse.todo > 0 { std.mem.swap(mut x,mut t.slots[t.cur].parse) }
+}
+pub fn proto(t: Net) -> u64 { t.slots[t.cur].proto }
+pub fn db(t: Net) -> u64 { t.slots[t.cur].db }
+pub fn set_db(mut t: Net, v: u64) { let i = t.cur; t.slots[i].db=v }
+pub fn quiet(t: Net) -> u64 { t.slots[t.cur].quiet }
+pub fn set_quiet(mut t: Net, v: u64) { let i = t.cur; t.slots[i].quiet=v }
+pub fn still(t: Net) -> bool { t.slots[t.cur].still }
+pub fn proto_of(t: Net, i: u64) -> u64 { t.slots[i].proto }
+/// A client that is there, by its place.
+pub fn is_client(t: Net, i: u64) -> bool { t.slots[i].fd >= 0 && !t.slots[i].role.making() && !t.slots[i].role.raw() }
+pub fn set_proto(mut t: Net, v: u64) { let i = t.cur; t.slots[i].proto=v }
+/// Whether the current connection has given the password.
+pub fn entered(t: Net) -> bool { t.slots[t.cur].entered }
+pub fn set_user(mut t: Net, who: u64, entered: bool) { let i = t.cur; t.slots[i].user=who; t.slots[i].entered=entered }
+/// Whether a client came to the encrypted port.
+pub fn sealed(t: Net, i: u64) -> bool { t.slots[i].line != 0 }
+/// Why the last encrypted connection failed, once.
+pub fn unsealed(mut t: Net) -> str { std.mem.replace(mut t.wall.why,"") }
+/// The CN of the certificate that an encrypted connection showed.
+pub fn certified(t: Net, i: u64) -> Option<str> { if t.slots[i].line == 0 { .None } else { bcache.secure.named(t.wall,t.slots[i].line) } }
+pub fn user_of(t: Net, i: u64) -> u64 { if t.slots[i].fd < 0 { 0 } else { t.slots[i].user } }
+pub fn id(t: Net) -> u64 { t.slots[t.cur].id }
+/// A client that went, or can run no more commands.
+pub fn departed(mut t: Net) -> Option<Gone> { t.departed.try_pop() }
+/// Makes `next` return at this time even without input; 0 for never.
+pub fn alarm(mut t: Net, at: u64) { t.alarm=at }
+/// Where the current connection is kept.
+pub fn place(t: Net) -> u64 { t.cur }
+/// Leaves the current connection's later commands unread until `answer`. `what` comes back if it departs.
+pub fn park(mut t: Net, what: u64) { let i = t.cur; t.slots[i].parked=what }
+/// Sends a parked connection its reply and lets it go on. Nothing happens when it is no longer there.
+pub fn answer(mut t: Net, i: u64, id: u64, db: u64, doubt: bool, mut p: std.bytes.Bytes) needs { Mac, std.os.Libc } {
+    if t.slots[i].fd < 0 || t.slots[i].id != id || t.slots[i].parked == 0 { return }
+    t.slots[i].parked=0
+    t.slots[i].runs += 1
+    t.slots[i].db=db
+    if doubt { t.slots[i].doubt=true; owe(mut t,i) }
+    // One that asked for silence is only served.
+    if t.slots[i].quiet != 0 { p.clear(); if t.slots[i].quiet == 3 { t.slots[i].quiet=0 } }
+    send_or_queue(mut t,i,mut p)
+    if t.slots[i].fd < 0 { return }
+    t.slots[i].more=t.slots[i].held.len() > 0
+    list(mut t,i)
+}
+/// Makes `next` return after every round, whether or not replies wait.
+pub fn rounds(mut t: Net, v: bool) { t.rounds=v }
+/// A connection's other end, as text.
+pub fn address_of(t: Net, i: u64) -> str { shown(t.slots[i].addr) }
+/// Marks a client as another server: its input is read however much waits to be sent to it.
+pub fn adopt(mut t: Net, i: u64, id: u64) { if t.slots[i].id == id && t.slots[i].fd >= 0 && t.slots[i].role.client() { t.flow.client_load -= t.slots[i].load; t.slots[i].load=0; t.slots[i].role=Role.Follower; load(mut t,i); list(mut t,i) } }
+/// Queues bytes for a client. The answer is how many it still has to take, or None when it is no longer there.
+pub fn post(mut t: Net, i: u64, id: u64, p: [u8]) -> Option<u64> needs { Mac, std.os.Libc } {
+    if t.slots[i].fd < 0 || t.slots[i].id != id || t.slots[i].phase != Phase.Open { return Option.None }
+    if p.len() > 0 {
+        let b=std.bytes.Bytes.with_capacity(p.len())
+        b.push_bytes(p)
+        send_or_queue(mut t,i,mut b)
+        if t.slots[i].fd < 0 { return Option.None }
+        if pending(t.slots[i]) > 0 { list(mut t,i) }
+    }
+    Option.Some { value: pending(t.slots[i]) }
+}
+/// Keeps back what is for a client while another process writes to it, or lets it go.
+pub fn mute(mut t: Net, i: u64, id: u64, v: bool) needs { Mac, std.os.Libc } {
+    send_ready(mut t)
+    if t.slots[i].fd < 0 || t.slots[i].id != id { return }
+    t.slots[i].muted=v
+    if !v && pending(t.slots[i]) > 0 && !t.holding { flush(mut t,i) }
+    if t.slots[i].fd >= 0 { list(mut t,i) }
+}
+pub fn handle(t: Net, i: u64) -> i32 { t.slots[i].fd }
+/// What a connection was not sent yet.
+pub fn unsent(t: Net, i: u64) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    b.push_bytes(t.slots[i].out.view_range(t.slots[i].off,t.slots[i].out.len()))
+    b
+}
+/// Where a copy of this process writes what is for a muted connection: a new pipe when it is encrypted, otherwise the connection
+/// itself. -1 when there can be no pipe. After the copy is made, this process gives the end back with `fed`.
+pub fn outlet(mut t: Net, i: u64) -> i32 needs { Mac, std.os.Libc } {
+    if t.slots[i].line == 0 { return t.slots[i].fd }
+    let ends = Ends { from: -1, to: -1 }
+    if Mac.pipe(mut ends) != 0 { return -1 }
+    nonblocking(ends.from)
+    nonblocking(ends.to)
+    t.feeds.push(Feed { end: ends.from, place: i, id: t.slots[i].id })
+    ends.to
+}
+pub fn fed(mut t: Net, i: u64, fd: i32) needs { Mac } { if fd >= 0 && t.slots[i].fd != fd { close(fd); watch(mut t) } }
+/// Whether some of what such a copy wrote is not sent yet, or it still writes.
+pub fn feeding(t: Net, i: u64) -> bool { for f in t.feeds { if f.place == i { return true } }; false }
+priv fn stop_feed(mut t: Net, i: u64) needs { Mac } {
+    for j in 0..t.feeds.len() {
+        if t.feeds[j].place != i { continue }
+        let old = t.feeds[j].end.to_u64()
+        t.changes.retain(|c: std.os.Kevent64| -> bool { c.ident != old })
+        close(t.feeds[j].end)
+        let _ = t.feeds.swap_remove(j) ?? Feed { end: -1, place: 0, id: 0 }
+        return
+    }
+}
+// Asks to be told once when a pipe has something, unless its connection takes nothing now.
+priv fn watch(mut t: Net) {
+    if LINUX { return }
+    for f in t.feeds { if t.slots[f.place].owed == 0 { t.changes.push(std.os.Kevent64 { ident: f.end.to_u64(), filter: -1, flags: 17, udata: FEED }) } }
+}
+// Passes on what the copies of this process wrote.
+priv fn feed(mut t: Net) needs { Mac, std.os.Libc } {
+    let j: u64 = 0
+    while j < t.feeds.len() {
+        let f = t.feeds[j]
+        let i = f.place
+        let done = false
+        let sent: u64 = 0
+        while sent < SHARE {
+            if t.slots[i].owed > 0 && !(speak(mut t,i,"") is Io.Moved) { drop(mut t,i); done=true; break }
+            if t.slots[i].owed > 0 { break }
+            match take(f.end,mut t.buf.slice_mut(0,BUF)) {
+                Io.Moved { n } => {
+                    if n == 0 { stop_feed(mut t,i); done=true; break }
+                    let b = std.mem.replace(mut t.buf,std.bytes.Bytes.new())
+                    let r = speak(mut t,i,b.view_range(0,n))
+                    t.buf=move b
+                    if !(r is Io.Moved) { drop(mut t,i); done=true; break }
+                    went(mut t,i,n)
+                    sent+=n
+                }
+                _ => { break }
+            }
+        }
+        if !done { j+=1 }
+    }
+    watch(mut t)
+}
+/// Two sockets that are connected to each other, or -1 twice. What an encrypted connection has to say goes over them to and from the
+/// one process that may still open and seal for it, which runs `ferry`.
+pub fn both_ends() -> (i32,i32) needs { Mac } {
+    let ends = Ends { from: -1, to: -1 }
+    if Mac.socketpair(std.os.AF_UNIX,std.os.SOCK_STREAM,0,mut ends) != 0 { return (-1,-1) }
+    (ends.from,ends.to)
+}
+/// Forgets how to open and seal for a connection, since another process goes on with that. Two that sealed would betray the key.
+pub fn hand_off(mut t: Net, i: u64) { if t.slots[i].line != 0 { bcache.secure.end(mut t.wall,t.slots[i].line); t.slots[i].line=0; t.slots[i].owed=0; t.slots[i].muted=true } }
+/// Carries words between an encrypted connection and `other` until one of them ends.
+pub fn ferry(mut t: Net, i: u64, other: i32) needs { Mac, std.os.Libc } {
+    let (fd,line) = (t.slots[i].fd,t.slots[i].line)
+    nonblocking(other)
+    let out = std.bytes.Bytes.new() // to the connection
+    let back = std.bytes.Bytes.new() // from it
+    let part = std.bytes.Bytes.zeroed(BUF)
+    let done = false // nothing more comes from `other`
+    while true {
+        let owed = bcache.secure.owed(t.wall,line)
+        if done && out.len() == 0 && owed == 0 { bcache.secure.farewell(mut t.wall,line,fd); return }
+        let polls = Vec.new<std.os.PollFd>()
+        let none: i16 = 0
+        polls.push(std.os.PollFd { fd: fd, events: (if out.len() > 0 || owed > 0 { std.os.POLLOUT } else { none })|(if back.len() < HIGH { std.os.POLLIN } else { none }), revents: 0 })
+        polls.push(std.os.PollFd { fd: other, events: (if back.len() > 0 { std.os.POLLOUT } else { none })|(if !done && out.len() < HIGH { std.os.POLLIN } else { none }), revents: 0 })
+        let n = try { Mac.poll(mut polls,-1)? } catch { std.os.Errno { code } => if code == std.os.EINTR { 0 } else { return } }
+        if n <= 0 { continue }
+        if polls[1].revents&~std.os.POLLOUT != 0 && !done {
+            match take(other,mut part.slice_mut(0,BUF)) { Io.Moved { n: got } => { if got == 0 { done=true }; out.push_bytes(part.view_range(0,got)) }, Io.Later => (), Io.Failed => { done=true } }
+        }
+        if polls[0].revents&~std.os.POLLOUT != 0 {
+            match bcache.secure.read(mut t.wall,line,fd,mut part.slice_mut(0,BUF)) { Io.Moved { n: got } => { if got == 0 { return }; back.push_bytes(part.view_range(0,got)) }, Io.Later => (), Io.Failed => { return } }
+        }
+        if out.len() > 0 || owed > 0 { let .Moved { n: went } = bcache.secure.write(mut t.wall,line,fd,out.view_of()) else { return }; out.consume(went) }
+        if back.len() > 0 { let .Moved { n: went } = push(other,back.view_of()) else { return }; back.consume(went) }
+    }
+}
+/// Waits until a connection takes more, for so many ms at most.
+pub fn ready(fd: i32, most: i32) -> bool needs { Mac } {
+    let polls=std.Vec.new<std.os.PollFd>()
+    polls.push(std.os.PollFd { fd, events: std.os.POLLOUT, revents: 0 })
+    let n=try { Mac.poll(mut polls,most)? } catch { std.os.Errno { code: _ } => 0 }
+    n > 0 && polls[0].revents&std.os.POLLOUT != 0
+}
+/// Closes a client's connection at once.
+pub fn dismiss(mut t: Net, i: u64, id: u64) needs { Mac, std.os.Libc } { if t.slots[i].fd >= 0 && t.slots[i].id == id { drop(mut t,i) } }
+
+/// What the current client asked for that later commands depend on. A new client starts with 0.
+pub fn marks(t: Net) -> u64 { t.slots[t.cur].marks }
+pub fn set_marks(mut t: Net, v: u64) { let i = t.cur; t.slots[i].marks=v }
+/// The current connection's other end.
+/// The address and the port of the client that is being served.
+pub fn peer(t: Net) -> (At,u64) { (t.slots[t.cur].addr,t.slots[t.cur].door) }
+pub fn origin(t: Net) -> At { t.slots[t.cur].addr }
+/// From here on Ctrl-C and `kill` do not end the server but are told by `called`.
+pub fn heed(mut t: Net) needs { Mac } {
+    if LINUX { return }
+    for sig in [2i32,15] {
+        Mac.signal(sig,SIG_IGN)
+        t.changes.push(std.os.Kevent64 { ident: sig.to_u64(), filter: -6, flags: 0x21, udata: 0 })
+    }
+}
+pub fn called(mut t: Net) -> u64 { let v=t.called; t.called=0; v }
+/// Leaves the rest of what the current client sent until the net is no longer hushed.
+pub fn withhold(mut t: Net) { let i = t.cur; if !t.slots[i].withheld { t.slots[i].withheld=true; t.flow.waiting += 1 } }
+pub fn hush(mut t: Net, v: bool) {
+    if t.hushed == v { return }
+    t.hushed=v
+    if v { return }
+    for i in 1..t.slots.len() {
+        if !t.slots[i].withheld { continue }
+        t.slots[i].withheld=false
+        t.flow.waiting -= 1
+        if t.slots[i].fd >= 0 && t.slots[i].phase == Phase.Open { list(mut t,i) }
+    }
+}
+priv fn stopped(t: Net, i: u64) -> bool { t.slots[i].parked != 0 || (t.slots[i].withheld && t.hushed) }
+// ---- connections to other servers
+
+/// Listens for the other servers of a cluster. False when it cannot, and then it has said why.
+pub fn open_bus(mut t: Net, binds: str, port: u64, backlog: u64, plain: bool, servers: u64) -> bool needs { Mac, std.os.Libc, std.sys.Dns } {
+    let _ = enough_files(t.most+W+16+2*servers)
+    let doors = no_doors()
+    let _ = open_doors(mut doors,binds,port,0,backlog,plain)
+    if doors.list.len() == 0 { say("The port for other servers, ${port}, cannot be used.\n"); return false }
+    for d in doors.list { t.buses.push(d.fd); if !LINUX { t.changes.push(std.os.Kevent64 { ident: d.fd.to_u64(), filter: -1, flags: 1, udata: BUS }) } }
+    true
+}
+// Takes connections from other servers. They do not count as clients. Of those that never said who they are, the oldest gives way
+// when there are many, so that strangers cannot use up the files.
+priv fn answer_bus(mut t: Net) needs { Mac, std.os.Libc } {
+    for b in 0..t.buses.len() {
+        for _ in 0..W {
+            let a = no_address()
+            let fd = accept(t.buses[b],mut a)
+            if fd < 0 { break }
+            let strangers: u64 = 0
+            let oldest: u64 = 0
+            for i in 1..t.slots.len() { if t.slots[i].fd >= 0 && t.slots[i].role == Role.Member && !t.slots[i].entered { strangers += 1; if oldest == 0 || t.slots[i].id < t.slots[oldest].id { oldest=i } } }
+            if strangers >= W { drop(mut t,oldest) }
+            tune_socket(fd, QUIET)
+            nonblocking(fd)
+            let (at,from) = read_address(a)
+            let i = placed(mut t,fd,at,from)
+            t.slots[i].role=Role.Member
+            t.flow.inner += 1
+            // Only servers of the cluster come here, so each has to show a good certificate.
+            if t.wall.terms.cluster { t.slots[i].line=bcache.secure.take_in(mut t.wall,i,true); if t.slots[i].line == 0 { drop(mut t,i) } }
+        }
+    }
+}
+/// Notes that a server which connected has said who it is.
+pub fn introduce(mut t: Net, i: u64, id: u64) { if t.slots[i].id == id && t.slots[i].fd >= 0 { t.slots[i].entered=true } }
+/// This end of a connection, as text without the port.
+pub fn near_end(t: Net, i: u64) -> str needs { std.os.Libc } {
+    let a = no_address()
+    let z = std.os.SockLen { len: STORAGE }
+    try { std.os.Libc.getsockname(t.slots[i].fd,mut a,mut z)?; () } catch { std.os.Errno { code: _ } => { return "" } }
+    let (at,_) = read_address(a)
+    shown(at)
+}
+/// Bytes that still wait for a server.
+pub fn owed(t: Net, c: Call) -> u64 { if t.slots[c.place].id == c.id && t.slots[c.place].fd >= 0 { pending(t.slots[c.place]) } else { 0 } }
+// Gives a connection a slot. It is not a client, so it may go past the number of those.
+priv fn placed(mut t: Net, fd: i32, at: At, port: u64) -> u64 needs { Mac } {
+    let i = if t.free.len() > 0 { t.free.pop() ?? 0 } else { t.slots.push(fresh(-1)); t.slots.len()-1 }
+    t.slots[i].fd=fd
+    t.slots[i].revents=0
+    t.slots[i].watched=0
+    t.slots[i].addr=at
+    t.slots[i].door=port
+    t.last += 1
+    t.slots[i].id=t.last
+    t.slots[i].born=ms()
+    t.slots[i].used=t.slots[i].born
+    list(mut t,i)
+    i
+}
+/// Where a connection this server made is kept, and its number.
+@derive(Copy)
+pub struct Call { pub place: u64, pub id: u64 }
+// A socket that is being connected, or -1.
+priv fn outward(at: At, port: u64, from: Option<At>) -> i32 needs { Mac, std.os.Libc } {
+    let fd = try { std.os.Libc.socket(family_of(at),std.os.SOCK_STREAM,0)? } catch { std.os.Errno { code: _ } => { return -1 } }
+    nonblocking(fd)
+    tune_socket(fd, QUIET)
+    // When it cannot go out from there it goes out from anywhere, as in Redis.
+    if from is .Some(x) { let (b,size) = socket_at(x,0); try { std.os.Libc.bind(fd,b,size)?; () } catch { std.os.Errno { code: _ } => () } }
+    let (a,size) = socket_at(at,port)
+    // 36 is EINPROGRESS on macOS, 115 on Linux.
+    let begun = try { std.os.Libc.connect(fd,a,size)?; true } catch { std.os.Errno { code } => code == (if LINUX { 115 } else { 36 }) }
+    if !begun { close(fd); return -1 }
+    fd
+}
+/// Starts connecting to a server of the cluster, and queues the first words. None when that cannot even begin.
+pub fn reach(mut t: Net, at: At, port: u64, first: [u8]) -> Option<Call> needs { Mac, std.os.Libc } { let sealed=t.wall.terms.cluster; connect(mut t,at,port,shown(at),sealed,first) }
+priv fn connect(mut t: Net, at: At, port: u64, host: str, sealed: bool, first: [u8]) -> Option<Call> needs { Mac, std.os.Libc } {
+    let .Some(i) = called_up(mut t,at,port,host,sealed) else { return Option.None }
+    t.slots[i].out.push_bytes(first)
+    owe(mut t,i)
+    t.slots[i].role=Role.Call { making: true }
+    t.flow.inner += 1
+    Option.Some { value: Call { place: i, id: t.last } }
+}
+// The slot of a new connection to another server, with a line when it is to be encrypted.
+priv fn called_up(mut t: Net, at: At, port: u64, host: str, sealed: bool) -> Option<u64> needs { Mac, std.os.Libc } {
+    let fd = outward(at,port,t.source)
+    if fd < 0 { return Option.None }
+    let i = placed(mut t,fd,at,port)
+    if !sealed { return Option.Some { value: i } }
+    t.slots[i].line=bcache.secure.call(mut t.wall,host,i)
+    if t.slots[i].line != 0 { return Option.Some { value: i } }
+    close(fd)
+    t.slots[i].fd=-1
+    t.free.push(i)
+    Option.None
+}
+/// The same to a server that gives its slots away, whose data goes the way that copies of it go.
+pub fn reach_task(mut t: Net, at: At, port: u64, first: [u8]) -> Option<Call> needs { Mac, std.os.Libc } {
+    let sealed=t.wall.terms.copying
+    let .Some(i) = called_up(mut t,at,port,shown(at),sealed) else { return Option.None }
+    t.slots[i].out.push_bytes(first)
+    owe(mut t,i)
+    t.slots[i].role=Role.Task { making: true }
+    Option.Some { value: Call { place: i, id: t.last } }
+}
+pub fn from_task(t: Net) -> bool { match t.slots[t.cur].role { Role.Task { .. } => true, _ => false } }
+/// Whether the current input answers something this server asked over a connection made with `reach`.
+pub fn on_bus(t: Net) -> bool { t.slots[t.cur].role.bus() }
+pub fn from_call(t: Net) -> bool { match t.slots[t.cur].role { Role.Call { .. } => true, _ => false } }
+/// A closed connection can still have delivered complete replies.
+pub enum Exchange {
+    Answered { words: std.bytes.Bytes, count: u64 },
+    Unreachable, Unsent, Silent, TimedOut { writing: bool },
+}
+
+/// Send the request and wait for the expected lines. Other work waits meanwhile.
+/// On success fd stays open for reuse. On failure it is reset to -1.
+pub fn exchange(mut t: Net, mut fd: i32, at: At, port: u64, host: str, p: [u8], lines: u64, limit: u64) -> Exchange needs { Mac, std.os.Libc } {
+    if fd < 0 {
+        fd=outward(at,port,Option.None)
+        if fd >= 0 && t.wall.terms.cluster {
+            t.carrying=bcache.secure.call(mut t.wall,host,bcache.secure.NOWHERE)
+            if t.carrying == 0 { close(fd); fd=-1 }
+        }
+    }
+    if fd < 0 { fd = -1; return .Unreachable }
+    let line = t.carrying
+    let answer = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.zeroed(BUF)
+    let sent: u64 = 0
+    let seen: u64 = 0
+    let begun = false
+    let heard = ms()
+    while seen < lines {
+        let polls = Vec.new<std.os.PollFd>()
+        let more = if line == 0 || !begun { sent < p.len() } else { bcache.secure.owed(t.wall,line) > 0 || (sent < p.len() && bcache.secure.open(t.wall,line)) }
+        polls.push(std.os.PollFd { fd: fd, events: if more { std.os.POLLIN|std.os.POLLOUT } else { std.os.POLLIN }, revents: 0 })
+        let left = heard+limit
+        let now = ms()
+        if now >= left {
+            if seen > 0 { break }
+            part(mut t, fd)
+            fd = -1
+            return .TimedOut { writing: sent < p.len() }
+        }
+        let n = try { Mac.poll(mut polls,(left-now).to_i32())? } catch { std.os.Errno { code: _ } => 0 }
+        if n <= 0 { continue }
+        if more && polls[0].revents&std.os.POLLOUT != 0 {
+            begun=true
+            let end = if p.len()-sent > SHARE { sent+SHARE } else { p.len() }
+            let r = if line == 0 { push(fd,p[sent..end]) } else { bcache.secure.write(mut t.wall,line,fd,p[sent..end]) }
+            if r is Io.Moved { n } { sent+=n; if n > 0 { heard=ms() } } else { break }
+        }
+        if polls[0].revents&~std.os.POLLOUT != 0 {
+            match if line == 0 { take(fd,mut b.slice_mut(0,BUF)) } else { bcache.secure.read(mut t.wall,line,fd,mut b.slice_mut(0,BUF)) } {
+                Io.Moved { n } => {
+                    if n == 0 { break }
+                    for c in b.view_range(0,n) { if c == 10 { seen+=1 } }
+                    append_bytes(mut answer,b.view_range(0,n))
+                    heard=ms()
+                }
+                Io.Later => ()
+                Io.Failed => break
+            }
+        }
+    }
+    if seen < lines {
+        part(mut t, fd)
+        fd = -1
+        if seen == 0 { return if sent < p.len() { .Unsent } else { .Silent } }
+        // Never treat an unterminated prefix of the next reply as an acknowledgement.
+        while answer.len() > 0 && answer.view_of()[answer.len() - 1] != 10 {
+            answer.truncate(answer.len() - 1)
+        }
+    }
+    .Answered { words: move answer, count: seen }
+}
+/// Ends the connection that `exchange` kept.
+pub fn part(mut t: Net, fd: i32) needs { Mac, std.os.Libc } {
+    if fd < 0 { return }
+    if t.carrying != 0 { bcache.secure.farewell(mut t.wall,t.carrying,fd); bcache.secure.end(mut t.wall,t.carrying); t.carrying=0 }
+    close(fd)
+}
+pub fn shut(fd: i32) needs { Mac } { if fd >= 0 { close(fd) } }
+/// Starts connecting to the server that this one copies.
+pub fn dial(mut t: Net, at: At, port: u64, host: str, first: [u8]) -> bool needs { Mac, std.os.Libc } {
+    hang_up(mut t)
+    let sealed=t.wall.terms.copying
+    t.wall.why=""
+    let .Some(c) = connect(mut t,at,port,host,sealed,first) else { return false }
+    t.link=c.place
+    t.slots[c.place].role=Role.Leader { making: true }
+    t.flow.inner -= 1
+    true
+}
+/// Whether that connection is there, or still being made.
+pub fn linked(t: Net) -> bool { t.link != 0 }
+/// Whether the current input came over it.
+pub fn from_link(t: Net) -> bool { t.link != 0 && t.cur == t.link }
+pub fn hang_up(mut t: Net) needs { Mac, std.os.Libc } { if t.link != 0 { let i = t.link; drop(mut t,i) } }
+pub fn tell_link(mut t: Net, p: [u8]) needs { Mac, std.os.Libc } { if t.link != 0 { let i = t.link; let _ = post(mut t,i,t.slots[i].id,p) } }
+/// Makes `next` report it again although nothing new came.
+pub fn read_again(mut t: Net) { if t.link != 0 && t.slots[t.link].held.len() > 0 { let i = t.link; t.slots[i].more=true; list(mut t,i) } }
+/// Forgets the first `used` bytes that came over it. `next` reports it again once `need` bytes are there.
+pub fn eaten(mut t: Net, used: u64, need: u64) {
+    let i = t.cur
+    if t.slots[i].fd < 0 || !t.slots[i].role.raw() { return }
+    t.slots[i].held.consume(used)
+    t.slots[i].need=need
+    if t.slots[i].held.len() == 0 && t.slots[i].held.cap() > 16*BUF { t.slots[i].held=std.bytes.Bytes.new() }
+}
+@derive(Copy, Eq)
+pub enum Note { Library, Version, Kept, Still, Name }
+
+/// Keep what the current client said about itself.
+pub fn note(mut t: Net, what: Note, v: [u8]) {
+    let i = t.cur
+    note_for(mut t, i, t.slots[i].id, what, v)
+}
+
+/// A resumed EXEC can belong to a different connection than the current one.
+pub fn note_for(mut t: Net, i: u64, id: u64, what: Note, v: [u8]) {
+    if i >= t.slots.len() || t.slots[i].id != id || t.slots[i].fd < 0 { return }
+    match what {
+        .Name => {
+            t.slots[i].name = std.bytes.Bytes.with_capacity(v.len())
+            t.slots[i].name.push_bytes(v)
+        }
+        .Library => {
+            t.slots[i].library = std.bytes.Bytes.new()
+            t.slots[i].library.push_bytes(v)
+        }
+        .Version => {
+            t.slots[i].version = std.bytes.Bytes.new()
+            t.slots[i].version.push_bytes(v)
+        }
+        .Kept => t.slots[i].kept = v.len() > 0,
+        .Still => t.slots[i].still = v.len() > 0,
+    }
+}
+
+/// Counts what the current client just ran.
+pub fn tally(mut t: Net, runs: u64, piped: u64) {
+    let i=t.cur
+    t.slots[i].runs += runs
+    if piped > 0 { t.slots[i].batches += 1; t.slots[i].piped += piped }
+}
+// How many clients sent something in the last half second: `lively` holds one count of 16 bits for each eighth of a second, the
+// newest lowest, and a client is only in the newest that it can be in.
+const EIGHTH: u64 = 128
+pub fn stir(mut t: Net, now: u64) {
+    let at = now/EIGHTH
+    let i = t.cur
+    if t.slots[i].stirred == at { return }
+    t.flow.lively=recent(t.flow,now)
+    t.flow.lively_at=at
+    let was = at-t.slots[i].stirred
+    if was < 4 { t.flow.lively=t.flow.lively-(1u64 << was*16) }
+    if t.flow.lively&65535 < 65535 { t.flow.lively += 1; t.slots[i].stirred=at }
+}
+priv fn recent(f: Flow, now: u64) -> u64 { let gone = now/EIGHTH-f.lively_at; if gone < 4 { f.lively << gone*16 } else { 0 } }
+/// How many clients sent something in the last half second.
+pub fn lively(f: Flow, now: u64) -> u64 { let x = recent(f,now); (x&65535)+(x>>16&65535)+(x>>32&65535)+(x>>48) }
+pub fn touch(mut t: Net, last: u64, now: u64) { let i = t.cur; t.slots[i].last=last; t.slots[i].used=now }
+pub fn most(t: Net) -> u64 { t.most }
+pub fn present(t: Net) -> u64 { t.slots.len()-1-t.free.len() }
+// What CLIENT LIST shows of a connection. link: to the server this one follows. inner: between servers of a cluster, or
+// from a follower. held, spare: input that waits, and the room left for it. owed: replies not sent yet.
+pub struct Seen {
+    pub id: u64, pub user: u64, pub addr: str, pub laddr: str, pub fd: i32, pub name: std.bytes.Bytes, pub library: std.bytes.Bytes, pub version: std.bytes.Bytes, pub born: u64, pub used: u64, pub last: u64,
+    pub proto: u64, pub db: u64, pub link: bool, pub inner: bool, pub local: bool, pub parked: u64, pub withheld: bool, pub closing: bool, pub reader: bool, pub kept: bool, pub still: bool,
+    pub held: u64, pub spare: u64, pub owed: u64, pub room: u64, pub weight: u64,
+    pub got: u64, pub sent: u64, pub reads: u64, pub runs: u64, pub batches: u64, pub piped: u64,
+}
+pub fn places(t: Net) -> u64 { t.slots.len() }
+pub fn id_of(t: Net, i: u64) -> u64 { t.slots[i].id }
+priv fn end_of(fd: i32, mine: bool, known: At, path: str) -> str needs { std.os.Libc } {
+    let a = no_address()
+    let z = std.os.SockLen { len: STORAGE }
+    let found = try { if mine { std.os.Libc.getsockname(fd,mut a,mut z)?; () } else { std.os.Libc.getpeername(fd,mut a,mut z)?; () }; true } catch { std.os.Errno { code: _ } => false }
+    let (at,port) = if found { read_address(a) } else { (known,0u64) }
+    end_text(at,port,path)
+}
+pub fn seen(t: Net, i: u64) -> Option<Seen> needs { std.os.Libc } {
+    if t.slots[i].fd < 0 || t.slots[i].role.making() { return Option.None }
+    Option.Some { value: Seen {
+        id: t.slots[i].id, user: t.slots[i].user, addr: end_of(t.slots[i].fd,false,t.slots[i].addr,t.path), laddr: end_of(t.slots[i].fd,true,t.slots[i].addr,t.path), local: t.slots[i].addr == At.Local, fd: t.slots[i].fd, name: t.slots[i].name.clone(), library: t.slots[i].library.clone(), version: t.slots[i].version.clone(), born: t.slots[i].born, used: t.slots[i].used, last: t.slots[i].last,
+        proto: t.slots[i].proto, db: t.slots[i].db, link: i == t.link && t.link != 0, inner: !t.slots[i].role.client(), parked: t.slots[i].parked, withheld: t.slots[i].withheld, closing: t.slots[i].phase != Phase.Open, reader: t.slots[i].marks&1 != 0, kept: t.slots[i].kept, still: t.slots[i].still,
+        got: t.slots[i].got, sent: t.slots[i].sent, reads: t.slots[i].reads, runs: t.slots[i].runs, batches: t.slots[i].batches, piped: t.slots[i].piped,
+        held: if i == t.cur { input(t).len() } else { t.slots[i].held.len() }, spare: t.slots[i].held.cap()-t.slots[i].held.len(), owed: pending(t.slots[i]), room: t.slots[i].out.cap(), weight: t.slots[i].held.cap()+t.slots[i].out.cap()+t.slots[i].name.cap()+t.slots[i].library.cap()+t.slots[i].version.cap()+(if t.slots[i].line == 0 { 0 } else { bcache.secure.weight(t.wall,t.slots[i].line) }),
+    } }
+}
+pub fn name(t: Net) -> [u8] { t.slots[t.cur].name.view_of() }
+pub fn set_name(mut t: Net, v: [u8]) {
+    let i = t.cur
+    t.slots[i].name=std.bytes.Bytes.with_capacity(v.len())
+    t.slots[i].name.push_bytes(v)
+}
+// Sends the replies in p and forgets the `used` bytes of input that they answer. CLOSE means a protocol error.
+pub fn reply(mut t: Net, used: u64, mut x: Parse, mut p: std.bytes.Bytes) needs { Mac, std.os.Libc } {
+    let i = t.cur
+    if used == CLOSE || !keep_ready(mut t,i,p.view_of()) { send_or_queue(mut t,i,mut p) }
+    if t.slots[i].fd < 0 { return }
+    // Commands before a protocol error already ran, so their replies go out before the close.
+    if used == CLOSE { give_up(mut t,i); return }
+    let len = if t.big { t.slots[i].held.len() } else { t.size }
+    t.slots[i].more=used < len && x.need == 0
+    t.slots[i].need=x.need
+    if t.big { t.slots[i].held.consume(used) } else if used < len { t.slots[i].held.push_bytes(t.buf.view_range(used,len)) }
+    let rest = len-used
+    let cap = t.slots[i].held.cap()
+    if rest == 0 {
+        if cap > 0 { t.slots[i].held=std.bytes.Bytes.new() }
+    } else if cap > 2*BUF && rest < cap/4 {
+        let fit=std.bytes.Bytes.with_capacity(rest)
+        fit.push_bytes(t.slots[i].held.view_of())
+        t.slots[i].held=move fit
+    }
+    if x.todo > 0 { std.mem.swap(mut x,mut t.slots[i].parse) } else if t.slots[i].parse.args.cap() > 0 { t.slots[i].parse=parse() }
+    weigh(mut t,i)
+}
+// What to add to ms() to get the time of day in milliseconds. The two clocks are read a moment apart
+// and drift slightly, so `base` is kept until it is over 100 ms off: deadlines then read back steadily.
+pub fn rebase(base: u64, wall: u64, now: u64) -> u64 {
+    let fresh: u64 = if wall > now { wall-now } else { 0 }
+    let off=if fresh > base { fresh-base } else { base-fresh }
+    if off > 100 { fresh } else { base }
+}

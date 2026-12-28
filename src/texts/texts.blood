@@ -1,0 +1,380 @@
+namespace bcache;
+
+/// What must hold for SET to write. `want`: where the operand of the condition is.
+@derive(Copy)
+priv enum Guard { Any, Absent, Present, Old { how: Condition, want: u64 } }
+/// The lifetime SET asks for. `at`: where the time is.
+@derive(Copy)
+priv enum Lifetime { Unsaid, Kept, Until { unit: TimeUnit, at: u64 } }
+priv struct SetAsk { guard: Guard, get: bool, life: Lifetime }
+
+priv fn set_ask(d: [u8], a: Vec<u64>, n: u64, mut out: std.bytes.Bytes) -> Option<SetAsk> {
+    let guard: Guard = .Any
+    let get = false
+    let keep = false
+    let time: Option<(TimeUnit, u64)> = .None
+    let j: u64 = 3
+    while j < n {
+        let o = arg(d, a, j)
+        if eq(o, "nx") && guard is .Any | .Absent { guard = .Absent }
+        else if eq(o, "xx") && guard is .Any | .Present { guard = .Present }
+        else if eq(o, "get") { get = true }
+        else if eq(o, "keepttl") && time is .None { keep = true }
+        else if !keep && j + 1 < n && time_option(o, j + 1, mut time) {
+            j += 1
+        }
+        else if j + 1 < n && condition_after(guard, o) is .Some(how) {
+            j += 1
+            guard = .Old { how, want: j }
+        }
+        else {
+            out.push_str(SYNTAX)
+            return .None
+        }
+        j += 1
+    }
+    let life: Lifetime = if keep { .Kept } else if time is .Some((unit, at)) { .Until { unit, at } } else { .Unsaid }
+    .Some(SetAsk { guard, get, life })
+}
+
+/// A condition may be given again with another operand, but not mixed with another condition, NX or XX.
+priv fn condition_after(guard: Guard, word: [u8]) -> Option<Condition> {
+    let .Some(how) = condition(word) else { return .None }
+    let fits = match guard {
+        .Any => true,
+        .Old { how: old, want: _ } => old == how,
+        .Absent => false,
+        .Present => false,
+    }
+    if fits { .Some(how) } else { .None }
+}
+
+/// Whether the old value meets the condition of a SET. .None when it has replied with an error instead. `mark`: where
+/// the old value starts in the reply, when GET has put it there.
+priv fn old_meets(how: Condition, want: [u8], i: u64, mark: u64, s: Keyspace, mut out: std.bytes.Bytes) -> Option<bool> {
+    if i == NONE { return .Some(how is .Differs | .OtherDigest) }
+    if untext(s, i, mut out) { return .None }
+    if by_digest(how) && want.len() != 16 { out.truncate(mark) } // one reply, not also the old value
+    if refuses_digest(how, want, mut out) { return .None }
+    .Some(fits_condition(how, value_of(s.cache, i), want))
+}
+
+/// Set a string after checking the requested lifetime, old value and existence conditions.
+priv fn set(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(ask) = set_ask(d, a, n, mut out) else { return }
+    let expiry: u64 = 0
+    if ask.life is .Until { unit, at } {
+        expiry = read_moment(s.k, "set", unit, arg(d, a, at), now, mut out)
+        if expiry == 0 { return }
+    }
+    let k = key(d, a, 1)
+    let i = live(mut s.k, k, now)
+    let mark = out.len()
+    if ask.get {
+        if untext(s.k, i, mut out) { return }
+        value(mut out, s, i)
+        if beyond(mut out, mark, s) { return }
+    }
+    let allowed = match ask.guard {
+        .Any => true,
+        .Absent => i == NONE,
+        .Present => i != NONE,
+        .Old { how, want } => {
+            let .Some(meets) = old_meets(how, arg(d, a, want), i, mark, s.k, mut out) else { return }
+            meets
+        }
+    }
+    if !allowed {
+        if !ask.get { nil(mut out, s.client.proto) }
+        return
+    }
+    let keep = ask.life is .Kept
+    if keep && i != NONE { expiry = date_of(s.k.cache,i) }
+    // A date in the past removes the key. One that is not there stays as it is, and a WATCH on it goes on.
+    if expiry != 0 && (expiry < now || (expiry == now && !keep)) && !s.k.applying {
+        s.k.tallies.lapsed += 1
+        if i != NONE { drop(mut s.k, k) }
+        if !ask.get { out.push_str("+OK\r\n") }
+        return
+    }
+    store_text_at(mut s.k, i, k, arg(d, a, 2), expiry, now, .Automatic)
+    if !ask.get { out.push_str("+OK\r\n") }
+}
+
+/// Read a string and apply the requested change to its expiry.
+priv fn getex(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let persist = false
+    let time: Option<(TimeUnit, u64)> = .None
+    let j: u64 = 2
+    while j < n {
+        let o = arg(d, a, j)
+        if eq(o, "persist") && time is .None { persist = true }
+        else if !persist && j + 1 < n && time_option(o, j + 1, mut time) {
+            j += 1
+        }
+        else {
+            out.push_str(SYNTAX)
+            return
+        }
+        j += 1
+    }
+    let i = live(mut s.k, key(d, a, 1), now)
+    if untext(s.k, i, mut out) { return }
+    if i != NONE && time is .Some((unit, at)) {
+        let expiry = read_moment(s.k, "getex", unit, arg(d, a, at), now, mut out)
+        if expiry == 0 { return }
+        expire_at(mut s.k, i, expiry)
+    }
+    if persist && expiry(s.k, i) != 0 { expire_at(mut s.k, i, 0) }
+    value(mut out, s, i)
+    if i != NONE && time is .Some(_) && expiry(s.k, i) <= now && !s.k.applying { drop_at(mut s.k, i) }
+}
+// What adding to a number led to.
+priv enum Bump { To { value: i64 }, Wrong, NotWhole, TooFar }
+
+/// The sum, or .None when it does not fit.
+priv fn sum(old: i64, by: i64) -> Option<i64> {
+    if (by < 0 && old < -9223372036854775807 - 1 - by) || (by > 0 && old > 9223372036854775807 - by) { .None } else { .Some(old + by) }
+}
+
+/// Increment a stored integer without changing its expiry.
+priv fn bump(mut s: Keyspace, k: [u8], by: i64, now: u64) -> Bump {
+    let i = live(mut s, k, now)
+    let old: i64 = 0
+    if i != NONE {
+        if kind(s, i) != TEXT { return .Wrong }
+        let .Some(v) = int(value_of(s.cache, i)) else { return .NotWhole }
+        old = v
+    }
+    let .Some(new) = sum(old, by) else { return .TooFar }
+    let shown = std.bytes.Bytes.with_capacity(20)
+    shown.push_i64(new)
+    if i == NONE { store(mut s, k, shown, 0, now) } else {
+        let before = entry_bytes(s.cache,i)
+        if i < s.cache.forms.len() { s.cache.forms[i] = .Automatic }
+        refill(mut s.cache, i, shown)
+        edited(mut s, i, before)
+    }
+    .To { value: new }
+}
+
+/// Reply with the new counter or the reason the increment failed.
+priv fn add(k: [u8], by: i64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    match bump(mut s, k, by, now) {
+        .To { value } => integer(mut out, value),
+        .Wrong => out.push_str(WRONGTYPE),
+        .NotWhole => out.push_str(NOT_INT),
+        .TooFar => out.push_str("-ERR increment or decrement would overflow\r\n"),
+    }
+}
+
+/// Writes v at offset `at` (or at the end when at is NONE), padding a gap with zero bytes.
+priv fn write(k: [u8], at: u64, v: [u8], mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let i = live(mut s, k, now)
+    if untext(s, i, mut out) { return }
+    let old: u64 = if i == NONE { 0 } else { value_of(s.cache, i).len() }
+    if v.len() == 0 && (i != NONE || at != NONE) {
+        // Redis counts an empty APPEND as a change to a watched key, and an empty SETRANGE as none.
+        if at == NONE { set_form(mut s.cache, i, .Raw); mark_at(mut s, i) }
+        count(mut out, old)
+        return
+    }
+    let from = if at == NONE { old } else { at }
+    if from > longest(s) || from + v.len() > longest(s) {
+        out.push_str(TOO_LONG)
+        return
+    }
+    let end = if from + v.len() > old { from + v.len() } else { old }
+    if i == NONE {
+        let data = std.bytes.Bytes.zeroed(from)
+        data.push_bytes(v)
+        store_text(mut s, k, data, 0, now, if at == NONE { .Automatic } else { .Raw })
+    } else {
+        let before = entry_bytes(s.cache,i)
+        set_form(mut s.cache, i, .Raw)
+        patch(mut s.cache, i, from, v)
+        edited(mut s, i, before)
+    }
+    count(mut out, end)
+}
+
+/// Read an inclusive range of bytes, counting negative offsets from the end.
+priv fn getrange(d: [u8], a: Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(x) = int(arg(d, a, 2)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    let .Some(y) = int(arg(d, a, 3)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    let i = live(mut s, key(d, a, 1), now)
+    if untext(s, i, mut out) { return }
+    if i == NONE || crossed_from_end(x, y) {
+        text(mut out, "")
+        return
+    }
+    let v = value_of(s.cache, i)
+    let .Some((from, to)) = clamped_range(x, y, v.len()) else {
+        text(mut out, "")
+        return
+    }
+    bulk(mut out, v[from..to])
+}
+
+/// Increment a string as a floating point number and return its new value.
+priv fn add_float(d: [u8], a: Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let k = key(d, a, 1)
+    let i = live(mut s, k, now)
+    if untext(s, i, mut out) { return }
+    let expiry: u64 = 0
+    let sum: f64 = 0.0
+    if i != NONE {
+        let .Some(v) = float(value_of(s.cache, i)) else {
+            out.push_str(NOT_FLOAT)
+            return
+        }
+        sum = v
+        expiry = date_of(s.cache,i)
+    }
+    let .Some(by) = float(arg(d, a, 2)) else {
+        out.push_str(NOT_FLOAT)
+        return
+    }
+    sum += by
+    if sum - sum != 0.0 {
+        out.push_str("-ERR increment would produce NaN or Infinity\r\n")
+        return
+    }
+    let v = float_text(sum)
+    store_text(mut s, k, v, expiry, now, .Decimal)
+    bulk(mut out, v)
+}
+
+/// Report each write before looking up the next key, which may itself lapse.
+priv fn notify_pair(mut s: State, key: [u8], was: u8, dated: bool) {
+    tell_put(mut s, key, was)
+    if dated { tell(mut s.k, TELL_GENERIC, "expire", key) }
+    tell(mut s.k, TELL_TEXT, "set", key)
+}
+
+/// Set several strings after validating the whole request.
+priv fn mset(d: [u8], a: Vec<u64>, n: u64, only_new: bool, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    // Check every NX condition before writing the batch.
+    if only_new {
+        let j: u64 = 1
+        while j < n {
+            if live(mut s.k, key(d, a, j), now) != NONE {
+                out.push_str(":0\r\n")
+                return
+            }
+            j += 2
+        }
+    }
+    let notices = !only_new && s.k.hears != 0 && !s.fx.replaying
+    let j: u64 = 1
+    while j < n {
+        let k = key(d, a, j)
+        let row = if only_new { NONE } else { live(mut s.k, k, now) }
+        let was = if notices && row != NONE { kind(s.k, row) } else { NO_KIND }
+        store(mut s.k, k, arg(d, a, j + 1), 0, now)
+        if notices { notify_pair(mut s, k, was, false) }
+        j += 2
+    }
+    out.push_str(if only_new { ":1\r\n" } else { "+OK\r\n" })
+}
+
+/// Report the length of a string in bytes.
+priv fn strlen(key: [u8], mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let row = live(mut k, key, now)
+    if untext(k, row, mut out) { return }
+    count(mut out, if row == NONE { 0 } else { value_of(k.cache, row).len() })
+}
+
+/// Read the signed increment for INCRBY or DECRBY.
+priv fn add_by(name: str, d: [u8], a: Vec<u64>, mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(by) = int(arg(d, a, 2)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    if name == "decrby" {
+        if by == i64.MIN {
+            out.push_str("-ERR decrement would overflow\r\n")
+            return
+        }
+        by = -by
+    }
+    add(key(d, a, 1), by, mut k, mut out, now)
+}
+
+/// Write a string at the requested byte offset.
+priv fn setrange(d: [u8], a: Vec<u64>, mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(at) = int(arg(d, a, 2)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    if at < 0 {
+        out.push_str("-ERR offset is out of range\r\n")
+        return
+    }
+    write(key(d, a, 1), at.to_u64(), arg(d, a, 3), mut k, mut out, now)
+}
+
+/// Store a value only when the key is absent.
+priv fn setnx(key: [u8], text: [u8], mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    if live(mut k, key, now) != NONE {
+        out.push_str(":0\r\n")
+        return
+    }
+    store(mut k, key, text, 0, now)
+    out.push_str(":1\r\n")
+}
+
+/// Store a string with a lifetime in seconds or milliseconds.
+priv fn setex(name: str, d: [u8], a: Vec<u64>, mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let unit = if name == "setex" { TimeUnit.Ex } else { TimeUnit.Px }
+    let due = read_moment(k, name, unit, arg(d, a, 2), now, mut out)
+    if due == 0 { return }
+    let target = key(d, a, 1)
+    if k.floor <= now && k.decides && !k.applying && !k.shows {
+        let row = seek(k.cache, target)
+        if row != NONE {
+            let old = expiry(k, row)
+            if old != 0 && old < now { lapse(mut k, row) }
+        }
+    }
+    store(mut k, target, arg(d, a, 3), due, now)
+    out.push_str("+OK\r\n")
+}
+
+/// Replies with the text at a key, and gives the key's row or NONE. `.None` when the reply is an error.
+priv fn reply_text(key: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) -> Option<u64> {
+    let row = live(mut s.k, key, now)
+    if untext(s.k, row, mut out) { return .None }
+    let mark = out.len()
+    value(mut out, s, row)
+    if beyond(mut out, mark, s) { .None } else { .Some(row) }
+}
+
+/// Replace a string and return its previous value.
+priv fn getset(key: [u8], text: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if reply_text(key, mut s, mut out, now) is .None { return }
+    store(mut s.k, key, text, 0, now)
+}
+
+/// Remove a string and return its previous value.
+priv fn getdel(key: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(row) = reply_text(key, mut s, mut out, now) else { return }
+    if row != NONE { drop(mut s.k, key) }
+}
+
+/// Return the strings in request order, limiting the size of the whole reply.
+priv fn mget(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let mark = out.len()
+    array(mut out, n - 1)
+    for j in 1..n {
+        let row = live(mut s.k, key(d, a, j), now)
+        if row != NONE && kind(s.k, row) != TEXT { nil(mut out, s.client.proto) } else { value(mut out, s, row) }
+        if huge(mut out, mark) { return }
+    }
+}

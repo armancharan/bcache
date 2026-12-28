@@ -1,0 +1,40 @@
+namespace bcache;
+
+// Items of packed lists: each comes back as it was given, from either end, and in one form only.
+
+test "items of a packed list come back as they were given" {
+    let given=std.Vec.new<std.Vec<u8>>()
+    for word in ["","0","7","-1","00","-0","+5","007","1.5","-","--1","12a","9223372036854775807","9223372036854775808","-9223372036854775808","-9223372036854775809","18446744073709551616"] { given.push(owned(std.bytes.of_str(word))) }
+    // Both sides of every width.
+    for i in 0..7 {
+        let edge=128i64<<(8*i).to_i64()
+        for x in [edge-1,edge,-edge,-edge-1] { let digits=no_digits(); given.push(owned(number_text(x,mut digits))) }
+    }
+    // Both sides of every length that changes a head or an end.
+    for n in [1u64,239,240,241,248,249,250,251,252,253,254,255,256,257,511,512,4000] { given.push(std.Vec.filled<u8>(n,120)) }
+    let flat=std.Vec.new<u8>()
+    let starts=std.Vec.new<u64>()
+    for v in given {
+        starts.push(flat.len())
+        let form=item_form(v)
+        push_item(mut flat,v,form)
+        assert flat.len() == starts[starts.len()-1]+form.size
+        assert form.size <= v.len()+6
+    }
+    let at=0u64
+    for i in 0..given.len() {
+        assert at == starts[i]
+        let digits=no_digits()
+        assert item_text(flat,at,mut digits) == given[i]
+        for j in 0..given.len() { assert is_item(flat,at,stored_item(given[j])) == (i == j) }
+        at=item_past(flat,at)
+    }
+    assert at == flat.len()
+    for i in 0..given.len() {
+        at -= item_before(flat,at)
+        assert at == starts[given.len()-1-i]
+    }
+    assert at == 0
+    assert item_form(b"1234567").size == 5
+    assert item_form(b"-9223372036854775808").size == 10
+}

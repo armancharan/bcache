@@ -1,0 +1,282 @@
+namespace bcache.compat;
+
+// Exercise growth, hash filtering, swap removal and reinsertion against real Redis.
+test "lookup growth and random replacements match Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p| -> () {
+            for batch in 0u64..200 {
+                let commands=std.Vec.new<str>()
+                for j in 0u64..100 { let i=batch*100+j; commands.push("SET lookup:${i} v${i}") }
+                compare(mut p,"fill",commands)?
+            }
+            let r=std.rand.seeded(7351)
+            for batch in 0u64..100 {
+                let commands=std.Vec.new<str>()
+                for j in 0u64..20 {
+                    let i=r.below(20000)
+                    commands.push("GET lookup:${i}")
+                    commands.push("GET missing:${i}")
+                    commands.push("SET lookup:${i} changed")
+                    commands.push("DEL lookup:${i}")
+                    commands.push("GET lookup:${i}")
+                    commands.push("SET lookup:${i} v${i}")
+                }
+                compare(mut p,"random",commands)?
+            }
+            compare(mut p,"count",["DBSIZE"])?
+        })?
+    }
+}
+
+test "owned process measurements cover Redis and bcache" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let redis=bcache.client.launch_redis("")?
+        defer bcache.client.stop(move redis)
+        let ours=bcache.client.launch(bcache.client.BCACHE.clone())?
+        defer bcache.client.stop(move ours)
+        for (port,pid) in [(redis.port,redis.pid),(ours.port,ours.pid)] {
+            bcache.client.loaded(port)?
+            let c=bcache.client.connect(port)?
+            let (memory,seconds)=bcache.client.spent(pid)?
+            assert 0u64 < memory
+            assert bcache.client.fill(mut c,200000)?
+            let (more,later)=bcache.client.spent(pid)?
+            assert memory < more
+            assert seconds < later
+            bcache.client.close(c)
+        }
+    }
+}
+
+// Items up to 8 KB share blocks and longer ones stand alone, so these lie on both sides of that bound.
+test "list block boundaries mutations moves and blocked delivery match Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            both(proto,|mut p| -> () {
+                let looks=["LLEN blocks","LRANGE blocks 0 -1","LINDEX blocks 0","LINDEX blocks -1","LINDEX blocks 3","LRANGE blocks 2 6"]
+                let r=std.rand.seeded(8192+proto)
+                for n in [0u64,1,253,254,255,4083,4084,4095,4096,8170,8180,8189,8190,8191,8192,8193,20000] {
+                    let x=if n == 0 { "''" } else { std.text.repeat("j",n) }
+                    let commands=std.Vec.new<str>()
+                    for one in ["RPUSH blocks a ${x} b ${x} c","LPUSH blocks ${x} d ${x}","LSET blocks 1 ${x}","LSET blocks 2 short","LINSERT blocks BEFORE b ${x}",
+                        "LINSERT blocks AFTER c ${x}","LPOS blocks ${x} RANK -1","LPOS blocks ${x} COUNT 0","LREM blocks 1 ${x}","LREM blocks -1 ${x}","LMOVE blocks blocks LEFT RIGHT",
+                        "LMOVE blocks other RIGHT LEFT","RPOPLPUSH other blocks","LPUSHX blocks e","RPUSHX blocks f"] { commands.push(one.clone()) }
+                    for one in looks { commands.push(one.clone()) }
+                    compare(mut p,"list edits",commands)?
+                }
+                compare(mut p,"list ends",["LTRIM blocks 5 -6","LRANGE blocks 0 -1","LPOP blocks 7","RPOP blocks 7","LRANGE blocks 0 -1","DEL blocks other","LLEN blocks"])?
+                // Many small items cross several blocks, and every edit falls somewhere within them.
+                for batch in 0u64..8 {
+                    let line="RPUSH blocks"
+                    for i in 0u64..120 { std.text.push(mut line," ${batch*120+i}-${std.text.repeat("v",r.below(60))}") }
+                    compare(mut p,"list fill",[line])?
+                }
+                for step in 0u64..300 {
+                    let at=r.below(960)
+                    let one=match r.below(9) {
+                        0 => "LSET blocks ${at} ${std.text.repeat("w",r.below(300))}"
+                        1 => "LINSERT blocks BEFORE ${at}- none"
+                        2 => "LPUSH blocks l${step}"
+                        3 => "RPUSH blocks r${step}"
+                        4 => "LPOP blocks ${r.below(4)}"
+                        5 => "RPOP blocks ${r.below(4)}"
+                        6 => "LREM blocks 0 l${r.below(step+1)}"
+                        7 => "LMOVE blocks blocks RIGHT LEFT"
+                        _ => "LRANGE blocks ${at} ${at+5}"
+                    }
+                    compare(mut p,"list mix",[one,"LLEN blocks","LINDEX blocks ${at}"])?
+                }
+                compare(mut p,"list whole",["LRANGE blocks 0 -1","LTRIM blocks 100 200","LRANGE blocks 0 -1","RENAME blocks moved","LRANGE moved 0 -1","DEL moved"])?
+                // Someone who waits gets a short item and a long one, straight from the push.
+                let waits=Pair { ports: p.ports, ours: bcache.client.connect(p.ports.0)?, theirs: bcache.client.connect(p.ports.1)?, compared: 0, differ: std.Vec.new() }
+                for n in [3u64,8191,8193,20000] {
+                    let ask=bcache.client.frame("BLPOP late 5")
+                    bcache.client.send(waits.ours,ask.view_of())?; bcache.client.send(waits.theirs,ask.view_of())?
+                    std.sys.Clock.sleep(std.time.millis(30))
+                    compare(mut p,"list delivery",["RPUSH late ${std.text.repeat("z",n)} second","LRANGE late 0 -1","DEL late"])?
+                    let x=bcache.client.read(mut waits.ours)?
+                    let y=bcache.client.read(mut waits.theirs)?
+                    assert bcache.client.show(x.view_of()) == bcache.client.show(y.view_of())
+                }
+                bcache.client.close(waits.ours); bcache.client.close(waits.theirs)
+            })?
+        }
+    }
+}
+
+test "keys above the old million key ceiling match Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p| -> () {
+            assert bcache.client.fill(mut p.ours,1048576)?
+            assert bcache.client.fill(mut p.theirs,1048576)?
+            compare(mut p,"beyond old ceiling",["SET beyond value","GET beyond","INCR counter","APPEND tail x",
+                "MSET n0 changed fresh v","GET n0","LPUSH newlist a","HSET newhash f v","SADD newset m other",
+                "ZADD newzset 1 m","XADD newstream 1-0 f v","DBSIZE","GET fresh","LLEN newlist","HLEN newhash","SMOVE newset movedset m","SCARD newset","SCARD movedset","SINTERSTORE inter newset"])?
+        })?
+    }
+}
+
+test "ranking score bytes and dense row removals match Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            both(proto,|mut p| -> () {
+                for batch in 0u64..20 {
+                    let commands=std.Vec.new<str>()
+                    for j in 0u64..64 {
+                        let i=batch*64+j
+                        let score=(i%31).to_i64()-15
+                        commands.push("ZADD a7 ${score} m:${i}")
+                    }
+                    compare(mut p,"rank fill",commands)?
+                }
+                for batch in 0u64..16 {
+                    let commands=std.Vec.new<str>()
+                    for j in 0u64..16 {
+                        let i=(batch*16+j)*37%1280
+                        for cmd in ["ZADD a7 CH ${i} m:${i}","ZINCRBY a7 0.125 m:${i}","ZSCORE a7 m:${i}",
+                            "ZRANK a7 m:${i}","ZREM a7 m:${i}","ZADD a7 -0 m:${i}"] { commands.push(cmd.clone()) }
+                    }
+                    compare(mut p,"rank swap removal",commands)?
+                }
+                compare(mut p,"score and range rebuild",["ZADD a7 inf plus -inf minus 9007199254740991 exact",
+                    "ZRANGE a7 0 -1 WITHSCORES","ZREMRANGEBYRANK a7 100 1100","ZRANGE a7 0 -1 WITHSCORES",
+                    "ZPOPMIN a7 17","ZPOPMAX a7 17","ZCARD a7"])?
+                compare(mut p,"rank scan",["ZSCAN a7 0 COUNT 1000000"])?
+                compare(mut p,"empty and reuse",["ZREMRANGEBYRANK a7 0 -1","ZSCORE a7 absent","ZADD a7 2 restarted","ZRANGE a7 0 -1 WITHSCORES","DBSIZE"])?
+            })?
+        }
+    }
+}
+
+// Names share blocks of 32 KB, which are packed again when half of one is gone. A longer name has a block to itself.
+test "shared ranking name blocks compact and reuse against Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            both(proto,|mut p| -> () {
+                let long=std.text.repeat("n",300)
+                for round in 0u64..2 {
+                    for batch in 0u64..20 {
+                        let line="ZADD pool"
+                        for j in 0u64..50 { let i=batch*50+j; std.text.push(mut line," ${i*7%113} ${i}:${long}") }
+                        compare(mut p,"names fill",[line])?
+                    }
+                    let huge=std.text.repeat("h",40000)
+                    compare(mut p,"odd names",["ZADD pool 5 '' 6 ${huge}","ZSCORE pool ''","ZSCORE pool ${huge}","ZRANK pool ${huge}"])?
+                    // Two of every three go, from the front of each block to its end, so that blocks are packed while in use.
+                    for batch in 0u64..20 {
+                        let commands=std.Vec.new<str>()
+                        for j in 0u64..50 {
+                            let i=batch*50+j
+                            if i%3 != 0 { commands.push("ZREM pool ${i}:${long}") }
+                            if i%9 == 0 { commands.push("ZADD pool ${i%17} ${i}:${long}") }
+                            if i%10 == 0 { commands.push("ZSCORE pool ${i/2}:${long}"); commands.push("ZRANK pool ${i/2}:${long}") }
+                        }
+                        compare(mut p,"names removed",commands)?
+                    }
+                    compare(mut p,"names left",["ZCARD pool","ZRANGE pool 0 -1 WITHSCORES","ZSCAN pool 0 COUNT 1000000","ZREM pool ${huge} ''","ZADD pool 1 back 2 ${huge}","ZRANGE pool 0 -1"])?
+                    compare(mut p,"names cleared",["ZREMRANGEBYRANK pool 0 -1","EXISTS pool","ZADD pool 1 again","ZRANGE pool 0 -1 WITHSCORES","DEL pool"])?
+                }
+            })?
+        }
+    }
+}
+
+// Every name one full walk gives, once each, from both servers.
+fn growth_compare_scan(mut p: Pair, step: str, pairs: bool, most: u64) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let ours=growth_walk(mut p.ours,step,pairs)?
+    let theirs=growth_walk(mut p.theirs,step,pairs)?
+    assert ours.len() == most
+    assert theirs.len() == most
+    for i in 0..most { if ours[i] != theirs[i] { assert ours[i] == theirs[i] } }
+    p.compared=p.compared+1
+}
+fn growth_walk(mut c: bcache.client.Client, step: str, pairs: bool) -> std.Vec<str> needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let all=std.Vec.new<str>()
+    let at="0"
+    loop {
+        // The reply is a cursor and then the names, each on a line of its own after its length.
+        let lines=std.text.split(bcache.client.ask(mut c,std.text.replace(step,"@",at))?,"\r\n")
+        at=lines[2].clone()
+        let i=5u64
+        while i < lines.len() { all.push(lines[i].clone()); i=i+(if pairs { 4 } else { 2 }) }
+        if at == "0" { break }
+    }
+    all.sort()
+    let once=std.Vec.new<str>()
+    for one in all { if once.len() == 0 || once[once.len()-1] != one { once.push(one.clone()) } }
+    once
+}
+
+test "growth boundaries preserve scans edits and saved recovery against Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir=std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+        let redis=bcache.client.launch("${bcache.client.REDIS} \"${dir}\"")?
+        defer bcache.client.stop(move redis)
+        bcache.client.ready(redis.port)?
+        for phase in 0u64..2 {
+            bcache.client.served_with("BC_SAVE=${dir}/log BC_SYNC=always",|port: u64| -> () {
+                let p=Pair { ports: (port,redis.port), ours: bcache.client.connect(port)?, theirs: bcache.client.connect(redis.port)?, compared: 0, differ: std.Vec.new() }
+                if phase == 0 {
+                    let done=0u64
+                    for stop in [7u64,13,25,49,97,193,385,769,1537,3073,6145,49153,98305] {
+                        while done < stop {
+                            let end=if done+500 < stop { done+500 } else { stop }
+                            let commands=std.Vec.new<str>()
+                            for i in done..end { commands.push("SET growth:${i} v"); commands.push("HSET growth:hash f:${i} ${i}") }
+                            compare(mut p,"growth fill",commands)?
+                            done=end
+                        }
+                        if stop == 6145 || stop == 98305 { compare(mut p,"rewrite during growth",["BGREWRITEAOF"])? }
+                        let commands=std.Vec.new<str>()
+                        for j in 0u64..5 {
+                            let i=j%stop
+                            for cmd in ["GET growth:${i}","GET absent:${i}","RENAME growth:${i} growth:temporary",
+                                "RENAME growth:temporary growth:${i}","DEL growth:${i}","SET growth:${i} v",
+                                "HDEL growth:hash f:${i}","HSET growth:hash f:${i} ${i}"] { commands.push(cmd.clone()) }
+                        }
+                        compare(mut p,"edits at growth boundary",commands)?
+                        growth_compare_scan(mut p,"SCAN @ COUNT 1000",false,stop+1)?
+                        growth_compare_scan(mut p,"HSCAN growth:hash @ COUNT 1000",true,stop)?
+                    }
+                    compare(mut p,"immediate expiry",["SET growth:expired v PXAT 1","GET growth:expired"])?
+                } else {
+                    compare(mut p,"saved recovery",["DBSIZE","HLEN growth:hash","MGET growth:0 growth:6144 growth:98304 absent growth:expired","HMGET growth:hash f:0 f:98304 absent"])?
+                    growth_compare_scan(mut p,"SCAN @ COUNT 1000",false,98306)?
+                    growth_compare_scan(mut p,"HSCAN growth:hash @ COUNT 1000",true,98305)?
+                }
+                bcache.client.close(p.ours)
+                bcache.client.close(p.theirs)
+                assert p.compared > 0
+                let found=if p.differ.len() == 0 { "no differences" } else { "${p.differ.len()} differences, first ${p.differ[0]}" }
+                assert found == "no differences"
+            })?
+        }
+    }
+}
+
+// Hashes stay packed up to 256 fields, twice as far as sets and sorted sets do.
+test "independent hash packing boundaries preserve edits and protocol replies" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            both(proto,|mut p| -> () {
+                for size in [1u64,20,31,32,40] {
+                    let done=0u64
+                    for stop in [127u64,128,129,200,255,256,257,300] {
+                        let commands=std.Vec.new<str>()
+                        for i in done..stop { commands.push("HSET packedhash f${i} ${std.text.repeat("v",size)}") }
+                        done=stop
+                        for one in ["HLEN packedhash","HSET packedhash f0 w","HMGET packedhash f0 f3 absent","HSET packedhash f${stop-1} ''","HGET packedhash f${stop-1}",
+                            "HSET packedhash f${stop/2} ${std.text.repeat("x",size*3)}","HGETALL packedhash","HDEL packedhash f1 f${stop-1}","HSET packedhash f1 1","HINCRBY packedhash f1 41",
+                            "HINCRBYFLOAT packedhash f1 0.5","HSET packedhash f${stop-1} back","HSETNX packedhash f${stop-1} no","HSTRLEN packedhash f${stop/2}",
+                            "MULTI","HSET packedhash f2 tx","HGET packedhash f2","EXEC","WATCH packedhash","HSET packedhash f2 seen","MULTI","HGET packedhash f2","EXEC","HINCRBY packedhash f2 1"] { commands.push(one.clone()) }
+                        compare(mut p,"hash boundary edits",commands)?
+                        growth_compare_scan(mut p,"HSCAN packedhash @ COUNT 100",true,stop)?
+                    }
+                    compare(mut p,"hash whole",["HSET packedhash long ${std.text.repeat("l",9000)}","HSTRLEN packedhash long","HDEL packedhash long","HLEN packedhash",
+                        "RENAME packedhash movedhash","HGETALL movedhash","DEL movedhash","EXISTS movedhash",
+                        "HSET packedhash a 1","PEXPIREAT packedhash 1","HGETALL packedhash","GET movedhash","DBSIZE"])?
+                }
+            })?
+        }
+    }
+}

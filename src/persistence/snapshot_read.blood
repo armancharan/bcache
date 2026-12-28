@@ -1,0 +1,1016 @@
+namespace bcache;
+
+// Reads values in the format of Redis snapshots, and turns each into the commands that make it, like those in the log.
+// Every version that Redis has written so far is read. What a key holds must be complete in the bytes at hand: when they
+// end too soon, `short` says so, and the caller comes back with more. Whatever is damaged sets `bad`, and
+// after either of these every read gives nothing, so loops end by themselves.
+priv struct Cur { priv at: u64, priv short: bool, priv bad: bool, priv ver: u64, priv lacks: str }
+// Words side by side, the i-th from ends[2i] to ends[2i+1], as `arg` takes them.
+priv struct Words { priv text: std.bytes.Bytes, priv ends: std.Vec<u64> }
+// When consumers were last seen and active, which the log does not hold.
+priv struct Seen { priv group: std.Vec<u8>, priv user: std.Vec<u8>, priv seen: i64, priv active: i64 }
+// count: how many members there must be, or NONE when it does not matter.
+// packs: how many packed values there were that Redis would check.
+// vectors, bitmaps: a vector set or a compressed bitmap, which is taken as a whole.
+priv struct Made { priv out: std.bytes.Bytes, priv count: u64, priv seen: std.Vec<Seen>, priv vectors: std.Vec<VectorSet>, priv bitmaps: std.Vec<Bitmap>, priv added: u64, priv repeats: u64, priv packs: u64 }
+// The field names that hashes in one file share, by number.
+priv struct Shapes { priv places: std.SecureMap<u64, u64>, priv names: std.Vec<Words> }
+
+priv const SNAP_VERSION: u64 = 17 // the newest that is read
+// How a value is written, by the numbers of Redis. Some of them only older versions wrote.
+priv const T_STRING: u64 = 0
+priv const T_LIST: u64 = 1
+priv const T_SET: u64 = 2
+priv const T_ZSET_TEXT: u64 = 3 // with scores as text
+priv const T_HASH: u64 = 4
+priv const T_ZSET: u64 = 5
+priv const T_MODULE_FIRST: u64 = 6
+priv const T_MODULE: u64 = 7
+priv const T_HASH_ZIPMAP: u64 = 9
+priv const T_LIST_ZIPLIST: u64 = 10
+priv const T_SET_INTSET: u64 = 11
+priv const T_ZSET_ZIPLIST: u64 = 12
+priv const T_HASH_ZIPLIST: u64 = 13
+priv const T_LIST_ZIPLISTS: u64 = 14
+priv const T_STREAM_FIRST: u64 = 15
+priv const T_HASH_LISTPACK: u64 = 16
+priv const T_ZSET_LISTPACK: u64 = 17
+priv const T_LIST_LISTPACKS: u64 = 18
+priv const T_STREAM_COUNTED: u64 = 19 // and with the number of entries ever added
+priv const T_SET_LISTPACK: u64 = 20
+priv const T_STREAM: u64 = 21
+priv const T_HASH_DATED_FIRST: u64 = 22
+priv const T_HASH_DATED_LISTPACK_FIRST: u64 = 23
+priv const T_HASH_DATED: u64 = 24
+priv const T_HASH_DATED_LISTPACK: u64 = 25
+priv const T_STREAM_MAKERS: u64 = 26 // and with what producers sent lately
+priv const T_STREAM_ONCE: u64 = 27
+priv const T_ARRAY: u64 = 28
+// Hashes that share their field names. The names stand before the values or are known by a number; the values stand in a listpack or one by one.
+priv const T_HASH_NAMES_LISTPACK: u64 = 29
+priv const T_HASH_SHAPE_LISTPACK: u64 = 30
+priv const T_HASH_NAMES: u64 = 31
+priv const T_HASH_SHAPE: u64 = 32
+priv const T_BITMAP: u64 = 33
+priv const T_SET_DATED_LISTPACK: u64 = 34
+priv const T_SET_DATED: u64 = 35
+
+priv fn new_cur(ver: u64) -> Cur { Cur { at: 0, short: false, bad: false, ver, lacks: "" } }
+priv fn stopped(c: Cur) -> bool { c.short || c.bad }
+priv fn spoiled(mut c: Cur) { if !c.short { c.bad=true } }
+priv fn lacking(mut c: Cur, what: str) { if !stopped(c) { c.lacks=what.clone(); c.bad=true } }
+priv fn no_words() -> Words { Words { text: std.bytes.Bytes.new(), ends: std.Vec.new<u64>() } }
+priv fn add_word(mut w: Words, v: [u8]) { put_word(mut w.text,mut w.ends,v) }
+priv fn count_words(w: Words) -> u64 { w.ends.len()/2 }
+priv fn word_at(w: Words, i: u64) -> [u8] from { w } { w.text.view_range(w.ends[2*i],w.ends[2*i+1]) }
+priv fn add_number(mut w: Words, v: i64) { let t=std.bytes.Bytes.with_capacity(20); t.push_i64(v); add_word(mut w,t.view_of()) }
+
+// ---- numbers and text
+
+// The next n bytes, as the place where they start. NONE when they are not there.
+priv fn skip_bytes(d: [u8], mut c: Cur, n: u64) -> u64 {
+    if stopped(c) { return NONE }
+    if n > d.len()-c.at { c.short=true; return NONE }
+    let at=c.at
+    c.at=at+n
+    at
+}
+priv fn one(d: [u8], mut c: Cur) -> u64 { let at=skip_bytes(d,mut c,1); if at == NONE { 0 } else { d[at].to_u64() } }
+priv fn little(d: [u8], at: u64, n: u64) -> u64 { let x=0u64; let i=n; while i > 0 { i -= 1; x=x<<8|d[at+i].to_u64() }; x }
+priv fn big_end(d: [u8], at: u64, n: u64) -> u64 { let x=0u64; for i in 0..n { x=x<<8|d[at+i].to_u64() }; x }
+// The low n bytes of x as a number with a sign.
+priv fn signed(x: u64, n: u64) -> i64 {
+    let half: u64 = 1<<(8*n-1)
+    if x < half { return x.to_i64() }
+    // Counted down from -1, so that the least number fits too.
+    let rest=if n == 8 { NONE-x } else { (half<<1)-1-x }
+    -1-rest.to_i64()
+}
+priv fn eight_bytes(d: [u8], mut c: Cur) -> u64 { let at=skip_bytes(d,mut c,8); if at == NONE { 0 } else { little(d,at,8) } }
+// A length, or, with the top two bits set, how the text that follows is written: `special` then, and the number of the way.
+@derive(Copy)
+priv struct Len { v: u64, special: bool }
+priv fn len_or_way(d: [u8], mut c: Cur) -> Len {
+    let b=one(d,mut c)
+    if stopped(c) { return Len { v: 0, special: false } }
+    if b < 64 { return Len { v: b, special: false } }
+    if b < 128 { let low=one(d,mut c); return Len { v: (b&63)*256+low, special: false } }
+    if b >= 192 { return Len { v: b&63, special: true } }
+    if b == 128 { let at=skip_bytes(d,mut c,4); return Len { v: if at == NONE { 0 } else { big_end(d,at,4) }, special: false } }
+    if b == 129 { let at=skip_bytes(d,mut c,8); return Len { v: if at == NONE { 0 } else { big_end(d,at,8) }, special: false } }
+    spoiled(mut c)
+    Len { v: 0, special: false }
+}
+priv fn len_of(d: [u8], mut c: Cur) -> u64 { let l=len_or_way(d,mut c); if l.special { spoiled(mut c); return 0 }; l.v }
+// Text, also when it is written as a number or compressed.
+priv fn text_of(d: [u8], mut c: Cur) -> std.Vec<u8> {
+    let none=std.Vec.new<u8>()
+    let l=len_or_way(d,mut c)
+    if stopped(c) { return none }
+    if !l.special {
+        if l.v > MAX_VALUE { spoiled(mut c); return none }
+        let at=skip_bytes(d,mut c,l.v)
+        return if at == NONE { none } else { owned(d[at..at+l.v]) }
+    }
+    if l.v < 3 {
+        let n: u64 = 1<<l.v
+        let at=skip_bytes(d,mut c,n)
+        if at == NONE { return none }
+        let t=std.bytes.Bytes.with_capacity(12)
+        t.push_i64(signed(little(d,at,n),n))
+        return owned(t.view_of())
+    }
+    if l.v != 3 { spoiled(mut c); return none }
+    let packed=len_of(d,mut c)
+    let whole=len_of(d,mut c)
+    if !stopped(c) && (packed > MAX_VALUE || whole > MAX_VALUE) { spoiled(mut c) }
+    let at=skip_bytes(d,mut c,packed)
+    if at == NONE { return none }
+    let .Some(v) = unpacked(d[at..at+packed],whole) else { spoiled(mut c); return none }
+    move v
+}
+// LZF: a byte below 32 is followed by one more plain bytes than it says, any other says how far back to copy from.
+priv fn unpacked(d: [u8], whole: u64) -> Option<std.Vec<u8>> {
+    let v=std.Vec.with_capacity<u8>(if whole < 32*d.len() { whole } else { 32*d.len() })
+    let i=0u64
+    while i < d.len() {
+        let b=d[i].to_u64()
+        i += 1
+        if b < 32 {
+            if i+b+1 > d.len() || v.len()+b+1 > whole { return .None }
+            v.push_bytes(d[i..i+b+1])
+            i=i+b+1
+            continue
+        }
+        let n=b>>5
+        if n == 7 { if i >= d.len() { return .None }; n += d[i].to_u64(); i += 1 }
+        if i >= d.len() { return .None }
+        let back=(b&31)*256+d[i].to_u64()+1
+        i += 1
+        n += 2
+        if back > v.len() || v.len()+n > whole { return .None }
+        let from=v.len()-back
+        for k in 0..n { let x=v[from+k]; v.push(x) }
+    }
+    if v.len() != whole { return .None }
+    .Some(move v)
+}
+
+// ---- packed collections. Each takes the words apart, and answers false for what is damaged.
+
+/// How an entry of a listpack starts, by its first byte.
+priv enum PackHead {
+    /// A number below 128, which is the byte itself.
+    Small,
+    /// Text, whose length is in the first `head` bytes.
+    Text { head: u64 },
+    /// A signed number of thirteen bits.
+    Short,
+    /// A signed number in the `bytes` bytes that follow.
+    Number { bytes: u64 }
+}
+
+priv fn pack_head(b: u64) -> Option<PackHead> {
+    if b < 128 { return .Some(.Small) }
+    if b < 192 { return .Some(.Text { head: 1 }) }
+    if b < 224 { return .Some(.Short) }
+    if b < 240 { return .Some(.Text { head: 2 }) }
+    if b == 240 { return .Some(.Text { head: 5 }) }
+    if b == 241 { return .Some(.Number { bytes: 2 }) }
+    if b == 242 { return .Some(.Number { bytes: 3 }) }
+    if b == 243 { return .Some(.Number { bytes: 4 }) }
+    if b == 244 { return .Some(.Number { bytes: 8 }) }
+    .None
+}
+
+/// The size of the length that follows an entry of `took` bytes, when it is there at `at` and right.
+priv fn back_fits(d: [u8], at: u64, took: u64, last: u64) -> Option<u64> {
+    // Redis 8.8 to 8.10 wrote the largest of each width one byte shorter.
+    let back=if took <= 127 { 1u64 } else if took < 16383 { 2 } else if took < 2097151 { 3 } else if took < 268435455 { 4 } else { 5 }
+    if (took == 16383 || took == 2097151 || took == 268435455) && at < last && d[at] == 127 { back -= 1 }
+    if back > last-at { return .None }
+    let size=0u64
+    for i in 0..back {
+        let x=d[at+i].to_u64()
+        if (x > 127) != (i > 0) { return .None }
+        size=size<<7|(x&127)
+    }
+    if size != took { return .None }
+    .Some(back)
+}
+
+priv fn from_listpack(d: [u8], mut w: Words) -> bool {
+    if d.len() < 7 || little(d,0,4) != d.len() || d[d.len()-1] != 255 { return false }
+    let last=d.len()-1
+    let at=6u64
+    let n=0u64
+    while at < last {
+        let b=d[at].to_u64()
+        let .Some(start) = pack_head(b) else { return false }
+        let head=match start {
+            .Small => 1u64,
+            .Text { head } => head,
+            .Short => 2,
+            .Number { bytes } => 1+bytes,
+        }
+        if head > last-at { return false }
+        let more=0u64
+        match start {
+            .Small => add_number(mut w,b.to_i64()),
+            .Text { head } => {
+                more=if head == 1 { b&63 } else if head == 2 { (b&15)*256+d[at+1].to_u64() } else { little(d,at+1,4) }
+                if more > last-at-head { return false }
+                add_word(mut w,d[at+head..at+head+more])
+            }
+            .Short => {
+                let x=(b&31)*256+d[at+1].to_u64()
+                add_number(mut w,if x < 4096 { x.to_i64() } else { x.to_i64()-8192 })
+            }
+            .Number { bytes } => add_number(mut w,signed(little(d,at+1,bytes),bytes)),
+        }
+        let took=head+more
+        at += took
+        // The entry's own size follows it.
+        let .Some(back) = back_fits(d,at,took,last) else { return false }
+        at += back
+        n += 1
+    }
+    let told=little(d,4,2)
+    told == 65535 || told == n
+}
+
+/// How an entry of a ziplist starts, after the size of the one before.
+priv enum ZipHead {
+    /// Text, whose length is in the first `head` bytes.
+    Text { head: u64 },
+    /// A signed number in the `bytes` bytes that follow.
+    Number { bytes: u64 },
+    /// A number from 0 to 12, which is in the byte itself.
+    Tiny
+}
+
+priv fn zip_head(b: u64) -> Option<ZipHead> {
+    if b < 64 { return .Some(.Text { head: 1 }) }
+    if b < 128 { return .Some(.Text { head: 2 }) }
+    if b == 128 { return .Some(.Text { head: 5 }) }
+    if b == 192 { return .Some(.Number { bytes: 2 }) }
+    if b == 208 { return .Some(.Number { bytes: 4 }) }
+    if b == 224 { return .Some(.Number { bytes: 8 }) }
+    if b == 240 { return .Some(.Number { bytes: 3 }) }
+    if b == 254 { return .Some(.Number { bytes: 1 }) }
+    if b > 240 && b < 254 { return .Some(.Tiny) }
+    .None
+}
+
+priv fn from_ziplist(d: [u8], mut w: Words) -> bool {
+    if d.len() < 11 || little(d,0,4) != d.len() || d[d.len()-1] != 255 { return false }
+    let last=d.len()-1
+    let at=10u64
+    let n=0u64
+    let before=0u64 // the size of the entry before, which each one starts with
+    while at < last {
+        let start=at
+        at=at+if d[at] == 254 { 5 } else { 1 }
+        if at >= last || before != (if d[start] == 254 { little(d,start+1,4) } else { d[start].to_u64() }) { return false }
+        let b=d[at].to_u64()
+        let .Some(entry) = zip_head(b) else { return false }
+        let head=match entry {
+            .Text { head } => head,
+            .Number { bytes } => 1+bytes,
+            .Tiny => 1,
+        }
+        if head > last-at { return false }
+        let more=0u64
+        match entry {
+            .Text { head } => {
+                more=if head == 1 { b } else if head == 2 { (b&63)*256+d[at+1].to_u64() } else { big_end(d,at+1,4) }
+                if more > last-at-head { return false }
+                add_word(mut w,d[at+head..at+head+more])
+            }
+            .Number { bytes } => add_number(mut w,signed(little(d,at+1,bytes),bytes)),
+            .Tiny => add_number(mut w,b.to_i64()-241),
+        }
+        at=at+head+more
+        before=at-start
+        n += 1
+    }
+    if little(d,4,4) != last-before { return false }
+    let told=little(d,8,2)
+    told == 65535 || told == n
+}
+priv fn from_intset(d: [u8], mut w: Words) -> bool {
+    if d.len() < 8 { return false }
+    let each=little(d,0,4)
+    let n=little(d,4,4)
+    if (each != 2 && each != 4 && each != 8) || d.len()-8 != n*each { return false }
+    for i in 0..n { add_number(mut w,signed(little(d,8+i*each,each),each)) }
+    true
+}
+priv fn from_zipmap(d: [u8], mut w: Words) -> bool {
+    if d.len() < 2 || d[d.len()-1] != 255 { return false }
+    let last=d.len()-1
+    let at=1u64
+    while at < last {
+        for part in 0u64..2 {
+            if at >= last || d[at] == 255 { return false }
+            let n=d[at].to_u64()
+            at += 1
+            if n == 254 { if last-at < 4 { return false }; n=little(d,at,4); at += 4 }
+            let spare=0u64
+            if part == 1 { if at >= last { return false }; spare=d[at].to_u64(); at += 1 }
+            if n > last-at || spare > last-at-n { return false }
+            add_word(mut w,d[at..at+n])
+            at=at+n+spare
+        }
+    }
+    true
+}
+
+// ---- commands
+
+// The words from `from` on as commands on one key, with whole groups of `unit` words in each.
+priv fn told(mut m: Made, verb: str, key: [u8], w: Words, unit: u64) {
+    let n=count_words(w)
+    let at=0u64
+    m.count=n/unit
+    while at < n {
+        let end=if n-at > GROUP*unit { at+GROUP*unit } else { n }
+        array(mut m.out,2+end-at); word(mut m.out,verb); bulk(mut m.out,key)
+        for i in at..end { bulk(mut m.out,word_at(w,i)) }
+        at=end
+    }
+}
+priv fn field_due(mut m: Made, set: bool, key: [u8], name: [u8], date: u64) {
+    array(mut m.out,6); word(mut m.out,if set { "SPEXPIREAT" } else { "HPEXPIREAT" }); bulk(mut m.out,key); x_int(mut m.out,date.to_i64())
+    word(mut m.out,if set { "MEMBERS" } else { "FIELDS" }); word(mut m.out,"1"); bulk(mut m.out,name)
+}
+priv fn new_made() -> Made { Made { out: std.bytes.Bytes.new(), count: NONE, seen: std.Vec.new<Seen>(), vectors: std.Vec.new<VectorSet>(), bitmaps: std.Vec.new<Bitmap>(), added: 0, repeats: 0, packs: 0 } }
+
+// Reads one value. sort: how it is written. shapes: what the file said about hashes that share their field names.
+priv fn read_value(d: [u8], mut c: Cur, sort: u64, key: [u8], shapes: Shapes, mut m: Made) {
+    match sort {
+        T_STRING => { let v=text_of(d,mut c); if !stopped(c) { array(mut m.out,3); word(mut m.out,"SET"); bulk(mut m.out,key); bulk(mut m.out,v) } }
+        T_LIST => read_plain(d,mut c,"RPUSH",key,1,mut m),
+        T_LIST_ZIPLIST => read_packed(d,mut c,.Ziplist,"RPUSH",key,1,mut m),
+        T_LIST_ZIPLISTS => read_packs(d,mut c,.Ziplist,key,mut m),
+        T_LIST_LISTPACKS => read_packs(d,mut c,.Listpack,key,mut m),
+        T_SET => read_plain(d,mut c,"SADD",key,1,mut m),
+        T_SET_INTSET => read_packed(d,mut c,.Intset,"SADD",key,1,mut m),
+        T_SET_LISTPACK => read_packed(d,mut c,.Listpack,"SADD",key,1,mut m),
+        T_SET_DATED => read_dated_set(d,mut c,key,mut m),
+        T_SET_DATED_LISTPACK => { if eight_bytes(d,mut c) > LONGEST.to_u64() { spoiled(mut c) }; read_dated_pack(d,mut c,true,key,mut m) } // the earliest date stands first
+        T_ZSET => read_zset(d,mut c,false,key,mut m),
+        T_ZSET_TEXT => read_zset(d,mut c,true,key,mut m),
+        T_ZSET_ZIPLIST => read_packed_zset(d,mut c,.Ziplist,key,mut m),
+        T_ZSET_LISTPACK => read_packed_zset(d,mut c,.Listpack,key,mut m),
+        T_HASH => read_plain(d,mut c,"HSET",key,2,mut m),
+        T_HASH_ZIPMAP => read_packed(d,mut c,.Zipmap,"HSET",key,2,mut m),
+        T_HASH_ZIPLIST => read_packed(d,mut c,.Ziplist,"HSET",key,2,mut m),
+        T_HASH_LISTPACK => read_packed(d,mut c,.Listpack,"HSET",key,2,mut m),
+        T_HASH_DATED => read_dated_hash(d,mut c,true,key,mut m),
+        T_HASH_DATED_FIRST => read_dated_hash(d,mut c,false,key,mut m),
+        T_HASH_DATED_LISTPACK => { let _ = eight_bytes(d,mut c); read_dated_pack(d,mut c,false,key,mut m) } // here too, and Redis does not look at it
+        T_HASH_DATED_LISTPACK_FIRST => read_dated_pack(d,mut c,false,key,mut m),
+        T_HASH_NAMES => read_shaped(d,mut c,.Here,false,key,shapes,mut m),
+        T_HASH_NAMES_LISTPACK => read_shaped(d,mut c,.Here,true,key,shapes,mut m),
+        T_HASH_SHAPE => read_shaped(d,mut c,.Shared,false,key,shapes,mut m),
+        T_HASH_SHAPE_LISTPACK => read_shaped(d,mut c,.Shared,true,key,shapes,mut m),
+        T_STREAM | T_STREAM_FIRST | T_STREAM_COUNTED | T_STREAM_MAKERS | T_STREAM_ONCE => read_stream(d,mut c,sort,key,mut m),
+        T_ARRAY => read_array(d,mut c,key,mut m),
+        T_BITMAP => {
+            let len=len_of(d,mut c)
+            let v=text_of(d,mut c)
+            if stopped(c) { return }
+            if read_bitmap(len,v) is .Some(b) { m.bitmaps.push(b) } else { spoiled(mut c) }
+        }
+        T_MODULE => {
+            if len_of(d,mut c) != vectors_id() { lacking(mut c,"data of a module"); return }
+            let t=read_vectors(d,mut c)
+            if !stopped(c) { m.vectors.push(move t) }
+        }
+        T_MODULE_FIRST => lacking(mut c,"data of a module"),
+        _ => spoiled(mut c),
+    }
+}
+// Members one by one, in groups of `unit` words.
+priv fn read_plain(d: [u8], mut c: Cur, verb: str, key: [u8], unit: u64, mut m: Made) {
+    let w=no_words()
+    let n=len_of(d,mut c)
+    while n > 0 && !stopped(c) {
+        for _ in 0..unit { let v=text_of(d,mut c); add_word(mut w,v) }
+        n -= 1
+    }
+    told(mut m,verb,key,w,unit)
+}
+// How Redis packs a small collection into one text.
+@derive(Copy)
+priv enum Packing { Zipmap, Ziplist, Intset, Listpack }
+// Reads such a text and adds its words, which must be whole groups of `unit`. False, and the reading has stopped, when they are not.
+priv fn read_pack(d: [u8], mut c: Cur, how: Packing, unit: u64, mut w: Words, mut m: Made) -> bool {
+    let v=text_of(d,mut c)
+    if stopped(c) { return false }
+    if how is .Intset | .Listpack { m.packs += 1 }
+    let good=match how { .Zipmap => from_zipmap(v,mut w), .Ziplist => from_ziplist(v,mut w), .Intset => from_intset(v,mut w), .Listpack => from_listpack(v,mut w) }
+    if !good || count_words(w)%unit != 0 { spoiled(mut c) }
+    !stopped(c)
+}
+priv fn read_packed(d: [u8], mut c: Cur, how: Packing, verb: str, key: [u8], unit: u64, mut m: Made) {
+    let w=no_words()
+    if read_pack(d,mut c,how,unit,mut w,mut m) { told(mut m,verb,key,w,unit) }
+}
+// A list in many packs. Among listpacks, a 1 stands before an element that is too long for them, and a 2 before a pack.
+priv fn read_packs(d: [u8], mut c: Cur, how: Packing, key: [u8], mut m: Made) {
+    let w=no_words()
+    let n=len_of(d,mut c)
+    while n > 0 && !stopped(c) {
+        let kind=if how is .Listpack { len_of(d,mut c) } else { 2 }
+        match kind {
+            1 => { let v=text_of(d,mut c); add_word(mut w,v) }
+            2 => { let _ = read_pack(d,mut c,how,1,mut w,mut m) }
+            _ => spoiled(mut c),
+        }
+        n -= 1
+    }
+    if !stopped(c) { told(mut m,"RPUSH",key,w,1) }
+}
+priv fn read_zset(d: [u8], mut c: Cur, as_text: bool, key: [u8], mut m: Made) {
+    let w=no_words()
+    let n=len_of(d,mut c)
+    while n > 0 && !stopped(c) {
+        let name=text_of(d,mut c)
+        let score=if as_text { old_score(d,mut c) } else { std.f64.from_bits(eight_bytes(d,mut c)) }
+        if score != score { spoiled(mut c) }
+        if stopped(c) { return }
+        add_word(mut w,score_text(score).view_of()); add_word(mut w,name)
+        n -= 1
+    }
+    longest_first(mut w)
+    told(mut m,"ZADD",key,w,2)
+}
+// Puts the pair with the longest member first: whether the set may be small in Redis's way depends on it, and with that what a score of -0 is.
+priv fn longest_first(mut w: Words) {
+    let top=0u64
+    for i in 0..count_words(w)/2 { if word_at(w,2*i+1).len() > word_at(w,2*top+1).len() { top=i } }
+    if top > 0 { for j in 0u64..4 { let x=w.ends[j]; w.ends[j]=w.ends[4*top+j]; w.ends[4*top+j]=x } }
+}
+priv fn read_packed_zset(d: [u8], mut c: Cur, how: Packing, key: [u8], mut m: Made) {
+    let w=no_words()
+    if !read_pack(d,mut c,how,2,mut w,mut m) { return }
+    // The score comes last there and first in ZADD.
+    let turned=no_words()
+    for i in 0..count_words(w)/2 { add_word(mut turned,word_at(w,2*i+1)); add_word(mut turned,word_at(w,2*i)) }
+    told(mut m,"ZADD",key,turned,2)
+}
+// Fields, each after its date or a 0. counted: the earliest date stands first, and the others count from 1 on from there.
+priv fn read_dated_hash(d: [u8], mut c: Cur, counted: bool, key: [u8], mut m: Made) {
+    let w=no_words()
+    let dates=std.Vec.new<u64>()
+    let least=if counted { eight_bytes(d,mut c) } else { 1 }
+    let n=len_of(d,mut c)
+    while n > 0 && !stopped(c) {
+        let due=len_of(d,mut c)
+        if due != 0 && (due-1 > LONGEST.to_u64() || least > LONGEST.to_u64()) { spoiled(mut c); return }
+        dates.push(if due == 0 { 0 } else { least+due-1 })
+        let name=text_of(d,mut c)
+        let v=text_of(d,mut c)
+        add_word(mut w,name); add_word(mut w,v)
+        n -= 1
+    }
+    if !stopped(c) { told_dated(mut c,mut m,false,key,w,dates) }
+}
+priv fn read_dated_set(d: [u8], mut c: Cur, key: [u8], mut m: Made) {
+    let w=no_words()
+    let dates=std.Vec.new<u64>()
+    let least=eight_bytes(d,mut c)
+    if least > LONGEST.to_u64() { spoiled(mut c); return }
+    let n=len_of(d,mut c)
+    while n > 0 && !stopped(c) {
+        let due=len_of(d,mut c)
+        if due > LONGEST.to_u64() { spoiled(mut c); return }
+        dates.push(if due == 0 { 0 } else { least+due-1 })
+        let v=text_of(d,mut c)
+        add_word(mut w,v)
+        n -= 1
+    }
+    if !stopped(c) { told_dated(mut c,mut m,true,key,w,dates) }
+}
+// A listpack with the date after each field and its value, or after each member.
+priv fn read_dated_pack(d: [u8], mut c: Cur, set: bool, key: [u8], mut m: Made) {
+    let unit: u64 = if set { 2 } else { 3 }
+    let all=no_words()
+    if !read_pack(d,mut c,.Listpack,unit,mut all,mut m) { return }
+    let w=no_words()
+    let dates=std.Vec.new<u64>()
+    for i in 0..count_words(all) {
+        if i%unit != unit-1 { add_word(mut w,word_at(all,i)); continue }
+        let .Some(due) = int(word_at(all,i)) else { spoiled(mut c); return }
+        if due < 0 { spoiled(mut c); return }
+        dates.push(due.to_u64())
+    }
+    told_dated(mut c,mut m,set,key,w,dates)
+}
+// Members, and then the dates of those that have one.
+priv fn told_dated(mut c: Cur, mut m: Made, set: bool, key: [u8], w: Words, dates: std.Vec<u64>) {
+    let unit: u64 = if set { 1 } else { 2 }
+    told(mut m,if set { "SADD" } else { "HSET" },key,w,unit)
+    for i in 0..dates.len() {
+        if dates[i] == 0 { continue }
+        if dates[i] > LONGEST.to_u64() { spoiled(mut c); return }
+        field_due(mut m,set,key,word_at(w,unit*i),dates[i])
+    }
+}
+// How many elements, whether the place that ARINSERT goes on from follows, and then each element after its place and its kind.
+priv fn read_array(d: [u8], mut c: Cur, key: [u8], mut m: Made) {
+    let n=len_of(d,mut c)
+    let has=len_of(d,mut c)
+    let turned: Option<u64> = if has == 1 { .Some(len_of(d,mut c)) } else { .None }
+    if n == 0 || has > 1 { spoiled(mut c) }
+    let w=no_words()
+    while n > 0 && !stopped(c) {
+        let place=len_of(d,mut c)
+        let kind=len_of(d,mut c)
+        if stopped(c) { return }
+        if place == NONE || kind > 3 { spoiled(mut c); return }
+        add_word(mut w,place_text(place).view_of())
+        match kind {
+            1 => { let x=eight_bytes(d,mut c); add_number(mut w,signed(x,8)) }
+            2 => {
+                let x=std.f64.from_bits(eight_bytes(d,mut c)&~3u64) // Redis uses the last two bits for itself
+                if x-x != 0.0 { spoiled(mut c); return }
+                let t=score_text(x)
+                if is_whole(t) { t.push_str(".0") }
+                add_word(mut w,t.view_of())
+            }
+            _ => { let v=text_of(d,mut c); add_word(mut w,v) }
+        }
+        n -= 1
+    }
+    if stopped(c) { return }
+    told(mut m,"ARMSET",key,w,2)
+    if turned is .Some(x) && x != NONE {
+        let next=no_words()
+        add_word(mut next,place_text(x+1).view_of())
+        told(mut m,"ARSEEK",key,next,1)
+        m.count=count_words(w)/2
+    }
+}
+// A score as text, as Redis wrote them before version 4.
+priv fn old_score(d: [u8], mut c: Cur) -> f64 {
+    let n=one(d,mut c)
+    if n == 255 { return std.f64.from_bits(18442240474082181120) }
+    if n == 254 { return std.f64.from_bits(9218868437227405312) }
+    if n == 253 { spoiled(mut c); return 0.0 }
+    let at=skip_bytes(d,mut c,n)
+    if at == NONE { return 0.0 }
+    let .Some(x) = number(d[at..at+n]) else { spoiled(mut c); return 0.0 }
+    x
+}
+// Hashes whose field names are kept apart from their values.
+/// Where a hash kept by its field names has them.
+priv enum NamesAt {
+    /// With the hash itself.
+    Here,
+    /// In a list that hashes of the same shape share, which the hash gives the number of.
+    Shared
+}
+
+/// A hash kept as names and values apart. `packed` ones have their values in a listpack.
+priv fn read_shaped(d: [u8], mut c: Cur, at: NamesAt, packed: bool, key: [u8], shapes: Shapes, mut m: Made) {
+    let names=no_words()
+    let values=no_words()
+    let shape=NONE
+    match at {
+        .Here => read_own_names(d,mut c,mut names,mut m),
+        .Shared => { if !packed { shape=len_of(d,mut c) } }
+    }
+    if stopped(c) { return }
+    if packed {
+        let v=text_of(d,mut c)
+        if stopped(c) { return }
+        let all=no_words()
+        m.packs += 1
+        if !from_listpack(v,mut all) || count_words(all) == 0 { spoiled(mut c); return }
+        // The first word is the number of the shape, for those that share one.
+        let .Some(id) = int(word_at(all,0)) else { spoiled(mut c); return }
+        if at is .Shared {
+            if id < 0 { spoiled(mut c); return }
+            shape=id.to_u64()
+        }
+        for i in 1..count_words(all) { add_word(mut values,word_at(all,i)) }
+    }
+    if shape != NONE {
+        let .Some(p) = shapes.places.get_cloned(shape) else { spoiled(mut c); return }
+        for i in 0..count_words(shapes.names[p]) { add_word(mut names,word_at(shapes.names[p],i)) }
+    }
+    if !packed {
+        for _ in 0..count_words(names) {
+            let v=text_of(d,mut c)
+            if stopped(c) { return }
+            add_word(mut values,v)
+        }
+    }
+    if count_words(names) != count_words(values) { spoiled(mut c); return }
+    let w=no_words()
+    for i in 0..count_words(names) {
+        add_word(mut w,word_at(names,i))
+        add_word(mut w,word_at(values,i))
+    }
+    told(mut m,"HSET",key,w,2)
+}
+
+/// The names that a hash holds itself, packed or one by one.
+priv fn read_own_names(d: [u8], mut c: Cur, mut names: Words, mut m: Made) {
+    let way=len_of(d,mut c)
+    if way == 0 {
+        m.packs += 1
+        let v=text_of(d,mut c)
+        if !stopped(c) && !from_listpack(v,mut names) { spoiled(mut c) }
+    } else if way == 1 {
+        let n=len_of(d,mut c)
+        while n > 0 && !stopped(c) {
+            let v=text_of(d,mut c)
+            add_word(mut names,v)
+            n -= 1
+        }
+    } else {
+        spoiled(mut c)
+    }
+}
+
+// ---- streams
+
+priv fn raw_id(d: [u8], mut c: Cur) -> Id { let at=skip_bytes(d,mut c,16); if at == NONE { x_zero() } else { Id { ms: big_end(d,at,8), seq: big_end(d,at+8,8) } } }
+priv fn len_id(d: [u8], mut c: Cur) -> Id { let ms=len_of(d,mut c); let seq=len_of(d,mut c); Id { ms, seq } }
+// a+v, which wraps round as in Redis.
+priv fn shifted(a: u64, v: i64) -> u64 { if v >= 0 { a.wrapping_add(v.to_u64()) } else { a.wrapping_sub((-1-v).to_u64()).wrapping_sub(1) } }
+/// Who holds an entry that a group has handed out.
+priv enum Holder {
+    Nobody,
+    Consumer,
+    GivenBack
+}
+
+/// An entry that a group has handed out and has no answer for.
+priv struct Owed {
+    id: Id,
+    time: i64,
+    count: i64,
+    who: Holder
+}
+
+/// What the layout of a stream has, which grew from one version of Redis to the next.
+@derive(Copy)
+priv struct StreamForm {
+    /// The number of entries ever added, and of those each group has read.
+    counted: bool,
+    /// When each consumer was last active, apart from when it was last seen.
+    active: bool,
+    /// What producers sent lately.
+    makers: bool,
+    /// Entries that consumers have given back.
+    returned: bool
+}
+
+priv fn stream_form(sort: u64) -> StreamForm {
+    StreamForm {
+        counted: sort >= T_STREAM_COUNTED,
+        active: sort >= T_STREAM,
+        makers: sort >= T_STREAM_MAKERS,
+        returned: sort >= T_STREAM_ONCE
+    }
+}
+
+priv fn read_entries(v: [u8], first: Id, key: [u8], mut m: Made) -> bool {
+    let w=no_words()
+    if !from_listpack(v,mut w) { return false }
+    let n=count_words(w)
+    if n < 4 { return false }
+    let .Some(live) = int(word_at(w,0)) else { return false }
+    let .Some(shared) = int(word_at(w,2)) else { return false }
+    if shared < 0 || shared.to_u64() > n-4 { return false }
+    let fields=shared.to_u64()
+    let i=4+fields
+    while i < n {
+        if n-i < 4 { return false }
+        let .Some(flags) = int(word_at(w,i)) else { return false }
+        let .Some(ms) = int(word_at(w,i+1)) else { return false }
+        let .Some(seq) = int(word_at(w,i+2)) else { return false }
+        i += 3
+        let same=flags&2 != 0
+        let pairs=fields
+        if !same {
+            let .Some(own) = int(word_at(w,i)) else { return false }
+            if own < 0 || own.to_u64() > n { return false }
+            pairs=own.to_u64()
+            i += 1
+        }
+        let span=if same { pairs } else { 2*pairs }
+        if i+span+1 > n { return false }
+        if flags&1 == 0 {
+            live -= 1
+            array(mut m.out,3+2*pairs); word(mut m.out,"XADD"); bulk(mut m.out,key)
+            x_show(mut m.out,Id { ms: shifted(first.ms,ms), seq: shifted(first.seq,seq) })
+            for k in 0..pairs {
+                bulk(mut m.out,if same { word_at(w,3+k) } else { word_at(w,i+2*k) })
+                bulk(mut m.out,if same { word_at(w,i+k) } else { word_at(w,i+2*k+1) })
+            }
+        }
+        i=i+span+1
+    }
+    live == 0
+}
+priv fn read_stream(d: [u8], mut c: Cur, sort: u64, key: [u8], mut m: Made) {
+    let form=stream_form(sort)
+    if !read_blocks(d,mut c,key,mut m) { return }
+    let len=len_of(d,mut c)
+    let last=len_id(d,mut c)
+    let cut=x_zero()
+    let added=len
+    if form.counted {
+        let _ = len_id(d,mut c)
+        cut=len_id(d,mut c)
+        added=len_of(d,mut c)
+    }
+    if stopped(c) { return }
+    if added > LONGEST.to_u64() { spoiled(mut c); return }
+    write_stream_state(mut m.out,key,len,last,cut,added)
+    let groups=len_of(d,mut c)
+    while groups > 0 && !stopped(c) {
+        read_group(d,mut c,form,key,mut m)
+        groups -= 1
+    }
+    if form.makers { read_producers(d,mut c,key,mut m) }
+}
+
+/// The entries of a stream, block by block. False when what follows cannot be read.
+priv fn read_blocks(d: [u8], mut c: Cur, key: [u8], mut m: Made) -> bool {
+    let blocks=len_of(d,mut c)
+    while blocks > 0 && !stopped(c) {
+        let id=text_of(d,mut c)
+        let v=text_of(d,mut c)
+        if stopped(c) { return false }
+        m.packs += 1
+        if id.len() != 16 || !read_entries(v,Id { ms: big_end(id,0,8), seq: big_end(id,8,8) },key,mut m) { spoiled(mut c); return false }
+        blocks -= 1
+    }
+    true
+}
+
+/// The commands that set where a stream stands, after its entries.
+priv fn write_stream_state(mut out: std.bytes.Bytes, key: [u8], len: u64, last: Id, cut: Id, added: u64) {
+    if len == 0 {
+        // Added and trimmed at once, the entry leaves an empty stream.
+        array(mut out,7)
+        word(mut out,"XADD")
+        bulk(mut out,key)
+        word(mut out,"MAXLEN")
+        word(mut out,"0")
+        x_show(mut out,if x_same(last,x_zero()) { Id { ms: 0, seq: 1 } } else { last })
+        word(mut out,"x")
+        word(mut out,"y")
+    }
+    let gap=!x_same(cut,x_zero())
+    array(mut out,if gap { 7 } else { 5 })
+    word(mut out,"XSETID")
+    bulk(mut out,key)
+    x_show(mut out,last)
+    word(mut out,"ENTRIESADDED")
+    x_int(mut out,added.to_i64())
+    if gap {
+        word(mut out,"MAXDELETEDID")
+        x_show(mut out,cut)
+    }
+}
+
+/// What producers sent lately.
+priv fn read_producers(d: [u8], mut c: Cur, key: [u8], mut m: Made) {
+    let life=len_of(d,mut c)
+    let most=len_of(d,mut c)
+    if stopped(c) { return }
+    if life < 1 || life > LONGEST_LIFE.to_u64() || most < 1 || most > MOST_NAMES.to_u64() { spoiled(mut c); return }
+    array(mut m.out,6)
+    word(mut m.out,"XCFGSET")
+    bulk(mut m.out,key)
+    word(mut m.out,"IDMP-DURATION")
+    x_int(mut m.out,life.to_i64())
+    word(mut m.out,"IDMP-MAXSIZE")
+    x_int(mut m.out,most.to_i64())
+    let makers=len_of(d,mut c)
+    while makers > 0 && !stopped(c) {
+        let producer=text_of(d,mut c)
+        let n=len_of(d,mut c)
+        while n > 0 && !stopped(c) {
+            let name=text_of(d,mut c)
+            let id=len_id(d,mut c)
+            if stopped(c) { return }
+            if producer.len() == 0 || name.len() == 0 { spoiled(mut c); return }
+            x_log_name(mut m.out,key,producer,Sent { name: move name, id, good: true })
+            n -= 1
+        }
+        makers -= 1
+    }
+    m.added=len_of(d,mut c)
+    m.repeats=len_of(d,mut c)
+    if !stopped(c) && (m.added > LONGEST.to_u64() || m.repeats > LONGEST.to_u64()) { spoiled(mut c) }
+}
+
+/// Where the entry of that id is among those owed, which are in order.
+priv fn owed_at(owed: std.Vec<Owed>, id: Id) -> Option<u64> {
+    let low=0u64
+    let high=owed.len()
+    while low < high {
+        let mid=(low+high)/2
+        if x_under(owed[mid].id,id) { low=mid+1 } else { high=mid }
+    }
+    if low == owed.len() || !x_same(owed[low].id,id) { .None } else { .Some(low) }
+}
+
+priv fn read_group(d: [u8], mut c: Cur, form: StreamForm, key: [u8], mut m: Made) {
+    let name=text_of(d,mut c)
+    let last=len_id(d,mut c)
+    let read=if form.counted { len_of(d,mut c) } else { NONE }
+    if stopped(c) { return }
+    if read != NONE && read > LONGEST.to_u64() { spoiled(mut c); return }
+    x_log_group(mut m.out,key,name,last,if read == NONE { -1 } else { read.to_i64() })
+    let owed=std.Vec.new<Owed>()
+    if !read_owed(d,mut c,mut owed) { return }
+    let users=len_of(d,mut c)
+    for _ in 0..users {
+        if stopped(c) { return }
+        if !read_consumer(d,mut c,form,key,name,mut owed,mut m) { return }
+    }
+    if stopped(c) { return }
+    if !read_returned(d,mut c,form,key,name,mut owed,mut m) { return }
+    for x in owed { if x.who is .Nobody { spoiled(mut c); return } }
+}
+
+/// The entries that a group has handed out, in order. False when one of them is wrong.
+priv fn read_owed(d: [u8], mut c: Cur, mut owed: std.Vec<Owed>) -> bool {
+    let n=len_of(d,mut c)
+    while n > 0 && !stopped(c) {
+        let id=raw_id(d,mut c)
+        let time=eight_bytes(d,mut c)
+        let count=len_of(d,mut c)
+        if time > LONGEST.to_u64() || count > LONGEST.to_u64() || (owed.len() > 0 && !x_under(owed[owed.len()-1].id,id)) {
+            spoiled(mut c)
+            return false
+        }
+        owed.push(Owed { id, time: time.to_i64(), count: count.to_i64(), who: .Nobody })
+        n -= 1
+    }
+    true
+}
+
+/// A consumer of a group and the entries it holds. False when what follows cannot be read.
+priv fn read_consumer(d: [u8], mut c: Cur, form: StreamForm, key: [u8], group: std.Vec<u8>, mut owed: std.Vec<Owed>, mut m: Made) -> bool {
+    let user=text_of(d,mut c)
+    let seen=signed(eight_bytes(d,mut c),8)
+    let active=if form.active { signed(eight_bytes(d,mut c),8) } else { seen }
+    if stopped(c) { return false }
+    x_log_user(mut m.out,key,group,user)
+    let mine=std.Vec.new<u64>()
+    let k=len_of(d,mut c)
+    while k > 0 && !stopped(c) {
+        let id=raw_id(d,mut c)
+        if stopped(c) { return false }
+        let .Some(at) = owed_at(owed,id) else { spoiled(mut c); return false }
+        if !(owed[at].who is .Nobody) { spoiled(mut c); return false }
+        owed[at].who=.Consumer
+        mine.push(at)
+        k -= 1
+    }
+    claim_runs(mut m.out,key,group,user,owed,mine)
+    m.seen.push(Seen { group: group.clone(), user: move user, seen, active })
+    true
+}
+
+/// One `XCLAIM` for each run of a consumer's entries that were handed out at one time and as often.
+priv fn claim_runs(mut out: std.bytes.Bytes, key: [u8], group: [u8], user: [u8], owed: std.Vec<Owed>, mine: std.Vec<u64>) {
+    let i=0u64
+    while i < mine.len() {
+        let end=i+1
+        while end < mine.len() && end-i < GROUP && owed[mine[end]].time == owed[mine[i]].time && owed[mine[end]].count == owed[mine[i]].count { end += 1 }
+        array(mut out,11+end-i)
+        word(mut out,"XCLAIM")
+        bulk(mut out,key)
+        bulk(mut out,group)
+        bulk(mut out,user)
+        word(mut out,"0")
+        for j in i..end { x_show(mut out,owed[mine[j]].id) }
+        x_log_claimed(mut out,owed[mine[i]].time,owed[mine[i]].count)
+        i=end
+    }
+}
+
+/// The entries that consumers have given back. False when one of them is wrong.
+priv fn read_returned(d: [u8], mut c: Cur, form: StreamForm, key: [u8], group: [u8], mut owed: std.Vec<Owed>, mut m: Made) -> bool {
+    let loose=if form.returned { len_of(d,mut c) } else { 0 }
+    let back=std.Vec.new<(i64,Id,i64)>()
+    while loose > 0 && !stopped(c) {
+        let id=raw_id(d,mut c)
+        if stopped(c) { return false }
+        let .Some(at) = owed_at(owed,id) else { spoiled(mut c); return false }
+        if !(owed[at].who is .Nobody) { spoiled(mut c); return false }
+        owed[at].who=.GivenBack
+        back.push((0,id,owed[at].count))
+        loose -= 1
+    }
+    x_log_returned(mut m.out,key,group,back)
+    true
+}
+
+// ---- making it
+// Every value is checked in full here. Those are counted that Redis would check: all, or what clients bring who may not skip it.
+priv fn counts_checks(s: State) -> bool {
+    let v=knob_text(s,row_of("sanitize-dump-payload"))
+    if v == "yes" { return true }
+    if v != "clients" || s.z.filling.on || s.k.applying || s.fx.replaying { return false }
+    let at=user_at(s.who,s.client.user)
+    at == NONE || !s.who.users[at].lax
+}
+// Runs what was read, at a name that holds nothing. False when a part of it is refused.
+priv fn put_value(mut s: State, key: [u8], m: Made, now: u64) -> bool needs { Lua } {
+    if m.packs > 0 && counts_checks(s) { s.snap.checked += m.packs }
+    if m.vectors.len() > 0 || m.bitmaps.len() > 0 { return put_whole(mut s,key,m,now) }
+    let good=replay_made(mut s,m.out.view_of(),now)
+    let i=seek(s.k.cache,key)
+    if !good || i == NONE || !holds_all(s,i,m) { return false }
+    if kind(s.k,i) == STREAM { restore_stream(mut s,i,m) }
+    true
+}
+
+/// Stores a value that was read whole and not as commands.
+priv fn put_whole(mut s: State, key: [u8], m: Made, now: u64) -> bool {
+    if key.len() >= V_NAME { return false }
+    if m.vectors.len() > 0 {
+        let h=make<VectorSets>(mut s.k,key,now)
+        let t=m.vectors[0].clone()
+        hold_vectors(mut s.k,h,move t)
+    } else {
+        let h=make<Bitmaps>(mut s.k,key,now)
+        let b=m.bitmaps[0].clone()
+        hold_bitmap(mut s.k,h,move b)
+    }
+    true
+}
+
+/// Runs the commands that make a value, as a replay, which logs none of them. False when one is refused.
+priv fn replay_made(mut s: State, commands: [u8], now: u64) -> bool needs { Lua } {
+    let a=std.Vec.new<u64>()
+    let done=std.bytes.Bytes.new()
+    let applying=s.k.applying
+    let on=s.fx.on
+    let replaying=s.fx.replaying
+    s.k.applying=true
+    s.fx.replaying=true
+    s.fx.on=false
+    let pos=0u64
+    let good=true
+    while pos < commands.len() && good {
+        let .Whole { end }=framed(commands,pos,mut a) else { good=false; break }
+        pos=end
+        done.clear()
+        keyspace(lowered(arg(commands,a,0)),commands,a,a.len()/2,mut s,mut done,now)
+        good=done.len() > 0 && done.view_of()[0] != 45
+    }
+    s.k.applying=applying
+    s.fx.on=on
+    s.fx.replaying=replaying
+    good
+}
+
+/// Whether every member arrived, which one given twice would keep them from doing.
+priv fn holds_all(s: State, i: u64, m: Made) -> bool {
+    let held=match kind(s.k,i) {
+        HASH | SET => members(s.k,slot(s.k,i)),
+        ZSET => ranked_count(s.k,slot(s.k,i)),
+        ARRAY => s.k.arrays[slot<Arrays>(s.k,i).at].count,
+        _ => NONE
+    }
+    held == NONE || held == m.count
+}
+
+/// What the commands cannot say about a stream: its counts, and when its consumers were seen.
+priv fn restore_stream(mut s: State, i: u64, m: Made) {
+    let h=slot<Streams>(s.k,i)
+    if m.added+m.repeats > 0 && s.k.streams[h.at].once.len() == 0 {
+        let was=s.k.streams[h.at].bytes
+        let _ = maker(mut s.k,h,b"-")
+        drop_maker(mut s.k.streams[h.at],0)
+        x_settle(mut s.k,h,was)
+    }
+    if s.k.streams[h.at].once.len() > 0 {
+        s.k.streams[h.at].once[0].added=m.added
+        s.k.streams[h.at].once[0].repeats=m.repeats
+    }
+    for x in m.seen {
+        let g=x_group(s.k.streams[h.at],x.group)
+        if g == NONE { continue }
+        for u in 0..s.k.streams[h.at].groups[g].users.len() {
+            if s.k.streams[h.at].groups[g].users[u].name == x.user {
+                s.k.streams[h.at].groups[g].users[u].seen=x.seen
+                s.k.streams[h.at].groups[g].users[u].active=x.active
+            }
+        }
+    }
+}

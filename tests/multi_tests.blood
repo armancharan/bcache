@@ -1,0 +1,198 @@
+namespace bcache.compat;
+
+// Transactions compared with a real Redis: queued commands, refusals, and watched keys that a
+// second connection changes in between.
+
+const WATCHED: [str; 17] = ["SADD k a b; SPEXPIREAT k 4000000000000 MEMBERS 1 a","VADD k VALUES 2 1 2 a; VADD k VALUES 2 3 1 b","ARSET k 1 a b","PFADD k a b","PING","SET k text","SET k 5","SET k 5 PX 100000","HSET k a 1 b 2","SADD k a b","SADD k a; SADD j b","SADD k a b; SADD j a b","RPUSH k a b c","ZADD k 1 a 2 b","SET j other","SET k 5; SET j 5","RPUSH k a; RPUSH j b"]
+
+const CHANGES: [str; 220] = ["LMOVEM k j LEFT LEFT COUNT 2 BULK","LMOVEM k k LEFT RIGHT COUNT 2 OBO","LMOVEM k j LEFT LEFT EXACTLY 9 OBO","BLMOVEM j k RIGHT LEFT 0.001","ZMOVE k j MIN","ZMOVE k j BYSCORE 7 9","ZMOVE k k MAX","ZMOVEMEMBER k j XX MEMBERS 1 a","ZMOVEMEMBER j k MEMBERS 1 a","ZMOVEMEMBER k j MEMBERS 1 zz","BZMOVE k j MAX 0.001","HIMPORT SET k nof 1","HIMPORT SET j nof 1",
+    "SEXPIRE k 100 MEMBERS 1 a","SEXPIRE k 100 MEMBERS 1 zz","SEXPIRE k 0 MEMBERS 1 a","SEXPIRE k 100 XX MEMBERS 1 a","SPERSIST k MEMBERS 1 a","STTL k MEMBERS 1 a","SADDEX k MEMBERS 1 a","SADDEX k MEMBERS 1 new","SADDEX k EX 100 MEMBERS 1 a","SADDEX k MNX MEMBERS 1 a","SADDEX k PXAT 5 MEMBERS 1 zz","SUNIONCARD 2 k j","SDIFFCARD 2 k j",
+    "DELEX k IFEQ text","DELEX k IFEQ other","DIGEST k","SET k x IFEQ text","SET k x IFEQ other","INCREX k","INCREX k UBOUND 5","INCREX k UBOUND 5 SATURATE","INCREX k PERSIST","INCREX k EXAT 5","MSETEX 2 k 1 j 2","MSETEX 2 k 1 j 2 NX","MSETEX 1 k 5","BITFIELD k GET u8 0","BITFIELD k SET u8 0 116","BITFIELD k SET u8 0 7","BITFIELD k OVERFLOW FAIL INCRBY u1 0 9","BITFIELD k OVERFLOW FAIL INCRBY u1 9000 9","LCS k j",
+    "VADD k VALUES 2 1 2 a","VADD k VALUES 2 1 2 c","VREM k a","VSETATTR k a 1","VSETATTR k a ''","VEMB k a","VSIM k ELE a",
+    "ARSET k 1 a","ARSET k 99 z","ARDEL k 1","ARDEL k 98","ARDEL k 1 2 3","ARSEEK k 5","ARINSERT k x","ARRING k 3 x","ARDELRANGE k 50 60","ARDELRANGE k 0 60","ARGET k 1","ARMSET k 1 a","GEOADD k 1 1 a","GEOADD k XX 1 1 q","SORT k ALPHA","SORT k ALPHA STORE k","SORT none STORE k","PFADD k a","PFADD k","PFADD j a","PFMERGE k j","PFMERGE j k","GEOSEARCHSTORE k none FROMLONLAT 1 1 BYRADIUS 1 km",
+    "PING","GET k","TTL k","TYPE k","SET k 5","SET k 5 EXAT 5","SET k 5 GET PXAT 5","SET k 5 NX","SET k 5 XX","SET k 6 GET","SETNX k 5","GETSET k 5","GETDEL k","GETEX k","GETEX k PERSIST","GETEX k EX 100",
+    "APPEND k ''","APPEND k x","SETRANGE k 0 ''","SETRANGE k 0 5","INCR k","INCRBY k 0","INCRBYFLOAT k 0","DECRBY k 1","MSET k 5","MSET j 5","MSETNX k 5","MSETNX j 5 k 5",
+    "DEL k","DEL j","UNLINK k","DEL j k","EXPIRE k 100","EXPIRE k 100 NX","EXPIRE k 100 XX","EXPIRE k 0","EXPIRE k -1","PERSIST k",
+    "RENAME k k","RENAME k j","RENAME j k","RENAMENX k j","RENAMENX j k","FLUSHALL","FLUSHDB",
+    "HSET k a 1","HSET k a 2","HSET k z 1","HSETNX k a 1","HSETNX k z 1","HDEL k a","HDEL k zz","HDEL k a b","HINCRBY k a 0","HINCRBY k b 1","HINCRBYFLOAT k a 0","HGET k a","HGETALL k",
+    "SADD k a","SADD k z","SREM k a","SREM k zz","SREM k a b","SMOVE k j a","SMOVE k j zz","SMOVE j k b","SMOVE k k a","SPOP k 0","SPOP k 9","SPOP k","SISMEMBER k a","SINTERSTORE k j x","SUNIONSTORE k k j","SDIFFSTORE k k k","SINTERSTORE z k j",
+    "LPUSH k a","LPUSHX k a","RPUSH k a","RPUSHX k a","LPOP k","LPOP k 0","LPOP k 9","RPOP k","LSET k 0 a","LSET k 9 a","LREM k 0 a","LREM k 0 zz","LTRIM k 0 -1","LTRIM k 5 9","LTRIM k 1 1","LINSERT k BEFORE a z","LINSERT k BEFORE zz z","LMOVE k j LEFT RIGHT","LMOVE j k LEFT RIGHT","LMOVE k k LEFT RIGHT","RPOPLPUSH k k","LRANGE k 0 -1",
+    "ZADD k 1 a","ZADD k 2 a","ZADD k 1 z","ZADD k NX 5 a","ZADD k XX 1 z","ZADD k XX CH 1 a","ZADD k GT 0 a","ZINCRBY k 0 a","ZINCRBY k 1 a","ZREM k a","ZREM k zz","ZREM k a b","ZPOPMIN k","ZPOPMIN k 0","ZPOPMAX k 9","ZREMRANGEBYRANK k 5 9","ZREMRANGEBYRANK k 0 0","ZREMRANGEBYSCORE k 9 9","ZREMRANGEBYSCORE k 1 1","ZSCORE k a",
+    "ZUNIONSTORE k 1 k","ZUNIONSTORE k 1 none","ZINTERSTORE k 2 k none","ZDIFFSTORE j 1 k","ZRANGESTORE k k 0 -1","COPY k j REPLACE","COPY j k REPLACE","COPY k j","ZRANGESTORE k k 5 9","ZRANGESTORE j k 0 0","ZUNION 1 k","ZREMRANGEBYLEX k - +","ZREMRANGEBYLEX k (zz +","HEXPIRE k 100 FIELDS 1 a","HEXPIRE k 100 FIELDS 1 zz","HEXPIRE k 0 FIELDS 1 a","HPERSIST k FIELDS 1 a","HGETEX k FIELDS 1 a","HGETDEL k FIELDS 1 a","HGETDEL k FIELDS 1 zz","HSETEX k EX 100 FIELDS 1 a 1","SETBIT k 1 0","SETBIT k 1 1","SETBIT k 9999 0","BITOP NOT k j","BITOP AND k none","BITOP OR j k","NOSUCH k"]
+
+// Watches on one connection, changes on another, and asks whether EXEC went ahead.
+fn watched(protocol: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p: Pair| -> () {
+        let ours = bcache.client.connect(p.ports.0)?
+        let theirs = bcache.client.connect(p.ports.1)?
+        for state in WATCHED {
+            for change in CHANGES {
+                // In Redis a command on vector sets cancels also when it changes nothing.
+                if std.text.starts_with(change,"V") && !std.text.starts_with(state,"VADD") { continue }
+                // And it does not copy vector sets.
+                if std.text.starts_with(change,"COPY k") && std.text.starts_with(state,"VADD") { continue }
+                for watch in ["WATCH k","WATCH j k"] {
+                    let start: std.Vec<str> = std.Vec.new()
+                    start.push("FLUSHALL")
+                    for one in std.text.split(state,"; ") { start.push(one.clone()) }
+                    start.push(watch.clone())
+                    compare(mut p,"start",start)?
+                    let _ = bcache.client.ask(mut ours,change)?
+                    let _ = bcache.client.ask(mut theirs,change)?
+                    compare(mut p,"${state}, ${watch}, then ${change}",["MULTI","PING","EXEC","MULTI","PING","EXEC"])?
+                }
+            }
+        }
+        bcache.client.close(ours)
+        bcache.client.close(theirs)
+    })?
+}
+
+test "a watched key changed by another connection cancels as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { watched(2)? }
+}
+
+test "a watched key changed by another connection cancels as in Redis, in RESP3" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { watched(3)? }
+}
+
+// Two connections' worth of random commands, some inside transactions, some spoiled, some dropped.
+fn queued_command(mut r: std.rand.Rng, at: u64) -> str {
+    let n = r.below(40)
+    if n < 5 { return "MULTI" }
+    if n < 11 { return "EXEC" }
+    if n == 11 { return "DISCARD" }
+    if n == 12 { return ["WATCH k","WATCH k j","WATCH","UNWATCH","UNWATCH x","MULTI x","DISCARD x","EXEC x"][r.below(8)].clone() }
+    if n == 13 { return ["NOSUCH a","GET","SET k","PING a b c","CLIENT SETNAME","HELLO 9","FLUSHALL","PING","ECHO hi"][r.below(9)].clone() }
+    if n < 20 { return hash_free(mut r) }
+    if n < 27 { return list_command(mut r) }
+    if n < 34 { return zset_command(mut r) }
+    let c = command(mut r,at)
+    let name = std.text.ascii_upper_str(c)
+    if std.text.contains(name,"TTL") || std.text.contains(name,"TIME") { "PING" } else { c }
+}
+
+// Hash commands whose replies have one order.
+fn hash_free(mut r: std.rand.Rng) -> str {
+    let f = r.below(6)
+    [ "HSET h f${f} ${r.below(9)}","HGET h f${f}","HDEL h f${f}","HINCRBY h f${f} 3","HLEN h","HMGET h f1 f2 f${f}" ][r.below(6)].clone()
+}
+
+fn queued(protocol: u64, seed: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p: Pair| -> () {
+        let r = std.rand.seeded(seed)
+        for round in 0u64..40 {
+            let part: std.Vec<str> = std.Vec.new()
+            for i in 0u64..200 { part.push(queued_command(mut r,round*200+i)) }
+            part.push("DISCARD")
+            part.push("DBSIZE")
+            compare(mut p,"seed ${seed}, round ${round}",part)?
+        }
+    })?
+}
+
+test "random transactions match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { queued(2+seed%2,seed)? }
+}
+
+test "remaining times read true inside a transaction" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for command in ["MULTI","SET k v PX 90000","PTTL k","TTL k","PERSIST k","PTTL k"] { let _ = bcache.client.ask(mut c,command)? }
+            let reply = bcache.client.ask(mut c,"EXEC")?
+            let parts = std.text.split(reply,"\r\n")
+            assert parts[0] == "*5"
+            let ms = std.text.parse_i64(std.text.trim_view(parts[2][1..parts[2].len()]))?
+            assert ms > 88000 && ms <= 90000
+            assert parts[3] == ":90" || parts[3] == ":89"
+            assert parts[4] == ":1"
+            assert parts[5] == ":-1"
+            bcache.client.close(c)
+        })?
+    }
+}
+
+test "a watched key that expires cancels, and one already expired does not" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            compare(mut p,"expiring",["SET k v PX 60","WATCH k","SET gone v PX 1"])?
+            std.sys.Clock.sleep(std.time.millis(120))
+            compare(mut p,"expired",["MULTI","PING","EXEC","WATCH gone","MULTI","PING","EXEC","WATCH gone","GET gone","MULTI","PING","EXEC"])?
+        })?
+    }
+}
+
+// The wording differs from Redis here, so this pins the effect: the transaction is refused.
+test "an unknown subcommand spoils a transaction" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert bcache.client.ask(mut c,"MULTI")? == "+OK\r\n"
+            assert std.text.starts_with(bcache.client.ask(mut c,"CLIENT NOSUCH")?,"-ERR unknown subcommand")
+            assert bcache.client.ask(mut c,"EXEC")? == "-EXECABORT Transaction discarded because of previous errors.\r\n"
+            bcache.client.close(c)
+        })?
+    }
+}
+
+test "a bad subcommand aborts EXEC before any queued write takes effect" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            for bad in ["SCRIPT FOO", "SCRIPT LOAD", "SCRIPT EXISTS", "FUNCTION FOO", "FUNCTION DELETE",
+                "CONFIG FOO", "CONFIG GET", "SLOWLOG FOO", "LATENCY FOO", "COMMAND FOO",
+                "CLUSTER FOO", "CLUSTER KEYSLOT", "MODULE FOO", "MEMORY FOO", "OBJECT FOO", "XGROUP FOO"] {
+                    compare(mut p, bad, ["DEL k", "MULTI", "SET k v", bad.clone(), "EXEC", "GET k"])?
+                }
+            compare(mut p, "valid", ["MULTI", "FUNCTION LIST", "SCRIPT EXISTS a", "CLUSTER KEYSLOT k", "EXEC"])?
+        })?
+    }
+}
+
+test "EXEC rechecks the memory required by a queued script" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                let other = bcache.client.connect(port)?
+                defer bcache.client.close(other)
+                let body = "#!lua\nreturn redis.call(\"set\",KEYS[1],1)"
+                let digest = bcache.client.ask(mut c, "SCRIPT LOAD '${body}'")?
+                assert digest.len() == 47
+                let sha = digest[5..45]
+                let library = "#!lua name=pr\nredis.register_function(\"abc\",function(k,a) return redis.call(\"set\",k[1],1) end)"
+                assert bcache.client.ask(mut c, "FUNCTION LOAD '${library}'")? == bcache.client.bulk("pr")
+                for call in ["EVAL '${body}' 1 k", "EVALSHA ${sha} 1 k", "FCALL abc 1 k"] {
+                    bcache.client.expect(mut c, [("MULTI", "+OK"), (call.clone(), "+QUEUED"), ("PING", "+QUEUED")])?
+                    bcache.client.expect(mut other, [("CONFIG SET maxmemory 1", "+OK")])?
+                    bcache.client.expect(mut c, [("EXEC", "-EXECABORT Transaction discarded because of: OOM command not allowed when used memory > 'maxmemory'.\r\n")])?
+                    bcache.client.expect(mut other, [("CONFIG SET maxmemory 0", "+OK"), ("EXISTS k", ":0")])?
+                    assert bcache.client.ask(mut c, "PING")? == "+PONG\r\n"
+                }
+            }
+            compare(mut p, "after EXEC", ["PING"])?
+        })?
+    }
+}
+
+test "a queued FUNCTION write aborts when the server becomes a replica" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                let other = bcache.client.connect(port)?
+                defer bcache.client.close(other)
+                bcache.client.expect(mut c, [("MULTI", "+OK"), ("FUNCTION FLUSH", "+QUEUED"), ("PING", "+QUEUED")])?
+                bcache.client.expect(mut other, [("REPLICAOF 127.0.0.1 1", "+OK")])?
+                bcache.client.expect(mut c, [("EXEC", "-EXECABORT Transaction discarded because of: READONLY You can't write against a read only replica.\r\n")])?
+                for cmd in ["FUNCTION FLUSH NOW", "FUNCTION LOAD FOO x", "FUNCTION RESTORE x FOO"] {
+                    bcache.client.expect(mut c, [(cmd.clone(), "-READONLY You can't write against a read only replica.\r\n")])?
+                }
+                bcache.client.expect(mut other, [("REPLICAOF NO ONE", "+OK")])?
+            }
+            compare(mut p, "recovery", ["PING"])?
+        })?
+    }
+}

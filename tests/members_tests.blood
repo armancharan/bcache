@@ -1,0 +1,86 @@
+// The rows of large hashes and sets, compared with plain lists through random changes.
+namespace bcache;
+
+fn check_members(t: Members, names: std.Vec<str>, values: std.Vec<std.Vec<u8>>) {
+    assert t.rows.count == names.len()
+    let chunked = 0u64
+    for c in t.rows.all { assert c.len() > 0 && c.len() <= CHUNK_ROWS; chunked += c.len() }
+    assert chunked == names.len()
+    let bytes = frame(t)
+    for j in 0..names.len() {
+        let i = seek_member(t,names[j])
+        assert i != NONE && member_value(t,i) == values[j]
+        assert member_len(t,i) == names[j].len()+values[j].len()
+        bytes += member_bytes(t,i)
+    }
+    assert bytes == weigh(t)
+}
+test "large members keep every name and value as they come, change and go" {
+    provide { std.sys.Random.Live } {
+        for (seed,most,top) in [(1u64,8u64,9000u64),(2,300,3000),(3,3000,600),(4,9000,300)] {
+            let r = std.rand.seeded(seed)
+            let t = new_members(std.crypto.SipKey.random()?,0)
+            let names = std.Vec.new<str>()
+            let values = std.Vec.new<std.Vec<u8>>()
+            let grows = true
+            for step in 0u64..40000 {
+                if names.len() >= top { grows = false } else if names.len() < 20 { grows = true }
+                let what = r.below(10)
+                if names.len() < 3 || what < (if grows { 6u64 } else { 1 }) {
+                    // Now and then a name longer than an entry can share a page with, or an empty value.
+                    let long = if r.below(200) == 0 { [253u64,254,4090,4096,5000][r.below(5)] } else { 0 }
+                    let name = "${step}:${std.text.repeat("n",long)}"
+                    let value = std.Vec.filled<u8>(if r.below(4) == 0 { 0 } else { r.below(most) },(step%251).to_u8())
+                    let _ = insert_member(mut t,name,value)
+                    names.push(name)
+                    values.push(move value)
+                    continue
+                }
+                let j = r.below(names.len())
+                let i = seek_member(t,names[j])
+                assert i != NONE && value_is(t,i,values[j])
+                if what < 8 && grows || what == 1 {
+                    let size = if r.below(2) == 0 { values[j].len() } else { r.below(most) }
+                    let value = std.Vec.filled<u8>(size,(step%251).to_u8())
+                    refill_member(mut t,i,value)
+                    values[j] = move value
+                    assert value_is(t,seek_member(t,names[j]),values[j])
+                } else {
+                    remove_member(mut t,i)
+                    assert seek_member(t,names[j]) == NONE
+                    let _ = names.swap_remove(j) ?? ""
+                    let _ = values.swap_remove(j) ?? std.Vec.new<u8>()
+                }
+                if step%2500 == 0 { check_members(t,names,values); count_member_pages(t); if r.below(3) == 0 { shorten_members(mut t) } }
+            }
+            check_members(t,names,values)
+            while t.rows.count > 0 { remove_member(mut t,t.rows.count/2) }
+            assert t.rows.all.len() == 0
+            for page in t.pages.all { assert page.live == 0 }
+        }
+    }
+}
+// Every row stands on a page once, and what is left over on a page says that it has gone.
+fn count_member_pages(t: Members) {
+    let found = 0u64
+    let bytes = 0u64
+    for q in 0..t.pages.all.len() {
+        let (at,live) = (0u64,0u64)
+        bytes += if t.pages.all[q].used > 0 || t.pages.all[q].live > 0 || q == t.pages.tail { t.pages.all[q].data.len() } else { 0 }
+        while at < t.pages.all[q].used {
+            let d = t.pages.all[q].data[at..at+3]
+            if d[0] == GONE { at += d[1].to_u64()+d[2].to_u64()*256; continue }
+            let i = seek_member(t,body(t.pages.all[q].data,at))
+            assert i != NONE
+            let m = row_at(t.rows,i)
+            assert m.page.to_u64() == q && m.at.to_u64() == at
+            at += member_room(m)
+            live += member_room(m)
+            found += 1
+        }
+        assert at == t.pages.all[q].used && live == t.pages.all[q].live
+    }
+    for i in 0..t.rows.count { if row_at(t.rows,i).len == OWN_PAGE { found += 1 } }
+    assert found == t.rows.count && bytes == t.pages.bytes
+}
+fn value_is(t: Members, i: u64, value: std.Vec<u8>) -> bool { member_value(t,i) == value }

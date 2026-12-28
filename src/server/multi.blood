@@ -1,0 +1,254 @@
+namespace bcache;
+
+// Transactions. A session holds what one connection has queued and the keys it watches.
+// Changes to a watched key are counted by name; collections also carry the number of their last edit.
+
+// What a watched key, or one part of a waiting command, takes beyond its own bytes.
+priv const WAIT: u64 = 80;
+priv const SHORT: u64 = 256; // the longest reply a write keeps past 1 GB
+
+priv struct Watch { priv db: u64, priv key: std.Vec<u8>, priv edits: u64, priv changes: u64 }
+priv struct Session {
+    priv id: u64, priv queueing: bool, priv bad: bool, priv grows: bool, priv writes: bool, priv holds: bool, priv stops: bool, priv early: bool, priv held: u64,
+    priv words: std.bytes.Bytes, priv ends: std.Vec<u64>, priv counts: std.Vec<u64>, priv watches: std.Vec<Watch>,
+}
+
+priv const MAX_HELD: u64 = 1073741824
+priv const TOO_HEAVY: str = "-ERR transaction exceeds 1 GB\r\n"
+
+priv fn new_session(id: u64) -> Session {
+    Session { id, queueing: false, bad: false, grows: false, writes: false, holds: false, stops: false, early: true, held: 0, words: std.bytes.Bytes.new(), ends: std.Vec.new<u64>(), counts: std.Vec.new<u64>(), watches: std.Vec.new<Watch>() }
+}
+
+// The current connection's session, or NONE.
+priv fn mine(s: State) -> u64 {
+    for i in 0..s.tx.sessions.len() { if s.tx.sessions[i].id == s.client.id { return i } }
+    NONE
+}
+
+priv fn waiting(s: State) -> bool {
+    let i=mine(s)
+    i != NONE && s.tx.sessions[i].queueing
+}
+
+priv fn begin(mut s: State) -> u64 {
+    let i=mine(s)
+    if i != NONE { return i }
+    let id=s.client.id
+    s.tx.sessions.push(new_session(id))
+    s.tx.sessions.len()-1
+}
+
+priv fn spoil(mut s: State) {
+    let i=mine(s)
+    if i != NONE && s.tx.sessions[i].queueing { s.tx.sessions[i].bad=true }
+}
+
+priv fn release(mut s: State, at: u64) {
+    let id=s.tx.sessions[at].id
+    let home=s.k.db
+    for j in 0..s.tx.sessions[at].watches.len() {
+        let name=s.tx.sessions[at].watches[j].key.clone()
+        let cost=WAIT+name.len()
+        turn_to(mut s.k,s.tx.sessions[at].watches[j].db)
+        unwatch_key(mut s.k,name,id)
+        s.tx.sessions[at].held -= cost
+        refund_aside(mut s.k,cost)
+    }
+    s.tx.sessions[at].watches.clear()
+    turn_to(mut s.k,home)
+}
+
+priv fn finish(mut s: State, at: u64) -> Session {
+    release(mut s,at)
+    refund_aside(mut s.k,s.tx.sessions[at].held)
+    s.tx.sessions.swap_remove(at) ?? new_session(0)
+}
+
+priv fn multi(mut s: State, mut out: std.bytes.Bytes) {
+    if waiting(s) { out.push_str("-ERR MULTI calls can not be nested\r\n"); return }
+    let at=begin(mut s)
+    s.tx.sessions[at].queueing=true
+    out.push_str("+OK\r\n")
+}
+
+priv fn discard(mut s: State, mut out: std.bytes.Bytes) {
+    if !waiting(s) { out.push_str("-ERR DISCARD without MULTI\r\n"); return }
+    let at=mine(s)
+    let _ = finish(mut s,at)
+    s.c.asking=false
+    out.push_str("+OK\r\n")
+}
+
+priv fn unwatch(mut s: State, mut out: std.bytes.Bytes) {
+    let at=mine(s)
+    if at != NONE { let _ = finish(mut s,at) }
+    out.push_str("+OK\r\n")
+}
+
+priv fn watch(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if waiting(s) { out.push_str("-ERR WATCH inside MULTI is not allowed\r\n"); return }
+    let at=begin(mut s)
+    let total=s.tx.sessions[at].held
+    for i in 1..n { total=total+WAIT+key(d,a,i).len() }
+    if total > MAX_HELD {
+        if s.tx.sessions[at].held == 0 { let _ = finish(mut s,at) }
+        out.push_str(TOO_HEAVY)
+        return
+    }
+    let id=s.client.id
+    for i in 1..n {
+        let name=key(d,a,i)
+        let _ = live(mut s.k,name,now)
+        if watch_key(mut s.k,name,id) {
+            let edits=stamp(s.k,name)
+            let cost=WAIT+name.len()
+            s.tx.sessions[at].watches.push(Watch { db: s.k.db, key: owned(name), edits, changes: changes_to(s.k,name) })
+            s.tx.sessions[at].held += cost
+            charge_aside(mut s.k,cost)
+        }
+    }
+    out.push_str("+OK\r\n")
+}
+
+// Holds a command until EXEC.
+priv fn enqueue(x: Spec, name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if full(s.k) && !make_room(mut s,now) && refused(x,d,a) { spoil(mut s); out.push_str(FULL); return }
+    if subcommand_fault(s.who, x.id, d, a, n, "", mut out) {
+        spoil(mut s)
+        return
+    }
+    if name == "psync" || name == "sync" || name == "save" || name == "shutdown" { spoil(mut s); out.push_str("-ERR Command not allowed inside a transaction\r\n"); return }
+    let at=mine(s)
+    if !s.tx.sessions[at].bad {
+        let cost=8*n+8
+        for i in 0..n { cost += arg(d,a,i).len() }
+        if s.tx.sessions[at].held+cost > MAX_HELD { spoil(mut s); out.push_str(TOO_HEAVY); return }
+        for i in 0..n {
+            s.tx.sessions[at].words.push_bytes(arg(d,a,i))
+            let end=s.tx.sessions[at].words.len()
+            s.tx.sessions[at].ends.push(end)
+        }
+        s.tx.sessions[at].counts.push(n)
+        // EXEC checks the whole queue before running its first command.
+        let flags = if x.scripts { says(name,d,a,s) } else { UNSAID }
+        let library = changes_libraries(name,d,a,n)
+        if refused(x,d,a) || flags&(UNSAID|NO_WRITES|ALLOW_OOM) == 0 || (library && (eq(arg(d,a,1),"load") || eq(arg(d,a,1),"restore"))) {
+            s.tx.sessions[at].grows=true
+        }
+        if held_back(name,x,d,a,s) { s.tx.sessions[at].holds=true }
+        if !runs_stale(name,x,d,a,n) { s.tx.sessions[at].stops=true }
+        if !runs_early(name,x,d,a,n) { s.tx.sessions[at].early=false }
+        if alters(x,name,d,a) || flags&(UNSAID|NO_WRITES) == 0 || library { s.tx.sessions[at].writes=true }
+        s.tx.sessions[at].held += cost
+        charge_aside(mut s.k,cost)
+    }
+    out.push_str("+QUEUED\r\n")
+    if name == "client" && redirects(d,a,n) { s.asks.push(new_query(Asked.Learn { words: track_words(d,a,n) },.Some(out.len()))) }
+}
+
+/// Recheck queued commands in refusal order. Making room can evict keys,
+/// so it must come last, before checking the watches.
+priv fn exec_refusal(mut s: State, at: u64, now: u64) -> Option<str> {
+    let writes = s.tx.sessions[at].writes
+    if writes && (s.save.error != 0 || unsafe_now(s)) { return .Some(unsaved(s)) }
+    if writes && only_follows(s) { return .Some(READONLY) }
+    if s.tx.sessions[at].stops && cut_off(s) { return .Some(CUT_OFF) }
+    // Commands queued before loading must not see a partial replacement.
+    if !s.tx.sessions[at].early && (s.z.filling.on || (follows(s) && !s.r.filled)) { return .Some(LOADING) }
+    if writes && lonely(s) { return .Some(LONELY_WRITE) }
+    if s.tx.sessions[at].grows && full(s.k) && !make_room(mut s, now) { return .Some(FULL) }
+    .None
+}
+
+priv fn exec(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    if !waiting(s) { out.push_str("-ERR EXEC without MULTI\r\n"); return }
+    let at=mine(s)
+    if exec_refusal(mut s, at, now) is .Some(reason) {
+        let _ = finish(mut s,at)
+        discarded_because(reason,mut out)
+        return
+    }
+    let hit=false
+    let home=s.k.db
+    for j in 0..s.tx.sessions[at].watches.len() {
+        let name=s.tx.sessions[at].watches[j].key.clone()
+        turn_to(mut s.k,s.tx.sessions[at].watches[j].db)
+        let _ = live(mut s.k,name,now)
+        if stamp(s.k,name) != s.tx.sessions[at].watches[j].edits || changes_to(s.k,name) != s.tx.sessions[at].watches[j].changes { hit=true }
+    }
+    turn_to(mut s.k,home)
+    pass_on(mut s)
+    let x=finish(mut s,at)
+    if x.bad { out.push_str("-EXECABORT Transaction discarded because of previous errors.\r\n"); return }
+    if hit { if s.client.proto == 3 { out.push_str("_\r\n") } else { out.push_str("*-1\r\n") }; return }
+    let mark=out.len()
+    array(mut out,x.counts.len())
+    let head=out.len()-mark
+    s.tx.whole=true
+    s.o.clock=0
+    go_through(Left { words: x.words, ends: x.ends, counts: x.counts, next: 0, word: 0, head, full: false },mut s,mut out,now)
+}
+// What is left of a transaction. next: the next command, whose first word is `word`. head: how long the start of the
+// reply is, before the first command's own. full: they passed 1 GB.
+priv struct Left { priv words: std.bytes.Bytes, priv ends: std.Vec<u64>, priv counts: std.Vec<u64>, priv next: u64, priv word: u64, priv head: u64, priv full: bool }
+// Runs what is left, up to a script that takes long.
+priv fn go_through(move x: Left, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    let from=if s.l.going { x.head } else { out.len() }
+    // In a round of its own, the effects are those of this transaction alone.
+    let before=if s.l.going { 0 } else { s.fx.out.len() }
+    let aimed=s.fx.db
+    let full=x.full || out.len()-from > MAX_REPLY
+    s.tx.part=x.counts.len()
+    while x.next < x.counts.len() {
+        let n=x.counts[x.next]
+        let a=std.Vec.with_capacity<u64>(2*n)
+        for i in x.word..x.word+n { a.push(if i == 0 { 0 } else { x.ends[i-1] }); a.push(x.ends[i]) }
+        x.next += 1
+        x.word += n
+        // Once a reply would take them past 1 GB, reads are skipped. Writes and what changes the
+        // connection still run, and only short replies are kept. What hands out pending entries does not run
+        // either, because its reply is the only word of them. What removes the values it answers with runs only
+        // when its reply is short, and changes nothing otherwise. The reply that goes past 1 GB is kept for both.
+        let was=out.len()
+        let .Some(c) = command(s.commands,arg(x.words,a,0)) else { continue } // each was known when it was queued
+        let name=command_name(c)
+        if full {
+            s.tx.room=SHORT
+            let connection=name == "auth" || name == "acl" || name == "client" || name == "hello" || name == "select"
+            if c.hands || (!connection && !c.writes) { out.push_str(HUGE); continue }
+        }
+        let _ = run(x.words,a,n,mut s,mut out,now)
+        if s.l.busy {
+            x.full=full
+            s.l.partial=std.bytes.Bytes.new()
+            s.l.partial.push_bytes(out.view_range(from-x.head,out.len()))
+            // Deferred replies belong to this EXEC, even when other clients run in between.
+            let prefix = from - x.head
+            for j in 0..s.asks.len() {
+                if s.asks[j].at is .Some(at) { s.asks[j].at = .Some(at - prefix) }
+            }
+            std.mem.swap(mut s.asks, mut s.l.pending)
+            out.truncate(prefix)
+            s.l.rest=.Some(x)
+            set_aside(mut s,before,aimed,now)
+            return
+        }
+        if !full && out.len()-from > MAX_REPLY {
+            full=true
+            if c.hands { continue }
+        }
+        if full && out.len()-was > SHORT && !c.gives { out.truncate(was); out.push_str(HUGE) }
+    }
+    s.tx.whole=false
+    s.tx.part=0
+    s.tx.room=MAX_REPLY
+    if !s.l.going && marks_groups(s) && s.fx.out.len() > before { together(mut s.fx.out,before) }
+}
+
+// EXEC with arguments: ends the transaction, whether or not one was begun.
+priv fn reject(mut s: State, mut out: std.bytes.Bytes) {
+    let at=mine(s)
+    if at != NONE { let _ = finish(mut s,at) }
+    out.push_str("-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command\r\n")
+}

@@ -1,0 +1,262 @@
+// Errors that take a certain state of a server, or that few clients ever see: each is drawn from a real Redis as well.
+namespace bcache.errors;
+
+const MEMBER: str = "\"$${REDIS_SERVER:-redis-server}\" --port $$BC_PORT --bind 127.0.0.1 --save '' --cluster-enabled yes --cluster-bus-port-protected-mode no --cluster-node-timeout 1000 --dir \"$$(mktemp -d)\""
+
+/// The servers of one kind: {p1} to {p3} stand for their ports, and {1} to {3} for their names.
+struct Side { ports: std.Vec<u64>, names: std.Vec<str> }
+
+/// A side of one server without a name.
+fn alone(port: u64) -> Side {
+    let ports: std.Vec<u64> = std.Vec.new()
+    ports.push(port)
+    Side { ports: ports, names: std.Vec.new() }
+}
+
+/// The server a command goes to and the command itself: "2: GET a" goes to the second one.
+fn addressed(command: str) -> (u64,str) {
+    if command.len() > 3 && std.text.byte(command,1) == ':' {
+        ((std.text.byte(command,0)-'1').to_u64(),command[3..command.len()].clone())
+    } else {
+        (0u64,command.clone())
+    }
+}
+
+fn with_places(side: Side, line: str) -> str {
+    let filled = line.clone()
+    for i in 0..side.ports.len() {
+        filled=std.text.replace(filled,"{p${i+1}}","${side.ports[i]}")
+        if i < side.names.len() { filled=std.text.replace(filled,"{${i+1}}",side.names[i]) }
+    }
+    filled
+}
+
+fn without_places(side: Side, reply: str) -> str {
+    let plain = reply.clone()
+    for i in 0..side.ports.len() {
+        plain=std.text.replace(plain,"${side.ports[i]}","{p${i+1}}")
+        if i < side.names.len() { plain=std.text.replace(plain,side.names[i],"{${i+1}}") }
+    }
+    plain
+}
+
+/// What one side says to the commands, in order.
+fn heard(side: Side, commands: [str]) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let all: std.Vec<bcache.client.Client> = std.Vec.new()
+    for port in side.ports { all.push(bcache.client.connect(port)?) }
+    let text = ""
+    for c in commands {
+        let (at,line) = addressed(c)
+        let got = bcache.client.ask(mut all[at],with_places(side,line))?
+        std.text.push(mut text,"${bcache.client.short(c)} -> ${without_places(side,got)}")
+    }
+    for c in all { bcache.client.close(c) }
+    text
+}
+
+// Sends each command to a server of either kind, and compares what they say.
+fn alike(ours: Side, theirs: Side, commands: [str]) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let mine = heard(ours,commands)?
+    bcache.client.same("errors",mine,heard(theirs,commands)?)
+}
+fn opened(dir: str) needs { std.sys.Process } { let _ = bcache.client.run("chmod 700 ${dir}/a ${dir}/b") }
+
+test "errors that few commands give are those of Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        // Not in the folder of the project: the file that SYNC leaves there would change how every later Redis starts.
+        let ours = bcache.client.launch(bcache.client.BCACHE)?
+        defer bcache.client.stop(move ours)
+        let theirs = bcache.client.launch("${bcache.client.REDIS} \"$$(mktemp -d)\"")?
+        defer bcache.client.stop(move theirs)
+        for port in [ours.port,theirs.port] { bcache.client.ready(port)? }
+            let many = std.text.repeat("EXACT a ",251)
+            let most = std.text.repeat("EXACT a ",250)
+            alike(alone(ours.port),alone(theirs.port),[
+                "AUTH 'internal connection' x","FUNCTION LIST LIBRARYNAME","FUNCTION LIST WITHCODE LIBRARYNAME",
+                "GEOADD g 1 1 a","GEOSEARCHSTORE d g FROMMEMBER a BYRADIUS 1 km WITHDIST","GEOSEARCHSTORE d g FROMMEMBER a BYRADIUS 1 km WITHCOORD","GEORADIUS g 1 1 1 km WITHHASH STORE d","GEORADIUSBYMEMBER g a 1 km STORE d WITHDIST",
+                "ARSET r 0 a b c","ARGREP r - + RE ${std.text.repeat("x",2049)}","ARGREP r - + RE ${std.text.repeat("x",2048)}","ARGREP r - + ${many}","ARGREP r - + ${most}",
+                "HSETEX h EX","HGETEX h EX","HSETEX h PXAT","HSETEX h FIELDS 1 a b EX","HGETEX h FIELDS 1 a PXAT","HGETEX h PX","HSET h f v","HGETEX h EX","SADD s a b","SEXPIRE s 10 MEMBERS","SEXPIRE s 10 MEMBERS 1","SEXPIRE s 10 NX MEMBERS 1",
+                "XADD x 1-1 a b","XGROUP CREATE x g 0","XACKDEL x g KEEPREF 1 1-1","XDELEX x KEEPREF 1 1-1","XNACK x g FAIL 1 1-1","XTRIM x","XTRIM x LIMIT 5","XTRIM x LIMIT 0","XTRIM x MAXLEN","MIGRATE 255.255.255.255 1 g 0 100","MIGRATE 127.0.0.1 1 g 0 100",
+                "SYNC x","PSYNC ? x","PSYNC x 1 FAILOVER","FAILOVER TIMEOUT 5 FORCE","SHUTDOWN x"])?
+            // SHUTDOWN is not taken in a transaction, nor by scripts.
+            alike(alone(ours.port),alone(theirs.port),["MULTI","SHUTDOWN","EXEC","EVAL 'return redis.pcall(\"shutdown\")' 0"])?
+            // A follower that asks for RESET gets its copy and nothing more: the connection ends.
+            for port in [ours.port,theirs.port] {
+                let c = bcache.client.connect(port)?
+                bcache.client.send(c,std.bytes.of_str("SYNC\r\n"))?
+                bcache.cluster.until(port,"INFO replication","state=online")?
+                bcache.client.send(c,std.bytes.of_str("RESET\r\n"))?
+                assert !std.text.contains(bcache.client.show(bcache.client.rest(mut c,5000)?.view_of()),"can only")
+            }
+            for port in [ours.port,theirs.port] { for word in ["SYNC","PSYNC ? -1"] { assert std.text.starts_with(bcache.client.talk(port,std.bytes.of_str("PING\r\n${word}\r\nQUIT\r\n"))?,"+PONG\r\n-ERR SYNC and PSYNC are invalid with pending output\r\n") } }
+    }
+}
+test "settings refuse what those of Redis refuse, in the same words" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            p.compared += 1
+            alike(alone(p.ports.0),alone(p.ports.1),["CONFIG SET notify-keyspace-events Kq","CONFIG SET notify-keyspace-events KEA","CONFIG SET locale-collate xx_YY","CONFIG SET locale-collate C","CONFIG SET oom-score-adj-values '1 2'","CONFIG SET oom-score-adj-values '1 2 3000'","CONFIG SET oom-score-adj-values '3 2 1'","CONFIG SET oom-score-adj-values 'a 2 1'","CONFIG SET oom-score-adj yes","CONFIG SET oom-score-adj no","CONFIG SET shutdown-on-sigint 'save nosave'","CONFIG SET shutdown-on-sigterm x","CONFIG SET proc-title-template '{x}'","CONFIG SET proc-title-template '{title} {config-file}'","CONFIG SET proc-title-template '{config-file}'","CONFIG SET proc-title-template '{unixsocket} {title}'","CONFIG SET proc-title-template ''","CONFIG SET dbfilename a/b","CONFIG SET dbfilename x","CONFIG SET appendfilename a","CONFIG SET appenddirname b","CONFIG SET backupdirname a/b","CONFIG SET backupdirname ''","CONFIG SET unixsocketperm 999","CONFIG SET activedefrag no","CONFIG SET preload-file x","CONFIG SET preload-file 'rdb:x'","CONFIG SET cluster-announce-ip {}","CONFIG SET enable-debug-command yes","CONFIG SET maxmemory-clients 101%","CONFIG SET save 'a b'","CONFIG SET save ''","CONFIG SET cluster-announce-hostname a_b","CONFIG SET cluster-announce-hostname ${std.text.repeat("a",256)}","CONFIG SET cluster-announce-ip ${std.text.repeat("a",46)}","CONFIG SET cluster-announce-human-nodename 'a b'","CONFIG SET oom-score-adj-values '1 2 3 4'","CONFIG GET proc-title-template","CONFIG GET oom-score-adj-values","CONFIG GET shutdown-on-sigint"])?
+        })?
+    }
+}
+test "users that cannot be saved, and a save beside another, give the errors of Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+        let _ = bcache.client.run("mkdir ${dir}/a ${dir}/b ${dir}/c && echo 'user default on nopass ~* &* +@all' | tee ${dir}/a/users > ${dir}/b/users && chmod 500 ${dir}/a ${dir}/b")
+        let ours = bcache.client.launch("BC_USERS=${dir}/a/users BC_SNAPSHOT=${dir}/c/ours ${bcache.client.BCACHE}")?
+        defer bcache.client.stop(move ours)
+        let theirs = bcache.client.launch("${bcache.client.REDIS} ${dir}/c --aclfile ${dir}/b/users --rdb-key-save-delay 100")?
+        defer bcache.client.stop(move theirs)
+        for port in [ours.port,theirs.port] {
+            bcache.client.ready(port)?
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("ACL SAVE","-ERR There was an error trying to save the ACLs. Please check the server logs for more information\r\n")])?
+            let _ = bcache.client.fill(mut c,100000)?
+            bcache.client.expect(mut c,[("BGSAVE","+Background saving started\r\n"),("BGSAVE","-ERR Background save already in progress\r\n"),("SAVE","-ERR Background save already in progress\r\n"),("BGSAVE SCHEDULE","-ERR Background save already in progress\r\n")])?
+            bcache.client.close(c)
+        }
+        let _ = bcache.client.run("chmod 700 ${dir}/a ${dir}/b")
+    }
+}
+test "scripts that write are refused in the words of Redis while snapshots fail" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+        let _ = bcache.client.run("mkdir ${dir}/a ${dir}/b")
+        let ours = bcache.client.launch("BC_SNAPSHOT=${dir}/a/snap BC_SNAPSHOT_TIMES='3600 1' ${bcache.client.BCACHE}")?
+        defer bcache.client.stop(move ours)
+        let theirs = bcache.client.launch("${std.text.replace(bcache.client.REDIS,"--save ''","--save '3600 1'")} ${dir}/b")?
+        defer bcache.client.stop(move theirs)
+        for port in [ours.port,theirs.port] { bcache.client.ready(port)? }
+        let _ = bcache.client.run("chmod 500 ${dir}/a ${dir}/b")
+        // A server whose snapshots fail does not end when it is told to.
+        defer opened(dir)
+        for port in [ours.port,theirs.port] {
+            assert std.text.starts_with(bcache.cluster.one(port,"BGSAVE")?,"+")
+            bcache.cluster.until(port,"INFO persistence","rdb_last_bgsave_status:err")?
+        }
+        alike(alone(ours.port),alone(theirs.port),["SET a b","PING","EVAL 'return redis.call(\"set\",\"a\",\"b\")' 0","EVAL '#!lua\\x0areturn 1' 0","EVAL '#!lua flags=no-writes\\x0areturn 1' 0","EVAL 'return 1' 0","MULTI","SET a b","EXEC"])?
+    }
+}
+test "scripts, followers and FAILOVER say what they say in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let dir = std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+            let ours = bcache.client.launch("BC_REPLICAOF=127.0.0.1:${p.ports.0} ${bcache.client.BCACHE}")?
+            defer bcache.client.stop(move ours)
+            let theirs = bcache.client.launch("${bcache.client.REDIS} ${dir} --replicaof 127.0.0.1 ${p.ports.1}")?
+            defer bcache.client.stop(move theirs)
+            p.compared += 1
+            for port in [ours.port,theirs.port] { bcache.client.ready(port)?; bcache.cluster.until(port,"INFO replication","master_link_status:up")? }
+            let mine = alone(p.ports.0)
+            mine.ports.push(ours.port)
+            let real = alone(p.ports.1)
+            real.ports.push(theirs.port)
+            alike(mine,real,["FAILOVER TO 127.0.0.1 1","FAILOVER TIMEOUT 5 FORCE","FAILOVER TO 127.0.0.1 {p2} FORCE","FAILOVER TO 127.0.0.1 {p2} TIMEOUT 0","2: FAILOVER","2: PSYNC x 1 FAILOVER",
+                "2: EVAL '#!lua\\x0areturn 1' 0","2: EVAL '#!lua flags=no-writes\\x0areturn 1' 0","2: EVAL 'return redis.call(\"set\",\"a\",\"b\")' 0",
+                "2: CONFIG SET replica-serve-stale-data no","2: REPLICAOF 127.0.0.1 1","2: EVAL '#!lua flags=no-writes\\x0areturn 1' 0","2: EVAL '#!lua flags=no-writes,allow-stale\\x0areturn 1' 0","2: EVAL 'return 1' 0","2: GET a","2: SYNC","2: CONFIG SET replica-serve-stale-data yes","2: SYNC","2: PSYNC ? -1"])?
+        })?
+    }
+}
+test "FAILOVER waits for followers that are ready, and nobody can start to follow meanwhile, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        // Not in the folder of the project: the file that SYNC leaves there would change how every later Redis starts.
+        let ours = bcache.client.launch(bcache.client.BCACHE)?
+        defer bcache.client.stop(move ours)
+        let theirs = bcache.client.launch("${bcache.client.REDIS} \"$$(mktemp -d)\"")?
+        defer bcache.client.stop(move theirs)
+        for port in [ours.port,theirs.port] { bcache.client.ready(port)? }
+            let said = std.Vec.new<str>()
+            for port in [ours.port,theirs.port] {
+                let c = bcache.client.connect(port)?
+                let all = ""
+                // The first one takes none of a large copy, so it stays behind. The second one has its copy, and then never says how far it is.
+                for (door,size) in [(9998u64,250000u64),(9999u64,0u64)] {
+                    bcache.client.expect(mut c,[("FLUSHALL","+OK\r\n"),("EVAL 'for i=1,ARGV[1] do redis.call(\"set\",\"k\"..i,redis.sha1hex(i)) end' 0 ${size}","$$-1\r\n")])?
+                    let f = bcache.client.connect(port)?
+                    bcache.client.expect(mut f,[("REPLCONF listening-port ${door}","+OK\r\n")])?
+                    bcache.client.send(f,bcache.client.frame("PSYNC ? -1"))?
+                    bcache.cluster.until(port,"INFO replication",if size > 0 { "state=send_bulk" } else { "port=${door}" })?
+                    if size > 0 { std.text.push(mut all,bcache.client.ask(mut c,"FAILOVER TO 127.0.0.1 ${door}")?); bcache.client.close(f); continue }
+                    for _ in 0..200 { if std.text.contains(bcache.cluster.one(port,"INFO replication")?,"port=9999,state=online") { break }; bcache.client.send(f,bcache.client.frame("REPLCONF ACK 0"))?; std.sys.Clock.sleep(std.time.millis(100)) }
+                    bcache.client.expect(mut c,[("SET a b","+OK\r\n"),("FAILOVER TO 127.0.0.1 9999 TIMEOUT 60000","+OK\r\n")])?
+                    for word in ["SYNC","PSYNC ? -1","FAILOVER"] { std.text.push(mut all,bcache.cluster.one(port,word)?) }
+                    std.text.push(mut all,bcache.cluster.one(port,"FAILOVER ABORT")?)
+                    bcache.client.close(f)
+                }
+                said.push(all)
+            }
+            bcache.client.same("failover",said[0],said[1])
+    }
+}
+test "the servers of a cluster refuse what those of Redis refuse" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let mine = "BC_CLUSTER_PROTECTED=no BC_CLUSTER_TIMEOUT=1000 BC_CLUSTER=$$(mktemp -d)/n ${bcache.client.BCACHE}"
+        three(mine,|a: std.Vec<u64>| -> () {
+            three(MEMBER,|b: std.Vec<u64>| -> () {
+                let names = [ids(a)?,ids(b)?]
+                let peers = [(a[0],names[0][1].clone()),(b[0],names[1][1].clone())]
+                for (leader,peer) in peers {
+                    assert bcache.cluster.one(leader,"CLUSTER SETSLOT 5061 MIGRATING ${peer}")? == "+OK\r\n"
+                    assert bcache.cluster.one(leader,"CLUSTER SETSLOT 5061 STABLE")? == "+OK\r\n"
+                }
+                alike(Side { ports: a.clone(), names: names[0].clone() },Side { ports: b.clone(), names: names[1].clone() },["AUTH 'internal connection' x","1: SET {bar}a 1","CLUSTER REPLICATE {2}","CLUSTER REPLICATE {1}","CLUSTER REPLICATE {3}","CLUSTER SET-CONFIG-EPOCH 9","CLUSTER REPLICAS {3}",
+                    "CLUSTER SETSLOT 5061 NODE {3}","CLUSTER SETSLOT 5061 MIGRATING {3}","2: CLUSTER SETSLOT 5061 IMPORTING {3}","3: CLUSTER SETSLOT 5061 NODE {1}","3: CLUSTER REPLICATE {1}",
+                    "1: CLUSTER SETSLOT 5061 MIGRATING {2}","2: CLUSTER SETSLOT 5061 IMPORTING {1}","1: MGET {bar}a {bar}b","1: MGET {bar}b {bar}c","1: GET {bar}b","2: ASKING","2: MGET {bar}a {bar}b","2: MGET {bar}a {bar}b","2: ASKING","2: GET {bar}a","1: CLUSTER SETSLOT 5061 STABLE","2: CLUSTER SETSLOT 5061 STABLE",
+                    // FORGET propagates to the other nodes. Finish the migration checks
+                    // while both leaders still know each other.
+                    "3: CLUSTER FAILOVER x","1: CLUSTER FAILOVER","3: CLUSTER FORGET {2}","3: CLUSTER FORGET {1}"])?
+                for (leader,peer) in peers {
+                    bcache.cluster.until(leader,"CLUSTER INFO","cluster_known_nodes:2")?
+                    bcache.cluster.until(leader,"CLUSTER INFO","cluster_state:fail")?
+                    let reply = bcache.cluster.one(leader,"CLUSTER SETSLOT 5061 MIGRATING ${peer}")?
+                    assert reply == "-ERR I don't know about node ${peer}\r\n"
+                    assert bcache.cluster.one(leader,"MGET {bar}a {bar}b")? == "-CLUSTERDOWN The cluster is down\r\n"
+                }
+            })?
+        })?
+    }
+}
+test "a follower in a cluster says that its leader is down, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for line in ["BC_CLUSTER_PROTECTED=no BC_CLUSTER_TIMEOUT=1000 BC_CLUSTER=$$(mktemp -d)/n ${bcache.client.BCACHE}",MEMBER.clone()] {
+            three(line,|all: std.Vec<u64>| -> () {
+                let pid = bcache.follower_settings.field(mut bcache.client.connect(all[0])?,"process_id")?
+                // It may not take the lead by itself.
+                assert bcache.cluster.one(all[2],"CONFIG SET cluster-replica-no-failover yes")? == "+OK\r\n"
+                let _ = bcache.client.run("kill -9 ${pid}")
+                bcache.cluster.until(all[2],"INFO replication","master_link_status:down")?
+                assert bcache.cluster.one(all[2],"CLUSTER FAILOVER")? == "-ERR Master is down or failed, please use CLUSTER FAILOVER FORCE\r\n"
+                // While a call to the leader is on its way the answer is OK, and that is never for long.
+                let c = bcache.client.connect(all[2])?
+                let (asked,agreed) = (0u64,0u64)
+                let until = std.sys.Clock.now()+1000000000
+                while std.sys.Clock.now() < until {
+                    if bcache.client.ask(mut c,"CLUSTER FAILOVER")? == "+OK\r\n" { agreed=agreed+1 }
+                    asked=asked+1
+                }
+                assert agreed*50 < asked
+            })?
+        }
+    }
+}
+fn ids(all: std.Vec<u64>) -> std.Vec<str> needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } { let v: std.Vec<str> = std.Vec.new(); for p in all { v.push(bcache.cluster.id(p)?) }; v }
+// Two leaders, and a follower of the first.
+fn three(line: str, body: |std.Vec<u64>| -> () fails E) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost, E } {
+    let one = bcache.client.launch_on(.Cluster,line)?
+    defer bcache.client.stop(move one)
+    let two = bcache.client.launch_on(.Cluster,line)?
+    defer bcache.client.stop(move two)
+    let last = bcache.client.launch_on(.Cluster,line)?
+    defer bcache.client.stop(move last)
+    let all: std.Vec<u64> = std.Vec.new()
+    for p in [one.port,two.port,last.port] { bcache.client.ready(p)?; all.push(p) }
+    assert bcache.cluster.one(all[0],"CLUSTER ADDSLOTSRANGE 0 8000")? == "+OK\r\n"
+    assert bcache.cluster.one(all[1],"CLUSTER ADDSLOTSRANGE 8001 16383")? == "+OK\r\n"
+    for i in 0u64..3 { assert bcache.cluster.one(all[i],"CLUSTER SET-CONFIG-EPOCH ${i+1}")? == "+OK\r\n" }
+    for i in 1u64..3 { assert bcache.cluster.one(all[0],"CLUSTER MEET 127.0.0.1 ${all[i]}")? == "+OK\r\n" }
+    for p in all { bcache.cluster.until(p,"CLUSTER INFO","cluster_known_nodes:3")?; bcache.cluster.up(p)? }
+    assert bcache.cluster.one(all[2],"CLUSTER REPLICATE ${bcache.cluster.id(all[0])?}")? == "+OK\r\n"
+    bcache.cluster.until(all[2],"INFO replication","master_link_status:up")?
+    for p in all { bcache.cluster.until(p,"CLUSTER REPLICAS ${bcache.cluster.id(all[0])?}",bcache.cluster.id(all[2])?)? }
+    body(all)?
+}

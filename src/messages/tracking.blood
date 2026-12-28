@@ -1,0 +1,461 @@
+namespace bcache;
+
+// Client-side caching. The server remembers which clients read which keys, and tells them when one changes. What a client
+// keeps for itself is then never older than that message. Changes are noticed in `mark`, and by the edits of collections.
+
+priv const TRACK_KEY: u64 = 160 // bytes that one key in the table takes, beside its name twice
+priv const TRACK_HOLDER: u64 = 8
+priv const TRACK_MOST: u64 = 1000000 // tracking-table-max-keys
+priv const TRACK_TRIM: u64 = 1000 // keys dropped after one command when there are too many
+priv const GONE_CHANNEL: str = "__redis__:invalidate"
+/// Whose reads are remembered: all of them, those after CACHING YES, all but those after CACHING NO,
+/// or none, as the client listens to prefixes (BCAST).
+@derive(Copy, Eq)
+priv enum Following { Every, OptIn, OptOut, Prefixes }
+// A client that tracks. to: the client that hears instead of it, or 0. broken: that one is gone.
+// said: CLIENT CACHING was given for the next command. shy: NOLOOP. user: whose rules say what it may hear of.
+priv struct Tracker { priv id: u64, priv to: u64, priv broken: bool, priv following: Following, priv said: bool, priv shy: bool, priv user: u64, priv prefixes: std.Vec<std.Vec<u8>> }
+// What changed under a prefix, each name with the client that changed it last, or NONE. by: who wants to know.
+priv struct Cast { priv names: std.SecureMap<std.Vec<u8>,u64>, priv by: std.Vec<u64> }
+// A transaction can turn tracking off after queuing invalidations. Keep the
+// last destination alive until delivery, even across a suspended script.
+priv struct PendingNews { priv bodies: std.Vec<std.Vec<u8>>, priv redirect: Option<u64> }
+priv fn no_news() -> PendingNews { PendingNews { bodies: std.Vec.new<std.Vec<u8>>(), redirect: .None } }
+
+// places: where each client is in `on`. keys: who read each key. items: how many readers that makes. held: what the table counts for.
+// waiting: some prefix has names to tell.
+priv struct Tracking {
+    priv on: std.Vec<Tracker>, priv places: std.SecureMap<u64,u64>, priv keys: std.SecureMap<std.Vec<u8>,std.Vec<u64>>, priv items: u64, priv held: u64, priv most: u64,
+    priv casts: std.SecureMap<std.Vec<u8>,Cast>, priv waiting: bool,
+    priv own: PendingNews, // messages for the client that is being served, until its command or transaction is over
+    priv known: std.Vec<(u64,u64,u64)>, // clients that transactions want to redirect to: number, place and reply format
+}
+priv fn new_tracking(seed: std.crypto.SipKey) -> Tracking {
+    Tracking { on: std.Vec.new<Tracker>(), places: std.SecureMap.with_key<u64,u64>(seed), keys: std.SecureMap.with_key<std.Vec<u8>,std.Vec<u64>>(seed), items: 0, held: 0, most: TRACK_MOST, casts: std.SecureMap.with_key<std.Vec<u8>,Cast>(seed), waiting: false, own: no_news(), known: std.Vec.new<(u64,u64,u64)>() }
+}
+priv fn tracker_at(s: State, id: u64) -> u64 { if s.t.on.len() == 0 { NONE } else { s.t.places.get_cloned(id) ?? NONE } }
+// Names stay in the table when nobody tracks any more, so changes are still looked for.
+priv fn retrace(mut s: State) { s.k.traced=s.t.on.len() > 0 || s.t.keys.len() > 0 || sending(s); if !s.k.traced { s.k.moved.clear(); s.k.wiped=false } }
+
+// ---- who hears
+
+// Keeps the entry of a client among the listeners, or lets go of it.
+priv fn lean(mut s: State, id: u64, place: u64, proto: u64) { let i=pub_entry(mut s,id,place,proto); s.p.clients[i].leans += 1 }
+priv fn unlean(mut s: State, id: u64) {
+    let i=pub_slot(s,id)
+    if i == NONE || s.p.clients[i].leans == 0 { return }
+    s.p.clients[i].leans -= 1
+    // pub_deliver releases the slot after posting its last message.
+    if !s.p.clients[i].ready { pub_reap(mut s,i) }
+}
+// Ends the tracking of a client. What the table holds of it goes when those keys change.
+priv fn untrack(mut s: State, id: u64) {
+    let at=tracker_at(s,id)
+    if at == NONE { return }
+    for p in s.t.on[at].prefixes.clone() {
+        if s.t.casts.index_of_slice_opt(p) is .Some(i) {
+            s.t.casts.with_value_mut(i,|mut c: Cast| { let j=0u64; while j < c.by.len() { if c.by[j] == id { let _ = c.by.swap_remove(j) ?? 0 } else { j += 1 } } })
+            if s.t.casts.values_view()[i].by.len() == 0 { let _ = s.t.casts.remove(p.clone()) }
+        }
+    }
+    let to=s.t.on[at].to
+    let pending = id == s.client.id && s.t.own.bodies.len() > 0
+    if pending { s.t.own.redirect = .Some(to) }
+    let _ = s.t.places.remove(id)
+    let last=s.t.on.len()-1
+    if at != last { let moved=s.t.on[last].id; let _ = s.t.places.put(moved,at) }
+    try { let _ = s.t.on.swap_remove(at)?; () } catch { _ => () }
+    if !pending { release_route(mut s,id,to) }
+    retrace(mut s)
+}
+priv fn release_route(mut s: State, id: u64, to: u64) {
+    unlean(mut s, id)
+    if to != 0 { unlean(mut s, to) }
+}
+priv fn alike(a: [u8], b: [u8]) -> bool { if a.len() < b.len() { b.starts_with(a) } else { a.starts_with(b) } }
+priv struct TrackWish {
+    priv to: u64, priv all: bool, priv ins: bool, priv outs: bool, priv shy: bool,
+    priv prefixes: std.Vec<std.Vec<u8>>,
+}
+priv enum TrackWord { Redirect, Broadcast, In, Out, NoLoop, Prefix, Unknown }
+
+priv fn track_word(o: [u8]) -> TrackWord {
+    if eq(o, "redirect") { .Redirect }
+    else if eq(o, "bcast") { .Broadcast }
+    else if eq(o, "optin") { .In }
+    else if eq(o, "optout") { .Out }
+    else if eq(o, "noloop") { .NoLoop }
+    else if eq(o, "prefix") { .Prefix }
+    else { .Unknown }
+}
+
+/// Parse and validate option words, including redirects, before acting on ON or OFF.
+priv fn read_wish(w: std.Vec<std.Vec<u8>>, known: std.Vec<(u64, u64, u64)>, mut out: std.bytes.Bytes) -> Option<TrackWish> {
+    let wish = TrackWish { to: 0, all: false, ins: false, outs: false, shy: false, prefixes: std.Vec.new<std.Vec<u8>>() }
+    let j = 1u64
+    while j < w.len() {
+        let more = j + 1 < w.len()
+        match track_word(w[j].view_of()) {
+            .Redirect if more => {
+                if wish.to != 0 { say_fault(mut out, "A client can only redirect to a single other client"); return .None }
+                j += 1
+                let .Some(id) = int(w[j]) else { out.push_str(NOT_INT); return .None }
+                let there = false
+                for (x, _, _) in known { if id > 0 && x == id.to_u64() { there = true } }
+                if !there { say_fault(mut out, "The client ID you want redirect to does not exist"); return .None }
+                wish.to = id.to_u64()
+            }
+            .Broadcast => wish.all = true,
+            .In => wish.ins = true,
+            .Out => wish.outs = true,
+            .NoLoop => wish.shy = true,
+            .Prefix if more => { j += 1; wish.prefixes.push(w[j].clone()) }
+            _ => { out.push_str(SYNTAX); return .None }
+        }
+        j += 1
+    }
+    .Some(move wish)
+}
+
+/// Refuse incompatible modes and overlapping prefixes before changing any registrations.
+priv fn wish_refused(s: State, at: u64, wish: TrackWish, mut out: std.bytes.Bytes) -> bool {
+    if at != NONE && (s.t.on[at].following == .Prefixes) != wish.all { say_fault(mut out, "You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode."); return true }
+    if wish.all && (wish.ins || wish.outs) { say_fault(mut out, "OPTIN and OPTOUT are not compatible with BCAST"); return true }
+    if wish.ins && wish.outs { say_fault(mut out, "You can't specify both OPTIN mode and OPTOUT mode"); return true }
+    if at != NONE && ((wish.ins && s.t.on[at].following == .OptOut) || (wish.outs && s.t.on[at].following == .OptIn)) { say_fault(mut out, "You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode."); return true }
+    if wish.all {
+        for i in 0..wish.prefixes.len() {
+            if at != NONE {
+                for had in s.t.on[at].prefixes {
+                    if alike(had, wish.prefixes[i]) { overlaps(mut out, wish.prefixes[i], "an existing", had); return true }
+                }
+            }
+            for k in i + 1..wish.prefixes.len() {
+                if alike(wish.prefixes[i], wish.prefixes[k]) { overlaps(mut out, wish.prefixes[i], "another provided", wish.prefixes[k]); return true }
+            }
+        }
+    }
+    false
+}
+
+// wish_refused has made sure that at most one of the three words was given.
+priv fn following_wished(wish: TrackWish) -> Following {
+    if wish.all { .Prefixes } else if wish.ins { .OptIn } else if wish.outs { .OptOut } else { .Every }
+}
+
+/// Hold the new receiver before releasing either old route.
+priv fn redirect_track(mut s: State, at: u64, id: u64, to: u64, known: std.Vec<(u64, u64, u64)>) {
+    let old = s.t.on[at].to
+    for (x, where, how) in known { if to != 0 && x == to { lean(mut s, to, where, how); break } }
+    if old != 0 { unlean(mut s, old) }
+    if s.t.own.redirect is .Some(previous) {
+        release_route(mut s, id, previous)
+        s.t.own.redirect = .None
+    }
+    s.t.on[at].to = to
+    s.t.on[at].broken = false
+}
+
+priv fn follow_prefix(mut s: State, at: u64, id: u64, p: std.Vec<u8>) {
+    let had = false
+    for x in s.t.on[at].prefixes { if x.view_of() == p.view_of() { had = true } }
+    if had { return }
+    s.t.on[at].prefixes.push(p.clone())
+    if s.t.casts.index_of_slice_opt(p) is .Some(i) {
+        s.t.casts.with_value_mut(i, |mut c: Cast| { c.by.push(id) })
+        return
+    }
+    let by = std.Vec.new<u64>()
+    by.push(id)
+    let _ = s.t.casts.put(p.clone(), Cast { names: std.SecureMap.with_key<std.Vec<u8>, u64>(s.k.seed), by: move by })
+}
+
+/// CLIENT TRACKING. known lists the id, place and reply format of each named client.
+priv fn track(w: std.Vec<std.Vec<u8>>, known: std.Vec<(u64, u64, u64)>, mut s: State, mut out: std.bytes.Bytes) {
+    let .Some(wish) = read_wish(w, known, mut out) else { return }
+    let id = s.client.id
+    if eq(w[0], "off") { untrack(mut s, id); out.push_str("+OK\r\n"); return }
+    if !eq(w[0], "on") { out.push_str(SYNTAX); return }
+    if !wish.all && wish.prefixes.len() > 0 { say_fault(mut out, "PREFIX option requires BCAST mode to be enabled"); return }
+    let at = tracker_at(s, id)
+    if wish_refused(s, at, wish, mut out) { return }
+
+    let following = following_wished(wish)
+    let place = s.b.place
+    let proto = s.client.proto
+    if at == NONE {
+        at = s.t.on.len()
+        s.t.on.push(Tracker { id, to: 0, broken: false, following, said: false, shy: wish.shy, user: s.client.user, prefixes: std.Vec.new<std.Vec<u8>>() })
+        let _ = s.t.places.put(id, at)
+        lean(mut s, id, place, proto)
+    }
+    redirect_track(mut s, at, id, wish.to, known)
+    s.t.on[at].following = following
+    s.t.on[at].shy = wish.shy
+    if wish.all {
+        // Without a prefix it hears of every key.
+        if wish.prefixes.len() == 0 { wish.prefixes.push(std.Vec.new<u8>()) }
+        for p in wish.prefixes { follow_prefix(mut s, at, id, p) }
+        s.t.on[at].prefixes.sort_by(|x: std.Vec<u8>, y: std.Vec<u8>| -> std.Ordering {
+            std.bytes.cmp(x, y)
+        })
+    }
+    retrace(mut s)
+    out.push_str("+OK\r\n")
+}
+priv fn overlaps(mut out: std.bytes.Bytes, p: [u8], what: str, q: [u8]) {
+    out.push_str("-ERR Prefix '"); quote(mut out,p,NONE); out.push_str("' overlaps with "); out.push_str(what); out.push_str(" prefix '"); quote(mut out,q,NONE)
+    out.push_str("'. Prefixes for a single client must not overlap.\r\n")
+}
+priv fn caching(v: [u8], mut s: State, mut out: std.bytes.Bytes) {
+    let at=tracker_at(s,s.client.id)
+    if at == NONE { say_fault(mut out,"CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled"); return }
+    let yes=eq(v,"yes")
+    if !yes && !eq(v,"no") { out.push_str(SYNTAX); return }
+    if yes && s.t.on[at].following != .OptIn { say_fault(mut out,"CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode."); return }
+    if !yes && s.t.on[at].following != .OptOut { say_fault(mut out,"CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode."); return }
+    s.t.on[at].said=true
+    out.push_str("+OK\r\n")
+}
+// It holds for one command, or for one transaction.
+priv fn said_once(mut s: State) {
+    if s.client.last > 0 && s.client.last != PINGED && command_name(s.commands.specs[s.client.last-1]) == "client" { return }
+    unsaid(mut s)
+}
+priv fn unsaid(mut s: State) {
+    let at=tracker_at(s,s.client.id)
+    if at != NONE && !waiting(s) { s.t.on[at].said=false }
+}
+priv fn tracking_info(s: State, mut out: std.bytes.Bytes) {
+    let at=tracker_at(s,s.client.id)
+    let flags=std.Vec.new<str>()
+    let to: i64 = -1
+    let prefixes=std.Vec.new<std.Vec<u8>>()
+    if at == NONE { flags.push("off") } else {
+        let x=s.t.on[at]
+        flags.push("on")
+        match x.following {
+            .Every => {}
+            .Prefixes => flags.push("bcast"),
+            .OptIn => { flags.push("optin"); if x.said { flags.push("caching-yes") } }
+            .OptOut => { flags.push("optout"); if x.said { flags.push("caching-no") } }
+        }
+        if x.shy { flags.push("noloop") }
+        if x.broken { flags.push("broken_redirect") }
+        to=x.to.to_i64()
+        for p in x.prefixes { prefixes.push(p.clone()) }
+    }
+    let proto=s.client.proto
+    pairs(mut out,proto,3)
+    text(mut out,"flags")
+    if proto == 3 { out.push_str("~"); out.push_u64(flags.len()); out.push_str("\r\n") } else { array(mut out,flags.len()) }
+    for f in flags { text(mut out,f) }
+    text(mut out,"redirect"); integer(mut out,to)
+    text(mut out,"prefixes"); array(mut out,prefixes.len())
+    for p in prefixes { bulk(mut out,p) }
+}
+
+// A transaction cannot stop to look for another client, so that is done when its command is queued.
+priv fn learn_clients(found: std.Vec<(u64,u64,u64)>, mut s: State) {
+    for (id,place,proto) in found { forget_client(mut s,id); s.t.known.push((id,place,proto)) }
+}
+priv fn forget_client(mut s: State, id: u64) { let i=0u64; while i < s.t.known.len() { if s.t.known[i].0 == id { let _ = s.t.known.swap_remove(i) ?? (0,0,0) } else { i += 1 } } }
+priv fn redirects(d: [u8], a: std.Vec<u64>, n: u64) -> bool { if n < 4 || !eq(arg(d,a,1),"tracking") { return false }; for i in 3..n { if eq(arg(d,a,i),"redirect") { return true } }; false }
+priv fn track_words(d: [u8], a: std.Vec<u64>, n: u64) -> std.Vec<std.Vec<u8>> { let w=std.Vec.new<std.Vec<u8>>(); for i in 2..n { w.push(owned(arg(d,a,i))) }; w }
+
+// ---- what was read
+
+priv fn remembers_reads(x: Tracker) -> bool {
+    match x.following {
+        .Every => true,
+        .OptIn => x.said,
+        .OptOut => !x.said,
+        .Prefixes => false,
+    }
+}
+// After a command that only reads: its client keeps what it got, perhaps.
+priv fn remember_reader(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State) {
+    let id=s.client.id
+    let at=tracker_at(s,id)
+    if at == NONE || !remembers_reads(s.t.on[at]) { return }
+    let w=keys_of(name,d,a,n,x.step)
+    let i=w.first
+    while i != 0 && i < n {
+        let k=key(d,a,i)
+        i=next_key(w.end,w.step,i)
+        let cost=TRACK_HOLDER
+        if std.SecureMap.index_of_slice_opt(s.t.keys,k) is .Some(q) {
+            let had=for by in s.t.keys.values_view()[q] { if by == id { break true } } else { false }
+            if had { continue }
+            s.t.keys.with_value_mut(q,|mut v| { v.push(id) })
+        } else {
+            let v=std.Vec.new<u64>()
+            v.push(id)
+            let _ = s.t.keys.put(owned(k),move v)
+            cost=cost+TRACK_KEY+2*k.len()
+        }
+        s.t.items += 1
+        s.t.held += cost
+        charge_aside(mut s.k,cost)
+    }
+}
+// Forgets keys when there are too many, and says that they changed.
+priv fn trim_tracked(mut s: State, mine: u64) {
+    let left=TRACK_TRIM
+    while s.t.most > 0 && s.t.keys.len() > s.t.most && left > 0 {
+        left -= 1
+        let k=s.t.keys.keys_view()[s.k.chance.below(s.t.keys.len())].clone()
+        // Also to the client whose command it is, which did not change the key: so NOLOOP does not count.
+        outdated(mut s,k,0,mine)
+    }
+}
+
+// ---- what changed
+
+// After a command: the collections among its keys that it changed. was: the number of the last edit before it.
+priv fn edited_keys(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, was: u64) {
+    let w=keys_of(name,d,a,n,x.step)
+    let home=s.k.db
+    let there=database_of(name,d,a,n,s.k)
+    for db in [home,there] {
+        turn_to(mut s.k,db)
+        let i=w.first
+        while i != 0 && i < n { let k=key(d,a,i); if stamp(s.k,k) > was { s.k.moved.push((owned(k),true)) }; i=next_key(w.end,w.step,i) }
+        if home == there { break }
+    }
+    turn_to(mut s.k,home)
+}
+// Tells of all that changed since the last time. current: the client whose command ran, or NONE. mine: the client that hears after its reply.
+priv fn tell_trackers(mut s: State, current: u64, mine: u64) {
+    if s.k.wiped {
+        s.k.wiped=false
+        for at in 0..s.t.on.len() {
+            let i=pub_slot(s,s.t.on[at].id)
+            if i != NONE { let body=if s.p.clients[i].proto == 3 { "_\r\n" } else { "$$-1\r\n" }; if s.t.on[at].id == current { s.t.own.bodies.push(owned(std.bytes.of_str(body))) } else { tell_one(mut s,at,std.bytes.of_str(body),mine) } }
+        }
+        s.t.keys=std.SecureMap.with_key<std.Vec<u8>,std.Vec<u64>>(s.k.seed)
+        s.t.items=0
+        let held=s.t.held
+        refund_aside(mut s.k,held)
+        s.t.held=0
+        retrace(mut s)
+    }
+    if s.k.moved.len() == 0 { return }
+    let all=std.mem.replace(mut s.k.moved,std.Vec.new<(std.Vec<u8>,bool)>())
+    for (k,own) in all {
+        // What a script did, Redis counts as nobody's.
+        let by=if own && !s.l.inside { current } else { NONE }
+        for i in 0..s.t.casts.len() {
+            if !k.view_of().starts_with(s.t.casts.keys_view()[i]) { continue }
+            s.t.casts.with_value_mut(i,|mut c: Cast| { let _ = c.names.put(k.clone(),by) })
+            s.t.waiting=true
+        }
+        if s.c.tasks.len() > 0 { note_change(mut s,k) }
+        outdated(mut s,k,current,mine)
+    }
+}
+// Tells those who read a key that it changed.
+priv fn outdated(mut s: State, k: [u8], current: u64, mine: u64) {
+    let .Some(q)=std.SecureMap.index_of_slice_opt(s.t.keys,k) else { return }
+    let ids=s.t.keys.values_view()[q].clone()
+    let _ = s.t.keys.remove(owned(k))
+    let cost=TRACK_KEY+2*k.len()+TRACK_HOLDER*ids.len()
+    s.t.items -= ids.len()
+    s.t.held -= cost
+    refund_aside(mut s.k,cost)
+    let body=std.bytes.Bytes.with_capacity(k.len()+32)
+    array(mut body,1); bulk(mut body,k)
+    for id in ids {
+        let at=tracker_at(s,id)
+        if at == NONE || s.t.on[at].following == .Prefixes || (s.t.on[at].shy && id == current) { continue }
+        if id == current { s.t.own.bodies.push(owned(body.view_of())) } else { tell_one(mut s,at,body.view_of(),mine) }
+    }
+    if s.t.on.len() == 0 && s.t.keys.len() == 0 && !sending(s) { s.k.traced=false }
+}
+// body: the names, or a null, ready to be sent.
+priv fn tell_one(mut s: State, at: u64, body: [u8], mine: u64) {
+    send_invalidation(mut s, s.t.on[at].id, s.t.on[at].to, body, mine)
+}
+priv fn send_invalidation(mut s: State, id: u64, to: u64, body: [u8], mine: u64) {
+    let i=pub_slot(s,if to != 0 { to } else { id })
+    if i == NONE {
+        if to == 0 { return }
+        let at=tracker_at(s,id)
+        if at != NONE { s.t.on[at].broken=true }
+        let own=pub_slot(s,id)
+        if own == NONE || s.p.clients[own].proto != 3 { return }
+        let b=std.bytes.Bytes.new()
+        pub_array(mut b,3,2); text(mut b,"tracking-redir-broken"); count(mut b,to)
+        pub_send(mut s,own,mine,b"",b.view_of())
+        return
+    }
+    let b=std.bytes.Bytes.with_capacity(body.len()+64)
+    if s.p.clients[i].proto == 3 { pub_array(mut b,3,2); text(mut b,"invalidate"); b.push_bytes(body); pub_send(mut s,i,mine,b"",b.view_of()); return }
+    // The older reply format has messages only for those who subscribed.
+    if to == 0 || pub_total(s,i) == 0 { return }
+    array(mut b,3); text(mut b,"message"); text(mut b,GONE_CHANNEL); b.push_bytes(body)
+    pub_send(mut s,i,mine,b.view_of(),b"")
+}
+/// Resolve the destination once, after all commands in EXEC have run.
+priv fn deliver_news(mut s: State, id: u64, mine: u64, own: PendingNews) {
+    if own.bodies.len() == 0 { return }
+    if own.redirect is .Some(to) {
+        for body in own.bodies { send_invalidation(mut s, id, to, body.view_of(), mine) }
+        release_route(mut s, id, to)
+        return
+    }
+    let at = tracker_at(s, id)
+    if at != NONE { for body in own.bodies { tell_one(mut s, at, body.view_of(), mine) } }
+}
+priv fn tell_self(mut s: State, mine: u64) {
+    if s.t.own.bodies.len() == 0 { return }
+    let own = take_own(mut s)
+    deliver_news(mut s, s.client.id, mine, own)
+}
+priv fn tell_later(mut s: State, id: u64, own: PendingNews) {
+    deliver_news(mut s, id, NONE, own)
+}
+priv fn take_own(mut s: State) -> PendingNews { std.mem.replace(mut s.t.own, no_news()) }
+priv fn may_read(s: State, user: u64, k: [u8]) -> bool {
+    let at=user_at(s.who,user)
+    if at == NONE { return false }
+    for p in s.who.users[at].parts {
+        if p.all_keys { return true }
+        if grants_key(p,MAY_READ,k) { return true }
+    }
+    false
+}
+priv fn reads_all(s: State, user: u64) -> bool { let at=user_at(s.who,user); if at == NONE { return false }; for p in s.who.users[at].parts { if p.all_keys { return true } }; false }
+priv fn names_body(names: std.Vec<std.Vec<u8>>) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    array(mut b,names.len())
+    for k in names { bulk(mut b,k) }
+    b
+}
+// Tells the clients of each prefix what changed under it: at the end of a round, and before anybody's rules change.
+priv fn flush_casts(mut s: State) {
+    if !s.t.waiting { return }
+    s.t.waiting=false
+    for i in 0..s.t.casts.len() {
+        if s.t.casts.values_view()[i].names.len() == 0 { continue }
+        let names=std.SecureMap.with_key<std.Vec<u8>,u64>(s.k.seed)
+        s.t.casts.with_value_mut(i,|mut c: Cast| { std.mem.swap(mut names,mut c.names) })
+        let by=s.t.casts.values_view()[i].by.clone()
+        let whole=std.bytes.Bytes.new()
+        for id in by {
+            let at=tracker_at(s,id)
+            if at == NONE { continue }
+            let user=s.t.on[at].user
+            let shy=s.t.on[at].shy
+            let any=reads_all(s,user)
+            if any && !shy {
+                if whole.len() == 0 { let all=std.Vec.new<std.Vec<u8>>(); for k in names.keys_view() { all.push(k.clone()) }; whole=names_body(all) }
+                tell_one(mut s,at,whole.view_of(),NONE)
+                continue
+            }
+            let some=std.Vec.new<std.Vec<u8>>()
+            for q in 0..names.len() { let k=names.keys_view()[q]; if !(shy && names.values_view()[q] == id) && (any || may_read(s,user,k)) { some.push(k.clone()) } }
+            if some.len() > 0 { let b=names_body(some); tell_one(mut s,at,b.view_of(),NONE) }
+        }
+    }
+}

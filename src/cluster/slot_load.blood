@@ -1,0 +1,65 @@
+namespace bcache;
+
+// What each slot costs, for CLUSTER SLOT-STATS, while cluster-slot-stats-enabled asks for it: the time of its commands, and the
+// bytes of commands, replies and what followers got of them. The keys and their memory are counted when somebody asks.
+
+priv const LOAD_CPU: u64 = 1
+priv const LOAD_NET: u64 = 2
+priv const LOAD_MEM: u64 = 4
+@derive(Copy)
+priv struct SlotLoad { priv nanos: u64, priv input: u64, priv output: u64 }
+
+priv fn load_kinds(v: str) -> u64 {
+    if v == "yes" { return LOAD_CPU|LOAD_NET|LOAD_MEM }
+    (if has_word(v,"cpu") { LOAD_CPU } else { 0 })|(if has_word(v,"net") { LOAD_NET } else { 0 })|(if has_word(v,"mem") { LOAD_MEM } else { 0 })
+}
+priv fn count_loads(mut s: State, kinds: u64) {
+    s.c.loads=kinds
+    if s.c.on && kinds&(LOAD_CPU|LOAD_NET) != 0 && s.c.load.len() == 0 { s.c.load=std.Vec.filled<SlotLoad>(SLOTS,SlotLoad { nanos: 0, input: 0, output: 0 }) }
+}
+// The slot whose command runs, or NONE when it is not of this server or its leader.
+priv fn slot_at_work(s: State) -> u64 {
+    let j=s.c.slot
+    if j == NONE || s.c.load.len() == 0 || owner(s,j) == NONE { return NONE }
+    let mine=if leading(s) { 0u64 } else { node_at(s,s.c.nodes[0].leader) }
+    if owner(s,j) == mine { j } else { NONE }
+}
+priv fn add_slot_time(mut s: State, took: u64) { let j=slot_at_work(s); if j != NONE { s.c.load[j].nanos += took } }
+// input: the bytes of a command, or 0 when it goes on after it waited. sent: those of its reply. passed: those for each follower.
+priv fn add_slot_bytes(mut s: State, input: u64, sent: u64, passed: u64) {
+    let j=slot_at_work(s)
+    if j == NONE { return }
+    s.c.load[j].input += input
+    s.c.load[j].output=s.c.load[j].output+sent+(if passed > 0 { passed*online(s) } else { 0 })
+}
+priv fn forget_load(mut s: State, slot: u64) { if s.c.load.len() > 0 { s.c.load[slot]=SlotLoad { nanos: 0, input: 0, output: 0 } } }
+priv fn forget_loads(mut s: State) { for j in 0..s.c.load.len() { forget_load(mut s,j) } }
+priv const LOAD_NAMES: [str; 5] = ["key-count","memory-bytes","cpu-usec","network-bytes-in","network-bytes-out"]
+// Which of those are shown.
+priv fn shows_load(s: State, i: u64) -> bool { match i { 0 => true, 1 => s.c.loads&LOAD_MEM != 0, 2 => s.c.loads&LOAD_CPU != 0, _ => s.c.loads&LOAD_NET != 0 } }
+priv fn load_of(s: State, held: std.Vec<u64>, slot: u64, i: u64) -> u64 {
+    if i == 0 { return s.k.cache.chain.counts[slot].to_u64() }
+    if i == 1 { return held[slot] }
+    if s.c.load.len() == 0 { return 0 }
+    match i { 2 => s.c.load[slot].nanos/1000, 3 => s.c.load[slot].input, _ => s.c.load[slot].output }
+}
+// The memory of the keys in each slot, or nothing when it is not to be shown.
+priv fn slot_memory(s: State) -> std.Vec<u64> {
+    if s.c.loads&LOAD_MEM == 0 { return std.Vec.new<u64>() }
+    let held=std.Vec.filled<u64>(SLOTS,0)
+    for i in 0..s.k.cache.rows.len() { let j=slot_for(s.k.cache.chain,name_of(s.k.cache,i)); held[j] += weight(s.k,i) }
+    held
+}
+// How long a command was when its client sent it.
+priv fn sent_as(d: [u8], a: std.Vec<u64>) -> u64 {
+    let n=a.len()/2
+    let all=3+digits_of(n)
+    for i in 0..n { let l=arg(d,a,i).len(); all=all+5+digits_of(l)+l }
+    all
+}
+// After a command: EXEC comes with the MULTI before it, and with nothing of the commands between, which were counted as they came.
+priv fn slot_traffic(d: [u8], a: std.Vec<u64>, size: u64, sent: u64, passed: u64, mut s: State) {
+    let whole=eq(arg(d,a,0),"exec")
+    let queued=!whole && waiting(s)
+    add_slot_bytes(mut s,if s.b.parked != 0 { 0 } else if whole { size+15 } else { size },if queued || s.b.parked != 0 { 0 } else { sent },if s.r.feeding && !follows(s) { passed } else { 0 })
+}

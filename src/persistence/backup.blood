@@ -1,0 +1,228 @@
+namespace bcache;
+
+// BACKUP: a copy of the data that other servers can start from, made with the append-only files. A rewrite gives the base
+// file, the commands since then are the second file, and a manifest names both. The files are the same as those in use,
+// under a second name in a folder of their own, so nothing is copied.
+@derive(Copy, Eq)
+priv enum Phase { Idle, Pending, Snapshotting, Incrementing, Sealed, Failed }
+// owned: the folder of the append-only files was empty, so what BACKUP leaves there goes again. base, row, listing: the names of
+// the files that are safe. mess: what a backup that failed left is still to be taken away.
+priv struct Backup { priv stand: Phase, priv folder: str, priv home: str, priv error: str, priv began: u64, priv ended: u64, priv owned: bool, priv base: str, priv row: str, priv listing: str, priv ttl: u64, priv mess: bool }
+priv fn new_backup() -> Backup { Backup { stand: Phase.Idle, folder: "backupdir", home: "", error: "", began: 0, ended: 0, owned: false, base: "", row: "", listing: "", ttl: 0, mess: false } }
+
+priv fn backing_up(s: State) -> bool { s.backup.stand == Phase.Pending || s.backup.stand == Phase.Snapshotting || s.backup.stand == Phase.Incrementing }
+priv fn phase_name(p: Phase) -> str { match p { Phase.Idle => "idle", Phase.Pending => "pending", Phase.Snapshotting => "snapshotting", Phase.Incrementing => "incrementing", Phase.Sealed => "sealed", Phase.Failed => "failed" } }
+
+priv fn backup(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    if handler_arity(s, "backup", d, a, n, "BACKUP", mut out) { unsaid(mut s); return }
+    if eq(arg(d,a,1),"help") {
+        say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","START","    Start a new backup into the configured 'backupdirname'.","SEAL","    Freeze the current backup (BASE + INCR + manifest).",
+            "ABORT","    Cancel a backup that has not been sealed yet.","CLEANUP","    Remove a sealed backup's files and return to idle.","STATUS","    Report the current backup state.","LIST","    List the immutable files pinned so far.","HELP","    Return this help.","HELP","    Print this help."])
+        return
+    }
+    s.asks.push(new_query(Asked.Backup { word: owned(arg(d,a,1)), whole: s.tx.whole },.Some(out.len())))
+}
+// Runs one, between two commands of its client.
+priv fn answer_backup(sub: [u8], later: bool, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if eq(sub,"status") {
+        pairs(mut out,s.client.proto,4)
+        text(mut out,"state"); text(mut out,phase_name(s.backup.stand))
+        text(mut out,"error"); text(mut out,s.backup.error)
+        text(mut out,"start_time"); count(mut out,s.backup.began)
+        text(mut out,"end_time"); count(mut out,s.backup.ended)
+        return
+    }
+    if eq(sub,"list") {
+        let names=std.Vec.new<str>()
+        for name in [s.backup.base.clone(),s.backup.row.clone(),s.backup.listing.clone()] { if name != "" { names.push("${s.f.folder}/${s.backup.folder}/${name}") } }
+        array(mut out,names.len())
+        for name in names { text(mut out,name) }
+        return
+    }
+    let refusal: Option<str>=if eq(sub,"start") { start_backup(mut s,later,now) } else if eq(sub,"seal") { seal_backup(mut s,now) }
+    else if eq(sub,"abort") { abort_backup(mut s,now) }
+    else if backing_up(s) { .Some("Backup is in progress") } else { clean_backup(mut s) }
+    match refusal {
+        .Some(why) => say_fault(mut out,why),
+        .None => out.push_str("+OK\r\n"),
+    }
+}
+/// Gives up the backup under way. `Some` says why there is none to give up.
+priv fn abort_backup(mut s: State, now: u64) -> Option<str> needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if !backing_up(s) { return .Some("No backup in progress") }
+    backup_failed(mut s, "aborted by user", now)
+    .None
+}
+/// Only a separate, direct child of the data directory may be a backup directory.
+priv fn backup_home(s: State) -> Option<str> needs { Disk } {
+    let root = here()
+    if root == "" || s.backup.folder == s.aof.folder { return .None }
+    let path = try { real(s.backup.folder)? } catch { std.os.Errno { .. } => return .None }
+    let wanted = if root == "/" { "/${s.backup.folder}" } else { "${root}/${s.backup.folder}" }
+    if path != wanted || path == s.aof.guarded { return .None }
+    let live = try { real(s.aof.folder)? } catch { std.os.Errno { .. } => "" }
+    if path == live { .None } else { .Some(path) }
+}
+
+priv const BAD_BACKUP_FOLDER: str = "Backup requires a separate directory under the data directory"
+
+/// An explicit CLEANUP clears the dedicated directory, including files left by a previous process. `Some` says why not.
+priv fn clean_backup(mut s: State) -> Option<str> needs { Disk, std.os.Libc, bcache.net.Mac } {
+    if s.backup.folder == s.aof.folder { return .Some(BAD_BACKUP_FOLDER) }
+    if files_of(s.backup.folder).len() > 0 {
+        let .Some(path) = backup_home(s) else { return .Some(BAD_BACKUP_FOLDER) }
+        if s.backup.home != "" && path != s.backup.home { return .Some(BAD_BACKUP_FOLDER) }
+        empty_folder(path, listing_name(s))
+    }
+    forget_backup(mut s)
+    .None
+}
+
+/// Expiry and abort have authority only over the files made for this backup.
+priv fn unpin_backup(mut s: State) needs { Disk, std.os.Libc, bcache.net.Mac } {
+    let path = s.backup.home.clone()
+    if path != "" {
+        if backup_home(s) is .Some(home) {
+            if path == home {
+                if s.backup.listing != "" { remove_listing(path, s.backup.listing) }
+                if s.backup.row != "" { away("${path}/${s.backup.row}") }
+                if s.backup.base != "" { away("${path}/${s.backup.base}") }
+            }
+        }
+    }
+    no_files(mut s)
+}
+
+priv fn forget_backup(mut s: State) {
+    s.backup.stand=Phase.Idle
+    s.backup.home=""
+    s.backup.error=""
+    s.backup.began=0
+    s.backup.ended=0
+    s.backup.owned=false
+    no_files(mut s)
+}
+priv fn no_files(mut s: State) { s.backup.base=""; s.backup.row=""; s.backup.listing="" }
+/// `Some` says why no backup began.
+priv fn start_backup(mut s: State, later: bool, now: u64) -> Option<str> needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if s.save.on && !s.save.plain { return .Some("BACKUP is made from the append-only files, which cannot be used while BC_SAVE keeps the log") }
+    if backing_up(s) { return .Some("A backup is already in progress, ABORT it first") }
+    if s.backup.stand == Phase.Sealed { return .Some("A sealed backup exists, CLEANUP it first") }
+    let code = make_folder(s.backup.folder)
+    if code != 0 { return .Some("Can't create backup directory ${s.backup.folder}: ${reason(code)}") }
+    let .Some(home) = backup_home(s) else { return .Some(BAD_BACKUP_FOLDER) }
+    if files_of(s.backup.folder).len() > 0 { return .Some("Backup directory ${s.backup.folder} is not empty, CLEANUP it first") }
+    forget_backup(mut s)
+    s.backup.home = home.clone()
+    s.backup.stand = Phase.Pending
+    s.aof.look = now
+    if !later && !go_backup(mut s, now) { return .Some("Can't start the AOF rewrite for the backup") }
+    .None
+}
+// Takes the next step of a backup that waits for its rewrite to start.
+priv fn go_backup(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if s.backup.stand != Phase.Pending { return true }
+    let off=s.aof.stand == Stand.Off
+    // A rewrite that began when no commands were kept is of no use here.
+    if s.aof.child == 0 || off {
+        if twin_out(s) { s.aof.look=now+20; return true }
+        if off {
+            s.backup.owned=files_of(s.aof.folder).len() == 0 && !s.aof.wanted
+            if !turn_files_on(mut s,false,now) { backup_failed(mut s,"failed to temporarily enable AOF for backup",now); return false }
+        } else if !rewrite_files(mut s,now) { backup_failed(mut s,"failed to start AOF rewrite for backup",now); return false }
+        if s.aof.child == 0 { backup_failed(mut s,"failed to start AOF rewrite child for backup",now); return false }
+    }
+    s.backup.began=s.k.wall/1000000
+    s.backup.stand=Phase.Snapshotting
+    true
+}
+priv fn tend_backup(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if s.backup.stand == Phase.Pending && now >= s.aof.look { let _ = go_backup(mut s,now) }
+    if s.backup.mess { undo_backup(mut s,now) }
+    if s.backup.stand == Phase.Sealed && s.backup.ttl > 0 && gone_by(s.k.wall/1000000,s.backup.ended) >= s.backup.ttl {
+        say_files("the sealed backup in ${s.backup.folder} is deleted, since backup-sealed-ttl says so")
+        unpin_backup(mut s)
+        forget_backup(mut s)
+    }
+}
+priv fn backup_alarm(s: State, now: u64) -> u64 {
+    if s.backup.stand != Phase.Sealed || s.backup.ttl == 0 { return 0 }
+    let gone=gone_by(s.k.wall/1000000,s.backup.ended)
+    let left=if gone >= s.backup.ttl { 0 } else { s.backup.ttl-gone }
+    if left > 3600 { now+3600000 } else { now+1000*left+20 }
+}
+// Gives a file of the append-only files a second name in the folder of the backup.
+priv fn pin(s: State, name: str) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
+    if s.backup.home == "" { return false }
+    let .Some(home)=backup_home(s) else { return false }
+    if s.backup.home != home { return false }
+    let to="${s.backup.home}/${name}"
+    let code=try { second_name(file_in(s,name),to)?; folder_to_disk(to)?; 0i32 } catch { std.os.Errno { code: c } => c }
+    if code != 0 { say_files("BACKUP: cannot link ${to}: ${reason(code)}") }
+    code == 0
+}
+// The rewrite is done, and `name` is its base file.
+priv fn backup_based(mut s: State, name: str) needs { std.os.Libc, Disk, bcache.net.Mac } {
+    if s.backup.stand != Phase.Snapshotting { return }
+    if !pin(s,name) { say_backup_failed(mut s,"failed to pin snapshot file"); return }
+    s.backup.base=name.clone()
+    s.backup.stand=Phase.Incrementing
+}
+priv fn backup_lost(mut s: State, why: str) needs { std.os.Libc } { if s.backup.stand == Phase.Snapshotting { say_backup_failed(mut s,"snapshot rewrite failed: ${why}") } }
+priv fn say_backup_failed(mut s: State, why: str) needs { std.os.Libc } {
+    s.backup.stand=Phase.Failed
+    s.backup.error=why.clone()
+    s.backup.ended=0
+    s.backup.mess=true
+    s.aof.look=0
+    say_files("BACKUP failed: ${why}")
+}
+priv fn backup_failed(mut s: State, why: str, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if !backing_up(s) { return }
+    say_backup_failed(mut s,why)
+    undo_backup(mut s,now)
+}
+// Takes away what a backup that failed left behind.
+priv fn undo_backup(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    s.backup.mess=false
+    end_passing(mut s,now)
+    unpin_backup(mut s)
+}
+// Turns the append-only files off again when they were on for the backup alone.
+priv fn end_passing(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if !s.aof.yes && s.aof.stand != Stand.Off {
+        let asked=s.aof.wanted
+        turn_files_off(mut s,now)
+        if asked { s.aof.wanted=true; s.copy.failures=0 }
+    }
+    if s.backup.owned {
+        s.aof.list=no_listing()
+        s.backup.owned=false
+    }
+}
+/// `Some` says why the backup is not sealed.
+priv fn seal_backup(mut s: State, now: u64) -> Option<str> needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if s.backup.stand != Phase.Incrementing { return .Some("No backup ready to seal (must be in the incrementing state)") }
+    let code=settle_file(mut s,now)
+    if code != 0 { backup_failed(mut s,"failed to fsync incr file: ${reason(code)}",now); return .Some("Can't fsync the INCR file for the backup") }
+    let at=s.aof.list.rows.len()-1
+    s.aof.list.rows[at].end=.Some(s.r.offset.to_i64())
+    let _ = keep_listing(s,s.aof.list)
+    let name=s.aof.list.rows[at].name.clone()
+    if !pin(s,name) { backup_failed(mut s,"failed to pin INCR AOF",now); return .Some("Can't pin the INCR AOF for the backup") }
+    s.backup.row=name
+    let l=no_listing()
+    l.base.push(s.aof.list.base[0].clone())
+    l.rows.push(s.aof.list.rows[at].clone())
+    if put_listing(s.backup.home,listing_name(s),l) != 0 { backup_failed(mut s,"failed to write backup manifest",now); return .Some("Can't write the backup manifest") }
+    s.backup.listing=listing_name(s)
+    if s.aof.yes {
+        if !next_row(mut s,now) { backup_failed(mut s,"failed to rotate live AOF after seal",now); return .Some("Can't rotate the live AOF after sealing the backup") }
+        s.backup.stand=Phase.Sealed
+    } else {
+        s.backup.stand=Phase.Sealed
+        end_passing(mut s,now)
+    }
+    s.backup.ended=s.k.wall/1000000
+    .None
+}

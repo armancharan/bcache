@@ -1,0 +1,42 @@
+namespace bcache.retention;
+
+test "a refused migration leaves the source and the target unchanged" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let source = bcache.replication.server("")?
+        defer bcache.client.stop(move source)
+        let target = bcache.replication.server("BC_DATABASES=1")?
+        defer bcache.client.stop(move target)
+        bcache.client.ready(source.port)?
+        bcache.client.ready(target.port)?
+        let a = bcache.client.connect(source.port)?
+        let b = bcache.client.connect(target.port)?
+        bcache.client.expect(mut a, [("SET k source", "+OK\r\n")])?
+        bcache.client.expect(mut b, [("SET k target", "+OK\r\n")])?
+        for options in ["1 5000 REPLACE", "0 5000 REPLACE AUTH wrong"] {
+            let answer = bcache.client.ask(mut a, "MIGRATE 127.0.0.1 ${target.port} k ${options}")?
+            assert std.text.starts_with(answer, "-ERR Target instance replied with error:")
+            assert bcache.client.ask(mut a, "GET k")? == bcache.client.bulk("source")
+            assert bcache.client.ask(mut b, "GET k")? == bcache.client.bulk("target")
+        }
+        bcache.client.expect(mut a, [("MIGRATE 127.0.0.1 ${target.port} k 0 5000 REPLACE", "+OK\r\n"), ("EXISTS k", ":0\r\n")])?
+        assert bcache.client.ask(mut b, "GET k")? == bcache.client.bulk("source")
+        bcache.client.close(a)
+        bcache.client.close(b)
+    }
+}
+
+test "an unreadable manifest cannot be replaced by a new base" {
+    provide { std.sys.SystemProcess } {
+        let dir = bcache.save.folder()
+        // A loop gives an open error regardless of which account runs the test.
+        let path = "${dir}/appendonlydir"
+        let manifest = "appendonly.aof.manifest"
+        let made = bcache.client.run("mkdir ${path} && cd ${path} && ln -s ${manifest} ${manifest} && echo sentinel > appendonly.aof.1.base.rdb && echo ready")
+        assert std.text.trim_view(made) == "ready"
+        let answer = bcache.aof.refusal(dir, "")
+        assert std.text.contains(answer, "cannot open appendonlydir/${manifest}")
+        assert std.text.contains(answer, "exit 1")
+        let after = bcache.client.run("cd ${path} && test -L ${manifest} && cat appendonly.aof.1.base.rdb")
+        assert std.text.trim_view(after) == "sentinel"
+    }
+}

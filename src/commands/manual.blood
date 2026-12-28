@@ -1,0 +1,546 @@
+namespace bcache;
+
+// COMMAND: what each command is, its documentation, and which of its words are keys. MANUAL explains how its columns are written.
+
+// The place in MANUAL and RULES of a command, or of a subcommand after a bar. NONE when bcache does not have it, or does not list it.
+priv fn manual_at(t: Rules, name: [u8]) -> u64 {
+    let i=rule_at(t,name)
+    if i == NONE || !in_manual(i) { NONE } else { i }
+}
+/// A row of MANUAL with its columns named.
+priv struct Page {
+    name: str, since: str, group: str, flags: str, hints: str, keys: str, replaced: str, arguments: str, summary: str,
+}
+priv fn page(i: u64) -> Page {
+    let row = MANUAL[i]
+    Page { name: row.0, since: row.1, group: row.2, flags: row.3, hints: row.4, keys: row.5, replaced: row.6, arguments: row.7, summary: row.8 }
+}
+priv fn in_manual(i: u64) -> bool { page(i).since != "" }
+priv fn is_sub(i: u64) -> bool { std.text.contains(page(i).name,"|") }
+priv fn is_module(i: u64) -> bool { page(i).group == "module" }
+// The pieces between marks, without empty ones.
+priv fn pieces(v: str, mark: u8) -> std.Vec<std.Vec<u8>> {
+    let found=std.Vec.new<std.Vec<u8>>()
+    let b=std.bytes.of_str(v)
+    let from: u64 = 0
+    for i in 0..b.len()+1 { if i == b.len() || b[i] == mark { if i > from { found.push(owned(b[from..i])) }; from=i+1 } }
+    found
+}
+priv fn flag_words(mut out: std.bytes.Bytes, proto: u64, v: str, mark: u8) {
+    let w=pieces(v,mark)
+    unordered(mut out,proto,w.len())
+    for x in w { out.push_str("+"); out.push_bytes(x.view_of()); out.push_str("\r\n") }
+}
+
+priv enum KeyStart { Unknown, Index { at: i64 }, Keyword { word: str, from: i64 } }
+priv enum KeyFind { Unknown, Range { last: i64, step: i64, limit: i64 }, Counted { count_at: i64, first: i64, step: i64 } }
+
+// Where keys are, read from MANUAL.
+priv struct KeyPlace { priv flags: str, priv start: KeyStart, priv find: KeyFind }
+
+priv fn whole(v: [u8]) -> i64 { int(v) ?? 0 }
+
+priv fn read_key_start(b: [u8]) -> KeyStart {
+    match b[0] {
+        'i' => .Index { at: whole(b[1..b.len()]) },
+        'k' => {
+            let fields = pieces(std.text.from_utf8_lossy(b[1..b.len()]), ',')
+            .Keyword { word: std.text.from_utf8_lossy(fields[0].view_of()), from: whole(fields[1].view_of()) }
+        }
+        _ => .Unknown,
+    }
+}
+
+priv fn read_key_find(b: [u8]) -> KeyFind {
+    if b[0] == 'u' { return .Unknown }
+    let fields = pieces(std.text.from_utf8_lossy(b[1..b.len()]), ',')
+    let one = whole(fields[0].view_of())
+    let two = whole(fields[1].view_of())
+    let three = whole(fields[2].view_of())
+    if b[0] == 'r' { .Range { last: one, step: two, limit: three } }
+    else { .Counted { count_at: one, first: two, step: three } }
+}
+
+priv fn places_of(i: u64) -> std.Vec<KeyPlace> {
+    let found = std.Vec.new<KeyPlace>()
+    for word in pieces(page(i).keys, ' ') {
+        let p = pieces(std.text.from_utf8_lossy(word.view_of()), ':')
+        found.push(KeyPlace {
+            flags: std.text.from_utf8_lossy(p[0].view_of()),
+            start: read_key_start(p[1].view_of()),
+            find: read_key_find(p[2].view_of()),
+        })
+    }
+    found
+}
+
+// The first key, the last and the step, as clients knew them before places had details. (0,0,0) without such a range.
+priv fn plain_range(p: std.Vec<KeyPlace>) -> (i64,i64,i64) {
+    let first: i64 = 0
+    let last: i64 = 0
+    for x in p {
+        let .Index { at } = x.start else { continue }
+        let .Range { last: offset, step, limit: _ } = x.find else { continue }
+        let single = p.len() == 1
+        if !single && (step != 1 || (last != 0 && last != at - 1)) { continue }
+        let end = if offset < 0 { offset } else { at + offset }
+        if single { return (at, end, step) }
+        if first == 0 || at < first { first = at }
+        // Counted from the end is further than any count from the start.
+        if last >= 0 && (end < 0 || end > last) { last = end }
+        else if last < 0 && end < 0 && end > last { last = end }
+    }
+    if first == 0 { (0,0,0) } else { (first,last,1) }
+}
+
+priv fn named_count(mut out: std.bytes.Bytes, name: str, v: i64) { text(mut out,name); integer(mut out,v) }
+
+priv fn describe_key_start(mut out: std.bytes.Bytes, proto: u64, start: KeyStart) {
+    text(mut out, "begin_search")
+    pairs(mut out, proto, 2)
+    text(mut out, "type")
+    match start {
+        .Index { at } => {
+            text(mut out, "index")
+            text(mut out, "spec")
+            pairs(mut out, proto, 1)
+            named_count(mut out, "index", at)
+        }
+        .Keyword { word, from } => {
+            text(mut out, "keyword")
+            text(mut out, "spec")
+            pairs(mut out, proto, 2)
+            text(mut out, "keyword")
+            text(mut out, word)
+            named_count(mut out, "startfrom", from)
+        }
+        .Unknown => { text(mut out, "unknown"); text(mut out, "spec"); pairs(mut out, proto, 0) }
+    }
+}
+
+priv fn describe_key_find(mut out: std.bytes.Bytes, proto: u64, find: KeyFind) {
+    text(mut out, "find_keys")
+    pairs(mut out, proto, 2)
+    text(mut out, "type")
+    match find {
+        .Range { last, step, limit } => {
+            text(mut out, "range")
+            text(mut out, "spec")
+            pairs(mut out, proto, 3)
+            named_count(mut out, "lastkey", last)
+            named_count(mut out, "keystep", step)
+            named_count(mut out, "limit", limit)
+        }
+        .Counted { count_at, first, step } => {
+            text(mut out, "keynum")
+            text(mut out, "spec")
+            pairs(mut out, proto, 3)
+            named_count(mut out, "keynumidx", count_at)
+            named_count(mut out, "firstkey", first)
+            named_count(mut out, "keystep", step)
+        }
+        .Unknown => { text(mut out, "unknown"); text(mut out, "spec"); pairs(mut out, proto, 0) }
+    }
+}
+
+priv fn describe_places(mut out: std.bytes.Bytes, proto: u64, p: std.Vec<KeyPlace>) {
+    unordered(mut out, proto, p.len())
+    for x in p {
+        pairs(mut out, proto, 3)
+        text(mut out, "flags")
+        flag_words(mut out, proto, x.flags, '+')
+        describe_key_start(mut out, proto, x.start)
+        describe_key_find(mut out, proto, x.find)
+    }
+}
+priv fn describe_one(mut out: std.bytes.Bytes, c: Commands, t: Rules, i: u64, proto: u64) {
+    let m=page(i)
+    array(mut out,10)
+    text(mut out,shown_name(m.name))
+    integer(mut out,t.all[i].3)
+    flag_words(mut out,proto,if is_sub(i) { m.flags } else { match any_command(c,std.bytes.of_str(m.name)) { .Some(x) => command_flags(x), .None => "" } },32)
+    let places=places_of(i)
+    let (first,last,step)=plain_range(places)
+    integer(mut out,first); integer(mut out,last); integer(mut out,step)
+    let within=std.Vec.new<str>()
+    let bit: u64 = 1
+    for g in CATEGORIES { if t.all[i].1&bit != 0 { within.push(g.clone()) }; bit *= 2 }
+    unordered(mut out,proto,within.len())
+    for g in within { out.push_str("+@"); out.push_str(g); out.push_str("\r\n") }
+    let hints=pieces(m.hints,32)
+    unordered(mut out,proto,hints.len())
+    for h in hints { bulk(mut out,h.view_of()) }
+    describe_places(mut out,proto,places)
+    let subs=subs_of(t,i)
+    if subs.len() == 0 { unordered(mut out,proto,0) } else { array(mut out,subs.len()); for j in subs { describe_one(mut out,c,t,j,proto) } }
+}
+priv fn subs_of(t: Rules, i: u64) -> std.Vec<u64> {
+    let found=std.Vec.new<u64>()
+    if !is_sub(i) { for j in i+1..t.ends[i] { if in_manual(j) { found.push(j) } } }
+    found
+}
+
+// Marks used by the argument notation in MANUAL.
+priv const ARG_NAME: u8 = 0
+priv const ARG_DISPLAY: u8 = '/'
+priv const ARG_KIND: u8 = ':'
+priv const ARG_KEY: u8 = '@'
+priv const ARG_SINCE: u8 = '^'
+priv const ARG_DEPRECATED: u8 = '!'
+priv const ARG_TOKEN: u8 = '='
+
+priv enum ManualArgumentKind { String, Integer, Double, Key, Pattern, UnixTime, PureToken, OneOf, Block }
+
+priv fn manual_argument_kind(b: u8) -> ManualArgumentKind {
+    match b {
+        'i' => .Integer, 'd' => .Double, 'k' => .Key, 'p' => .Pattern,
+        'u' => .UnixTime, 't' => .PureToken, 'o' => .OneOf, 'b' => .Block,
+        _ => .String,
+    }
+}
+
+priv fn manual_argument_title(kind: ManualArgumentKind) -> str {
+    match kind {
+        .String => "string", .Integer => "integer", .Double => "double", .Key => "key",
+        .Pattern => "pattern", .UnixTime => "unix-time", .PureToken => "pure-token",
+        .OneOf => "oneof", .Block => "block",
+    }
+}
+
+// Keep repeated marks in source order, including repeated output fields.
+priv struct ManualArgument { parts: std.Vec<(u8,std.Vec<u8>)>, kind: ManualArgumentKind, shown: str, flags: str, size: u64 }
+
+priv fn read_manual_argument(b: [u8], at: u64) -> (ManualArgument, u64) {
+    let parts = std.Vec.new<(u8,std.Vec<u8>)>()
+    let mark = ARG_NAME
+    let from = at
+    let i = at
+    while i < b.len() && b[i] != ' ' && b[i] != '(' && b[i] != ')' {
+        let word = b[i]
+        if mark != ARG_TOKEN && (word == ARG_DISPLAY || word == ARG_KIND || word == ARG_KEY || word == ARG_SINCE || word == ARG_DEPRECATED || word == ARG_TOKEN) {
+            parts.push((mark, owned(b[from..i])))
+            mark = word
+            from = i + 1
+        }
+        i += 1
+    }
+    parts.push((mark, owned(b[from..i])))
+    let kind = ManualArgumentKind.String
+    let shown: str = ""
+    let flags: str = ""
+    let size: u64 = 3
+    for (m, v) in parts {
+        match m {
+            ARG_NAME | ARG_DISPLAY => shown = std.text.replace(std.text.from_utf8_lossy(v.view_of()), "|", ":"),
+            ARG_KIND => {
+                kind = manual_argument_kind(v[0])
+                for f in v.view_of() {
+                    flags.push(match f { '?' => "optional ", '*' => "multiple ", '+' => "multiple_token ", _ => "" })
+                }
+            }
+            ARG_KEY | ARG_TOKEN | ARG_SINCE | ARG_DEPRECATED => size = size + 1,
+            _ => {},
+        }
+    }
+    if flags != "" { size += 1 }
+    (ManualArgument { parts: move parts, kind, shown: move shown, flags: move flags, size }, i)
+}
+
+priv fn describe_manual_argument(mut out: std.bytes.Bytes, proto: u64, x: ManualArgument, b: [u8], next: u64) -> u64 {
+    let nested = (x.kind is .OneOf) || (x.kind is .Block)
+    pairs(mut out, proto, x.size)
+    text(mut out, "name")
+    bulk(mut out, x.parts[0].1.view_of())
+    text(mut out, "type")
+    text(mut out, manual_argument_title(x.kind))
+    if !nested { text(mut out, "display_text"); text(mut out, x.shown) }
+    for (want, title) in [(ARG_KEY,"key_spec_index"),(ARG_TOKEN,"token"),(ARG_SINCE,"since"),(ARG_DEPRECATED,"deprecated_since")] {
+        for (mark, value) in x.parts {
+            if mark != want { continue }
+            text(mut out, title)
+            if mark == ARG_KEY { integer(mut out, whole(value.view_of())) }
+            else { bulk(mut out, value.view_of()) }
+        }
+    }
+    if x.flags != "" { text(mut out, "flags"); flag_words(mut out, proto, x.flags, ' ') }
+    if nested {
+        text(mut out, "arguments")
+        return describe_arguments(mut out, proto, b, next + 1) + 1
+    }
+    next
+}
+
+// The arguments in b from `at` to the end of their list. Returns where that is.
+priv fn describe_arguments(mut out: std.bytes.Bytes, proto: u64, b: [u8], at: u64) -> u64 {
+    let body = std.bytes.Bytes.new()
+    let found: u64 = 0
+    let i = at
+    while i < b.len() && b[i] != ')' {
+        if b[i] == ' ' { i += 1; continue }
+        let (argument, next) = read_manual_argument(b, i)
+        i = describe_manual_argument(mut body, proto, argument, b, next)
+        found += 1
+    }
+    array(mut out, found)
+    out.push_bytes(body.view_of())
+    i
+}
+priv fn document(mut out: std.bytes.Bytes, t: Rules, i: u64, proto: u64) {
+    let m=page(i)
+    text(mut out,shown_name(m.name))
+    let subs=subs_of(t,i)
+    let size: u64 = 3
+    if is_module(i) { size += 1 }
+    // Commands that Redis calls internal.
+    let inner=m.name == "replconf" || m.name == "pfdebug" || m.name == "pfselftest" || m.name == "restore-asking" || m.name == "debug"
+    if m.replaced != "" { size += 3 } else if inner { size += 1 }
+    if m.arguments != "" { size += 1 }
+    if subs.len() > 0 { size += 1 }
+    pairs(mut out,proto,size)
+    text(mut out,"summary"); text(mut out,m.summary)
+    text(mut out,"since"); text(mut out,m.since)
+    text(mut out,"group"); text(mut out,m.group)
+    if is_module(i) { text(mut out,"module"); text(mut out,"vectorset") }
+    if m.replaced != "" {
+        let b=std.bytes.of_str(m.replaced)
+        let gap: u64 = 0
+        while b[gap] != 32 { gap += 1 }
+        text(mut out,"doc_flags"); flag_words(mut out,proto,"deprecated",32)
+        text(mut out,"deprecated_since"); bulk(mut out,b[0..gap])
+        text(mut out,"replaced_by"); bulk(mut out,b[gap+1..b.len()])
+    } else if inner { text(mut out,"doc_flags"); flag_words(mut out,proto,"syscmd",32) }
+    if m.arguments != "" { text(mut out,"arguments"); let _ = describe_arguments(mut out,proto,std.bytes.of_str(m.arguments),0) }
+    if subs.len() > 0 { text(mut out,"subcommands"); pairs(mut out,proto,subs.len()); for j in subs { document(mut out,t,j,proto) } }
+}
+
+// One key of a command: which word it is, and what the command does to it.
+priv struct KeyFound { priv at: u64, priv flags: str }
+// Returns zero when a keyword is absent and None when its position is unknown.
+priv fn first_key_of(start: KeyStart, d: [u8], a: std.Vec<u64>, end: i64) -> Option<i64> {
+    match start {
+        .Index { at } => .Some(at),
+        .Keyword { word, from } => {
+            let i = if from > 0 { from } else { end + from }
+            while i >= 1 && i < end {
+                if eq(arg(d, a, i.to_u64()), std.text.ascii_lower_str(word)) { return .Some(i + 1) }
+                if from < 0 && i <= 1 { break }
+                i = if from > 0 { i + 1 } else { i - 1 }
+            }
+            .Some(0)
+        }
+        .Unknown => .None,
+    }
+}
+
+priv fn key_span(find: KeyFind, at: i64, d: [u8], a: std.Vec<u64>, end: i64) -> Option<(i64,i64,i64)> {
+    match find {
+        .Range { last, step, limit } => {
+            let to = if last >= 0 { at + last } else if limit == 0 { end + last } else { at + (end - at) / limit + last }
+            .Some((at, to, step))
+        }
+        .Counted { count_at, first, step } => {
+            if at + count_at >= end { return .None }
+            let .Some(many) = int(arg(d, a, (at + count_at).to_u64())) else { return .None }
+            let from = at + first
+            if many < 1 || from >= end || many - 1 > (end - 1 - from) / step { return .None }
+            .Some((from, from + (many - 1) * step, step))
+        }
+        .Unknown => .None,
+    }
+}
+
+// The keys by their places. None when a place does not fit these words, or is only a guess.
+priv fn keys_by_place(p: std.Vec<KeyPlace>, d: [u8], a: std.Vec<u64>, n: u64) -> Option<std.Vec<KeyFound>> {
+    let found = std.Vec.new<KeyFound>()
+    let end = n.to_i64()
+    for x in p {
+        if std.text.contains(x.flags, "not_key") { continue }
+        let .Some(at) = first_key_of(x.start, d, a, end) else { return .None }
+        if at == 0 && (x.start is .Keyword { .. }) { continue }
+        let .Some((first, last, step)) = key_span(x.find, at, d, a, end) else { return .None }
+        if last >= end || last < first || first >= end { return .None }
+        let i = first
+        while i <= last {
+            found.push(KeyFound { at: i.to_u64(), flags: x.flags.clone() })
+            i += step
+        }
+        if std.text.contains(x.flags, "incomplete") { return .None }
+    }
+    .Some(found)
+}
+// The keys of commands whose places do not tell them exactly.
+priv fn keys_by_reading(name: str, d: [u8], a: std.Vec<u64>, n: u64) -> std.Vec<KeyFound> {
+    let found=std.Vec.new<KeyFound>()
+    match name {
+        // Redis falls back to a numeric prefix when the key specification
+        // cannot parse the count. These positions carry no access flags.
+        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" | "zunion" | "zinter" | "zdiff" => {
+            let first = if name == "zunion" || name == "zinter" || name == "zdiff" { 2u64 } else { 3u64 }
+            if n < first { return found }
+            let count = number_at_start(arg(d,a,first-1))
+            if count <= 0 || count.to_u64() > n-first { return found }
+            for i in first..first+count.to_u64() { found.push(KeyFound { at: i, flags: "" }) }
+        }
+        "sort" => {
+            found.push(KeyFound { at: 1, flags: "RO+access" })
+            let to: u64 = 0
+            let i: u64 = 2
+            while i < n {
+                if eq(arg(d,a,i),"limit") { i += 2 } else if eq(arg(d,a,i),"get") || eq(arg(d,a,i),"by") { i += 1 }
+                else if eq(arg(d,a,i),"store") && i+1 < n { to=i+1; i += 1 }
+                i += 1
+            }
+            if to > 0 { found.push(KeyFound { at: to, flags: "OW+update" }) }
+        }
+        "sort_ro" => found.push(KeyFound { at: 1, flags: "RO+access" }),
+        "pfmerge" => { for i in 1..n { found.push(KeyFound { at: i, flags: if i == 1 { "RW+access+insert" } else { "RO+access" } }) } }
+        "georadius" | "georadiusbymember" => {
+            found.push(KeyFound { at: 1, flags: "RO+access" })
+            let to: u64 = 0
+            let i: u64 = 5
+            while i+1 < n { if eq(arg(d,a,i),"store") || eq(arg(d,a,i),"storedist") { to=i+1; i += 1 }; i += 1 }
+            if to > 0 { found.push(KeyFound { at: to, flags: "OW+update" }) }
+        }
+        "migrate" => {
+            let from: u64 = 3
+            let end: u64 = 4
+            let i: u64 = 6
+            while i < n {
+                if eq(arg(d,a,i),"keys") { if arg(d,a,3).len() > 0 { end=3 } else { from=i+1; end=n }; break }
+                i=i+(if eq(arg(d,a,i),"auth") { 2 } else if eq(arg(d,a,i),"auth2") { 3 } else { 1 })
+            }
+            for j in from..end { found.push(KeyFound { at: j, flags: "RW+access+delete" }) }
+        }
+        "xread" | "xreadgroup" => {
+            let i: u64 = 1
+            while i < n {
+                let w=lowered(arg(d,a,i))
+                if w == "streams" {
+                    let left=n-i-1
+                    if left > 0 && left%2 == 0 { for j in i+1..i+1+left/2 { found.push(KeyFound { at: j, flags: "RO+access" }) } }
+                    break
+                }
+                i=i+match w { "block" | "count" | "maxcount" | "maxsize" | "claim" => 2, "group" => 3, "noack" => 1, _ => n }
+            }
+        }
+        "set" | "delex" => {
+            let reads=false
+            let gives=false
+            for i in (if name == "set" { 3u64 } else { 2u64 })..n {
+                match lowered(arg(d,a,i)) { "ifeq" | "ifne" | "ifdeq" | "ifdne" => { reads=true }, "get" => { if name == "set" { reads=true; gives=true } }, _ => {} }
+            }
+            found.push(KeyFound { at: 1, flags: if name == "delex" { if reads { "RW+delete" } else { "RM+delete" } } else if gives { "RW+access+update" } else if reads { "RW+update" } else { "OW+update" } })
+        }
+        "bitfield" => {
+            let only_reads=true
+            let i: u64 = 2
+            while i < n && only_reads {
+                let left=n-i-1
+                if eq(arg(d,a,i),"get") && left >= 2 { i += 3 } else if eq(arg(d,a,i),"overflow") && left >= 1 { i += 2 } else { only_reads=false }
+            }
+            found.push(KeyFound { at: 1, flags: if only_reads { "RO+access" } else { "RW+access+update" } })
+        }
+        _ => {}
+    }
+    found
+}
+// COMMAND GETKEYS and GETKEYSANDFLAGS, for the command in a.
+priv fn tell_keys(d: [u8], a: std.Vec<u64>, n: u64, with_flags: bool, s: State, mut out: std.bytes.Bytes) {
+    let i=manual_now(s,arg(d,a,0))
+    if i != NONE && is_sub(i) { i=NONE }
+    if i != NONE && s.who.rules.ends[i] > i+1 {
+        let whole_name: str = page(i).name
+        // On their own such commands can be run only when they do something without a subcommand.
+        if n > 1 {
+            whole_name.push("|"); whole_name.push(lowered(arg(d,a,1)))
+            i=manual_at(s.who.rules,std.bytes.of_str(whole_name))
+        }
+    }
+    if i == NONE { say_fault(mut out,"Invalid command specified"); return }
+    let places=places_of(i)
+    let any=false
+    let varies=false
+    for p in places { if !std.text.contains(p.flags,"not_key") { any=true }; if std.text.contains(p.flags,"variable_flags") { varies=true } }
+    if !any { say_fault(mut out,"The command has no key arguments"); return }
+    let words=s.who.rules.all[i].3
+    if (words > 0 && n.to_i64() != words) || n.to_i64()+words < 0 { say_fault(mut out,"Invalid number of arguments specified for command"); return }
+    let name=page(i).name
+    let found=if varies { keys_by_reading(name,d,a,n) } else { match keys_by_place(places,d,a,n) { .Some(v) => v, .None => keys_by_reading(name,d,a,n) } }
+    if found.len() == 0 {
+        // A script may have none.
+        if name == "eval" || name == "evalsha" || name == "eval_ro" || name == "evalsha_ro" || name == "fcall" || name == "fcall_ro" { array(mut out,0) }
+        else { say_fault(mut out,"Invalid arguments specified for command") }
+        return
+    }
+    array(mut out,found.len())
+    for k in found {
+        if with_flags { array(mut out,2) }
+        bulk(mut out,arg(d,a,k.at))
+        if with_flags { flag_words(mut out,s.client.proto,k.flags,43) }
+    }
+}
+// Where the manual has what a client calls by this name.
+priv fn manual_now(s: State, word: [u8]) -> u64 {
+    if !s.commands.touched { return manual_at(s.who.rules,word) }
+    let bar=word.find_byte(0,word.len(),124)
+    let .Some(x) = command(s.commands,word[0..bar]) else { return NONE }
+    let name=std.bytes.Bytes.new()
+    name.push_str(command_name(x))
+    name.push_bytes(word[bar..word.len()])
+    manual_at(s.who.rules,name.view_of())
+}
+priv fn command_command(d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    let t=s.who.rules
+    let proto=s.client.proto
+    let sub=if n == 1 { "info" } else { lowered(arg(d,a,1)) }
+    match sub {
+        "info" | "docs" => {
+            let chosen=std.Vec.new<u64>()
+            if n <= 2 { for i in 0..t.all.len() { if in_manual(i) && !is_sub(i) && !taken_away(s.commands,page(i).name) { chosen.push(i) } } }
+            for j in 2..n { let i=manual_now(s,arg(d,a,j)); if i != NONE || sub == "info" { chosen.push(i) } }
+            if sub == "docs" { pairs(mut out,proto,chosen.len()); for i in chosen { document(mut out,t,i,proto) }; return }
+            array(mut out,chosen.len())
+            for i in chosen { if i == NONE { nil(mut out,proto) } else { describe_one(mut out,s.commands,t,i,proto) } }
+        }
+        "count" => { if n != 2 { wrong_subcommand_count(mut out,"command",sub); return }; count(mut out,s.commands.listed) }
+        "list" => {
+            let filter=if n == 5 { lowered(arg(d,a,3)) } else { "" }
+            if n != 2 && (n != 5 || !eq(arg(d,a,2),"filterby") || (filter != "module" && filter != "aclcat" && filter != "pattern")) { out.push_str(SYNTAX); return }
+            let bit: u64 = 0
+            if filter == "aclcat" { let b: u64 = 1; for g in CATEGORIES { if eq(arg(d,a,4),g) { bit=b }; b *= 2 } }
+            let chosen=std.Vec.new<u64>()
+            for i in 0..t.all.len() {
+                if in_manual(i) && !taken_away(s.commands,page(i).name) && (match filter {
+                    "module" => same(arg(d,a,4),"vectorset") && is_module(i),
+                    "aclcat" => t.all[i].1&bit != 0,
+                    "pattern" => matches_any_case(arg(d,a,4),std.bytes.of_str(page(i).name)),
+                    _ => true
+                }) { chosen.push(i) }
+            }
+            array(mut out,chosen.len())
+            for i in chosen { text(mut out,shown_name(page(i).name)) }
+        }
+        "getkeys" | "getkeysandflags" => {
+            if n < 3 { wrong_subcommand_count(mut out,"command",sub); return }
+            let rest=std.Vec.new<u64>()
+            for i in 4..2*n { rest.push(a[i]) }
+            tell_keys(d,rest,n-2,sub == "getkeysandflags",s,mut out)
+        }
+        "help" => {
+            if n != 2 { wrong_subcommand_count(mut out,"command",sub); return }
+            say_help(mut out,called(d,a),[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:","(no subcommand)","    Return details about all Redis commands.",
+                "COUNT","    Return the total number of commands in this Redis server.","LIST","    Return a list of all commands in this Redis server.",
+                "INFO [<command-name> ...]","    Return details about multiple Redis commands.","    If no command names are given, documentation details for all","    commands are returned.",
+                "DOCS [<command-name> ...]","    Return documentation details about multiple Redis commands.","    If no command names are given, documentation details for all","    commands are returned.",
+                "GETKEYS <full-command>","    Return the keys from a full Redis command.","GETKEYSANDFLAGS <full-command>","    Return the keys and the access flags from a full Redis command.",
+                "HELP","    Print this help."])
+        }
+        _ => unknown_subcommand(mut out,arg(d,a,1),false,called(d,a))
+    }
+}
+// `matches`, with letters of either case alike.
+priv fn matches_any_case(p: [u8], name: [u8]) -> bool {
+    let low=std.Vec.with_capacity<u8>(p.len())
+    for c in p { low.push(lower(c)) }
+    matches(low.view_of(),name)
+}

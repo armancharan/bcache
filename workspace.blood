@@ -1,0 +1,3 @@
+Workspace {
+    members: [".", "tls", "bench/embedded", "bench/scoreboard"]
+}

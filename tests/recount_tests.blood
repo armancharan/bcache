@@ -1,0 +1,463 @@
+namespace bcache;
+
+// Counts everything again from the structures themselves, using none of the running counts.
+priv fn chain_recount(l: ListChain) -> u64 {
+    let n=block(l.first.data.cap())+block(l.ring.cap()*LIST_BLOCK_BYTES)
+    for b in l.ring { n=n+block(b.data.cap()) }
+    n
+}
+priv fn pel_recount(p: Pel) -> u64 { let n=0u64; for part in p.parts { n=n+x_part(part) }; n }
+priv fn stream_recount(t: Stream) -> u64 {
+    let n=0u64
+    for b in t.blocks { if b.live > 0 { n=n+rounded(b.data.cap())+BLOCK_COST } }
+    for run in t.names.runs { for g in run {
+        n=n+GROUP_COST+rounded(t.groups[g].name.len())+pel_recount(t.groups[g].pel)+x_aged_cost(t.groups[g])
+        for line in t.groups[g].order.runs { for w in line { n=n+USER_COST+rounded(t.groups[g].users[w].name.len())+pel_recount(t.groups[g].users[w].pel) } }
+    } }
+    n+once_cost(t)
+}
+priv fn recount(mut s: State) -> u64 {
+    let n=0u64
+    let home=s.k.db
+    for db in 0..shelves(s.k) {
+        turn_to(mut s.k,db)
+        for x in s.k.blessed.rows { n=n+BLESSING_COST+spot_bytes(x.spot) }
+        for i in 0..s.k.cache.rows.len() {
+            n=n+OVER+entry_bytes(s.k.cache,i)
+            let k=kind(s.k,i)
+            if k == TEXT { continue }
+            let h=seat_at(s.k,i)
+            if k == LIST {
+                let b=s.k.lists[h].big.to_u64()
+                n=n+PACK_HOLD+if b == 0 { spot_bytes(s.k.lists[h].spot) } else { HOLD+chain_recount(s.k.chains[b-1]) }
+            }
+            else if k == STREAM { n=n+HOLD+stream_recount(s.k.streams[h]) }
+            else if k == VECTORS { n=n+HASH_HOLD+vectors_bytes(s.k.vectors[h]) }
+            else if k == BITMAP { n=n+HASH_HOLD+bitmap_bytes(s.k.bitmaps[h]) }
+            else if k == ARRAY { n=n+HASH_HOLD+array_bytes(s.k.arrays[h]) }
+            else if k == ZSET {
+                let b=s.k.zsets[h].big.to_u64()
+                n=n+PACK_HOLD+if b == 0 { spot_bytes(s.k.zsets[h].spot) } else { HOLD+ranking_held(s.k.rankings[b-1])+s.k.rankings[b-1].slots.bytes+s.k.rankings[b-1].old.bytes }
+            } else {
+                let b=s.k.hashes[h].big.to_u64()
+                n=n+PACK_HOLD+if b == 0 { spot_bytes(s.k.hashes[h].spot) } else { weigh(s.k.bigs[b-1].table) }
+                if is_dated(s.k,At<Hashes> { at: h }) {
+                    let q=dates_of(s.k,At<Hashes> { at: h })
+                    let column=0u64
+                    let many=0u64
+                    for chunk in s.k.dates.held[q].column.all { column=column+block(chunk.cap()*8); for stamp in chunk { if stamp != 0 { many=many+1 } } }
+                    n=n+DATES_COST+block(s.k.dates.held[q].key.len())+block(s.k.dates.held[q].column.all.cap()*24)+column+QUEUED_COST*many
+                }
+            }
+        }
+    }
+    turn_to(mut s.k,home)
+    for desk in s.tx.forms.desks { n=n+DESK_COST; for f in desk.all { n=n+HOLD+2*f.name.len()+f.words.len()+16*f.ends.len() } }
+    for x in s.tx.sessions {
+        for w in x.watches { n=n+WAIT+w.key.len() }
+        n=n+x.words.len()+8*x.ends.len()+8*x.counts.len()
+    }
+    n=n+s.t.held
+    n=n+s.p.own.len() // what a client published to itself, until its replies go out
+    for c in s.p.clients {
+        if c.id == 0 { continue }
+        n=n+PUB_CLIENT+c.pending.len()
+        for names in c.names { for name in names.keys_view() { n=n+PUB_NAME+2*name.len() } }
+    }
+    n
+}
+// What is wrong with a vector set: links that do not hold, layers that fell apart, or a wrong order.
+priv fn unsound(t: VectorSet) -> str {
+    let n=t.nodes.len()
+    if n == 0 { return "" }
+    if t.top != node_level(t,t.entry) { return "the entry is not in the highest layer" }
+    let noted=0u64
+    let tops=std.Vec.new<u64>()
+    for _ in 0..t.top+1 { tops.push(0) }
+    for at in 0..n {
+        if t.nodes[at].noted { noted=noted+1 }
+        if node_level(t,at) > t.top { return "an element is above the entry" }
+        for l in 0..node_level(t,at)+1 {
+            tops[l]=tops[l]+1
+            let all=node_links(t,at.to_u32(),l)
+            if all.len() > (if l == 0 { t.links*3 } else { t.links*2 }) { return "too many links" }
+            for i in 0..all.len() {
+                if all[i].to_u64() >= n || all[i].to_u64() == at || node_level(t,all[i].to_u64()) < l { return "a link leads nowhere" }
+                if !is_linked(t,all[i],at.to_u32(),l) { return "a link goes one way" }
+                for j in 0..i { if all[i] == all[j] { return "a link is there twice" } }
+            }
+        }
+    }
+    if noted != t.noted { return "a wrong count of notes" }
+    for l in 0..t.top+1 {
+        let seen=std.Vec.new<bool>()
+        for _ in 0..n { seen.push(false) }
+        let todo=std.Vec.new<u32>()
+        todo.push(t.entry.to_u32())
+        seen[t.entry]=true
+        let met=1u64
+        while todo.try_pop() is .Some(x) { for y in node_links(t,x,l) { if !seen[y.to_u64()] { seen[y.to_u64()]=true; met=met+1; todo.push(y) } } }
+        if met != tops[l] { return "layer ${l} has ${tops[l]} elements, of which ${met} can be reached" }
+    }
+    let count=0u64
+    let last=std.Vec.new<u8>()
+    for p in t.order { for x in p { let name: [u8] = t.nodes[x.to_u64()].name; if count > 0 && std.bytes.cmp(last,name) != .Less { return "names out of order" }; last=owned(name); count=count+1 } }
+    if count == n { "" } else { "names are missing" }
+}
+// Runs one command, given as words with single spaces. A word of v and a number stands for that many bytes.
+// No test here changes where a server listens.
+layer Outside.Still: Outside {
+    fn flushed_all(mut s: State, now: u64) {}
+    fn set(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) { out.push_str("-ERR\r\n") }
+    fn rewrite(s: State) -> str { "nothing here has a file" }
+}
+priv fn typed(mut s: State, line: str, now: u64) -> std.bytes.Bytes needs { Lua, Outside } {
+    let d=std.Vec.new<u8>()
+    let a=std.Vec.new<u64>()
+    for w in std.text.split(line," ") {
+        a.push(d.len())
+        let b=std.bytes.of_str(w)
+        let n=if b.len() > 1 && b[0] == 118 { size(b[1..b.len()]) } else { NONE }
+        if n != NONE { for _ in 0..n { d.push(120) } } else { d.push_bytes(b) }
+        a.push(d.len())
+    }
+    let out=std.bytes.Bytes.new()
+    let _ = run(d,a,a.len()/2,mut s,mut out,now)
+    if s.t.on.len() > 0 { said_once(mut s); tell_self(mut s,NONE) }
+    out
+}
+
+priv const RANDOM_LINES: [str; 206] = ["bless set a no-evict","bless set b no-evict","bless clear a no-evict","bless set z no-evict","bless scan 0 no-evict","pfdebug todense a","config set bitmap-default-roaring yes","config set bitmap-default-roaring no","setbit K N 0","setbit K 70000 1","bitop xor J K J","bitop not K J","bitfield J set i64 65500 -1","bitfield K set i64 N 0","client tracking on","client tracking on","client tracking on bcast prefix k prefix s","client tracking on optin","client caching yes","client tracking off","client tracking on noloop","select 0","select 1","select 3","select 0","move K 1","move S 1","move H 3","move L 0","move Z 0","move X 1","move V 3","move A 0","swapdb 0 1","swapdb 3 1","copy H H db 1 replace","copy S T db 0 replace","copy L Q db 3 replace","copy X X db 1","copy K J db 0","flushdb",
+    "xnack X G fail ids 1 1-1","xnack X G silent ids 2 1-1 2-1 force","xreadgroup group G U claim 0 streams X >","xreadgroup group G U claim 0 count 2 streams X >","xreadgroup group G U claim 100000 streams X >","xadd X idmp M N * f v","xadd X idmp M vN * f v","xadd X idmpauto M * f N","xcfgset X idmp-maxsize 3","xcfgset X idmp-duration 1","xack X G 1-1 2-1","lmovem L Q left right count 5 obo","lmovem Q L right right exactly 3 bulk","zmove Z Z min","zmove Z Z max count 3","zmove Z Z byscore N N","zmovemember Z Z nx members 3 M M M","zmovemember Z Z members 2 M M","himport prepare G M M","himport prepare G M","himport set H G vN vN","himport set H G vN","himport discard G",
+    "spexpire S N members 3 M M M","spexpire S 900 members 3 M M M","spexpire S 90000 members 2 M M","spersist S members 2 M M","saddex S px N members 2 M M","saddex S members 2 M M","saddex S px 9000 members 3 M M M","sdiffstore S S T","sunionstore S S T","rename S T",
+    "msetex 2 K vN J vN px 50","msetex 2 K vN J vN keepttl","increx c ubound 9 saturate","increx c byfloat 0.5","delex K ifne x","set K vN ifne x keepttl","bitfield K set u13 N N incrby i7 N 3","bitfield K overflow fail incrby u2 N 3","digest K","lcs K J idx",
+    "vadd V values 3 N N 1 M", "vadd V values 3 1 N N M setattr vN", "vadd V values 3 N 1 N M", "vadd V values 3 N 1 N M", "vadd V values 3 N 1 N M", "vadd V values 3 N 1 N M", "vrem V M", "vrem V M", "vsetattr V M vN", "copy V W replace", "vadd W values 3 N N 1 M bin m 4", "vadd W values 3 N N 1 M bin m 4", "vrem W M",
+    "arset A N vN vN vN", "arset A N vN", "arinsert A vN vN vN M", "arinsert A vN", "arring A 40 vN vN", "ardel A N N N", "ardelrange A N N", "ardelrange A 5000 30", "armset A N vN N vN N M", "arseek A N", "copy A B replace",
+    "geoadd Z 1.5 2.5 M", "geosearchstore Z Z fromlonlat 1 2 byradius 900 km", "georadius Z 1 2 900 km store Z", "sort L alpha store Q", "sort S alpha store L", "sort L by nosort get # get K store Q", "pfadd K M vN", "pfadd P M M vN", "pfmerge P P P", "pfcount P",
+    "set K vN", "set K vN px 50", "append K vN", "setrange K N x", "setbit K N 1", "bitop or K K J", "bitop not J K", "bitop and K K none", "getset K vN", "getdel K", "mset K vN J vN", "incr c", "expire K 1", "persist K",
+    "rename K J", "copy K J replace", "copy H H replace", "copy S T replace", "copy L Q replace", "copy Z Z replace", "copy X X replace", "renamenx K J", "del K", "unlink K J", "getex K px 20",
+    "hset H M vN", "hset H M vN", "hset H M vN M x", "hdel H M", "hincrby H n 1", "hsetnx H M vN", "hpexpire H N fields 3 M M M", "hpexpire H 900 fields 3 M M M", "hpersist H fields 2 M M", "hsetex H px N fields 1 M vN", "hgetdel H fields 2 M M", "hgetex H px N fields 2 M M",
+    "sadd S M", "sadd S M M M M", "srem S M", "spop S", "spop S 5", "smove S T M", "sunionstore T S S", "sinterstore S S T",
+    "rpush L vN", "lpush L vN vN", "lpop L", "rpop L 3", "linsert L before x y", "lset L 0 vN", "lrem L 0 x", "ltrim L 1 40", "lmove L Q left right", "lpush L x",
+    "zadd Z N M", "zadd Z N M N M N M", "zrem Z M", "zpopmin Z", "zpopmax Z 3", "zremrangebyrank Z 1 2", "zremrangebyscore Z 1 9", "zincrby Z 1 M", "zunionstore Z 2 Z Z", "zinterstore Z 2 Z S", "zdiffstore Z 2 Z Z", "zrangestore Z Z 3 -4",
+    "xadd X * f vN", "xadd X * f vN g M", "xadd X maxlen 20 * f x", "xtrim X maxlen 5", "xgroup create X G 0 mkstream", "xgroup destroy X G",
+    "xreadgroup group G U count 3 streams X >", "xautoclaim X G U 0 0", "xgroup delconsumer X G U", "xack X G 1-1", "xsetid X 99999999999999-0",
+    "watch K J", "unwatch", "multi", "exec", "discard",
+    "subscribe C", "psubscribe C", "unsubscribe C", "punsubscribe", "publish C vN",
+]
+
+// A key of the kind that a capital stands for. Two of each, and now and then one of the plain kind instead,
+// so that commands meet keys of the wrong type.
+fn key_name(letter: u8, mut r: std.rand.Rng) -> str {
+    let kind = if r.below(40) == 0 { "k" } else {
+        match letter {
+            'J' | 'K' => "k",
+            'Q' | 'L' => "l",
+            'S' | 'T' => "s",
+            'H' => "h",
+            'Z' => "z",
+            'A' | 'B' => "a",
+            'V' => "v",
+            'W' => "w",
+            _ => "x",
+        }
+    }
+    "${kind}${r.below(2)}"
+}
+
+// A capital stands for a random name: a few keys of each kind, and more members, so that collections grow.
+fn random_name(letter: u8, mut r: std.rand.Rng) -> str {
+    match letter {
+        'N' => "${if r.below(8) == 0 { r.below(6000) } else { r.below(60) }}",
+        'M' => "m${r.below(700)}",
+        'G' => "g${r.below(3)}",
+        'U' => "u${r.below(3)}",
+        'C' => "c${r.below(3)}",
+        _ => key_name(letter,mut r),
+    }
+}
+
+// The line with a random name for each of its capitals.
+fn spelled_out(line: str, mut r: std.rand.Rng) -> str {
+    let text = ""
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c >= 'A' && c <= 'Z' { text = "${text}${random_name(c,mut r)}" } else { text.push_byte(c) }
+    }
+    text
+}
+
+// Ends what the three clients have open and empties every database. The count then matches a recount,
+// and no database keeps a date, a cached row or a watched key.
+fn nothing_left(mut s: State, now: u64) needs { Lua, Outside, std.test.Asserts } {
+    for id in 1u64..4 { s.client.id=id; let _ = typed(mut s,"discard",now); let _ = typed(mut s,"unwatch",now); let _ = typed(mut s,"reset",now) }
+    let _ = typed(mut s,"flushall",now)
+    let real=recount(mut s)
+    assert s.k.used == real
+    for db in 0..shelves(s.k) { turn_to(mut s.k,db); assert s.k.dates.live == 0 && s.k.cache.rows.len() == 0 && s.k.watched.len() == 0 }
+}
+
+// policy: how keys go once there is no more room, or "".
+priv fn random_commands(policy: str, steps: u64) needs { Lua, Outside, std.sys.Random, std.test.Asserts } fails { std.os.Errno } {
+    let s=new_state(std.crypto.SipKey.random()?,if policy == "" { NONE } else { 30000 },policy != "",move "")
+    if policy != "" { assert set_policy(mut s.k,policy,1000000) }
+    s.client.entered=true
+    let seed=std.bytes.load_u64_le(std.sys.Random.bytes(8)?,0)
+    let r=std.rand.seeded(seed)
+    let now=1000000u64
+    let wrong=""
+    let errors=0u64
+    let biggest=0u64
+    for step in 0..steps {
+        let text=spelled_out(RANDOM_LINES[r.below(RANDOM_LINES.len())],mut r)
+        s.client.id=1+r.below(3)
+        s.client.subscribed=0
+        s.client.proto=3
+        now=now+r.below(8)
+        let out=typed(mut s,text,now)
+        if out.len() > 0 && out.view_of()[0] == 45 { errors=errors+1 }
+        if s.k.used > biggest { biggest=s.k.used }
+        let real=recount(mut s)
+        if s.k.used != real { wrong="step ${step}: ${text}: counted ${s.k.used}, recounted ${real}, seed ${seed}"; break }
+        if step%7 == 0 { for t in s.k.vectors { let why=unsound(t); if why != "" { wrong="step ${step}: ${text}: ${why}, seed ${seed}" } }; if wrong != "" { break } }
+    }
+    assert wrong == ""
+    if policy == "" { assert errors < steps*3/5 && biggest > 50000 } else if !std.text.starts_with(policy,"volatile") { assert errors < steps*3/5 && biggest > 30000 }
+    nothing_left(mut s,now)
+}
+test "the memory count matches a recount after random commands" { provide { Lua, Outside.Still, std.sys.Random.Live } { random_commands("",12000)? } }
+test "the memory count matches a recount while keys are dropped, under each policy" {
+    provide { Lua, Outside.Still, std.sys.Random.Live } { for (name,_) in POLICIES { random_commands(name,4000)? } }
+}
+
+// Whoever needs room gets it from every database, not only from the one in use.
+test "keys are dropped from all databases when there is no more room" {
+    provide { Lua, Outside.Still, std.sys.Random.Live } {
+        for (name,_) in POLICIES {
+            let s=new_state(std.crypto.SipKey.random()?,60000,true,move "")
+            s.client.entered=true
+            assert set_policy(mut s.k,name,1000000)
+            for db in [3u64,0] {
+                let _ = typed(mut s,"select ${db}",1000000)
+                for i in 0u64..600 {
+                    let out=typed(mut s,"set k${i} v100 px ${900000+i}",1000000+db+i*20)
+                    assert out.view_of() == b"+OK\r\n"
+                }
+            }
+            let (old,new)=(rows_in(s.k,3),rows_in(s.k,0))
+            assert "${name} ${old < 400 && new > 60 && old+new > 200} ${old} ${new}" == "${name} true ${old} ${new}"
+            // One that writes into a database of its own takes room there too.
+            let _ = typed(mut s,"select 9",1100000)
+            for i in 0u64..2000 { let out=typed(mut s,"set n${i} v100 ex 3000",1100000+i*20); assert out.view_of() == b"+OK\r\n" }
+            assert "${name} ${rows_in(s.k,3)+rows_in(s.k,0) < old+new}" == "${name} true"
+        }
+    }
+}
+
+// A set too large for one command goes into the log or to a follower in parts: the first element, then the others.
+test "a vector set in parts comes out the same" {
+    provide { Lua, Outside.Still, std.sys.Random.Live } {
+        for how in ["","noquant","bin","reduce"] {
+            let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+            let b=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+            s.client.entered=true
+            b.client.entered=true
+            b.k.applying=true
+            let r=std.rand.seeded(88172645463325252)
+            for i in 0u64..300 {
+                let line=if how == "reduce" { "vadd V reduce 5 values 9" } else { "vadd V values 9" }
+                for _ in 0u64..9 { line="${line} ${r.below(200)}.${r.below(9)}" }
+                line="${line} e${i} m 5${if how == "" || how == "reduce" { "" } else { " ${how}" }}${if i%3 == 0 { " setattr n${i}" } else { "" }}"
+                let out=typed(mut s,line,1000)
+                assert out.view_of() == b":1\r\n"
+            }
+            let i=seek(s.k.cache,b"V")
+            let at=0u64
+            let parts=0u64
+            while at != NONE {
+                let out=std.bytes.Bytes.new()
+                at=vectors_portion(mut out,b"V",s.k.vectors[seat_at(s.k,i)],at,0)
+                parts=parts+1
+                let v=out.view_of()
+                let a=std.Vec.new<u64>()
+                let pos=0u64
+                while pos < v.len() {
+                    pos=match framed(v,pos,mut a) { .Whole { end } => end, _ => 0 }
+                    assert pos != 0
+                    let done=std.bytes.Bytes.new()
+                    let _ = run(v,a,a.len()/2,mut b,mut done,1000)
+                    assert done.view_of()[0] != 45
+                }
+            }
+            assert parts > 1
+            assert unsound(b.k.vectors[seat_at(b.k,seek(b.k.cache,b"V"))]) == ""
+            for ask in ["vcard V","vdim V","vrange V - +","vgetattr V e3","vgetattr V e4"] { assert typed(mut s,ask,1000).view_of() == typed(mut b,ask,1000).view_of() }
+            for e in 0u64..300 {
+                let one=typed(mut s,"vsim V ele e${e} withscores count 1",1000)
+                let two=typed(mut b,"vsim V ele e${e} withscores count 1",1000)
+                assert one.len() > 10 && two.len() > 10
+                let v=vector_of(s.k.vectors[seat_at(s.k,i)],element_of(s.k.vectors[seat_at(s.k,i)],std.bytes.of_str("e${e}")))
+                let t=b.k.vectors[seat_at(b.k,seek(b.k.cache,b"V"))]
+                let w=vector_of(t,element_of(t,std.bytes.of_str("e${e}")))
+                for j in 0..v.len() { assert v[j]-w[j] < 0.02 && w[j]-v[j] < 0.02 }
+            }
+        }
+    }
+}
+test "no element of a vector set is lost while others come and go" {
+    provide { Lua, Outside.Still, std.sys.Random.Live } {
+        for how in ["noquant","q8","bin"] {
+            let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+            s.client.entered=true
+            let seed=std.bytes.load_u64_le(std.sys.Random.bytes(8)?,0)
+            let r=std.rand.seeded(seed)
+            let wrong=""
+            // In groups far from each other, with few links, so that little holds the groups together.
+            for step in 0u64..9000 {
+                let e=r.below(1500)
+                let adding=if step/1500%2 == 0 { r.below(8) != 0 } else { r.below(8) == 0 }
+                let line="vrem V e${e}"
+                if adding {
+                    line="vadd V values 8"
+                    let group=e%7
+                    for j in 0u64..8 { line="${line} ${r.below(300)+if j == group { 5000 } else { 0 }}" }
+                    line="${line} e${e} m 4 ef 20 ${how}"
+                }
+                let out=typed(mut s,line,1000)
+                if out.view_of()[0] == 45 { wrong="${line} gives ${out.to_str() ?? ""}"; break }
+                if step%300 == 299 {
+                    let i=seek(s.k.cache,b"V")
+                    let why=if i == NONE { "" } else { unsound(s.k.vectors[seat_at(s.k,i)]) }
+                    let real=recount(mut s)
+                    if s.k.used != real { why="counted ${s.k.used}, recounted ${real}" }
+                    if why != "" { wrong="${how}, step ${step}: ${why}, seed ${seed}"; break }
+                }
+            }
+            assert wrong == ""
+        }
+    }
+}
+
+// Restored sets may hold what this server never makes: groups without a link between them, and ids at the end of their range.
+test "a restored vector set in separate pieces still answers, shrinks and grows" {
+    provide { Lua, Outside.Still, std.sys.Random.Live } {
+        for turn in 0u64..3 {
+            let t=new_vectors(V_FLOAT,2,4)
+            // With turn 0 the element that the search starts from is the last, and with 1 the first. With 2 nothing is left of two layers.
+            for i in 0u64..3 {
+                let v=std.Vec.new<f32>()
+                v.push(1.0)
+                v.push(i.to_f32())
+                let .Some(x) = coded(V_FLOAT,v) else { assert false; return }
+                let level=if turn == 0 { if i == 2 { 3u64 } else { 0 } } else if turn == 1 { if i == 0 { 1u64 } else { 0 } } else { i }
+                let _ = append_node(mut t,std.bytes.of_str("e${i}"),b"",false,x,level,if i == 1 { NONE } else { i+5 })
+                let frame=vectors_frame(t)
+                order_add(mut t,i)
+                t.bytes=t.bytes+vectors_frame(t)-frame
+            }
+            t.last=NONE
+            let out=std.bytes.Bytes.new()
+            put_vectors(mut out,t,3)
+            let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+            s.client.entered=true
+            let whole=std.bytes.Bytes.new()
+            whole.push_byte(T_MODULE.to_u8())
+            whole.push_bytes(out.view_of())
+            whole.push_byte(OLDEST_VERSION.to_u8())
+            for _ in 0u64..9 { whole.push_byte(0) }
+            let d=std.bytes.Bytes.new()
+            array(mut d,4); word(mut d,"restore"); word(mut d,"V"); word(mut d,"0"); bulk(mut d,whole.view_of())
+            let a=std.Vec.new<u64>()
+            let _ = framed(d.view_of(),0,mut a)
+            let done=std.bytes.Bytes.new()
+            let _ = run(d.view_of(),a,a.len()/2,mut s,mut done,1000)
+            assert done.view_of() == b"+OK\r\n"
+            let first=if turn == 1 { "e0" } else { "e2" }
+            let last=if turn == 1 { "e2" } else { "e0" }
+            for (line,answer) in [("vsim V values 2 1 1 count 9",""),("vadd V values 2 1 7 new noquant m 4",":1\r\n"),("vrem V ${first}",":1\r\n"),("vsim V values 2 1 1 count 9",""),("vrem V new",":1\r\n"),("vsim V values 2 1 1 count 9",""),
+                ("vrem V e1",":1\r\n"),("vsim V values 2 1 1 count 9","*1\r\n$$2\r\n${last}\r\n"),("vrem V ${last}",":1\r\n"),("vcard V",":0\r\n")] {
+                    let got=typed(mut s,line,1000)
+                    let text=got.to_str() ?? ""
+                    if answer != "" { assert "${turn} ${line}: ${text}" == "${turn} ${line}: ${answer}" }
+                    else { assert !std.text.starts_with(text,"-") }
+                    let real=recount(mut s)
+                    assert s.k.used == real
+                }
+        }
+    }
+}
+test "SORT keeps the weight of a repeated member once" {
+    provide { Lua, Outside.Still, std.sys.Random.Live } {
+        let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        s.client.entered=true
+        let _ = typed(mut s,"set w_x v1000",1000)
+        let v=no_values()
+        for i in 0u64..500 { value_push(mut v,if i%5 == 4 { b"y" } else { b"x" }) }
+        let w=weights_of(mut s.k,b"w_*",v,true,1000)
+        assert w.spots.len() == 500 && w.all.ends.len() == 2 && w.all.text.len() == 1000
+        for i in 0u64..500 { assert missing(w.all,w.spots[i]) == (i%5 == 4) }
+    }
+}
+
+test "a set of integers is counted as its members change, and when it is paged or mixed" {
+    provide { Lua, Outside.Still, std.sys.Random.Live } {
+        let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        s.client.entered=true
+        for i in 0u64..300 { let _ = typed(mut s,"sadd k ${i*7919%1000}",1000) }
+        let many="sadd k"
+        for _ in 0..600 { many="${many} 0" }
+        for line in ["smembers k","sscan k 0","sinter k k","sadd k 1001","sdiff k none","srem k 1001","smembers k","srem k nothing","smembers k","spop k","sinter k k","copy k j","smembers j","rename j k","smembers k","sadd k 70000","sadd k 7000000000",many,"smembers k","del k","sadd k 5 3 4 1","sadd k word","smembers k","del k"] {
+            let _ = typed(mut s,line,1000)
+            let real=recount(mut s)
+            assert s.k.used == real
+        }
+    }
+}
+
+// Removing a target that has lapsed can move the row of the key that is to get its name.
+test "RENAMENX onto a lapsed key keeps to its own key" {
+    provide { Lua, Outside.Still, std.sys.Random.Live } {
+        let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        s.client.entered=true
+        for line in ["set to x px 5","set from kept"] { let _ = typed(mut s,line,1000) }
+        assert typed(mut s,"renamenx from to",2000).view_of() == b":1\r\n"
+        assert typed(mut s,"get to",2000).view_of() == b"$4\r\nkept\r\n"
+        for line in ["set one hello px 5","set two hello"] { let _ = typed(mut s,line,3000) }
+        assert typed(mut s,"lcs two one",4000).view_of() == b"$0\r\n\r\n"
+        let _ = typed(mut s,"set one hello px 5",5000)
+        assert typed(mut s,"lcs one two",6000).view_of() == b"$0\r\n\r\n"
+        let real=recount(mut s)
+        assert s.k.used == real
+    }
+}
+test "a search of a vector set in small shares finds what it finds at once" (seed: u64) {
+    provide { Lua, Outside.Still, std.sys.Random.Live } {
+        let r=std.rand.seeded(seed)
+        let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        s.client.entered=true
+        for i in 0u64..700 { assert typed(mut s,"vadd V values 3 ${r.range_i64(-50,50)} ${r.range_i64(-50,50)} ${r.range_i64(1,50)} e${i} m 4 ef 20 noquant",1000).view_of() == b":1\r\n" }
+        let t=s.k.vectors[seat_at(s.k,seek(s.k.cache,b"V"))]
+        for _ in 0u64..60 {
+            let v=std.Vec.new<f32>()
+            for _ in 0u64..3 { v.push(r.range_i64(1,50).to_f32()) }
+            let .Some(q) = coded(V_FLOAT,v) else { assert false; return }
+            let most=1+r.below(40)
+            let effort=if r.below(2) == 0 { NONE } else { 1+r.below(60) }
+            let odd=r.below(3)+1
+            let from=std.Vec.new<Near>()
+            from.push(descend(t,q,0))
+            for whole in [true,false] {
+                let a=if whole { look_at_all(q,most) } else { look_around(t,q,from,most,0,effort,|x: u32| -> bool { x.to_u64()%odd == 0 }) }
+                let b=a.clone()
+                assert look_on(mut a,t,NONE,|x: u32| -> bool { x.to_u64()%odd == 0 })
+                let shares=1u64
+                while !look_on(mut b,t,1+r.below(9),|x: u32| -> bool { x.to_u64()%odd == 0 }) { shares=shares+1 }
+                assert !whole || shares > 50
+                let one=looked_out(mut a)
+                let two=looked_out(mut b)
+                assert one.len() == two.len() && (one.len() > 0 || !whole)
+                for i in 0..one.len() { assert one[i].at == two[i].at && one[i].gap == two[i].gap && one[i].at.to_u64()%odd == 0 }
+            }
+        }
+    }
+}

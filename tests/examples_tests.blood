@@ -1,0 +1,71 @@
+// Each example, with the cache inside the program and on a server.
+namespace bcache.examples;
+
+fn pages() needs { bcache.Store, std.test.Asserts } fails { bcache.Error } {
+    let made: u64 = 0
+    for _ in 0..3 {
+        let r=bcache.examples.pages.respond("/news",|p: str| -> bcache.examples.pages.Response { made=made+1; bcache.examples.pages.Response { status: 200, kind: "text/html", body: "<h1>${p} ${made}</h1>" } })
+        assert r.body == "<h1>/news 1</h1>"
+    }
+    assert made == 1
+    assert bcache.Store.ttl("page:/news")?.is_some()
+    bcache.examples.pages.changed("/news")?
+    let r=bcache.examples.pages.respond("/news",|_p: str| -> bcache.examples.pages.Response { bcache.examples.pages.Response { status: 500, kind: "text/plain", body: "broken" } })
+    assert r.status == 500
+    // A failure is not kept.
+    assert !bcache.Store.exists("page:/news")?
+}
+fn limiter() needs { bcache.Store, std.sys.Clock, std.test.Asserts } fails { bcache.Error } {
+    let window=std.time.millis(400)
+    for i in 1..4 { assert bcache.examples.limiter.allow("ann",3,window)? == bcache.examples.limiter.Verdict.Allowed { left: 3-i } }
+    let .Refused { wait } = bcache.examples.limiter.allow("ann",3,window)? else { assert "ann" == "refused"; return }
+    assert wait.ns > 0 && wait.ns <= window.ns
+    assert bcache.examples.limiter.allow("bob",3,window)? == bcache.examples.limiter.Verdict.Allowed { left: 2 }
+    std.sys.Clock.sleep(std.time.millis(450))
+    assert bcache.examples.limiter.allow("ann",3,window)? == bcache.examples.limiter.Verdict.Allowed { left: 2 }
+    // A window of no length is a mistake. It must not let everybody through.
+    assert (try { let _ = bcache.examples.limiter.allow("eve",3,std.time.seconds(0))?; "allowed" } catch { _ => "failed" }) == "failed"
+    assert !bcache.Store.exists("limit:eve")?
+}
+fn sessions() needs { bcache.Store, std.sys.Random, std.test.Asserts } fails { bcache.Error } {
+    let one=bcache.examples.sessions.start("ann","laptop")?
+    let two=bcache.examples.sessions.start("ann","phone")?
+    let other=bcache.examples.sessions.start("bob","laptop")?
+    assert one != two && one.len == 32
+    assert bcache.examples.sessions.find(two)? == .Some(bcache.examples.sessions.Session { user: "ann", from: "phone" })
+    assert bcache.examples.sessions.find("made up")?.is_none()
+    // A request makes the end later.
+    let _ = bcache.Store.expire("session:${two}",std.time.seconds(5))?
+    let _ = bcache.examples.sessions.find(two)?
+    assert (bcache.Store.ttl("session:${two}")? ?? std.time.seconds(0)).ns > std.time.seconds(1700).ns
+    let _ = bcache.Store.delete("session:${one}")?
+    assert bcache.examples.sessions.end_all("ann")? == 1
+    assert bcache.examples.sessions.find(two)?.is_none()
+    assert bcache.examples.sessions.find(other)?.is_some()
+    // Sessions that ended by themselves leave the list of their user at the next sign-in.
+    let lapsed=bcache.examples.sessions.start("cat","laptop")?
+    let _ = bcache.Store.delete("session:${lapsed}")?
+    let kept=bcache.examples.sessions.start("cat","phone")?
+    assert bcache.Store.scard("sessions:cat")? == 1
+    // The list ends with the last of its sessions.
+    let _ = bcache.Store.expire("sessions:cat",std.time.seconds(5))?
+    let _ = bcache.examples.sessions.find(kept)?
+    assert (bcache.Store.ttl("sessions:cat")? ?? std.time.seconds(0)).ns > std.time.seconds(1700).ns
+    assert bcache.examples.sessions.end(kept)?
+    assert !bcache.examples.sessions.end(kept)?
+    assert bcache.examples.sessions.find(kept)?.is_none()
+    assert bcache.Store.scard("sessions:cat")? == 0
+}
+
+test "the examples work inside a program and on a server" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        provide { bcache.Embedded(bcache.Config { memory: 1000000 }) } { pages()?; limiter()?; sessions()? }
+        let redis = bcache.client.launch_redis("")?
+        defer bcache.client.stop(move redis)
+        bcache.client.ready(redis.port)?
+        provide { bcache.Remote(bcache.Server { host: "127.0.0.1", port: redis.port.to_u16() }) } { pages()?; limiter()?; sessions()? }
+        bcache.client.served(|port: u64| -> () {
+            provide { bcache.Remote(bcache.Server { host: "127.0.0.1", port: port.to_u16() }) } { pages()?; limiter()?; sessions()? }
+        })?
+    }
+}

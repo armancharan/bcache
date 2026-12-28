@@ -1,0 +1,1356 @@
+// The append-only files of Redis and BACKUP, against a real Redis in both directions.
+// kill -9 stops the server but not the system, so these tests say nothing about a power cut.
+namespace bcache.aof;
+
+// Waits until a server takes connections. False when it ended instead.
+fn runs(s: bcache.client.Server) -> bool needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } {
+    for i in 0u64..500 {
+        if bcache.client.listens(s.port) { return true }
+        if i%5 == 4 { let how = std.text.trim_view(bcache.client.run("ps -o stat= -p ${s.pid}")).clone(); if how == "" || std.text.starts_with(how,"Z") { return false } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+// A server at work in this folder. What it prints goes to `err` there.
+fn plain(dir: str, settings: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let s = bcache.client.launch("${bcache.client.in_folder(dir)} ${settings} $$b 2>>${dir}/err")?
+    let up = runs(s)
+    if !up { bcache.client.stop(move s); fail bcache.client.Lost.NoServer { why: bcache.client.run("tail -1 ${dir}/err") } }
+    s
+}
+fn ours(dir: str, settings: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } { plain(dir,"BC_APPENDONLY=yes ${settings}")? }
+fn redis(dir: str, more: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let s = bcache.client.launch("\"$${REDIS_SERVER:-redis-server}\" --port $$BC_PORT --bind 127.0.0.1 --save '' --appendonly yes --dir \"${dir}\" --logfile \"${dir}/said\" ${more}")?
+    let up = runs(s) && try { bcache.snapshot.loaded(s.port)?; true } catch { _ => false }
+    if !up { bcache.client.stop(move s); fail bcache.client.Lost.NoServer { why: bcache.client.run("tail -2 ${dir}/said") } }
+    s
+}
+/// Which of the two servers works in a folder.
+enum Maker { Bcache, Redis }
+fn started(maker: Maker, dir: str, more: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    match maker { .Bcache => ours(dir,more)?, .Redis => redis(dir,more)? }
+}
+/// A server that syncs after every write.
+fn synced(maker: Maker, dir: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    match maker { .Bcache => ours(dir,"BC_SYNC=always")?, .Redis => redis(dir,"--appendfsync always")? }
+}
+fn named(maker: Maker) -> str { match maker { .Bcache => "bcache", .Redis => "Redis" } }
+// What Redis's own checker says of the files, "" when all is well. The server does its work when it is called by that name.
+fn faults(dir: str) -> str needs { std.sys.Process } {
+    let told = bcache.client.run("r=$$(command -v \"$${REDIS_SERVER:-redis-server}\"); ln -sf \"$$r\" ${dir}/redis-check-aof; cd ${dir}; ./redis-check-aof appendonlydir/appendonly.aof.manifest 2>&1")
+    if std.text.contains(told,"All AOF files and manifest are valid") { "" } else { told }
+}
+fn copied(dir: str) -> str needs { std.sys.Process } { let to = bcache.save.folder(); let _ = bcache.client.run("cp -Rp ${dir}/. ${to}/"); to }
+fn listing(dir: str) -> str needs { std.sys.Process } { bcache.client.run("cat ${dir}/appendonlydir/*.manifest; ls ${dir}/appendonlydir") }
+// Without how often a name for a message came a second time, which bcache does not write down: nothing is stored then.
+fn uncounted(row: str) -> str {
+    let word = "iids-duplicates\r\n:"
+    let at = std.text.find(row,word) ?? return row.clone()
+    let end = at+word.len()
+    while end < row.len() && std.text.byte(row,end) >= 48 && std.text.byte(row,end) <= 57 { end += 1 }
+    "${row[0..at]}${row[end..row.len()]}"
+}
+// Everything in the databases the tests use, and the libraries.
+fn whole(port: u64) -> bcache.save.Dump needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    let out = bcache.save.Dump { rows: std.Vec.new(), dates: std.Vec.new() }
+    for db in ["0","5","9"] {
+        let _ = bcache.client.ask(mut c,"SELECT ${db}")?
+        let d = bcache.save.dump(mut c,"")?
+        for i in 0..d.rows.len() { out.rows.push("${db} ${uncounted(d.rows[i])}"); out.dates.push(d.dates[i].clone()) }
+    }
+    out.rows.push(bcache.client.ask(mut c,"FUNCTION LIST WITHCODE")?)
+    out.dates.push(":-1\r\n")
+    out
+}
+const LIBRARY: str = "FUNCTION LOAD REPLACE '#!lua name=lib\nredis.register_function(\"twice\",function(k,a) redis.call(\"SET\",k[1],a[1]) return redis.call(\"INCRBY\",k[1],a[1]) end)'"
+// gone: with streams that have pending entries which are deleted. Commands cannot tell Redis of those, as its own files show.
+/// Fill the connection's databases with the values used for interchange.
+fn fill_data(mut c: bcache.client.Client, gone: bool) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.snapshot.all(mut c,[LIBRARY,"FCALL twice 1 called 21","EVAL 'redis.call(\"SET\",KEYS[1],1) redis.call(\"RPUSH\",KEYS[2],1,2)' 2 one two"])?
+    bcache.snapshot.fill(mut c)?
+    bcache.snapshot.all(mut c,["SELECT 5"])?
+    bcache.snapshot.all(mut c,bcache.save.WRITES)?
+    if !gone { bcache.snapshot.all(mut c,["XDEL wx 5-1","DEL wx v8 v6~","SELECT 0","DEL wx v8 v6~"])? }
+    bcache.snapshot.all(mut c,["SELECT 9","SET a 1","MOVE a 5","SET b 1 PX 40","SELECT 0","SWAPDB 0 9","SWAPDB 9 0"])?
+}
+fn fill(port: u64, gone: bool) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    fill_data(mut c, gone)?
+}
+
+/// The reference file must contain the whole fixture before the crash.
+/// WAITAOF observes the last write on this connection.
+fn fill_reference(port: u64, gone: bool) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    fill_data(mut c, gone)?
+    let synced = bcache.client.ask(mut c, "WAITAOF 1 0 5000")?
+    assert synced == "*2\r\n:1\r\n:0\r\n"
+}
+
+fn rewrite(port: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    bcache.save.rewrite(mut c)?
+}
+
+test "a data folder goes from Redis to bcache and back, with every kind of value" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for k in 0..bcache.snapshot.KEPT.len() {
+            for form in ["yes","no"] {
+                let kept = "${bcache.snapshot.KEPT[k]} --aof-use-rdb-preamble ${form}"
+                let form2 = "BC_AOF_USE_RDB_PREAMBLE=${form} BC_AOF_TIMESTAMP_ENABLED=${if k == 1 { "yes" } else { "no" }}"
+                let dir = bcache.save.folder()
+                let a = redis(dir,kept)?
+                defer bcache.client.stop(move a)
+                fill_reference(a.port, form == "yes")?
+                std.sys.Clock.sleep(std.time.millis(60))
+                bcache.save.crash(a)
+                // Some changes Redis does not write to its files, such as new numbers from VADD for an element that is there. So
+                // another Redis says what they hold.
+                let twin = copied(dir)
+                let a2 = redis(twin,kept)?
+                defer bcache.client.stop(move a2)
+                let first = whole(a2.port)?
+                assert first.rows.len() > 250
+                // Commands only, then a base file with commands after it.
+                let b = ours(dir,form2)?
+                defer bcache.client.stop(move b)
+                bcache.save.alike("read from Redis, ${kept}",whole(b.port)?,first,0)
+                rewrite(b.port)?
+                fill(b.port,form == "yes")?
+                std.sys.Clock.sleep(std.time.millis(60))
+                let second = whole(b.port)?
+                bcache.save.crash(b)
+                assert faults(dir) == ""
+                let c = redis(dir,kept)?
+                defer bcache.client.stop(move c)
+                bcache.save.alike("read from bcache, ${kept}",whole(c.port)?,second,0)
+                rewrite(c.port)?
+                bcache.save.crash(c)
+                let d = ours(dir,form2)?
+                defer bcache.client.stop(move d)
+                bcache.save.alike("a base file of Redis, ${kept}",whole(d.port)?,second,0)
+                rewrite(d.port)?
+                bcache.save.crash(d)
+                assert faults(dir) == ""
+                let e = redis(dir,kept)?
+                defer bcache.client.stop(move e)
+                bcache.save.alike("a base file of bcache, ${kept}",whole(e.port)?,second,0)
+            }
+        }
+    }
+}
+
+test "random commands, with rewrites, are read alike by both servers after each of thirty crashes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let r = std.rand.seeded(seed)
+        let before = bcache.save.Dump { rows: std.Vec.new(), dates: std.Vec.new() }
+        let kept = 0u64
+        for round in 0u64..30 {
+            let s = ours(dir,"BC_AUTO_AOF_REWRITE_MIN_SIZE=${[0u64,1000,20000][r.below(3)]} BC_AUTO_AOF_REWRITE_PERCENTAGE=${[0u64,10,100][r.below(3)]} BC_APPENDFSYNC=${["always","everysec","no"][r.below(3)]} BC_AOF_USE_RDB_PREAMBLE=${["yes","no"][r.below(2)]} BC_AOF_TIMESTAMP_ENABLED=${["yes","no"][r.below(2)]}")?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            if round > 0 { bcache.save.alike("seed ${seed}, round ${round}",lasting(whole(s.port)?,s.port)?,lasting(before,s.port)?,0) }
+            for _ in 0..12 {
+                let part: std.Vec<str> = std.Vec.new()
+                if r.below(3) == 0 { part.push("SELECT ${["0","5","9"][r.below(3)]}") }
+                let many = r.below(4) == 0
+                if many { part.push("MULTI") }
+                if r.below(3) == 0 { part.push("BGREWRITEAOF") }
+                for at in 0..1+r.below(40) { part.push(bcache.save.any_command(mut r,at)) }
+                if many { part.push("EXEC") }
+                bcache.client.send(c,bcache.client.frames(part))?
+                for _ in 0..part.len() { let _ = bcache.client.read(mut c)? }
+            }
+            before = whole(s.port)?
+            kept += before.rows.len()
+            bcache.save.crash(s)
+            assert faults(dir) == ""
+            let other = copied(dir)
+            let t = redis(other,"")?
+            defer bcache.client.stop(move t)
+            bcache.save.alike("seed ${seed}, round ${round}, in Redis",lasting(whole(t.port)?,t.port)?,lasting(before,t.port)?,0)
+        }
+        assert kept > 100
+    }
+}
+// Without what has lapsed by now.
+fn lasting(d: bcache.save.Dump, port: u64) -> bcache.save.Dump needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    let t = bcache.compat.flat(std.bytes.of_str(bcache.client.ask(mut c,"TIME")?))
+    if t.len() != 3 { fail bcache.client.Lost.Garbled }
+    let seconds = std.text.parse_u64(t[1]) ?? { fail bcache.client.Lost.Garbled }
+    let micros = std.text.parse_u64(t[2]) ?? { fail bcache.client.Lost.Garbled }
+    let now = seconds*1000 + micros/1000
+    bcache.save.unlapsed(d,now.to_i64())
+}
+
+/// Check every backup that survived a random crash. A controlled seal
+/// also supplies the exact list lengths at the time of the seal.
+fn sealed(dir: str, lengths: [u64]) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let manifest = bcache.client.run("ls ${dir}/backupdir/*.manifest 2>/dev/null | grep -v temp-")
+    if std.text.trim_view(manifest) == "" {
+        assert lengths.len() == 0
+        return
+    }
+    let to = bcache.save.folder()
+    let copied = bcache.client.run("mkdir ${to}/appendonlydir && cp ${dir}/backupdir/* ${to}/appendonlydir/ && echo copied")
+    assert std.text.trim_view(copied) == "copied"
+    let s = redis(to, "")?
+    defer bcache.client.stop(move s)
+    let c = bcache.client.connect(s.port)?
+    defer bcache.client.close(c)
+    for i in 0..bcache.save.CLIENTS {
+        bcache.client.send(c, bcache.client.frame("LRANGE l${i} 0 -1"))?
+        let held = bcache.client.read(mut c)?
+        let at = 0u64
+        for one in bcache.compat.items(held.view_of()).view_of() {
+            if one != bcache.client.bulk("${at}") { assert "item ${at}" == one }
+            at += 1
+        }
+        if i == 0 { assert at > 0 }
+        if lengths.len() > 0 { assert at == lengths[i] }
+    }
+    if lengths.len() > 0 {
+        assert bcache.client.ask(mut c, "GET before-seal")? == bcache.client.bulk("included")
+        assert bcache.client.ask(mut c, "GET after-seal")? == "$$-1\r\n"
+    }
+    let _ = bcache.client.run("echo x >> ${dir}/sealed")
+}
+
+/// Random kills can all arrive after CLEANUP or before SEAL. Add one
+/// crash with a confirmed seal, without moving any of the random kills.
+fn crash_after_seal(dir: str, lengths: [u64]) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let s = ours(dir, "BC_APPENDFSYNC=always")?
+    defer bcache.client.stop(move s)
+    let c = bcache.client.connect(s.port)?
+    defer bcache.client.close(c)
+    bcache.client.expect(mut c, [("BACKUP CLEANUP", "+OK\r\n"), ("BACKUP START", "+OK\r\n")])?
+    growing(mut c)?
+    bcache.client.expect(mut c, [
+        ("SET before-seal included", "+OK\r\n"),
+        ("BACKUP SEAL", "+OK\r\n"),
+        ("SET after-seal excluded", "+OK\r\n")
+    ])?
+    bcache.save.crash(s)
+    sealed(dir, lengths)?
+}
+
+test "no acknowledged write is lost in ten crashes with appendfsync always, as both servers read the files" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { assert bcache.save.hammer_on(10,900+seed,"",bcache.save.Keeper.Files { meanwhile: std.Vec.new(), seals: false })? > 5000 }
+}
+test "nor in ten more with the files being rewritten all the time" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { assert bcache.save.hammer_on(10,1500+seed,"BC_AUTO_AOF_REWRITE_MIN_SIZE=100 BC_AUTO_AOF_REWRITE_PERCENTAGE=1",bcache.save.Keeper.Files { meanwhile: ["BGREWRITEAOF"].to_vec(), seals: false })? > 5000 }
+}
+test "nor in ten more while backups are made" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { assert bcache.save.hammer_on(10,2100+seed,"",bcache.save.Keeper.Files { meanwhile: ["BACKUP CLEANUP","BACKUP START","BACKUP SEAL","BACKUP SEAL"].to_vec(), seals: true })? > 5000 }
+}
+
+// ---- Side by side ----
+
+// Two servers, each in a folder of its own, that get the same commands.
+
+fn beside(on: str, settings: str, options: str, body: |mut bcache.starting.Two| -> () fails E) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost, E } {
+    let dirs = (bcache.save.folder(),bcache.save.folder())
+    let a = plain(dirs.0,"BC_APPENDONLY=${on} ${settings}")?
+    defer bcache.client.stop(move a)
+    let b = redis(dirs.1,"--appendonly ${on} ${options}")?
+    defer bcache.client.stop(move b)
+    let ours = bcache.starting.Side { port: a.port, folder: dirs.0.clone(), client: bcache.client.connect(a.port)? }
+    let theirs = bcache.starting.Side { port: b.port, folder: dirs.1.clone(), client: bcache.client.connect(b.port)? }
+    let two = bcache.starting.Two { ours, theirs, wrong: std.Vec.new() }
+    body(mut two)?
+    bcache.client.close(two.ours.client)
+    bcache.client.close(two.theirs.client)
+}
+// Sends the commands together to both, and wants the same replies, but for the folder and the time of day.
+fn both(mut t: bcache.starting.Two, commands: [str]) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.client.send(t.ours.client,bcache.client.frames(commands))?
+    bcache.client.send(t.theirs.client,bcache.client.frames(commands))?
+    for c in commands {
+        let a = bcache.client.show(bcache.client.read(mut t.ours.client)?.view_of())
+        let b = bcache.client.show(bcache.client.read(mut t.theirs.client)?.view_of())
+        bcache.client.same(c,placeless(a,t.ours.folder),placeless(b,t.theirs.folder))
+    }
+}
+fn placeless(told: str, dir: str) -> str {
+    let out = ""
+    let dated = false
+    for line in std.text.split(told,"\r\n") {
+        let at = std.text.find(line,dir) ?? line.len()
+        let short = if at < line.len() { "(folder)${line[at+dir.len()..line.len()]}" } else { line.clone() }
+        // The length of a path goes with it, and a time of day is one or none.
+        if std.text.starts_with(line,"$$") && std.text.contains(told,dir) { continue }
+        std.text.push(mut out,if dated && line != ":0" { "(time)" } else { short })
+        std.text.push(mut out,"\r\n")
+        dated = line == "start_time" || line == "end_time"
+    }
+    out
+}
+const FIELDS: [str; 8] = ["aof_enabled","aof_rewrite_in_progress","aof_rewrite_scheduled","aof_last_bgrewrite_status","aof_rewrites","aof_rewrites_consecutive_failures","aof_last_write_status","backup_in_progress"]
+fn quiet(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    for _ in 0..1000 {
+        let told = bcache.client.ask(mut c,"INFO persistence")?
+        let state = bcache.client.ask(mut c,"BACKUP STATUS")?
+        if std.text.contains(told,"aof_rewrite_in_progress:0") && std.text.contains(told,"aof_rewrite_scheduled:0") && !std.text.contains(state,"pending") && !std.text.contains(state,"snapshotting") { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail bcache.client.Lost.Slow
+}
+// Waits until neither has a rewrite to do, and wants the same files, the same manifest and the same fields.
+fn settled(mut t: bcache.starting.Two, what: str) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    quiet(mut t.ours.client)?
+    quiet(mut t.theirs.client)?
+    same_fields(mut t,what,FIELDS)?
+    let ours = bcache.client.ask(mut t.ours.client,"INFO persistence")?
+    let theirs = bcache.client.ask(mut t.theirs.client,"INFO persistence")?
+    // AOF-specific counters exist exactly when logging is enabled.
+    let pending = "aof_pending_rewrite"
+    if bcache.client.required(theirs,"aof_enabled")? == "1" {
+        bcache.client.same(what,bcache.client.required(ours,pending)?,bcache.client.required(theirs,pending)?)
+    } else {
+        assert bcache.client.figure(theirs,pending) == .None
+        assert bcache.client.figure(ours,pending) == .None
+    }
+    same_files(mut t,"${what}: files")
+}
+/// Wants the same value from both for each of these fields of `INFO`.
+fn same_fields(mut t: bcache.starting.Two, what: str, names: [str]) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    for name in names { bcache.client.same("${what}: ${name}",bcache.save.field_of(mut t.ours.client,name)?,bcache.save.field_of(mut t.theirs.client,name)?) }
+}
+/// Wants the same files and manifests in both folders. Redis deletes old files a little later.
+fn same_files(mut t: bcache.starting.Two, what: str) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } {
+    let (a,b) = ("","")
+    for _ in 0..200 { a = files(t.ours.folder); b = files(t.theirs.folder); if a == b { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+    bcache.client.same(what,a,b)
+}
+// The names in the folders and what the manifests say, without the places in the stream, which count bytes of other words,
+// and without the unfinished file that Redis leaves when a first rewrite is given up.
+fn files(dir: str) -> str needs { std.sys.Process } { bcache.client.run("cd ${dir}; ls appendonlydir backupdir 2>&1 | sed 's/No such.*//' | grep -v ^temp-; cat appendonlydir/*.manifest 2>/dev/null | sed -E 's/offset [0-9]+/offset n/g'; echo; cat backupdir/*.manifest 2>/dev/null | sed -E 's/offset [0-9]+/offset n/g'; ls | grep temp") }
+
+test "BGREWRITEAOF, appendonly and the files they make are as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for on in ["yes","no"] {
+            beside(on,"","",|mut t: bcache.starting.Two| -> () {
+                settled(mut t,"at the start")?
+                both(mut t,["SET a 1","CONFIG GET appendonly","CONFIG GET appendfilename","CONFIG GET appenddirname","CONFIG GET appendfsync","CONFIG GET auto-aof-rewrite-percentage","CONFIG GET auto-aof-rewrite-min-size","CONFIG GET aof-load-truncated","CONFIG GET aof-use-rdb-preamble","CONFIG GET aof-timestamp-enabled","CONFIG GET aof-rewrite-incremental-fsync","CONFIG GET aof-load-corrupt-tail-max-size","CONFIG GET aof-rewrite-cpulist","CONFIG GET aof_rewrite_cpulist","CONFIG GET backupdirname","CONFIG GET backup-sealed-ttl","CONFIG GET no-appendfsync-on-rewrite","WAITAOF 0 0 0","CONFIG SET appendfilename x","CONFIG SET appenddirname x","CONFIG SET backupdirname x","CONFIG SET aof-rewrite-cpulist 1","CONFIG SET appendonly maybe","CONFIG SET appendfsync never","CONFIG SET aof-timestamp-enabled 1","CONFIG SET auto-aof-rewrite-percentage -1","CONFIG SET auto-aof-rewrite-min-size x","CONFIG SET aof-load-corrupt-tail-max-size -1","CONFIG SET backup-sealed-ttl x","BGREWRITEAOF now"])?
+                if on == "yes" { both(mut t,["WAITAOF 1 0 5000"])? }
+                both(mut t,["BGREWRITEAOF","BGREWRITEAOF","SET b 2"])?
+                settled(mut t,"after a rewrite")?
+                both(mut t,["MULTI","BGREWRITEAOF","SET c 1","EXEC"])?
+                settled(mut t,"after a rewrite asked for in a transaction")?
+                // Commands that keep coming do not keep a rewrite from starting.
+                both(mut t,["MULTI","BGREWRITEAOF","EXEC"])?
+                for _ in 0..300 { both(mut t,["GET a"])? }
+                assert bcache.save.field_of(mut t.ours.client,"aof_rewrite_scheduled")? == "0"
+                settled(mut t,"after a rewrite among other commands")?
+                both(mut t,["CONFIG SET appendonly yes","CONFIG SET appendonly yes","SET d 1"])?
+                settled(mut t,"on")?
+                both(mut t,["SET e 1","WAITAOF 1 0 5000","CONFIG SET appendonly no","SET f 1","WAITAOF 1 0 5","CONFIG GET appendonly"])?
+                settled(mut t,"off")?
+                both(mut t,["BGREWRITEAOF"])?
+                settled(mut t,"a rewrite while off")?
+                both(mut t,["MULTI","CONFIG SET appendonly yes","SET g 1","EXEC","CONFIG GET appendonly","SET h 1"])?
+                settled(mut t,"on by a transaction")?
+                both(mut t,["CONFIG SET appendonly no appendfsync always","CONFIG GET appendfsync"])?
+                both(mut t,["CONFIG SET appendonly yes","CONFIG SET appendonly no","SET i 1"])?
+                settled(mut t,"on and off at once")?
+                both(mut t,["CONFIG SET aof-use-rdb-preamble no","CONFIG SET appendonly yes"])?
+                settled(mut t,"a base file of commands")?
+                bcache.client.say(t.ours.client,b"SHUTDOWN\r\n")
+                bcache.client.say(t.theirs.client,b"SHUTDOWN\r\n")
+                std.sys.Clock.sleep(std.time.millis(300))
+                bcache.client.same("after SHUTDOWN",files(t.ours.folder),files(t.theirs.folder))
+                assert faults(t.ours.folder) == ""
+            })?
+        }
+    }
+}
+
+test "BACKUP goes through the same states as in Redis, and its files start a server" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for on in ["yes","no"] {
+            beside(on,"","",|mut t: bcache.starting.Two| -> () {
+                let look = ["BACKUP STATUS","BACKUP LIST"]
+                both(mut t,["SET a 1","BACKUP","BACKUP none","BACKUP START now","BACKUP HELP","BACKUP SEAL","BACKUP ABORT","BACKUP CLEANUP","COMMAND GETKEYS BACKUP START","MULTI","BACKUP none","EXEC"])?
+                both(mut t,look)?
+                let _ = bcache.client.ask(mut t.ours.client,"HELLO 3")?
+                let _ = bcache.client.ask(mut t.theirs.client,"HELLO 3")?
+                both(mut t,["BACKUP STATUS","BACKUP LIST","BACKUP HELP"])?
+                let _ = bcache.client.ask(mut t.ours.client,"HELLO 2")?
+                let _ = bcache.client.ask(mut t.theirs.client,"HELLO 2")?
+                both(mut t,["BACKUP START","BACKUP START","BACKUP SEAL","BACKUP CLEANUP","BGREWRITEAOF"])?
+                settled_backup(mut t)?
+                both(mut t,look)?
+                both(mut t,["SET b 1","BACKUP START","BACKUP CLEANUP","BGREWRITEAOF","BACKUP SEAL","SET late 1","BACKUP SEAL","BACKUP ABORT","BACKUP START"])?
+                both(mut t,look)?
+                settled(mut t,"sealed")?
+                for (dir,name) in [(t.ours.folder.clone(),"ours"),(t.theirs.folder.clone(),"theirs")] {
+                    for ours_reads in [true,false] {
+                        let to = bcache.save.folder()
+                        let _ = bcache.client.run("cp -R ${dir}/backupdir ${to}/appendonlydir")
+                        let s = if ours_reads { ours(to,"")? } else { redis(to,"")? }
+                        defer bcache.client.stop(move s)
+                        let c = bcache.client.connect(s.port)?
+                        bcache.client.same("the backup of ${name}",bcache.client.ask(mut c,"MGET a b late")?,"*3\r\n$$1\r\n1\r\n$$1\r\n1\r\n$$-1\r\n")
+                        bcache.client.close(c)
+                    }
+                }
+                both(mut t,["BACKUP CLEANUP"])?
+                both(mut t,look)?
+                settled(mut t,"cleaned up")?
+                // Given up at once, and later.
+                both(mut t,["BACKUP START","BACKUP ABORT","BACKUP STATUS"])?
+                settled(mut t,"given up at once")?
+                both(mut t,["BACKUP START"])?
+                settled_backup(mut t)?
+                both(mut t,["BACKUP ABORT"])?
+                both(mut t,look)?
+                settled(mut t,"given up")?
+                both(mut t,["MULTI","BACKUP START","BACKUP STATUS","SET c 1","EXEC"])?
+                settled_backup(mut t)?
+                both(mut t,["MULTI","BACKUP SEAL","BACKUP LIST","EXEC"])?
+                settled(mut t,"from transactions")?
+                // Something of others in the folder.
+                both(mut t,["BACKUP CLEANUP"])?
+                for dir in [t.ours.folder.clone(),t.theirs.folder.clone()] { let _ = bcache.client.run("echo x > ${dir}/backupdir/x") }
+                both(mut t,["BACKUP START","BACKUP STATUS","BACKUP CLEANUP","BACKUP START"])?
+                settled_backup(mut t)?
+                // Turning the files on or off meanwhile.
+                both(mut t,["CONFIG SET appendonly yes","BACKUP STATUS"])?
+                both(mut t,["CONFIG SET appendonly no"])?
+                both(mut t,look)?
+                settled(mut t,"turned off")?
+                both(mut t,["CONFIG SET backup-sealed-ttl 1","BACKUP START"])?
+                settled_backup(mut t)?
+                both(mut t,["BACKUP SEAL","CONFIG GET backup-sealed-ttl"])?
+                std.sys.Clock.sleep(std.time.millis(2500))
+                both(mut t,look)?
+                settled(mut t,"too old")?
+            })?
+        }
+        // The base file is there, and the folder cannot be made.
+        beside("yes","","",|mut t: bcache.starting.Two| -> () {
+            for dir in [t.ours.folder.clone(),t.theirs.folder.clone()] { let _ = bcache.client.run("echo x > ${dir}/backupdir") }
+            both(mut t,["BACKUP START","BACKUP STATUS"])?
+        })?
+    }
+}
+fn settled_backup(mut t: bcache.starting.Two) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    growing(mut t.ours.client)?
+    growing(mut t.theirs.client)?
+}
+fn growing(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.client.until(mut c,"BACKUP STATUS","incrementing")?
+}
+
+// ---- Files with something wrong ----
+
+/// Only this start's diagnostics can establish a refusal. A copied
+/// directory can already contain a log from a previous run.
+fn refused(file: str, offset: str, maker: Maker) -> bool needs { std.sys.Process } {
+    let log = bcache.client.run("tail -c +${offset} ${file}")
+    match maker {
+        .Bcache => std.text.contains(log, "append-only files: ") &&
+            (std.text.contains(log, "Not starting") || std.text.contains(log, "is wrong at line")),
+        .Redis => gives_a_reason(log),
+    }
+}
+fn gives_a_reason(log: str) -> bool {
+    for reason in ["FATAL AOF MANIFEST FILE ERROR", "Bad file format reading the append only file",
+        "Unexpected end of file reading the append only file", "the truncated file is not the last file",
+        "Unexpected EOF reading RDB file", "Unable to obtain the AOF file"] {
+            if std.text.contains(log, reason) { return true }
+        }
+    false
+}
+
+// What a server makes of a folder: that it refuses, or what it holds.
+fn made_of(dir: str, maker: Maker, more: str) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let log = match maker { .Bcache => "${dir}/err", .Redis => "${dir}/said" }
+    let offset = std.text.trim(bcache.client.run("if test -f ${log}; then echo $$(( $$(wc -c < ${log}) + 1 )); else echo 1; fi"))
+    let s = try { started(maker,dir,more)? } catch {
+        bcache.client.Lost.NoServer { why } => {
+            if refused(log, offset, maker) { return "refuses" }
+            fail bcache.client.Lost.NoServer { why }
+        }
+        other => { fail other }
+    }
+    defer bcache.client.stop(move s)
+    // A TCP handshake can finish before replay rejects a damaged tail. Redis already waits in redis().
+    match maker {
+        .Bcache => try { bcache.snapshot.loaded(s.port)? } catch { lost => {
+            if refused(log, offset, maker) { return "refuses" }
+            fail lost
+        } },
+        .Redis => {}
+    }
+    let c = bcache.client.connect(s.port)?
+    let out = ""
+    for db in ["0","5"] {
+        let _ = bcache.client.ask(mut c,"SELECT ${db}")?
+        for ask in ["DBSIZE","LRANGE l 0 -1","MGET a b c d t u big","PEXPIRETIME e"] { std.text.push(mut out,bcache.client.ask(mut c,ask)?) }
+    }
+    bcache.client.close(c)
+    "${out}${bcache.client.run("cd ${dir}/appendonlydir; cat *.manifest | sed -E 's/offset [0-9]+/offset n/g'")}"
+}
+const SEEDS: [str; 14] = ["SET a 1","RPUSH l 1 2 3","SELECT 5","SET b 2","MULTI","SET t 1","SET u 2","RPUSH l 4","EXEC","SET c 'two\\x0d\\x0awords'","SELECT 0","SET e 1 EX 5000","INCR a","SET d 9"]
+fn seeded() -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let dir = bcache.save.folder()
+    let s = redis(dir,"")?
+    defer bcache.client.stop(move s)
+    let c = bcache.client.connect(s.port)?
+    bcache.snapshot.all(mut c,SEEDS)?
+    bcache.client.close(c)
+    bcache.save.crash(s)
+    dir
+}
+
+test "files cut short or with rubbish at the end start, are cut or are refused as by Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let r = std.rand.seeded(seed)
+        let dir = seeded()?
+        let file = "appendonlydir/appendonly.aof.1.incr.aof"
+        let size = bcache.save.size_of("${dir}/${file}")
+        assert size > 300
+        for maker in [Maker.Bcache, Maker.Redis] {
+            assert made_of(copied(dir), maker, "")? != "refuses"
+            let broken = copied(dir)
+            assert bcache.client.run("printf rubbish >> ${broken}/${file} && echo appended") == "appended\n"
+            let strict = match maker { .Bcache => "BC_AOF_LOAD_CORRUPT_TAIL_MAX_SIZE=0", .Redis => "--aof-load-corrupt-tail-max-size 0" }
+            assert made_of(broken, maker, strict)? == "refuses"
+        }
+        for _ in 0..12 {
+            let a = copied(dir)
+            let whole = if r.below(3) == 0 { "no" } else { "yes" }
+            let limit = [0u64,5,20,4000][r.below(4)]
+            let how = match r.below(4) {
+                0 | 1 => "truncate -s ${r.below(size)} ${a}/${file}"
+                2 => "printf '${["rubbish\\\\n","*x\\\\r\\\\n","*2\\\\r\\\\n","\\\\0\\\\0\\\\0\\\\0","*1\\\\r\\\\n$$4\\\\r\\\\nPING\\\\r\\\\n#note\\\\nx","*3\\\\r\\\\n$$3\\\\r\\\\nSET\\\\r\\\\n$$1\\\\r\\\\na\\\\r\\\\n$$-1\\\\r\\\\n","*1\\\\r\\\\n$$5\\\\r\\\\nMULTI\\\\r\\\\n*3\\\\r\\\\n$$3\\\\r\\\\nSET\\\\r\\\\n$$1\\\\r\\\\na\\\\r\\\\n$$1\\\\r\\\\n7\\\\r\\\\n"][r.below(7)]}' >> ${a}/${file}"
+                _ => "truncate -s ${r.below(size)} ${a}/${file}; printf 'rubbish and more' >> ${a}/${file}"
+            }
+            let _ = bcache.client.run(how)
+            let b = copied(a)
+            let x = made_of(a,Maker.Bcache,"BC_AOF_LOAD_TRUNCATED=${whole} BC_AOF_LOAD_CORRUPT_TAIL_MAX_SIZE=${limit}")?
+            let y = made_of(b,Maker.Redis,"--aof-load-truncated ${whole} --aof-load-corrupt-tail-max-size ${limit}")?
+            bcache.client.same("seed ${seed}: ${how}, truncated ${whole}, limit ${limit}",x,y)
+            // What bcache keeps of a file that was cut has nothing wrong with it. Redis keeps the start of a transaction that has no end.
+            if x != "refuses" && !std.text.contains(how,"printf") { bcache.client.same("seed ${seed}: ${how}",faults(a),"") }
+            if x == "refuses" { assert bcache.client.run("cmp ${a}/${file} ${b}/${file} 2>&1 && echo equal") == "equal\n" }
+        }
+    }
+}
+test "a base file or an earlier file that is cut short is refused, and so is a manifest that is wrong" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = seeded()?
+        let m = "appendonlydir/appendonly.aof.manifest"
+        let i = "appendonlydir/appendonly.aof.1.incr.aof"
+        let second = "cp ${i} appendonlydir/appendonly.aof.2.incr.aof; echo 'file appendonly.aof.2.incr.aof seq 2 type i' >> ${m}"
+        for how in [
+            ":","truncate -s 30 appendonlydir/*.base.rdb",second,"${second}; truncate -s 100 ${i}","${second}; echo x >> ${i}","truncate -s 0 ${i}",": > ${m}","echo > ${m}","echo '# only a note' > ${m}","mv ${i} gone; :","mv ${m} gone; :",
+            "echo 'file x seq 1' >> ${m}","echo 'file ../x seq 2 type i' >> ${m}","echo 'file x seq 0 type i' >> ${m}","echo 'file x seq 1 type i' >> ${m}","echo 'file x seq 9 type b' >> ${m}","echo 'file x seq 9 type z' >> ${m}","echo 'file x seq 9 type h' >> ${m}",
+            // The same with a file that is there, so that only what the manifest says can be wrong.
+            "cp ${i} appendonlydir/x; echo 'file x seq 1 type i' >> ${m}","cp appendonlydir/*.base.rdb appendonlydir/x; echo 'file x seq 9 type b' >> ${m}","cp ${i} appendonlydir/x; echo 'file x seq 9 type z' >> ${m}",
+            "echo 'nonsense' >> ${m}","printf 'file x seq 9 type h' >> ${m}","(printf '#'; printf '%01100d\\\\n' 1) >> ${m}","printf 'file \"x' >> ${m}",
+            "${second}; echo 'file appendonly.aof.3.incr.aof seq 3 type i startoffset -5' >> ${m}; cp ${i} appendonlydir/appendonly.aof.3.incr.aof","${second}; echo 'file appendonly.aof.3.incr.aof seq 3 type i startoffset 0 endoffset -5' >> ${m}; cp ${i} appendonlydir/appendonly.aof.3.incr.aof",
+            "${second}; echo 'file appendonly.aof.3.incr.aof seq 3 type i startoffset -9000' >> ${m}; : > appendonlydir/appendonly.aof.3.incr.aof",
+            "cp ${i} appendonlydir/'a b'; echo 'file \"a b\" seq 2 type i startoffset 5' >> ${m}","printf '*1\\\\r\\\\n$$7\\\\r\\\\nnothing\\\\r\\\\n' >> ${i}","printf '*2\\\\r\\\\n$$4\\\\r\\\\nINCR\\\\r\\\\n$$1\\\\r\\\\nl\\\\r\\\\n' >> ${i}","printf '*1\\\\r\\\\n$$4\\\\r\\\\nINCR\\\\r\\\\n' >> ${i}",
+        ] {
+            let a = copied(dir)
+            let _ = bcache.client.run("cd ${a}; ${how}")
+            let b = copied(a)
+            bcache.client.same(how,made_of(a,Maker.Bcache,"")?,made_of(b,Maker.Redis,"")?)
+        }
+    }
+}
+test "offsets that a manifest cannot mean do not stop a server that is followed" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = seeded()?
+        let manifest = "appendonlydir/appendonly.aof.manifest"
+        for offsets in ["startoffset 0 endoffset -5","startoffset -9000","startoffset 9000000000000000000"] {
+            let a = copied(dir)
+            let _ = bcache.client.run("cd ${a}; sed -e 's/ type i.*/ type i ${offsets}/' ${manifest} > told; cat told > ${manifest}")
+            let leader = started(Maker.Bcache,a,"")?
+            defer bcache.client.stop(move leader)
+            let follower = plain(bcache.save.folder(),"")?
+            defer bcache.client.stop(move follower)
+            let c = bcache.client.connect(leader.port)?
+            let d = bcache.client.connect(follower.port)?
+            assert bcache.client.ask(mut d,"REPLICAOF 127.0.0.1 ${leader.port}")? == "+OK\r\n"
+            bcache.follower_settings.until(mut d,"master_link_status","up")?
+            assert bcache.client.ask(mut c,"SET sent on")? == "+OK\r\n"
+            assert bcache.client.ask(mut c,"WAIT 1 5000")? == ":1\r\n"
+            assert bcache.client.ask(mut d,"GET sent")? == "$$2\r\non\r\n"
+        }
+    }
+}
+test "a small offset below zero in a manifest still counts the bytes after it, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = seeded()?
+        let manifest = "appendonlydir/appendonly.aof.manifest"
+        let _ = bcache.client.run("cd ${dir}; sed -e 's/ type i.*/ type i startoffset -5/' ${manifest} > told; cat told > ${manifest}")
+        let places = std.Vec.new<str>()
+        for maker in [Maker.Bcache,Maker.Redis] {
+            let it = started(maker,copied(dir),"")?
+            defer bcache.client.stop(move it)
+            let c = bcache.client.connect(it.port)?
+            places.push(bcache.client.told(mut c,"master_repl_offset")?)
+        }
+        assert places[0] != "0"
+        bcache.client.same("where the stream stands",places[0],places[1])
+    }
+}
+test "the single file of old versions is taken over as by Redis, whatever state a crash left it in" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = seeded()?
+        let _ = bcache.client.run("cd ${dir}; cat appendonlydir/*.incr.aof > old; cat appendonlydir/*.base.rdb old > old2; mv appendonlydir was; mkdir appendonlydir")
+        let line = "echo 'file appendonly.aof seq 1 type b' > appendonlydir/appendonly.aof.manifest"
+        for how in ["cp old appendonly.aof","cp old2 appendonly.aof","rmdir appendonlydir; cp old appendonly.aof","${line}; cp old2 appendonly.aof","${line}; cp old appendonlydir/appendonly.aof","${line}; cp old2 appendonlydir/appendonly.aof; cp old appendonly.aof",line,": > appendonly.aof","head -c 100 old > appendonly.aof","cp was/* appendonlydir/; cp old2 appendonly.aof"] {
+            let a = copied(dir)
+            let _ = bcache.client.run("cd ${a}; ${how}")
+            let b = copied(a)
+            bcache.client.same(how,made_of(a,Maker.Bcache,"")?,made_of(b,Maker.Redis,"")?)
+            bcache.client.same("${how}, files",files(a),files(b))
+        }
+    }
+}
+
+// ---- Settings, trouble and other servers ----
+
+// What a server that must not start prints.
+fn refusal(dir: str, settings: str) -> str needs { std.sys.Process } {
+    bcache.client.run("${bcache.client.in_folder(dir)} BC_PORT=$$((20000+$$$$%20000)) BC_APPENDONLY=yes ${settings} perl -e 'alarm 10; exec @ARGV' $$b 2>&1 >/dev/null; echo \"exit $$?\"")
+}
+
+test "settings that cannot be are refused at the start, and so is a second server on the same folder" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        for (settings,why) in [
+            ("BC_APPENDONLY=maybe","BC_APPENDONLY: argument must be 'yes' or 'no'"),("BC_APPENDFILENAME=","BC_APPENDFILENAME: appendfilename can't be empty"),("BC_APPENDFILENAME=a/b","BC_APPENDFILENAME: appendfilename can't be a path, just a filename"),
+            ("BC_APPENDDIRNAME=","BC_APPENDDIRNAME: appenddirname can't be empty"),("BC_APPENDDIRNAME=/x","BC_APPENDDIRNAME: appenddirname can't be a path, just a dirname"),("BC_BACKUPDIRNAME=","BC_BACKUPDIRNAME: backupdirname can't be empty"),("BC_BACKUPDIRNAME=x/","BC_BACKUPDIRNAME: backupdirname can't be a path, just a dirname"),
+            ("BC_APPENDFSYNC=never","BC_APPENDFSYNC: argument(s) must be one of the following: "),("BC_AOF_LOAD_TRUNCATED=1","BC_AOF_LOAD_TRUNCATED: argument must be 'yes' or 'no'"),("BC_AUTO_AOF_REWRITE_PERCENTAGE=-1","BC_AUTO_AOF_REWRITE_PERCENTAGE: argument must be between 0 and 2147483647 inclusive"),
+            ("BC_AUTO_AOF_REWRITE_MIN_SIZE=x","BC_AUTO_AOF_REWRITE_MIN_SIZE: argument must be a memory value"),("BC_BACKUP_SEALED_TTL=x","BC_BACKUP_SEALED_TTL: argument couldn't be parsed into an integer"),("BC_SAVE=log","BC_SAVE and BC_APPENDONLY cannot be used together"),
+        ] {
+            let told = refusal(dir,settings)
+            if !std.text.starts_with(told,why) || !std.text.contains(told,"\nexit 1") { bcache.client.same(settings,told,"${why}...exit 1") }
+        }
+        let a = ours(dir,"BC_APPENDFILENAME=other BC_APPENDDIRNAME=there BC_AOF_REWRITE_CPULIST=0-1 BC_APPENDFSYNC=no BC_AUTO_AOF_REWRITE_MIN_SIZE=1mb BC_BACKUPDIRNAME=copies")?
+        defer bcache.client.stop(move a)
+        let c = bcache.client.connect(a.port)?
+        bcache.client.expect(mut c,[
+            ("CONFIG GET appendfilename","*2\r\n$$14\r\nappendfilename\r\n$$5\r\nother\r\n"),("CONFIG GET appenddirname","*2\r\n$$13\r\nappenddirname\r\n$$5\r\nthere\r\n"),("CONFIG GET aof-rewrite-cpulist","*2\r\n$$19\r\naof-rewrite-cpulist\r\n$$3\r\n0-1\r\n"),
+            ("CONFIG GET appendfsync","*2\r\n$$11\r\nappendfsync\r\n$$2\r\nno\r\n"),("CONFIG GET auto-aof-rewrite-min-size","*2\r\n$$25\r\nauto-aof-rewrite-min-size\r\n$$7\r\n1048576\r\n"),("SET a 1","+OK\r\n"),
+        ])?
+        // What looks like the torn end of a file may be a write of the other server that is still going on, so it is not cut off.
+        let _ = bcache.client.run("cd ${dir}/there; printf '*2\\r\\n' >> other.1.incr.aof; cp other.1.incr.aof ../was")
+        assert std.text.contains(refusal(dir,"BC_APPENDFILENAME=other BC_APPENDDIRNAME=there"),"another server is using there")
+        bcache.client.same("the file in use",std.text.trim_view(bcache.client.run("cd ${dir}; cmp was there/other.1.incr.aof && echo same")),"same")
+        bcache.client.same("names",std.text.trim_view(bcache.client.run("ls ${dir}/there;")),"other.1.base.rdb\nother.1.incr.aof\nother.manifest")
+        bcache.client.expect(mut c,[("BACKUP START","+OK\r\n"),("BACKUP STATUS","*8")])?
+        assert std.text.trim_view(bcache.client.run("ls -d ${dir}/copies")) == "${dir}/copies"
+        bcache.client.close(c)
+        let s = plain(dir,"BC_SAVE=${dir}/log")?
+        defer bcache.client.stop(move s)
+        let d = bcache.client.connect(s.port)?
+        bcache.client.expect(mut d,[("BACKUP START","-ERR BACKUP is made from the append-only files"),("BACKUP STATUS","*8\r\n$$5\r\nstate\r\n$$4\r\nidle\r\n"),("CONFIG SET appendonly no","-ERR CONFIG SET failed"),("CONFIG SET appendonly yes","+OK\r\n")])?
+        bcache.client.close(d)
+    }
+}
+
+test "the append-only files come before a snapshot, and end with the last command after SHUTDOWN" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for maker in [Maker.Bcache,Maker.Redis] {
+            let dir = bcache.save.folder()
+            let one = plain(dir,"BC_SNAPSHOT=dump.rdb")?
+            defer bcache.client.stop(move one)
+            let c = bcache.client.connect(one.port)?
+            bcache.client.expect(mut c,[("SET only snapshot","+OK\r\n"),("SAVE","+OK\r\n")])?
+            bcache.save.crash(one)
+            let two = match maker { .Bcache => ours(dir,"BC_SNAPSHOT=dump.rdb BC_APPENDFSYNC=no")?, .Redis => redis(dir,"--appendfsync no")? }
+            defer bcache.client.stop(move two)
+            let d = bcache.client.connect(two.port)?
+            bcache.client.expect(mut d,[("DBSIZE",":0\r\n"),("SET a 1","+OK\r\n"),("FLUSHALL","+OK\r\n"),("SET b 1","+OK\r\n")])?
+            bcache.client.say(d,b"SHUTDOWN\r\n")
+            let _ = bcache.client.rest(mut d,5000) catch { _ => std.bytes.Bytes.new() }
+            assert std.text.contains(bcache.client.run("cat ${dir}/appendonlydir/*.manifest"),"endoffset ")
+            for reader in [Maker.Bcache,Maker.Redis] {
+                let to = copied(dir)
+                let s = started(reader,to,"")?
+                defer bcache.client.stop(move s)
+                let e = bcache.client.connect(s.port)?
+                bcache.client.expect(mut e,[("KEYS *","*1\r\n$$1\r\nb\r\n")])?
+                bcache.client.close(e)
+            }
+        }
+    }
+}
+
+test "a server that has yet to write its first base file does not end, unless it is forced to" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        beside("no","","",|mut t: bcache.starting.Two| -> () {
+            both(mut t,["EVAL 'for i=1,300000 do redis.call(\"SET\",i,i) end' 0","CONFIG SET appendonly yes","SHUTDOWN","PING","INFO server","SET late 1"][0..4])?
+            both(mut t,["SET late 1"])?
+            settled(mut t,"after a refused SHUTDOWN")?
+            both(mut t,["CONFIG SET appendonly no","CONFIG SET appendonly yes"])?
+            bcache.client.say(t.ours.client,b"SHUTDOWN FORCE\r\n")
+            assert bcache.client.rest(mut t.ours.client,20000)?.len() == 0
+            assert std.text.contains(bcache.client.run("cat ${t.ours.folder}/err"),"still being written")
+        })?
+    }
+}
+
+test "a full disk refuses writes with the words of Redis, and a rewrite makes room" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        // A limit on file sizes stands in for the disk.
+        let s = bcache.client.launch("${bcache.client.in_folder(dir)} BC_APPENDONLY=yes sh -c \"trap '' XFSZ; ulimit -f 32; exec $$b\" 2>>${dir}/err")?
+        defer bcache.client.stop(move s)
+        assert runs(s)
+        let c = bcache.client.connect(s.port)?
+        let body = std.text.repeat("v",1000)
+        let kept = 0u64
+        let answer = ""
+        for i in 0u64..100 { answer = try { bcache.client.ask(mut c,"SET k${i%5} ${i}-${body}")? } catch { _ => "" }; if answer != "+OK\r\n" { break }; kept = i }
+        assert kept > 5 && kept < 99
+        assert answer == ""
+        let d = bcache.client.connect(s.port)?
+        let wanted = "-MISCONF Errors writing to the AOF file: File too large\r\n"
+        bcache.client.expect(mut d,[("SET a 1",wanted.clone()),("DEL k0",wanted.clone()),("PING",wanted.clone()),("GET k${kept%5}",bcache.client.bulk("${kept}-${body}"))])?
+        assert bcache.save.field_of(mut d,"aof_last_write_status")? == "err"
+        let twin = copied(dir)
+        let t = redis(twin,"")?
+        defer bcache.client.stop(move t)
+        let e = bcache.client.connect(t.port)?
+        bcache.client.expect(mut e,[("GET k${kept%5}",bcache.client.bulk("${kept}-${body}"))])?
+        bcache.save.rewrite(mut d)?
+        bcache.client.until(mut d,"PING","+PONG\r\n")?
+        bcache.client.expect(mut d,[("SET a 1","+OK\r\n")])?
+        bcache.save.crash(s)
+        let again = redis(dir,"")?
+        defer bcache.client.stop(move again)
+        let f = bcache.client.connect(again.port)?
+        bcache.client.expect(mut f,[("GET a","$$1\r\n1\r\n"),("DBSIZE",":6\r\n")])?
+    }
+}
+
+test "files are rewritten by themselves when they have grown, and times are noted when asked for" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = ours(dir,"BC_AUTO_AOF_REWRITE_MIN_SIZE=20000 BC_AOF_TIMESTAMP_ENABLED=yes")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        let body = std.text.repeat("v",1000)
+        for i in 0u64..15 { bcache.client.expect(mut c,[("SET k ${i}${body}","+OK\r\n")])? }
+        std.sys.Clock.sleep(std.time.millis(200))
+        assert bcache.save.field_of(mut c,"aof_rewrites")? == "0"
+        assert std.text.starts_with(bcache.client.run("cat ${dir}/appendonlydir/*.incr.aof"),"#TS:1")
+        for i in 0u64..10 { bcache.client.expect(mut c,[("SET k ${i}${body}","+OK\r\n")])? }
+        for _ in 0..200 { if bcache.save.field_of(mut c,"aof_rewrites")? != "0" && bcache.save.field_of(mut c,"aof_rewrite_in_progress")? == "0" { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+        assert bcache.save.field_of(mut c,"aof_rewrites")? == "1"
+        assert bcache.save.field_of(mut c,"aof_rewrite_in_progress")? == "0"
+        let base = std.text.parse_u64(bcache.save.field_of(mut c,"aof_base_size")?) ?? 0
+        assert base > 0 && base < 15000
+        assert faults(dir) == ""
+        bcache.client.expect(mut c,[("CONFIG SET auto-aof-rewrite-percentage 0","+OK\r\n")])?
+        for i in 0u64..40 { bcache.client.expect(mut c,[("SET k ${i}${body}","+OK\r\n")])? }
+        std.sys.Clock.sleep(std.time.millis(200))
+        assert bcache.save.field_of(mut c,"aof_rewrites")? == "1"
+        assert bcache.save.field_of(mut c,"aof_rewrite_in_progress")? == "0"
+    }
+}
+
+test "a server that follows another keeps files of what it is told, and of a whole copy" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for leader in [Maker.Bcache,Maker.Redis] {
+            let (one,two) = (bcache.save.folder(),bcache.save.folder())
+            let a = match leader { .Bcache => plain(one,"")?, .Redis => redis(one,"--appendonly no")? }
+            defer bcache.client.stop(move a)
+            let b = ours(two,"")?
+            defer bcache.client.stop(move b)
+            let c = bcache.client.connect(a.port)?
+            let d = bcache.client.connect(b.port)?
+            bcache.client.expect(mut d,[("SET old 1","+OK\r\n")])?
+            fill(a.port,false)?
+            bcache.client.expect(mut d,[("REPLICAOF 127.0.0.1 ${a.port}","+OK\r\n")])?
+            bcache.client.await_field(mut d, "INFO", "master_link_status", "up", 500, 20)?
+            bcache.snapshot.all(mut c,["SELECT 5","SET told 1","MULTI","RPUSH both 1","INCR both2","EXEC","EVAL 'redis.call(\"SET\",KEYS[1],1) redis.call(\"RPUSH\",KEYS[2],1,2)' 2 s1 s2"])?
+            bcache.client.expect(mut c,[("WAIT 1 5000",":1\r\n")])?
+            std.sys.Clock.sleep(std.time.millis(1200))
+            let all = whole(b.port)?
+            bcache.save.crash(b)
+            assert faults(two) == ""
+            assert std.text.trim_view(bcache.client.run("cat ${two}/appendonlydir/*.incr.aof | tr -d '\\r\\n' | grep -a -c -F '*1$$5MULTI*3$$5RPUSH$$4both$$11*2$$4INCR$$5both2*1$$4EXEC'")) == "1"
+            for reader in [Maker.Bcache,Maker.Redis] {
+                let to = copied(two)
+                let s = started(reader,to,"")?
+                defer bcache.client.stop(move s)
+                bcache.save.alike("a follower's files, leader ${named(leader)}, reader ${named(reader)}",whole(s.port)?,all,0)
+            }
+        }
+    }
+}
+
+test "a folder that does not take files gives the errors of Redis, for rewrites and for BACKUP" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let look = ["BACKUP STATUS","BACKUP LIST","CONFIG GET appendonly"]
+        // What is done to the folders, the commands, and whether a backup is to get as far as taking in commands first.
+        for (on,before,grow,after,commands) in [
+            ("no","echo x > appendonlydir",false,":","CONFIG SET appendonly yes;BGREWRITEAOF;CONFIG SET maxmemory-samples 7 appendonly yes;CONFIG GET maxmemory-samples;BACKUP START"),
+            ("no","mkdir appendonlydir; chmod 555 appendonlydir",false,":","CONFIG SET appendonly yes;SET a 1;GET a;PING;BACKUP SEAL"),
+            ("yes","chmod 555 appendonlydir",false,":","BGREWRITEAOF;SET a 1;BACKUP START;SET b 1;PING"),
+            ("yes","chmod 555 .",false,"chmod 755 .","BGREWRITEAOF"),
+            ("yes","mkdir backupdir; chmod 555 .",false,"chmod 755 .","BACKUP START"),
+            ("no","mkdir backupdir appendonlydir; chmod 555 .",false,"chmod 755 .","BACKUP START"),
+            ("yes","mkdir backupdir; chmod 555 backupdir",false,":","BACKUP START"),
+            ("no","mkdir backupdir; chmod 555 backupdir",false,":","BACKUP START"),
+            ("yes","chmod 555 backupdir",true,":","BACKUP SEAL"),
+            ("no","chmod 555 backupdir",true,":","BACKUP SEAL"),
+            ("yes","mkdir backupdir/temp-appendonly.aof.manifest",true,":","BACKUP SEAL"),
+            ("no","mkdir backupdir/temp-appendonly.aof.manifest",true,":","BACKUP SEAL"),
+            ("yes","chmod 555 appendonlydir",true,":","BACKUP SEAL"),
+        ] {
+            beside(on,"","",|mut t: bcache.starting.Two| -> () {
+                if grow { both(mut t,["BACKUP START"])?; settled_backup(mut t)? }
+                for dir in [t.ours.folder.clone(),t.theirs.folder.clone()] { let _ = bcache.client.run("cd ${dir}; ${before}") }
+                let asks: std.Vec<str> = std.Vec.new()
+                for c in std.text.split(commands,";") { asks.push(c.clone()) }
+                both(mut t,asks)?
+                std.sys.Clock.sleep(std.time.millis(400))
+                let _ = bcache.client.run("chmod 755 ${t.ours.folder} ${t.theirs.folder}")
+                for ask in look {
+                    let a = placeless(bcache.client.ask(mut t.ours.client,ask)?,t.ours.folder)
+                    let b = placeless(bcache.client.ask(mut t.theirs.client,ask)?,t.theirs.folder)
+                    bcache.client.same("${on}, ${before}: ${ask}",a,b)
+                }
+                same_fields(mut t,"${on}, ${before}",["aof_enabled","aof_last_bgrewrite_status","backup_in_progress","aof_last_write_status"])?
+                let _ = bcache.client.run("chmod 755 ${t.ours.folder}/* ${t.theirs.folder}/*; ${after}")
+            })?
+        }
+    }
+}
+
+/// Whether INFO tells that the log has a base and that nothing is being written or waits to be.
+fn at_rest(info: str) -> bool {
+    std.text.contains(info, "aof_rewrite_in_progress:0") && std.text.contains(info, "aof_rewrite_scheduled:0") && std.text.contains(info, "aof_base_size:") && std.text.contains(info, "rdb_bgsave_in_progress:0")
+}
+// Two hundred writes, a crash, and what both servers find then.
+fn all_there(s: bcache.client.Server, dir: str, what: str) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(s.port)?
+    // Only INFO is asked: commands such as BACKUP and CONFIG would let the server see to its files, which it has to do by itself.
+    let told = ""
+    for _ in 0..1000 {
+        told = bcache.client.ask(mut c,"INFO persistence")?
+        if at_rest(told) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert "${what}, at rest: ${at_rest(told)}" == "${what}, at rest: true"
+    std.sys.Clock.sleep(std.time.millis(100))
+    for i in 0..200 { bcache.client.expect(mut c,[("SET late${i} 1","+OK\r\n")])? }
+    let had = bcache.client.ask(mut c,"DBSIZE")?
+    bcache.save.crash(s)
+    for reader in [Maker.Bcache,Maker.Redis] {
+        let to = copied(dir)
+        let back = started(reader,to,"")?
+        defer bcache.client.stop(move back)
+        let d = bcache.client.connect(back.port)?
+        bcache.client.same("${what}, read by ${named(reader)}",bcache.client.ask(mut d,"DBSIZE")?,had)
+        bcache.client.expect(mut d,[("GET stale","$$-1\r\n")])?
+        bcache.client.close(d)
+    }
+}
+
+test "what is acknowledged after appendonly was turned on survives a crash, whatever ran at the time" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for (what,steps) in [("in a transaction","MULTI|CONFIG SET appendonly yes|SET a 1|EXEC"),
+            ("during a save","CONFIG SET rdb-key-save-delay 5000|BGSAVE|CONFIG SET appendonly yes"),
+            ("during a rewrite","CONFIG SET rdb-key-save-delay 5000|BGREWRITEAOF|SET b 1|CONFIG SET appendonly yes"),
+            ("during a rewrite with a save to come","CONFIG SET rdb-key-save-delay 5000|BGREWRITEAOF|BGSAVE SCHEDULE|SET b 1|CONFIG SET appendonly yes")] {
+                let dir = bcache.save.folder()
+                // Left by a crash long ago.
+                let _ = bcache.client.run("mkdir ${dir}/appendonlydir; printf '*3\\r\\n$$3\\r\\nSET\\r\\n$$5\\r\\nstale\\r\\n$$1\\r\\n1\\r\\n' > ${dir}/appendonlydir/temp-appendonly.aof.incr")
+                let s = plain(dir,"BC_SNAPSHOT=dump.rdb BC_APPENDFSYNC=always")?
+                defer bcache.client.stop(move s)
+                let c = bcache.client.connect(s.port)?
+                bcache.client.expect(mut c,[("EVAL 'for i=1,100 do redis.call(\"SET\",i,i) end' 0","$$-1\r\n")])?
+                for x in std.text.split(steps,"|") { let told = bcache.client.ask(mut c,x)?; assert !std.text.starts_with(told,"-") }
+                // The first base file is not there yet.
+                if what == "during a save" { bcache.client.expect(mut c,[("SET early 1","+OK\r\n"),("WAITAOF 1 0 20","*2\r\n:0\r\n:0\r\n")])? }
+                all_there(s,dir,what)?
+            }
+    }
+}
+
+test "a save waits for a rewrite, or is refused, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        beside("yes","BC_SNAPSHOT=dump.rdb","",|mut t: bcache.starting.Two| -> () {
+            both(mut t,["EVAL 'for i=1,60 do redis.call(\"SET\",i,i) end' 0","CONFIG SET rdb-key-save-delay 10000","BGREWRITEAOF","BGSAVE","BGSAVE SCHEDULE"])?
+            // A save that is still to come is not one that runs.
+            same_fields(mut t,"while one runs",["aof_rewrite_in_progress","rdb_bgsave_in_progress"])?
+            both(mut t,["BGSAVE SCHEDULE","BGSAVE","CONFIG SET rdb-key-save-delay 0"])?
+            settled(mut t,"after both")?
+        })?
+    }
+}
+
+test "a count of read entries that is too high in the files of Redis is corrected, so that Redis reads what bcache makes of them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let one = redis(dir,"--appendfsync always")?
+        defer bcache.client.stop(move one)
+        let c = bcache.client.connect(one.port)?
+        bcache.client.expect(mut c,[("XADD x 1-1 a b","$$3\r\n1-1\r\n"),("XGROUP CREATE x g 0 ENTRIESREAD 2","+OK\r\n")])?
+        bcache.save.crash(one)
+        let two = ours(dir,"")?
+        defer bcache.client.stop(move two)
+        rewrite(two.port)?
+        bcache.save.crash(two)
+        let back = redis(dir,"")?
+        defer bcache.client.stop(move back)
+        let d = bcache.client.connect(back.port)?
+        bcache.client.expect(mut d,[("XLEN x",":1\r\n")])?
+        bcache.client.close(d)
+    }
+}
+
+test "a follower says that it has a write on its disk only once a restart would find it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (a,b) = (bcache.save.folder(),bcache.save.folder())
+        let one = plain(a,"")?
+        defer bcache.client.stop(move one)
+        let c = bcache.client.connect(one.port)?
+        bcache.client.expect(mut c,[("EVAL 'for i=1,200 do redis.call(\"SET\",i,i) end' 0","$$-1\r\n")])?
+        let two = plain(b,"BC_REPLICAOF=127.0.0.1:${one.port} BC_APPENDFSYNC=always")?
+        defer bcache.client.stop(move two)
+        let d = bcache.client.connect(two.port)?
+        bcache.client.await_field(mut d, "INFO replication", "master_link_status", "up", 500, 10)?
+        bcache.client.expect(mut d,[("CONFIG SET rdb-key-save-delay 5000","+OK\r\n"),("CONFIG SET appendonly yes","+OK\r\n")])?
+        bcache.client.expect(mut c,[("SET z 1","+OK\r\n"),("WAIT 1 5000",":1\r\n"),("WAITAOF 0 1 100","*2\r\n:0\r\n:0\r\n"),("WAITAOF 0 1 10000","*2\r\n:0\r\n:1\r\n")])?
+        bcache.save.crash(two)
+        let back = ours(b,"")?
+        defer bcache.client.stop(move back)
+        let e = bcache.client.connect(back.port)?
+        bcache.client.expect(mut e,[("GET z",bcache.client.bulk("1"))])?
+    }
+}
+// Rewrites until neither has one to do, and wants the same files: the old ones too, which the manifests name.
+fn kept_alike(mut t: bcache.starting.Two, what: str) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    quiet(mut t.ours.client)?
+    quiet(mut t.theirs.client)?
+    same_files(mut t,what)
+}
+test "with aof-disable-auto-gc old files stay, and the manifest names them, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let where = (bcache.save.folder(),bcache.save.folder())
+        let words = "--port $$BC_PORT --bind 127.0.0.1 --save '' --appendonly yes"
+        bcache.starting.two_in((where.0.clone(),where.1.clone()),[],"${words} --aof-disable-auto-gc yes",|mut t: bcache.starting.Two| -> () {
+            for i in 0u64..3 { bcache.starting.both(mut t,["SET k${i} 1","BGREWRITEAOF"])?; kept_alike(mut t,"after rewrite ${i}")? }
+            assert std.text.contains(files(t.ours.folder)," type h")
+            bcache.starting.both(mut t,["CONFIG SET appendonly no","CONFIG SET appendonly yes"])?
+            kept_alike(mut t,"off and on")?
+        })?
+        // The next start leaves them too, as long as it is told to.
+        bcache.starting.two_in((where.0.clone(),where.1.clone()),[],"${words} --aof-disable-auto-gc yes",|mut t: bcache.starting.Two| -> () {
+            kept_alike(mut t,"after a start")?
+            assert std.text.contains(files(t.ours.folder)," type h")
+            bcache.starting.both(mut t,["CONFIG SET aof-disable-auto-gc yes","DBSIZE"])?
+            kept_alike(mut t,"set to what it is")?
+            assert std.text.contains(files(t.ours.folder)," type h")
+            bcache.starting.both(mut t,["CONFIG SET aof-disable-auto-gc no"])?
+            kept_alike(mut t,"set to no")?
+            assert !std.text.contains(files(t.ours.folder)," type h")
+            bcache.starting.both(mut t,["CONFIG SET aof-disable-auto-gc yes","BGREWRITEAOF"])?
+            kept_alike(mut t,"set to yes")?
+            assert std.text.contains(files(t.ours.folder)," type h")
+        })?
+        bcache.starting.two_in((where.0.clone(),where.1.clone()),[],words,|mut t: bcache.starting.Two| -> () {
+            kept_alike(mut t,"a start without it")?
+            assert !std.text.contains(files(t.ours.folder)," type h")
+        })?
+        let _ = bcache.client.run("rm -r ${where.0} ${where.1}")
+    }
+}
+
+/// A listener may already accept connections while the server is still reading a damaged file.
+test "a refused tail after many complete commands is a startup error, even when the port opens first" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = seeded()?
+        let file = "${dir}/appendonlydir/appendonly.aof.1.incr.aof"
+        let _ = bcache.client.run("awk 'BEGIN { for (i=0;i<450000;i++) printf \"*3\\r\\n$$3\\r\\nSET\\r\\n$$1\\r\\nk\\r\\n$$1\\r\\nv\\r\\n\" }' >> ${file}")
+        let good = copied(dir)
+        let _ = bcache.client.run("printf rubbish >> ${file}")
+        let size = bcache.save.size_of(file)
+        assert size > 12000000
+        let other = copied(dir)
+        bcache.client.same("damaged tail", made_of(dir, Maker.Bcache, "BC_AOF_LOAD_CORRUPT_TAIL_MAX_SIZE=0")?, "refuses")
+        assert std.text.contains(bcache.client.run("cat ${dir}/err"), "is damaged after byte")
+        assert bcache.save.size_of(file) == size
+        bcache.client.same("Redis", made_of(other, Maker.Redis, "--aof-load-corrupt-tail-max-size 0")?, "refuses")
+        let ready = made_of(good, Maker.Bcache, "")?
+        assert ready != "refuses" && !std.text.contains(ready, "-LOADING")
+    }
+}
+
+test "failed AOF activation restores the listener and keeps keys under the old memory policy" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let spare = bcache.client.launch("sleep 600")?
+        defer bcache.client.stop(move spare)
+        for exe in [bcache.client.BCACHE.clone(), "\"$${REDIS_SERVER:-redis-server}\""] {
+            let dir = bcache.save.folder()
+            let _ = bcache.client.run("touch '${dir}/appendonlydir'")
+            let s = bcache.client.launch("${exe} --bind 127.0.0.1 --port $$BC_PORT --dir '${dir}' --save ''")?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [("SET keep value", "+OK"), ("CONFIG SET port ${spare.port} maxmemory-policy allkeys-lru maxmemory 1 appendonly yes", "-ERR CONFIG SET failed (possibly related to argument 'appendonly')")])?
+            let again = bcache.client.connect(s.port)?
+            defer bcache.client.close(again)
+            bcache.client.expect(mut again, [("GET keep", "$$5\r\nvalue\r\n")])?
+            assert !bcache.client.listens(spare.port)
+        }
+    }
+}
+
+test "a TLS failure in EXEC does not consume the next CONFIG SET reply" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let spare = bcache.client.launch("sleep 600")?
+        defer bcache.client.stop(move spare)
+        let dir = bcache.save.folder()
+        let s = plain(dir, "")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        defer bcache.client.close(c)
+        let commands = bcache.client.frames(["MULTI", "CONFIG SET tls-port ${spare.port}", "CONFIG SET appendonly yes", "EXEC", "PING"])
+        bcache.client.send(c, commands.view_of())?
+        for expected in ["+OK", "+QUEUED", "+QUEUED", "*2\r\n-ERR CONFIG SET failed (possibly related to argument 'tls-port') - Unable to update TLS configuration. Check server logs.\r\n+OK", "+PONG"] {
+            let reply = bcache.client.read(mut c)?
+            bcache.client.same("transaction replies", bcache.client.show(reply.view_of()), "${expected}\r\n")
+        }
+        bcache.client.expect(mut c, [("CONFIG GET appendonly", "*2\r\n$$10\r\nappendonly\r\n$$3\r\nyes\r\n")])?
+    }
+}
+
+test "muted EXEC still creates the log and quorum only gates new writes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = plain(dir, "")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        defer bcache.client.close(c)
+        let muted = bcache.client.frames(["CLIENT REPLY OFF", "MULTI", "CONFIG SET appendonly yes", "EXEC", "CLIENT REPLY ON"])
+        bcache.client.send(c, muted.view_of())?
+        let reply = bcache.client.read(mut c)?
+        bcache.client.same("reply on", bcache.client.show(reply.view_of()), "+OK\r\n")
+        quiet(mut c)?
+        bcache.client.expect(mut c, [("SET fruit pear", "+OK"), ("WAITAOF 1 0 3000", "*2\r\n:1\r\n:0\r\n")])?
+        bcache.save.crash(s)
+        let restarted = bcache.client.launch("${bcache.client.BCACHE} --bind 127.0.0.1 --port $$BC_PORT --dir '${dir}' --appendonly yes --min-replicas-to-write 1 --save ''")?
+        defer bcache.client.stop(move restarted)
+        bcache.client.ready(restarted.port)?
+        let r = bcache.client.connect(restarted.port)?
+        defer bcache.client.close(r)
+        bcache.client.expect(mut r, [("GET fruit", "$$4\r\npear\r\n"), ("SET fruit lime", "-NOREPLICAS")])?
+    }
+}
+
+test "failed grouped settings preserve default ACL passwords" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let _ = bcache.client.run("touch '${dir}/appendonlydir'")
+        let s = plain(dir, "")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        defer bcache.client.close(c)
+        bcache.client.expect(mut c, [("ACL SETUSER default resetpass >first >second", "+OK"), ("CONFIG SET requirepass replacement appendonly yes", "-ERR CONFIG SET failed")])?
+        let fresh = bcache.client.connect(s.port)?
+        defer bcache.client.close(fresh)
+        bcache.client.expect(mut fresh, [("PING", "-NOAUTH"), ("AUTH default first", "+OK"), ("AUTH default second", "+OK"), ("AUTH default replacement", "-WRONGPASS")])?
+    }
+}
+
+test "a failed background save stops writes queued before the failure" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = plain(dir, "BC_SNAPSHOT=blocked")?
+        defer bcache.client.stop(move s)
+        let _ = bcache.client.run("mkdir '${dir}/blocked'")
+        let c = bcache.client.connect(s.port)?
+        defer bcache.client.close(c)
+        let other = bcache.client.connect(s.port)?
+        defer bcache.client.close(other)
+        bcache.client.expect(mut c, [("MULTI", "+OK"), ("SET fruit pear", "+QUEUED")])?
+        bcache.client.expect(mut other, [("BGSAVE", "+Background")])?
+        bcache.client.await_field(mut other, "INFO persistence", "rdb_last_bgsave_status", "err", 500, 10)?
+        bcache.client.expect(mut other, [("SET x y", "-MISCONF")])?
+        bcache.client.expect(mut c, [("EXEC", "-EXECABORT Transaction discarded because of: MISCONF"), ("GET fruit", "$$-1\r\n")])?
+    }
+}
+
+test "disabling appendonly releases a blocked local WAITAOF with an error" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let a = ours(bcache.save.folder(),"BC_APPENDFSYNC=no BC_AUTO_AOF_REWRITE_PERCENTAGE=0")?
+        defer bcache.client.stop(move a)
+        let b = redis(bcache.save.folder(),"--appendfsync no --auto-aof-rewrite-percentage 0")?
+        defer bcache.client.stop(move b)
+        for port in [a.port,b.port] {
+            let waiting = bcache.client.connect(port)?
+            defer bcache.client.close(waiting)
+            let control = bcache.client.connect(port)?
+            defer bcache.client.close(control)
+            bcache.follower_settings.until(mut control,"aof_rewrite_in_progress","0")?
+            bcache.client.expect(mut waiting,[("SET key value","+OK\r\n")])?
+            bcache.client.send(waiting,bcache.client.frame("WAITAOF 1 0 0").view_of())?
+            bcache.follower_settings.until(mut control,"blocked_clients","1")?
+            bcache.client.expect(mut control,[("CONFIG SET appendonly no","+OK\r\n")])?
+            bcache.client.more(mut waiting,1500)?
+            let reply = bcache.client.show(bcache.client.read(mut waiting)?.view_of())
+            assert reply == "-ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.\r\n"
+            assert bcache.client.told(mut control,"blocked_clients")? == "0"
+            bcache.client.expect(mut waiting,[("PING","+PONG\r\n")])?
+        }
+    }
+}
+
+// Record one unchanged batch and three different real changes, then reopen its files.
+fn stream_deletion_aof(dir: str, maker: Maker) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let s = synced(maker,dir)?
+    defer bcache.client.stop(move s)
+    let c = bcache.client.connect(s.port)?
+    defer bcache.client.close(c)
+    bcache.client.expect(mut c,[
+        ("XADD s 1-1 a b","$$3\r\n1-1"),("XADD s 2-1 a b","$$3\r\n2-1"),("XADD s 3-1 a b","$$3\r\n3-1"),
+        ("XGROUP CREATE s g 0","+OK"),("XGROUP CREATE s h 0","+OK"),
+        ("XREADGROUP GROUP g cg STREAMS s >","*1"),("XREADGROUP GROUP h ch COUNT 1 STREAMS s >","*1"),
+        ("XDEL s 2-1",":1\r\n"),("WAITAOF 1 0 5000","*2\r\n:1\r\n:0\r\n")
+    ])?
+    let path = "${dir}/appendonlydir/appendonly.aof.1.incr.aof"
+    let bytes = bcache.save.size_of(path)
+    assert bytes > 0
+    let field = "rdb_changes_since_last_save"
+    let dirty = bcache.client.number_in(bcache.client.ask(mut c,"INFO persistence")?,field)?
+    bcache.client.expect(mut c,[
+        ("XDELEX s IDS 1 9-9","*1\r\n:-1\r\n"),
+        ("XDELEX s ACKED IDS 1 1-1","*1\r\n:2\r\n"),
+        ("XACKDEL s g IDS 1 9-9","*1\r\n:-1\r\n"),
+        ("WAITAOF 1 0 5000","*2\r\n:1\r\n:0\r\n")
+    ])?
+    assert bcache.save.size_of(path) == bytes
+    assert bcache.client.number_in(bcache.client.ask(mut c,"INFO persistence")?,field)? == dirty
+    for (cmd,reply) in [
+        ("XACKDEL s g ACKED IDS 1 1-1","*1\r\n:2\r\n"),
+        ("XDELEX s DELREF IDS 1 2-1","*1\r\n:-1\r\n"),
+        ("XACKDEL s g IDS 1 3-1","*1\r\n:1\r\n")
+    ] {
+        bcache.client.expect(mut c,[(cmd.clone(),reply.clone()),("WAITAOF 1 0 5000","*2\r\n:1\r\n:0\r\n")])?
+        let next = bcache.save.size_of(path)
+        assert next > bytes
+        bytes = next
+        dirty = dirty+1
+        assert bcache.client.number_in(bcache.client.ask(mut c,"INFO persistence")?,field)? == dirty
+    }
+}
+
+test "XDELEX and XACKDEL persist only actual stream or pending changes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for maker in [Maker.Redis,Maker.Bcache] {
+            let dir = bcache.save.folder()
+            stream_deletion_aof(dir,maker)?
+            let s = synced(maker,dir)?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c,[
+                ("XLEN s",":1\r\n"),("XRANGE s - +","*1\r\n*2\r\n$$3\r\n1-1\r\n"),
+                ("XPENDING s g","*4\r\n:0\r\n"),
+                ("XPENDING s h","*4\r\n:1\r\n$$3\r\n1-1\r\n")
+            ])?
+        }
+    }
+}
+
+fn write_conditional_expiries(dir: str, maker: Maker) -> (str,str) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let s = synced(maker,dir)?
+    defer bcache.client.stop(move s)
+    let c = bcache.client.connect(s.port)?
+    defer bcache.client.close(c)
+    bcache.client.expect(mut c,[
+        ("SET expkey v","+OK\r\n"),("EXPIRE expkey 3600 NX",":1\r\n"),
+        ("HSET exphash a v1 b v2",":2\r\n"),
+        ("HPEXPIREAT exphash 9999999999999 NX FIELDS 1 b","*1\r\n:1\r\n"),
+        ("HEXPIRE exphash 3600 FIELDS 2 a b NX","*2\r\n:1\r\n:0\r\n"),
+        ("WAITAOF 1 0 5000","*2\r\n:1\r\n:0\r\n")
+    ])?
+    let key_reply = bcache.client.ask(mut c,"PEXPIRETIME expkey")?
+    let hash_reply = bcache.client.ask(mut c,"HPEXPIRETIME exphash FIELDS 1 a")?
+    assert std.text.starts_with(key_reply,":") && std.text.starts_with(hash_reply,"*1\r\n:")
+    let key_date = key_reply[1..key_reply.len()-2].clone()
+    let hash_date = hash_reply[5..hash_reply.len()-2].clone()
+    assert (std.text.parse_u64(key_date) ?? 0) > 0
+    assert (std.text.parse_u64(hash_date) ?? 0) > 0
+    let aof = bcache.client.run("cat ${dir}/appendonlydir/*.incr.aof")
+    for cmd in [
+        "PEXPIREAT expkey ${key_date} NX",
+        "HPEXPIREAT exphash 9999999999999 NX FIELDS 1 b",
+        "HPEXPIREAT exphash ${hash_date} FIELDS 1 a NX"
+    ] {
+        let record = bcache.client.frame(cmd)
+        assert std.text.contains(aof,bcache.client.show(record.view_of()))
+    }
+    (key_date,hash_date)
+}
+
+test "conditional expiry flags survive canonical AOF writes and replay on both servers" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for writer in [Maker.Redis,Maker.Bcache] {
+            let source = bcache.save.folder()
+            let (key_date,hash_date) = write_conditional_expiries(source,writer)?
+            for reader in [Maker.Redis,Maker.Bcache] {
+                let dir = copied(source)
+                let s = started(reader,dir,"")?
+                defer bcache.client.stop(move s)
+                let c = bcache.client.connect(s.port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[
+                    ("GET expkey","$$1\r\nv\r\n"),("PEXPIRETIME expkey",":${key_date}\r\n"),
+                    ("HGET exphash a","$$2\r\nv1\r\n"),("HGET exphash b","$$2\r\nv2\r\n"),
+                    ("HPEXPIRETIME exphash FIELDS 2 a b","*2\r\n:${hash_date}\r\n:9999999999999\r\n")
+                ])?
+            }
+        }
+    }
+}
+
+/// The estimate follows persisted work. Reads do not add to it and a
+/// successful rewrite replaces the history with a new base.
+fn check_duration(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let off = bcache.client.ask(mut c, "INFO persistence")?
+    assert bcache.client.figure(off, "aof_cmd_duration") == .None
+    bcache.client.expect(mut c, [("CONFIG SET appendonly yes", "+OK\r\n")])?
+    quiet(mut c)?
+    let base = bcache.client.number_in(bcache.client.ask(mut c, "INFO persistence")?, "aof_cmd_duration")?
+    for _ in 0..512 { let _ = bcache.client.ask(mut c, "INCR n")? }
+    let grew = bcache.client.number_in(bcache.client.ask(mut c, "INFO persistence")?, "aof_cmd_duration")?
+    assert grew > base
+    assert bcache.client.ask(mut c, "GET n")? == bcache.client.bulk("512")
+    assert bcache.client.number_in(bcache.client.ask(mut c, "INFO persistence")?, "aof_cmd_duration")? == grew
+    bcache.client.expect(mut c, [("BGREWRITEAOF", "+Background append only file rewriting started")])?
+    quiet(mut c)?
+    assert bcache.client.number_in(bcache.client.ask(mut c, "INFO persistence")?, "aof_cmd_duration")? == 0
+    assert bcache.client.ask(mut c, "GET n")? == bcache.client.bulk("512")
+    bcache.client.expect(mut c, [("CONFIG SET appendonly no", "+OK\r\n")])?
+    assert bcache.client.figure(bcache.client.ask(mut c, "INFO persistence")?, "aof_cmd_duration") == .None
+}
+
+test "the AOF replay estimate tracks writes until a rewrite" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        beside("no", "", "", |mut t: bcache.starting.Two| -> () {
+            check_duration(mut t.theirs.client)?
+            check_duration(mut t.ours.client)?
+        })?
+    }
+}
+
+/// Before the first follower, Redis counts propagated commands instead
+/// of stream bytes. A change of database is not an extra write.
+fn check_offset(mut c: bcache.client.Client, expected: u64) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let info = bcache.client.ask(mut c, "INFO replication")?
+    assert bcache.client.number_in(info, "master_repl_offset")? == expected
+    assert bcache.client.ask(mut c, "ROLE")? == "*3\r\n$$6\r\nmaster\r\n:${expected}\r\n*0\r\n"
+}
+
+fn standalone_offsets(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    check_offset(mut c, 0)?
+    bcache.client.send(c, bcache.client.frames(["SET x 1", "SET x 2", "SET x 3 NX", "GET x"]).view_of())?
+    for expected in ["+OK\r\n", "+OK\r\n", "$$-1\r\n", bcache.client.bulk("2")] {
+        assert bcache.client.read(mut c)?.into_str_lossy() == expected
+    }
+    check_offset(mut c, 2)?
+    bcache.client.expect(mut c, [("MULTI", "+OK"), ("SET x 3", "+QUEUED"), ("EXEC", "*1\r\n+OK\r\n")])?
+    check_offset(mut c, 3)?
+    bcache.client.expect(mut c, [
+        ("MULTI", "+OK"), ("SET x 4", "+QUEUED"), ("SET y 5", "+QUEUED"), ("EXEC", "*2\r\n+OK\r\n+OK\r\n"),
+        ("SELECT 1", "+OK"), ("MSET x 1 y 2", "+OK"), ("WAITAOF 1 0 5000", "*2\r\n:1\r\n:0\r\n")
+    ])?
+    check_offset(mut c, 8)?
+    bcache.client.expect(mut c, [("CONFIG SET appendonly no", "+OK"), ("SET x 8", "+OK")])?
+    check_offset(mut c, 8)?
+}
+
+test "INFO and ROLE count standalone append-only writes before replication" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        beside("yes", "BC_APPENDFSYNC=always", "--appendfsync always", |mut t: bcache.starting.Two| -> () {
+            standalone_offsets(mut t.theirs.client)?
+            standalone_offsets(mut t.ours.client)?
+        })?
+    }
+}
+
+test "Persistence errors prefer a failed snapshot to an append error" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = bcache.client.launch("${bcache.client.in_folder(dir)} BC_SNAPSHOT=blocked BC_APPENDONLY=yes BC_APPENDFSYNC=no sh -c \"trap '' XFSZ; ulimit -f 32; exec $$b\" 2>>${dir}/err")?
+        defer bcache.client.stop(move s)
+        assert runs(s)
+        let c = bcache.client.connect(s.port)?
+        defer bcache.client.close(c)
+        let tx = bcache.client.connect(s.port)?
+        defer bcache.client.close(tx)
+        bcache.client.expect(mut c, [("CONFIG SET save '3600 10'", "+OK"), ("SET prior present", "+OK")])?
+        bcache.client.expect(mut tx, [("MULTI", "+OK"), ("SET a queued", "+QUEUED")])?
+        // Only the child server has the file size limit. A failed flush can close the writer.
+        let writer = bcache.client.connect(s.port)?
+        let _ = try { bcache.client.ask(mut writer, "SET bulky ${std.text.repeat("x",49152)}")? } catch { _ => "" }
+        bcache.client.close(writer)
+        bcache.client.await_field(mut c, "INFO persistence", "aof_last_write_status", "err", 500, 10)?
+        let aof = "-MISCONF Errors writing to the AOF file: File too large\r\n"
+        bcache.client.expect(mut c, [("SET a 1", aof.clone())])?
+        let _ = bcache.client.run("mkdir '${dir}/blocked'")
+        bcache.client.expect(mut c, [("BGSAVE", "+Background")])?
+        bcache.client.await_field(mut c, "INFO persistence", "rdb_last_bgsave_status", "err", 500, 10)?
+        assert bcache.save.field_of(mut c, "aof_last_write_status")? == "err"
+        let snapshot = "-MISCONF Redis is configured to save RDB snapshots"
+        bcache.client.expect(mut c, [
+            ("SET a 1", snapshot.clone()), ("PING", snapshot.clone()),
+            ("FUNCTION FLUSH", snapshot.clone()),
+            ("EVAL 'return redis.call(\"SET\",KEYS[1],\"script\")' 1 a", snapshot.clone()),
+            ("GET prior", "$$7\r\npresent\r\n"),
+        ])?
+        bcache.client.expect(mut tx, [("EXEC", "-EXECABORT Transaction discarded because of: MISCONF Redis is configured to save RDB snapshots")])?
+        bcache.client.expect(mut c, [
+            ("CONFIG SET stop-writes-on-bgsave-error no", "+OK"), ("SET a 1", aof.clone()),
+            ("GET a", "$$-1\r\n"), ("CONFIG SET save ''", "+OK"), ("CONFIG SET appendonly no", "+OK"),
+        ])?
+    }
+}
+
+test "Persistence errors precede replica restrictions for libraries and queued writes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = plain(dir, "BC_SNAPSHOT=blocked")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        defer bcache.client.close(c)
+        let tx = bcache.client.connect(s.port)?
+        defer bcache.client.close(tx)
+        bcache.client.expect(mut tx, [("MULTI", "+OK"), ("SET a queued", "+QUEUED")])?
+        let _ = bcache.client.run("mkdir '${dir}/blocked'")
+        bcache.client.expect(mut c, [("CONFIG SET save '3600 10'", "+OK"), ("BGSAVE", "+Background")])?
+        bcache.client.await_field(mut c, "INFO persistence", "rdb_last_bgsave_status", "err", 500, 10)?
+        bcache.client.expect(mut c, [
+            ("REPLICAOF 127.0.0.1 1", "+OK"),
+            ("FUNCTION FLUSH", "-MISCONF Redis is configured to save RDB snapshots"),
+            ("EVAL 'return redis.call(\"SET\",KEYS[1],\"script\")' 1 a", "-READONLY"),
+        ])?
+        bcache.client.expect(mut tx, [("EXEC", "-EXECABORT Transaction discarded because of: MISCONF Redis is configured to save RDB snapshots")])?
+        bcache.client.expect(mut c, [
+            ("GET a", "$$-1\r\n"), ("CONFIG SET save ''", "+OK"), ("FUNCTION FLUSH", "-READONLY"),
+            ("REPLICAOF NO ONE", "+OK"),
+        ])?
+    }
+}

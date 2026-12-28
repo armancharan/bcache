@@ -1,0 +1,974 @@
+namespace bcache
+
+// The settings of Redis that need no care of their own; `set_setting` looks after the others. One table has their other name,
+// what they take, from what to what, and what they are at the start.
+// Real: it changes what this server does. Kept: it is about speed, memory or looks inside Redis, so it is remembered and shown, and
+// changes nothing here. Only: this server works in this one way, so no other value is taken. Fixed: it cannot change in Redis either.
+@derive(Copy, Eq)
+priv enum Rule { Real, Kept, Only, Fixed }
+@derive(Copy, Eq)
+priv enum Takes { YesNo, Whole, Size, Octal, OneOf, SomeOf, Text, Word }
+
+/// Unlisted names are shown only when CONFIG GET asks for the exact name.
+priv struct Setting {
+    priv name: str, priv alias: str, priv takes: Takes, priv low: i64, priv high: i64,
+    priv choices: str, priv start: str, priv rule: Rule, priv listed: bool,
+}
+priv const SETTINGS: [Setting; 191] = [
+    Setting { name: "rdb-key-save-delay", alias: "", takes: Takes.Whole, low: -2147483648, high: 2147483647, choices: "", start: "0", rule: Rule.Real, listed: false },
+    Setting { name: "key-load-delay", alias: "", takes: Takes.Whole, low: -2147483648, high: 2147483647, choices: "", start: "0", rule: Rule.Real, listed: false },
+    Setting { name: "cluster-ping-interval", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Real, listed: false },
+    Setting { name: "cluster-slot-migration-max-archived-tasks", alias: "", takes: Takes.Whole, low: 1, high: 2147483647, choices: "", start: "32", rule: Rule.Real, listed: false },
+    Setting { name: "cluster-slot-migration-sync-buffer-drain-timeout", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "60000", rule: Rule.Real, listed: false },
+    Setting { name: "loading-process-events-interval-bytes", alias: "", takes: Takes.Whole, low: 1024, high: 2147483647, choices: "", start: "524288", rule: Rule.Kept, listed: false },
+    Setting { name: "prefetch-batch-max-size", alias: "", takes: Takes.Whole, low: 0, high: 128, choices: "", start: "16", rule: Rule.Kept, listed: false },
+    Setting { name: "watchdog-period", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "0", rule: Rule.Kept, listed: false },
+    Setting { name: "use-exit-on-panic", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: false },
+    Setting { name: "aof-disable-auto-gc", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: false },
+    Setting { name: "lazyexpire-nested-arbitrary-keys", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: false },
+    Setting { name: "lua-enable-deprecated-api", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Fixed, listed: false },
+    Setting { name: "config-rewrite-source-aware", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Fixed, listed: false },
+    Setting { name: "repl-rdb-channel", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Kept, listed: false },
+    Setting { name: "rdbchecksum", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Fixed, listed: true },
+    Setting { name: "daemonize", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Fixed, listed: true },
+    Setting { name: "always-show-logo", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Fixed, listed: true },
+    Setting { name: "protected-mode", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "rdbcompression", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Kept, listed: true },
+    Setting { name: "rdb-del-sync-files", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "activerehashing", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Kept, listed: true },
+    Setting { name: "set-proc-title", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Fixed, listed: true },
+    Setting { name: "dynamic-hz", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Kept, listed: true },
+    Setting { name: "lazyfree-lazy-eviction", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "lazyfree-lazy-expire", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "lazyfree-lazy-server-del", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "lazyfree-lazy-user-del", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "lazyfree-lazy-user-flush", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "repl-disable-tcp-nodelay", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "repl-diskless-sync", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Kept, listed: true },
+    Setting { name: "aof-rewrite-incremental-fsync", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "no-appendfsync-on-rewrite", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-require-full-coverage", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "rdb-save-incremental-fsync", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Kept, listed: true },
+    Setting { name: "aof-load-truncated", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "aof-use-rdb-preamble", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "aof-timestamp-enabled", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-replica-no-failover", alias: "cluster-slave-no-failover", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "replica-lazy-flush", alias: "slave-lazy-flush", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "replica-read-only", alias: "slave-read-only", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "replica-ignore-maxmemory", alias: "slave-ignore-maxmemory", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "jemalloc-bg-thread", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Kept, listed: true },
+    Setting { name: "activedefrag", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "syslog-enabled", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Fixed, listed: true },
+    Setting { name: "cluster-bus-port-protected-mode", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-allow-reads-when-down", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-allow-pubsubshard-when-down", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "crash-log-enabled", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Kept, listed: true },
+    Setting { name: "crash-memcheck-enabled", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Kept, listed: true },
+    Setting { name: "disable-thp", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Fixed, listed: true },
+    Setting { name: "cluster-allow-replica-migration", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "replica-announced", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "replica-ignore-disk-write-errors", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "hide-user-data-from-log", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "cluster-slot-stats-enabled", alias: "", takes: Takes.SomeOf, low: 0, high: 0, choices: "no,yes,cpu,net,mem", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "key-memory-histograms", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "bitmap-default-roaring", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "stream-stats", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "unixsocket", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Fixed, listed: true },
+    Setting { name: "pidfile", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Fixed, listed: true },
+    Setting { name: "replica-announce-ip", alias: "slave-announce-ip", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-announce-ip", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-config-file", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "nodes.conf", rule: Rule.Fixed, listed: true },
+    Setting { name: "cluster-announce-hostname", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-announce-human-nodename", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "syslog-ident", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "redis", rule: Rule.Fixed, listed: true },
+    Setting { name: "dbfilename", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "dump.rdb", rule: Rule.Real, listed: true },
+    Setting { name: "appendfilename", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "appendonly.aof", rule: Rule.Fixed, listed: true },
+    Setting { name: "appenddirname", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "appendonlydir", rule: Rule.Fixed, listed: true },
+    Setting { name: "backupdirname", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "backupdir", rule: Rule.Fixed, listed: true },
+    Setting { name: "preload-file", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Fixed, listed: true },
+    Setting { name: "server-cpulist", alias: "server_cpulist", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Fixed, listed: true },
+    Setting { name: "bio-cpulist", alias: "bio_cpulist", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Fixed, listed: true },
+    Setting { name: "aof-rewrite-cpulist", alias: "aof_rewrite_cpulist", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Fixed, listed: true },
+    Setting { name: "bgsave-cpulist", alias: "bgsave_cpulist", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Fixed, listed: true },
+    Setting { name: "ignore-warnings", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Kept, listed: true },
+    Setting { name: "proc-title-template", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "{title} {listen-addr} {server-mode}", rule: Rule.Kept, listed: true },
+    Setting { name: "bind-source-addr", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "logfile", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Fixed, listed: true },
+    Setting { name: "locale-collate", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "supervised", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "upstart,systemd,auto,no", start: "no", rule: Rule.Fixed, listed: true },
+    Setting { name: "syslog-facility", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "user,local0,local1,local2,local3,local4,local5,local6,local7", start: "local0", rule: Rule.Fixed, listed: true },
+    Setting { name: "repl-diskless-load", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "disabled,on-empty-db,swapdb,flushdb", start: "disabled", rule: Rule.Kept, listed: true },
+    Setting { name: "loglevel", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "debug,verbose,notice,warning,nothing", start: "notice", rule: Rule.Real, listed: true },
+    Setting { name: "oom-score-adj", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "no,yes,relative,absolute", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "acl-pubsub-default", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "allchannels,resetchannels", start: "resetchannels", rule: Rule.Real, listed: true },
+    Setting { name: "sanitize-dump-payload", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "no,yes,clients", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "enable-protected-configs", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "no,yes,local", start: "no", rule: Rule.Fixed, listed: true },
+    Setting { name: "enable-debug-command", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "no,yes,local", start: "no", rule: Rule.Fixed, listed: true },
+    Setting { name: "enable-module-command", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "no,yes,local", start: "no", rule: Rule.Fixed, listed: true },
+    Setting { name: "cluster-preferred-endpoint-type", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "ip,hostname,unknown-endpoint", start: "ip", rule: Rule.Real, listed: true },
+    Setting { name: "propagation-error-behavior", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "ignore,panic,panic-on-replicas", start: "ignore", rule: Rule.Real, listed: true },
+    Setting { name: "shutdown-on-sigint", alias: "", takes: Takes.SomeOf, low: 0, high: 0, choices: "default,save,nosave,now,force", start: "default", rule: Rule.Real, listed: true },
+    Setting { name: "shutdown-on-sigterm", alias: "", takes: Takes.SomeOf, low: 0, high: 0, choices: "default,save,nosave,now,force", start: "default", rule: Rule.Real, listed: true },
+    Setting { name: "io-threads-client-types", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "all,replication-compressed,master-compressed,replica-compressed,replication,master,replica,normal", start: "all", rule: Rule.Fixed, listed: true },
+    Setting { name: "io-threads", alias: "", takes: Takes.Whole, low: 1, high: 128, choices: "", start: "1", rule: Rule.Fixed, listed: true },
+    Setting { name: "auto-aof-rewrite-percentage", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "100", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-replica-validity-factor", alias: "cluster-slave-validity-factor", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "10", rule: Rule.Real, listed: true },
+    Setting { name: "list-max-listpack-size", alias: "list-max-ziplist-size", takes: Takes.Whole, low: -2147483648, high: 2147483647, choices: "", start: "-2", rule: Rule.Kept, listed: true },
+    Setting { name: "tcp-keepalive", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "300", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-migration-barrier", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "1", rule: Rule.Real, listed: true },
+    Setting { name: "active-defrag-cycle-min", alias: "", takes: Takes.Whole, low: 1, high: 99, choices: "", start: "1", rule: Rule.Kept, listed: true },
+    Setting { name: "active-defrag-cycle-max", alias: "", takes: Takes.Whole, low: 1, high: 99, choices: "", start: "25", rule: Rule.Kept, listed: true },
+    Setting { name: "active-defrag-threshold-lower", alias: "", takes: Takes.Whole, low: 0, high: 1000, choices: "", start: "10", rule: Rule.Kept, listed: true },
+    Setting { name: "active-defrag-threshold-upper", alias: "", takes: Takes.Whole, low: 0, high: 1000, choices: "", start: "100", rule: Rule.Kept, listed: true },
+    Setting { name: "lfu-log-factor", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "10", rule: Rule.Real, listed: true },
+    Setting { name: "lfu-decay-time", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "1", rule: Rule.Real, listed: true },
+    Setting { name: "replica-priority", alias: "slave-priority", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "100", rule: Rule.Real, listed: true },
+    Setting { name: "repl-diskless-sync-delay", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "5", rule: Rule.Kept, listed: true },
+    Setting { name: "maxmemory-samples", alias: "", takes: Takes.Whole, low: 1, high: 64, choices: "", start: "5", rule: Rule.Real, listed: true },
+    Setting { name: "maxmemory-eviction-tenacity", alias: "", takes: Takes.Whole, low: 0, high: 100, choices: "", start: "10", rule: Rule.Real, listed: true },
+    Setting { name: "timeout", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "replica-announce-port", alias: "slave-announce-port", takes: Takes.Whole, low: 0, high: 65535, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "tcp-backlog", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "511", rule: Rule.Fixed, listed: true },
+    Setting { name: "cluster-port", alias: "", takes: Takes.Whole, low: 0, high: 65535, choices: "", start: "0", rule: Rule.Fixed, listed: true },
+    Setting { name: "cluster-announce-bus-port", alias: "", takes: Takes.Whole, low: 0, high: 65535, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-announce-port", alias: "", takes: Takes.Whole, low: 0, high: 65535, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-announce-tls-port", alias: "", takes: Takes.Whole, low: 0, high: 65535, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "repl-timeout", alias: "", takes: Takes.Whole, low: 1, high: 2147483647, choices: "", start: "60", rule: Rule.Real, listed: true },
+    Setting { name: "repl-ping-replica-period", alias: "repl-ping-slave-period", takes: Takes.Whole, low: 1, high: 2147483647, choices: "", start: "10", rule: Rule.Real, listed: true },
+    Setting { name: "list-compress-depth", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "0", rule: Rule.Kept, listed: true },
+    Setting { name: "active-expire-effort", alias: "", takes: Takes.Whole, low: 1, high: 10, choices: "", start: "1", rule: Rule.Kept, listed: true },
+    Setting { name: "hz", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "10", rule: Rule.Kept, listed: true },
+    Setting { name: "repl-diskless-sync-max-replicas", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "0", rule: Rule.Kept, listed: true },
+    Setting { name: "cluster-compatibility-sample-ratio", alias: "", takes: Takes.Whole, low: 0, high: 100, choices: "", start: "0", rule: Rule.Kept, listed: true },
+    Setting { name: "lookahead", alias: "", takes: Takes.Whole, low: 1, high: 2147483647, choices: "", start: "16", rule: Rule.Kept, listed: true },
+    Setting { name: "unixsocketperm", alias: "", takes: Takes.Octal, low: 0, high: 511, choices: "", start: "0", rule: Rule.Fixed, listed: true },
+    Setting { name: "socket-mark-id", alias: "", takes: Takes.Whole, low: 0, high: 4294967295, choices: "", start: "0", rule: Rule.Fixed, listed: true },
+    Setting { name: "max-new-connections-per-cycle", alias: "", takes: Takes.Whole, low: 1, high: 1000, choices: "", start: "10", rule: Rule.Kept, listed: true },
+    Setting { name: "max-new-tls-connections-per-cycle", alias: "", takes: Takes.Whole, low: 1, high: 1000, choices: "", start: "1", rule: Rule.Real, listed: true },
+    Setting { name: "array-slice-size", alias: "", takes: Takes.Whole, low: 256, high: 65536, choices: "", start: "4096", rule: Rule.Kept, listed: true },
+    Setting { name: "array-sparse-kmax", alias: "", takes: Takes.Whole, low: 0, high: 256, choices: "", start: "10", rule: Rule.Kept, listed: true },
+    Setting { name: "array-sparse-kmin", alias: "", takes: Takes.Whole, low: 0, high: 256, choices: "", start: "5", rule: Rule.Kept, listed: true },
+    Setting { name: "active-defrag-max-scan-fields", alias: "", takes: Takes.Whole, low: 1, high: 9223372036854775807, choices: "", start: "1000", rule: Rule.Kept, listed: true },
+    Setting { name: "acllog-max-len", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "128", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-slot-migration-handoff-max-lag-bytes", alias: "", takes: Takes.Size, low: 0, high: 9223372036854775807, choices: "", start: "1048576", rule: Rule.Real, listed: true },
+    Setting { name: "cluster-slot-migration-write-pause-timeout", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "10000", rule: Rule.Real, listed: true },
+    Setting { name: "proto-max-bulk-len", alias: "", takes: Takes.Size, low: 1048576, high: 536870912, choices: "", start: "536870912", rule: Rule.Real, listed: true },
+    Setting { name: "stream-node-max-entries", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "100", rule: Rule.Real, listed: true },
+    Setting { name: "replica-full-sync-buffer-limit", alias: "", takes: Takes.Size, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Kept, listed: true },
+    Setting { name: "cluster-link-sendbuf-limit", alias: "", takes: Takes.Size, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "hash-max-listpack-entries", alias: "hash-max-ziplist-entries", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "512", rule: Rule.Kept, listed: true },
+    Setting { name: "hash-min-template-entries", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Kept, listed: true },
+    Setting { name: "hash-max-template-entries", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Kept, listed: true },
+    Setting { name: "hash-rdb-load-min-template-entries", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Kept, listed: true },
+    Setting { name: "hash-rdb-load-max-template-entries", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Kept, listed: true },
+    Setting { name: "hash-rdb-load-template-disassembly-threshold", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Kept, listed: true },
+    Setting { name: "set-max-intset-entries", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "512", rule: Rule.Real, listed: true },
+    Setting { name: "set-max-listpack-entries", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "128", rule: Rule.Real, listed: true },
+    Setting { name: "set-max-listpack-value", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "64", rule: Rule.Real, listed: true },
+    Setting { name: "zset-max-listpack-entries", alias: "zset-max-ziplist-entries", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "128", rule: Rule.Real, listed: true },
+    Setting { name: "active-defrag-ignore-bytes", alias: "", takes: Takes.Size, low: 1, high: 9223372036854775807, choices: "", start: "104857600", rule: Rule.Kept, listed: true },
+    Setting { name: "hash-max-listpack-value", alias: "hash-max-ziplist-value", takes: Takes.Size, low: 0, high: 9223372036854775807, choices: "", start: "64", rule: Rule.Kept, listed: true },
+    Setting { name: "stream-node-max-bytes", alias: "", takes: Takes.Size, low: 0, high: 9223372036854775807, choices: "", start: "4096", rule: Rule.Real, listed: true },
+    Setting { name: "zset-max-listpack-value", alias: "zset-max-ziplist-value", takes: Takes.Size, low: 0, high: 9223372036854775807, choices: "", start: "64", rule: Rule.Real, listed: true },
+    Setting { name: "hll-sparse-max-bytes", alias: "", takes: Takes.Size, low: 0, high: 9223372036854775807, choices: "", start: "3000", rule: Rule.Kept, listed: true },
+    Setting { name: "maxmemory-clients", alias: "", takes: Takes.Size, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "repl-backlog-ttl", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "3600", rule: Rule.Real, listed: true },
+    Setting { name: "backup-sealed-ttl", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "aof-load-corrupt-tail-max-size", alias: "", takes: Takes.Whole, low: 0, high: 9223372036854775807, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "tls-port", alias: "", takes: Takes.Whole, low: 0, high: 65535, choices: "", start: "0", rule: Rule.Real, listed: true },
+    Setting { name: "tls-session-cache-size", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "20480", rule: Rule.Real, listed: true },
+    Setting { name: "tls-session-cache-timeout", alias: "", takes: Takes.Whole, low: 0, high: 2147483647, choices: "", start: "300", rule: Rule.Real, listed: true },
+    Setting { name: "tls-cluster", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "tls-replication", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "tls-auth-clients", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "no,yes,optional", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "tls-auth-clients-user", alias: "", takes: Takes.OneOf, low: 0, high: 0, choices: "CN,off", start: "off", rule: Rule.Real, listed: true },
+    Setting { name: "tls-prefer-server-ciphers", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Real, listed: true },
+    Setting { name: "tls-session-caching", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "yes", rule: Rule.Real, listed: true },
+    Setting { name: "tls-cert-file", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-key-file", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-key-file-pass", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-client-cert-file", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-client-key-file", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-client-key-file-pass", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-dh-params-file", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-ca-cert-file", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-ca-cert-dir", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-protocols", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-ciphers", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-ciphersuites", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-groups", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "tls-expected-peer-name", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Real, listed: true },
+    Setting { name: "dir", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Only, listed: true },
+    Setting { name: "client-output-buffer-limit", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60", rule: Rule.Real, listed: true },
+    Setting { name: "oom-score-adj-values", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "0 200 800", rule: Rule.Kept, listed: true },
+    Setting { name: "bind", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "127.0.0.1", rule: Rule.Only, listed: true },
+    Setting { name: "replicaof", alias: "slaveof", takes: Takes.Text, low: 0, high: 0, choices: "", start: "", rule: Rule.Fixed, listed: true },
+    Setting { name: "latency-tracking-info-percentiles", alias: "", takes: Takes.Text, low: 0, high: 0, choices: "", start: "50 99 99.9", rule: Rule.Real, listed: true },
+    Setting { name: "vset-force-single-threaded-execution", alias: "", takes: Takes.YesNo, low: 0, high: 0, choices: "", start: "no", rule: Rule.Kept, listed: true },
+    Setting { name: "client-query-buffer-limit", alias: "", takes: Takes.Size, low: 1048576, high: 9223372036854775807, choices: "", start: "1073741824", rule: Rule.Real, listed: true },
+]
+priv const NOT_YES: str = "argument must be 'yes' or 'no'"
+priv const NOT_NUMERIC: str = "argument couldn't be parsed into an integer"
+// How much may wait for one client. hard: at once. soft: for so many ms.
+@derive(Copy)
+priv struct Room { hard: u64, soft: u64, wait: u64 }
+priv struct Knobs {
+    vals: std.Vec<(u64, str)>, // those that changed, with their row
+    room: u64, // the most clients that maxclients can allow
+    idle: u64, probe: u64, looked: u64, // timeout in ms, tcp-keepalive in seconds, and when idle clients were looked for
+    normal: Room, copies: Room, readers: Room, // client-output-buffer-limit
+    shares: std.Vec<f64>, // latency-tracking-info-percentiles
+    collates: bool, // whether locale-collate puts texts in another order than their bytes
+    most_input: u64, // client-query-buffer-limit
+    crowd: u64, share: u64, // maxmemory-clients: in bytes, or in percent of maxmemory
+    loud: u64, // loglevel
+    spares: bool, // scripts and transactions leave lapsed keys that SCAN and RANDOMKEY come across: lazyexpire-nested-arbitrary-keys is no
+}
+
+/// Initialize the live limits and the list of overrides.
+priv fn new_knobs() -> Knobs {
+    let shares = std.Vec.new<f64>()
+    for x in [50.0f64, 99.0, 99.9] { shares.push(x) }
+    Knobs {
+        vals: std.Vec.new(), room: 0, idle: 0, probe: 300, looked: 0,
+        normal: Room { hard: 0, soft: 0, wait: 0 }, copies: Room { hard: 268435456, soft: 67108864, wait: 60000 }, readers: Room { hard: 33554432, soft: 8388608, wait: 60000 },
+        shares: move shares, crowd: 0, share: 0, collates: false, most_input: 1073741824, loud: NOTICE, spares: false,
+    }
+}
+
+/// Find a setting by either name, or return NONE.
+priv fn row_of(name: str) -> u64 {
+    for i in 0..SETTINGS.len() { if SETTINGS[i].name == name || (SETTINGS[i].alias != "" && SETTINGS[i].alias == name) { return i } }
+    NONE
+}
+
+/// What a setting is, when that is known from elsewhere.
+priv fn in_force(s: State, name: str, value: str) -> str {
+    match name {
+        "bind" => s.f.bind.clone(),
+        "replicaof" => if follows(s) { "${s.r.host} ${s.r.port}" } else if s.g.leader is .Some(to) { "${to.host} ${to.port}" } else { "" },
+        "cluster-port" => if s.c.on && s.c.door != usual_bus(s) { "${s.c.door}" } else { value.clone() },
+        "cluster-config-file" => if s.c.on { s.c.path.clone() } else { value.clone() },
+        "dbfilename" => if s.snap.on { s.snap.path[last_slash(s.snap.path)..s.snap.path.len()].clone() } else { value.clone() },
+        "dir" => folder_of(s),
+        "enable-debug-command" => DEBUG_CHOICES[s.dbg.allowed],
+        "appendfilename" => s.aof.name.clone(),
+        "appenddirname" => s.aof.folder.clone(),
+        "backupdirname" => s.backup.folder.clone(),
+        _ => value.clone(),
+    }
+}
+
+/// Return the first byte after the final slash, or zero.
+priv fn last_slash(p: str) -> u64 {
+    let at = 0
+    for i in 0..p.len { if p.byte(i) == 47 { at = i + 1 } }
+    at
+}
+
+/// The folder of the files, which is where it runs unless the snapshot is elsewhere.
+priv fn folder_of(s: State) -> str {
+    let here = s.f.folder.clone()
+    let at = last_slash(s.snap.path)
+    if !s.snap.on || at == 0 { return here }
+    let there = if at == 1 { "/" } else { s.snap.path[0..at - 1].clone() }
+    if s.snap.path.byte(0) == 47 || here == "" { there } else { "${here}/${there}" }
+}
+
+/// Format a Unix socket mode in base eight.
+priv fn octal(n: u64) -> str { if n < 8 { "${n}" } else { "${octal(n / 8)}${n % 8}" } }
+
+/// Read the most recent override or the table default.
+priv fn knob_text(s: State, i: u64) -> str {
+    for (j, v) in s.x.vals { if j == i { return v.clone() } }
+    SETTINGS[i].start.clone()
+}
+
+/// Replace an override or add the first one for this row.
+priv fn keep_knob(mut s: State, i: u64, move v: str) {
+    for j in 0..s.x.vals.len() { if s.x.vals[j].0 == i {
+        s.x.vals[j].1 = move v
+        return
+    } }
+    s.x.vals.push((i, move v))
+}
+/// Include both names of each setting with its effective value.
+priv fn show_knobs(s: State, mut v: std.Vec<(str, str, bool)>) {
+    for i in 0..SETTINGS.len() {
+        let x = in_force(s, SETTINGS[i].name, knob_text(s, i))
+        if SETTINGS[i].alias != "" { v.push((SETTINGS[i].alias, x.clone(), true)) }
+        v.push((SETTINGS[i].name, x, SETTINGS[i].listed))
+    }
+}
+
+priv const FIXED: str = "can't set immutable config"
+
+/// Why a value is not taken.
+priv struct Unfit { priv why: str }
+
+/// Validate a value against the table and apply it only when change is true. The answer is why it is not taken, or "".
+priv fn set_knob(mut s: State, name: str, v: [u8], change: bool) -> str needs { Lua } {
+    let i = row_of(name)
+    if i == NONE || (SETTINGS[i].rule == .Fixed && !s.g.lines.active) { return FIXED }
+    try {
+        take_knob(mut s, i, v, change)?
+        ""
+    } catch { Unfit { why } => why }
+}
+
+/// Reads the value, looks at what is particular to the setting, and installs it when change is true.
+priv fn take_knob(mut s: State, i: u64, v: [u8], change: bool) needs { Lua } fails { Unfit } {
+    let text = v.to_str() ?? ""
+    if text.len != v.len() { fail Unfit { why: "argument must be text" } }
+    let kept = normalized(s, i, v, text)?
+    let name = SETTINGS[i].name
+    constrained(mut s, name, kept, change)?
+    only_way(s, i, kept)?
+    if change { install_knob(mut s, i, v, move kept) }
+}
+
+/// The value in the form that CONFIG GET shows.
+priv fn normalized(s: State, i: u64, v: [u8], text: str) -> str fails { Unfit } {
+    match SETTINGS[i].takes {
+        .YesNo => yes_no_text(v)?,
+        .Whole => whole_text(i, v)?,
+        .Size => size_text(i, v)?,
+        .Octal => octal_text(SETTINGS[i].high, v)?,
+        .OneOf => one_of(SETTINGS[i].choices, v)?,
+        .SomeOf => several_of(SETTINGS[i].name, SETTINGS[i].choices, text)?,
+        .Text | .Word => list_text(s, SETTINGS[i].name, v, text)?,
+    }
+}
+
+priv fn yes_no_text(v: [u8]) -> str fails { Unfit } {
+    if eq(v, "yes") { return "yes" }
+    if eq(v, "no") { return "no" }
+    fail Unfit { why: NOT_YES }
+}
+
+/// The number has to lie between the bounds of its row.
+priv fn within_row(i: u64, x: i64) -> i64 fails { Unfit } {
+    let low = SETTINGS[i].low
+    let high = SETTINGS[i].high
+    if x < low || x > high { fail Unfit { why: "argument must be between ${low} and ${high} inclusive" } }
+    x
+}
+
+priv fn whole_text(i: u64, v: [u8]) -> str fails { Unfit } {
+    let .Some(y) = int(v) else { fail Unfit { why: NOT_NUMERIC } }
+    let x = within_row(i, y)?
+    // Redis holds hz to the range that it can work with.
+    if SETTINGS[i].name == "hz" { return "${if x < 1 { 1i64 } else if x > 500 { 500 } else { x }}" }
+    "${x}"
+}
+
+/// maxmemory-clients may also be a share of maxmemory, as "5%".
+priv fn size_text(i: u64, v: [u8]) -> str fails { Unfit } {
+    let shared = SETTINGS[i].name == "maxmemory-clients"
+    if shared && v.len() > 1 && v[v.len() - 1] == '%' && int(v[0..v.len() - 1]) is .Some(part) && part >= 0 {
+        if part > 100 { fail Unfit { why: "percentage argument must be less or equal to 100" } }
+        return if part == 0 { "0" } else { "${part}%" }
+    }
+    let y = size_within(v, 9223372036854775807)
+    if y == NONE { fail Unfit { why: if shared { "argument must be a memory or percent value" } else { "argument must be a memory value" } } }
+    "${within_row(i, y.to_i64())?}"
+}
+
+priv fn octal_text(high: i64, v: [u8]) -> str fails { Unfit } {
+    let x = 0i64
+    for c in v {
+        if c < '0' || c > '7' || x > 100000 { fail Unfit { why: NOT_OCTAL } }
+        x = 8 * x + (c - '0').to_i64()
+    }
+    if v.len() == 0 { fail Unfit { why: NOT_OCTAL } }
+    if x > high { fail Unfit { why: "argument must be between 0 and ${octal(high.to_u64())} inclusive" } }
+    octal(x.to_u64())
+}
+
+priv const NOT_OCTAL: str = "argument couldn't be parsed as an octal number"
+
+/// The one of these names that the word is, in any case of letters.
+priv fn one_of(names: str, v: [u8]) -> str fails { Unfit } {
+    let kept = ""
+    for word in std.text.split(names, ",") {
+        if eq(v, std.text.lower(word)) { kept = word.clone() }
+    }
+    if kept == "" { fail none_of(names) }
+    kept
+}
+
+/// Some of these names, for a setting that may hold several.
+priv fn several_of(name: str, names: str, v: str) -> str fails { Unfit } {
+    let kept = slot_kinds(name, some_of(names, v))
+    if kept == "" { fail none_of(names) }
+    if has_word(kept, "save") && has_word(kept, "nosave") { fail Unfit { why: "shutdown options SAVE and NOSAVE can't be used simultaneously" } }
+    kept
+}
+
+priv fn none_of(names: str) -> Unfit { Unfit { why: "argument(s) must be one of the following: ${std.text.replace(names, ",", ", ")}" } }
+
+/// Free text, but a few settings are lists that have one way to be shown.
+priv fn list_text(s: State, name: str, v: [u8], text: str) -> str fails { Unfit } {
+    match name {
+        "oom-score-adj-values" => three_scores(v)?,
+        "client-output-buffer-limit" => rooms_text(rooms([s.x.normal, s.x.copies, s.x.readers], v)?),
+        "latency-tracking-info-percentiles" => shares_text(shares_of(v)?),
+        _ => text.clone(),
+    }
+}
+
+/// What particular settings ask of a value that is of the right kind.
+priv fn constrained(mut s: State, name: str, kept: str, change: bool) needs { Lua } fails { Unfit } {
+    let fault = match name {
+        "cluster-announce-ip" => address_fault(kept),
+        "cluster-announce-hostname" => if kept.len() >= 256 { "Hostnames must be less than 256 characters" } else if is_host(kept) { "" } else { HOST_FAULT },
+        "cluster-announce-human-nodename" => if is_plain(kept) { "" } else { "Announced human node name contained invalid character" },
+        // Only the library can tell whether it knows a locale, and it takes it on in doing so.
+        "locale-collate" => if change { collate_by(mut s, kept) } else { "" },
+        "oom-score-adj-values" => if kept == knob_text(s, row_of(name)) { "" } else { NO_SCORES },
+        "oom-score-adj" => if kept == "no" { "" } else { NO_SCORES },
+        "tls-expected-peer-name" => bcache.secure.unusable(kept),
+        "array-slice-size" => if is_power_of_two(number_in(kept)) { "" } else { "array-slice-size must be a power of two" },
+        // Redis checks these two against each other.
+        "array-sparse-kmax" => if change && kept != "0" && number_in(kept) <= knob(s, "array-sparse-kmin") { "array-sparse-kmax must be greater than array-sparse-kmin when non-zero" } else { "" },
+        "array-sparse-kmin" => if change && knob(s, "array-sparse-kmax") > 0 && number_in(kept) >= knob(s, "array-sparse-kmax") { "array-sparse-kmin must be less than array-sparse-kmax" } else { "" },
+        _ => text_amiss(s, name, kept),
+    }
+    if fault != "" { fail Unfit { why: fault } }
+}
+
+priv fn number_in(v: str) -> u64 { std.text.parse_u64(v) ?? 0 }
+priv fn is_power_of_two(x: u64) -> bool { (x & (x - 1)) == 0 }
+
+/// Sorting of text goes by this locale from here on. Why it cannot, or "".
+priv fn collate_by(mut s: State, name: str) -> str needs { Lua } {
+    let order = Lua.locale(std.bytes.of_str(name))
+    if order == 0 { return "Invalid locale name" }
+    s.x.collates = order == 2
+    ""
+}
+
+/// A setting that this server has one way for takes only what it is already.
+priv fn only_way(s: State, i: u64, kept: str) fails { Unfit } {
+    if SETTINGS[i].rule != .Only { return }
+    let name = SETTINGS[i].name
+    if kept == in_force(s, name, knob_text(s, i)) { return }
+    if !s.g.lines.active { fail Unfit { why: "bcache works in one way only here, and it is what CONFIG GET shows" } }
+    let value = if SETTINGS[i].start == "" { "\"\"" } else { SETTINGS[i].start.clone() }
+    fail Unfit { why: "bcache works in one way only here, and it is ${name} ${in_force(s, name, value)}" }
+}
+
+/// Remembers the value and puts it to work. The two lists of numbers are read from the words as typed: the shown form is rounded.
+priv fn install_knob(mut s: State, i: u64, v: [u8], move kept: str) needs { Lua } {
+    let name = SETTINGS[i].name
+    match name {
+        "client-output-buffer-limit" => take_rooms(mut s.x, v),
+        "latency-tracking-info-percentiles" => take_shares(mut s.x, v),
+        _ => (),
+    }
+    keep_knob(mut s, i, move kept)
+    if SETTINGS[i].rule == .Real { turn(mut s, name) }
+}
+
+/// The words of a value that may have several of these names, in their order, or "". The first name says that there are none.
+priv fn some_of(names: str, v: str) -> str {
+    let given = std.Vec.new<str>()
+    for w in std.text.split(v, " ") { given.push(lowered(std.bytes.of_str(w))) }
+    let all = std.Vec.new<str>()
+    for x in std.text.split(names, ",") { all.push(x.clone()) }
+    for w in given { if !all.contains(w) { return "" } }
+    let kept = ""
+    for i in 1..all.len() {
+        if !given.contains(all[i]) { continue }
+        if kept != "" { kept.push(" ") }
+        kept.push(all[i])
+    }
+    if kept == "" { all[0].clone() } else { kept }
+}
+
+/// For cluster-slot-stats-enabled one name stands for all of the others together.
+priv fn slot_kinds(name: str, v: str) -> str { if name == "cluster-slot-stats-enabled" && (has_word(v, "yes") || load_kinds(v) == LOAD_CPU | LOAD_NET | LOAD_MEM) { "yes" } else { v.clone() } }
+
+/// Test for a complete word in a space-separated value.
+priv fn has_word(v: str, w: str) -> bool {
+    for x in std.text.split(v, " ") { if x == w { return true } }
+    false
+}
+
+/// The words of a setting that is a list.
+priv fn setting_words(v: [u8]) -> std.Vec<str> {
+    let l = std.Vec.new<str>()
+    if v.len() == 0 { return l }
+    for w in std.text.split(std.text.from_utf8_lossy(v), " ") { l.push(w.clone()) }
+    l
+}
+
+/// Show the soft limit duration in seconds.
+priv fn show_room(name: str, r: Room) -> str { "${name} ${r.hard} ${r.soft} ${r.wait / 1000}" }
+
+/// Save schedules and output buffer intervals accept leading zeros.
+priv fn interval_number(word: [u8]) -> Option<i64> {
+    let i = 0u64
+    while i + 1 < word.len() && word[i] == 48 { i += 1 }
+    if i == word.len() || word[i] < 48 || word[i] > 57 { return .None }
+    int(word[i..word.len()])
+}
+
+/// The limits of the three classes of clients, from those that stand and what the words say of some of them.
+priv fn rooms(stand: [Room; 3], v: [u8]) -> [Room; 3] fails { Unfit } {
+    let l = setting_words(v)
+    if l.len() % 4 != 0 || (l.len() == 0 && v.len() > 0) { fail Unfit { why: "Wrong number of arguments in buffer limit configuration." } }
+    let all = stand
+    let i: u64 = 0
+    while i < l.len() {
+        let kind = match lowered(std.bytes.of_str(l[i])) {
+            "normal" => 0u64,
+            "slave" | "replica" => 1,
+            "pubsub" => 2,
+            _ => { fail Unfit { why: "Invalid client class specified in buffer limit configuration." } }
+        }
+        let hard = size_within(std.bytes.of_str(l[i + 1]), 9223372036854775807)
+        let soft = size_within(std.bytes.of_str(l[i + 2]), 9223372036854775807)
+        let wait = if l[i + 3] == "" { 0i64 } else { interval_number(std.bytes.of_str(l[i + 3])) ?? -1 }
+        if hard == NONE || soft == NONE || wait < 0 || wait > 2147483647 { fail Unfit { why: "Error in hard, soft or soft_seconds setting in buffer limit configuration." } }
+        all[kind] = Room { hard, soft, wait: 1000 * wait.to_u64() }
+        i += 4
+    }
+    all
+}
+
+priv fn rooms_text(all: [Room; 3]) -> str { "${show_room("normal", all[0])} ${show_room("slave", all[1])} ${show_room("pubsub", all[2])}" }
+
+/// Puts limits to work that `rooms` has found good. Others leave things as they are.
+priv fn take_rooms(mut x: Knobs, v: [u8]) {
+    try {
+        let all = rooms([x.normal, x.copies, x.readers], v)?
+        x.normal = all[0]
+        x.copies = all[1]
+        x.readers = all[2]
+    } catch { Unfit { why: _ } => () }
+}
+
+/// Six places at most, and no zeros at the end.
+priv fn show_share(p: f64) -> str {
+    let n = (p * 1000000.0 + 0.5).floor().to_u64()
+    let b = std.bytes.Bytes.new()
+    b.push_u64(n / 1000000)
+    let rest = n % 1000000
+    if rest > 0 {
+        b.push_str(".")
+        let step = 100000u64
+        while rest > 0 {
+            b.push_u64(rest / step)
+            rest = rest % step
+            step = step / 10
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// The latency percentiles that the words name.
+priv fn shares_of(v: [u8]) -> std.Vec<f64> fails { Unfit } {
+    let found = std.Vec.new<f64>()
+    let l = setting_words(v)
+    if l.len() == 0 && v.len() > 0 { fail Unfit { why: BAD_SHARES } }
+    for w in l {
+        let .Some(p) = float(std.bytes.of_str(w)) else { fail Unfit { why: BAD_SHARES } }
+        if !(p >= 0.0 && p <= 100.0) { fail Unfit { why: "latency-tracking-info-percentiles parameters should sit between [0.0,100.0]" } }
+        found.push(p)
+    }
+    found
+}
+
+priv const BAD_SHARES: str = "Invalid latency-tracking-info-percentiles parameters"
+
+priv fn shares_text(found: std.Vec<f64>) -> str {
+    let all = ""
+    for j in 0..found.len() {
+        if j > 0 { all.push(" ") }
+        all.push(show_share(found[j]))
+    }
+    all
+}
+
+/// Puts percentiles to work that `shares_of` has found good.
+priv fn take_shares(mut x: Knobs, v: [u8]) {
+    try { x.shares = shares_of(v)? } catch { Unfit { why: _ } => () }
+}
+
+/// Whether what waits for a client is too much, and since when it is past the softer limit.
+priv fn too_much(r: Room, left: u64, slow: u64, now: u64) -> (bool, u64) {
+    if r.hard > 0 && left > r.hard { return (true, slow) }
+    if r.soft == 0 || left <= r.soft { return (false, 0) }
+    let start = if slow == 0 { now } else { slow }
+    (now >= start + r.wait, start)
+}
+
+/// Read an unsigned setting, falling back to zero.
+priv fn knob(s: State, name: str) -> u64 { std.text.parse_u64(knob_text(s, row_of(name))) ?? 0 }
+
+/// Read a boolean setting.
+priv fn says_yes(s: State, name: str) -> bool { knob_text(s, row_of(name)) == "yes" }
+// loglevel. What stops the server from starting is always said.
+priv const NOTICE: u64 = 2
+priv const WARNING: u64 = 3
+
+/// Write a message if the configured log level permits it.
+priv fn tell_log(s: State, level: u64, what: str) needs { std.os.Libc } { if level >= s.x.loud { bcache.net.say(what) } }
+// bcache does not change how the system chooses what to end when memory runs out. Redis says this where it cannot.
+priv const NO_SCORES: str = "Failed to set current oom_score_adj. Check server logs."
+
+/// The three OOM adjustments in their canonical decimal form.
+priv fn three_scores(v: [u8]) -> str fails { Unfit } {
+    let l = setting_words(v)
+    if l.len() != 3 { fail Unfit { why: "wrong number of arguments" } }
+    let all = ""
+    for w in l {
+        let x = int(std.bytes.of_str(w)) ?? 2001
+        if x < -2000 || x > 2000 { fail Unfit { why: "Invalid oom-score-adj-values, elements must be between -2000 and 2000." } }
+        all = if all == "" { "${x}" } else { "${all} ${x}" }
+    }
+    all
+}
+
+/// Puts a setting to work.
+priv fn turn(mut s: State, name: str) needs { Lua } {
+    match name {
+        "maxmemory-samples" => { s.k.sample = knob(s, name) }
+        "lfu-log-factor" => { s.k.steep = knob(s, name) }
+        "lfu-decay-time" => { s.k.fading = knob(s, name) }
+        "protected-mode" => { s.g.guarded = says_yes(s, name) }
+        "bind-source-addr" => { s.g.source = true }
+        "dbfilename" => { if s.snap.on { s.snap.path = "${s.snap.path[0..last_slash(s.snap.path)]}${knob_text(s, row_of(name))}" } }
+        "lazyexpire-nested-arbitrary-keys" => { s.x.spares = !says_yes(s, name) }
+        "timeout" => { s.x.idle = 1000 * knob(s, name) }
+        "key-load-delay" => {
+            let t = knob_text(s, row_of(name))
+            s.dbg.loads = int(letters(t).view_of()) ?? 0
+        }
+        "rdb-key-save-delay" => {
+            let t = knob_text(s, row_of(name))
+            s.dbg.rests = int(letters(t).view_of()) ?? 0
+        }
+        "tcp-keepalive" => { s.x.probe = knob(s, name) }
+        "acllog-max-len" => { s.who.most = knob(s, name) } // the log gets shorter with the next refusal, as in Redis
+        "acl-pubsub-default" => { s.who.lent = knob_text(s, row_of(name)) == "allchannels" }
+        "auto-aof-rewrite-percentage" => { s.save.growth = knob(s, name) }
+        "aof-use-rdb-preamble" => { s.aof.plain = !says_yes(s, name) }
+        "aof-timestamp-enabled" => { s.aof.stamps = says_yes(s, name) }
+        "aof-load-truncated" => { s.aof.whole = !says_yes(s, name) }
+        "aof-load-corrupt-tail-max-size" => { s.aof.tail = knob(s, name) }
+        "aof-rewrite-incremental-fsync" => { s.aof.steps = says_yes(s, name) }
+        "no-appendfsync-on-rewrite" => { s.aof.calm = says_yes(s, name) }
+        "backup-sealed-ttl" => { s.backup.ttl = knob(s, name) }
+        "maxmemory-clients" => {
+            let v = knob_text(s, row_of(name))
+            let part = v.len() > 0 && v.byte(v.len() - 1) == 37
+            s.x.share = if part { std.text.parse_u64(v[0..v.len() - 1]) ?? 0 } else { 0 }
+            s.x.crowd = if part { 0 } else { knob(s, name) }
+        }
+        "client-query-buffer-limit" => { s.x.most_input = knob(s, name) }
+        "maxmemory-eviction-tenacity" => { s.k.budget = budget_for(knob(s, name)) }
+        "loglevel" => {
+            s.x.loud = match knob_text(s, row_of(name)) { "debug" => 0, "verbose" => 1, "notice" => NOTICE, "warning" => WARNING, _ => WARNING + 1 }
+            Lua.loud(s.x.loud.to_i32())
+        }
+        "bitmap-default-roaring" => { s.k.packs = says_yes(s, name) }
+        "set-max-intset-entries" => { s.k.set_limits.integers = knob(s, name) }
+        "set-max-listpack-entries" => { s.k.set_limits.packed = knob(s, name) }
+        "set-max-listpack-value" => { s.k.set_limits.bytes = knob(s, name) }
+        "zset-max-listpack-entries" => { s.k.zset_most = knob(s, name) }
+        "zset-max-listpack-value" => { s.k.zset_long = knob(s, name) }
+        "stream-node-max-entries" => { s.k.pack = knob(s, name) }
+        "stream-node-max-bytes" => {
+            let x = knob(s, name)
+            s.k.wide = if x == 0 || x > MOST_CHUNK { MOST_CHUNK } else { x }
+        }
+        "proto-max-bulk-len" => { s.k.bulk = knob(s, name) }
+        _ => turn_replication(mut s, name),
+    }
+}
+
+/// Apply link and replica settings, forwarding the remaining names to the cluster.
+priv fn turn_replication(mut s: State, name: str) {
+    match name {
+        "repl-timeout" => { s.r.silence = 1000 * knob(s, name) }
+        "repl-ping-replica-period" => { s.r.beat = 1000 * knob(s, name) }
+        "repl-backlog-ttl" => {
+            let x = knob(s, name)
+            s.r.keep = if x == 0 { NONE } else if x > 1000000000000 { 1000000000000000 } else { 1000 * x }
+        }
+        "replica-read-only" => { s.r.loose = !says_yes(s, name) }
+        "replica-ignore-maxmemory" => {
+            s.r.evicts = !says_yes(s, name)
+            hush(mut s)
+        }
+        "propagation-error-behavior" => { s.r.panics = knob_text(s, row_of(name)) != "ignore" }
+        "replica-priority" => { s.r.rank = knob(s, name) }
+        "replica-announced" => { s.r.hidden = !says_yes(s, name) }
+        "replica-announce-ip" => { s.r.told_ip = knob_text(s, row_of(name)) }
+        "replica-announce-port" => { s.r.told_port = knob(s, name) }
+        _ => turn_cluster(mut s, name),
+    }
+}
+
+/// Update cluster announcements, slot accounting and failover policy.
+priv fn turn_cluster(mut s: State, name: str) {
+    match name {
+        "cluster-ping-interval" => { s.c.pings = knob(s, name) }
+        "cluster-slot-migration-max-archived-tasks" => { s.c.most_past = knob(s, name) }
+        "cluster-slot-migration-sync-buffer-drain-timeout" => { s.c.drain = knob(s, name) }
+        "cluster-announce-ip" | "cluster-announce-port" | "cluster-announce-tls-port" | "cluster-announce-bus-port" | "cluster-announce-hostname" | "cluster-announce-human-nodename" => { announce(mut s) }
+        "cluster-preferred-endpoint-type" => { s.c.points = match knob_text(s, row_of(name)) { "ip" => 0, "hostname" => 1, _ => 2 } }
+        "cluster-slot-stats-enabled" => {
+            let kinds = load_kinds(knob_text(s, row_of(name)))
+            count_loads(mut s, kinds)
+        }
+        "cluster-require-full-coverage" => { s.c.partial = !says_yes(s, name) }
+        "cluster-allow-reads-when-down" => { s.c.reads = says_yes(s, name) }
+        "cluster-allow-pubsubshard-when-down" => { s.c.hears = says_yes(s, name) }
+        "cluster-replica-no-failover" => { s.c.stays = says_yes(s, name) }
+        "cluster-allow-replica-migration" => { s.c.roams = says_yes(s, name) }
+        "cluster-migration-barrier" => { s.c.barrier = knob(s, name) }
+        "cluster-slot-migration-handoff-max-lag-bytes" => { s.c.lag = knob(s, name) }
+        "cluster-slot-migration-write-pause-timeout" => {
+            let x = knob(s, name)
+            s.c.pause = if x > 1000000000000 { 1000000000000 } else { x }
+        }
+        "cluster-link-sendbuf-limit" => { s.c.link_room = knob(s, name) }
+        "cluster-replica-validity-factor" => { s.c.stale_by = knob(s, name) }
+        _ => (),
+    }
+}
+
+/// Clients that wait for messages, or for what others run, are not idle.
+priv fn listens(s: State, id: u64) -> bool {
+    let i = pub_slot(s, id)
+    i != NONE && (pub_total(s, i) > 0 || s.p.clients[i].names[PUB_MONITOR].len() > 0)
+}
+
+/// timeout, and client-output-buffer-limit for clients that hear no messages. Both are looked at once a second.
+priv fn see_off(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    if (s.x.idle == 0 && s.x.normal.hard == 0 && s.x.normal.soft == 0) || now < s.x.looked + 1000 { return }
+    s.x.looked = now
+    if s.dbg.paused { return }
+    for x in bcache.net.guests(net) {
+        if leads_to(s, x.id) { continue }
+        // Those that hear messages have their own limit, and may be idle.
+        let hears = pub_slot(s, x.id) != NONE
+        let (much, slow) = if hears { (false, 0u64) } else { too_much(s.x.normal, x.left, x.slow, now) }
+        bcache.net.mark_slow(mut net, x.place, slow)
+        if much { s.f.cut += 1 }
+        // Redis counts in whole seconds, and so it closes a client once more than that many are over.
+        if much || (s.x.idle > 0 && !x.parked && !listens(s, x.id) && now / 1000 > x.used / 1000 + s.x.idle / 1000) { bcache.net.dismiss(mut net, x.place, x.id) }
+    }
+}
+
+// ---- encrypted connections
+// Files are read again whenever they are named, since what is in them may have changed.
+priv const TLS_FILES: [str; 7] = ["tls-cert-file", "tls-key-file", "tls-client-cert-file", "tls-client-key-file", "tls-dh-params-file", "tls-ca-cert-file", "tls-ca-cert-dir"]
+// These say who may come, and need nothing to be loaded.
+priv const TLS_GUARDS: [str; 4] = ["tls-port", "tls-auth-clients", "tls-auth-clients-user", "tls-expected-peer-name"]
+
+/// Check for an exact name in the list.
+priv fn any_of(l: [str], name: str) -> bool {
+    for x in l { if x == name { return true } }
+    false
+}
+
+/// Where servers of the cluster find each other unless `cluster-port` says so: above the port that clients of the same kind use.
+priv fn usual_bus(s: State) -> u64 { (if says_yes(s, "tls-cluster") { knob(s, "tls-port") } else { s.r.own }) + BUS_STEP }
+
+/// Whether the event loop has to take a setting on.
+priv fn sealed_setting(name: str) -> bool { std.text.starts_with(name, "tls-") || name == "max-new-tls-connections-per-cycle" || name == "cluster-bus-port-protected-mode" }
+
+/// Collect the current TLS settings for the network layer.
+priv fn terms_of(s: State) -> bcache.secure.Terms {
+    bcache.secure.Terms {
+        port: knob(s, "tls-port"),
+        cert: knob_text(s, row_of("tls-cert-file")),
+        key: knob_text(s, row_of("tls-key-file")),
+        pass: knob_text(s, row_of("tls-key-file-pass")),
+        own_cert: knob_text(s, row_of("tls-client-cert-file")),
+        own_key: knob_text(s, row_of("tls-client-key-file")),
+        own_pass: knob_text(s, row_of("tls-client-key-file-pass")),
+        ca: knob_text(s, row_of("tls-ca-cert-file")),
+        ca_folder: knob_text(s, row_of("tls-ca-cert-dir")),
+        dh: knob_text(s, row_of("tls-dh-params-file")),
+        protocols: knob_text(s, row_of("tls-protocols")),
+        ciphers: knob_text(s, row_of("tls-ciphers")),
+        suites: knob_text(s, row_of("tls-ciphersuites")),
+        groups: knob_text(s, row_of("tls-groups")),
+        first: says_yes(s, "tls-prefer-server-ciphers"),
+        ask: knob_text(s, row_of("tls-auth-clients")),
+        names: knob_text(s, row_of("tls-expected-peer-name")),
+        per_round: knob(s, "max-new-tls-connections-per-cycle"),
+        copying: says_yes(s, "tls-replication"),
+        cluster: says_yes(s, "tls-cluster"),
+        caching: says_yes(s, "tls-session-caching"),
+        cached: knob(s, "tls-session-cache-size"),
+        lasting: knob(s, "tls-session-cache-timeout"),
+    }
+}
+
+/// Warn that a leading dot matches every subdomain but excludes the domain itself.
+priv fn warn_of_dots(names: str) needs { std.os.Libc } {
+    let n = 0u64
+    for w in std.text.split(names, " ") { if std.text.starts_with(w, ".") { n += 1 } }
+    if n > 0 { bcache.net.say("tls-expected-peer-name has ${n} entr${if n == 1 { "y" } else { "ies" }} beginning with a dot: such an entry accepts any subdomain at any depth and does not accept the domain itself. Use explicit host names if that is not intended.\n") }
+}
+
+/// Takes the settings of encrypted connections from the environment, by Redis's names in capitals after BC_. False when one is
+/// wrong, and then it has said so.
+priv fn secure_environment(mut s: State) -> bool needs { Lua, std.os.Libc, std.sys.Env } {
+    for i in 0..SETTINGS.len() {
+        let name = SETTINGS[i].name
+        if !sealed_setting(name) || name == "cluster-bus-port-protected-mode" { continue }
+        let key = "BC_${std.text.upper(std.text.replace(name, "-", "_"))}"
+        if !bcache.net.is_set(key) { continue }
+        s.g.by_env.push(name.clone())
+        let why = set_knob(mut s, name, std.bytes.of_str(bcache.net.setting(key, "")), true)
+        if why != "" {
+            bcache.net.say("${key}: ${why}\n")
+            return false
+        }
+    }
+    true
+}
+
+/// Begins with the settings of encrypted connections. False when the files are not usable, and then it has said so: a server that was
+/// to encrypt never starts without.
+priv fn begin_secure(s: State, mut net: bcache.net.Net) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    let t = terms_of(s)
+    net.wall.terms = t.clone()
+    if !bcache.secure.wanted(t) { return true }
+    let why = bcache.secure.load(mut net.wall, t)
+    if why != "" {
+        bcache.net.say("${why}\nFailed to configure TLS. Check logs for more info.\n")
+        return false
+    }
+    warn_of_dots(t.names)
+    true
+}
+
+/// Listens where the settings say. The kind of port that failed, or "".
+priv fn listen_anew(mut s: State, mut net: bcache.net.Net) -> str needs { std.os.Libc, bcache.net.Mac, std.sys.Dns } {
+    let wrong = bcache.net.open_doors(mut s.doors, s.f.bind, s.r.own, knob(s, "tls-port"), knob(s, "tcp-backlog"), true)
+    if s.doors.moved { bcache.net.take_doors(mut net, mut s.doors) }
+    if s.c.on { announce(mut s) }
+    wrong
+}
+
+/// One setting of a CONFIG SET: its name as typed, its proper name, and the value that it had.
+priv struct ChangedSetting { priv typed: str, priv name: str, priv was: std.Vec<u8> }
+
+/// Reads the words that CONFIG SET leaves behind: for each setting the name as typed, the proper name and the value it had.
+priv fn changed_settings(words: std.Vec<std.Vec<u8>>) -> std.Vec<ChangedSetting> {
+    let changes = std.Vec.new<ChangedSetting>()
+    for i in 0..words.len() / 3 {
+        changes.push(ChangedSetting {
+            typed: std.text.from_utf8_lossy(words[3 * i].view_of()),
+            name: std.text.from_utf8_lossy(words[3 * i + 1].view_of()),
+            was: words[3 * i + 2].clone(),
+        })
+    }
+    changes
+}
+
+/// Takes on what CONFIG SET changed about encrypted connections, or takes back all of the command. The answer is what went wrong and
+/// with which setting, or two empty texts.
+priv fn take_secure(mut s: State, mut net: bcache.net.Net, words: std.Vec<std.Vec<u8>>, now: u64) -> (str, str) needs { Lua, std.os.Libc, bcache.net.Mac, std.sys.Dns, Disk, Begin } {
+    let changes = changed_settings(words)
+    let new = terms_of(s)
+    let loaded = false
+    let opens = false
+    for i in 0..changes.len() {
+        let name = changes[i].name.clone()
+        if !sealed_setting(name) { continue }
+        let differs = !same(changes[i].was, knob_text(s, row_of(name)))
+        opens = opens || (differs && name == "tls-cluster" && s.c.on && !new.cluster)
+        if !differs && !any_of(TLS_FILES, name) { continue }
+        let why = take_one(mut s, mut net, name, new, mut loaded)
+        if why != "" {
+            let which = changes[i].typed.clone()
+            undo_settings(mut s, mut net, changes, now)
+            return (why, which)
+        }
+    }
+    net.wall.terms = new
+    if opens { bcache.net.say(BUS_OPEN) }
+    ("", "")
+}
+
+/// The port for the other servers of a cluster must not be left open. Why the command would do that, or "".
+priv fn bus_fault(s: State, name: str, new: bcache.secure.Terms) -> str {
+    if !s.c.on || !says_yes(s, "cluster-bus-port-protected-mode") || new.cluster { return "" }
+    match name {
+        "tls-cluster" => "can't disable tls-cluster while cluster-bus-port-protected-mode is enabled, as that would leave the cluster bus port unauthenticated; disable cluster-bus-port-protected-mode first, or in the same CONFIG SET command",
+        "cluster-bus-port-protected-mode" => "can't enable cluster-bus-port-protected-mode while tls-cluster is disabled, as that leaves the cluster bus port unauthenticated; enable tls-cluster first, or in the same CONFIG SET command",
+        _ => "",
+    }
+}
+
+/// Loads the certificates and keys. What a client is told when they cannot be used, or "".
+priv fn load_or_say(mut net: bcache.net.Net, new: bcache.secure.Terms) -> str needs { std.os.Libc, bcache.net.Mac } {
+    let why = bcache.secure.load(mut net.wall, new)
+    if why == "" { return "" }
+    bcache.net.say("${why}\n")
+    "Unable to update TLS configuration. Check server logs."
+}
+
+/// Takes on one changed setting. loaded: the files have been loaded for this command, which is enough for all of them.
+priv fn take_one(mut s: State, mut net: bcache.net.Net, name: str, new: bcache.secure.Terms, mut loaded: bool) -> str needs { std.os.Libc, bcache.net.Mac, std.sys.Dns } {
+    let fault = bus_fault(s, name, new)
+    if fault != "" { return fault }
+    match name {
+        "tls-port" => {
+            if new.port > 0 && (net.wall.terms.port == 0 || !bcache.secure.loaded(net.wall)) {
+                let why = load_or_say(mut net, new)
+                if why != "" { return why }
+            }
+            if listen_anew(mut s, mut net) != "" { "Unable to listen on this port. Check server logs." } else { "" }
+        }
+        "tls-expected-peer-name" => {
+            warn_of_dots(new.names)
+            ""
+        }
+        _ => {
+            if !std.text.starts_with(name, "tls-") || any_of(TLS_GUARDS, name) || loaded || !bcache.secure.wanted(new) { return "" }
+            loaded = true
+            load_or_say(mut net, new)
+        }
+    }
+}
+
+/// Gives each setting of the command the value it had, the last first, and goes on with those.
+priv fn undo_settings(mut s: State, mut net: bcache.net.Net, changes: std.Vec<ChangedSetting>, now: u64) needs { Lua, std.os.Libc, bcache.net.Mac, std.sys.Dns, Disk, Begin } {
+    let i = changes.len()
+    while i > 0 {
+        i -= 1
+        restore_setting(mut s, changes[i].name, changes[i].was.view_of(), now)
+    }
+    seal_anew(mut s, mut net)
+}
+
+/// Restore one value. The caller reopens listeners after restoring the whole group.
+priv fn restore_setting(mut s: State, name: str, v: [u8], now: u64) needs { Lua, Disk, Begin } {
+    match name {
+        "port" => { s.r.own = (int(v) ?? 0).to_u64() },
+        "bind" => { s.f.bind = std.text.from_utf8_lossy(v) },
+        "dir" => { let _ = go_to(mut s, std.text.from_utf8_lossy(v)) },
+        _ => { let _ = set_setting(mut s, name, v, true, now) }
+    }
+}
+
+/// Goes on with settings that were good before.
+priv fn seal_anew(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac, std.sys.Dns } {
+    let t = terms_of(s)
+    if bcache.secure.wanted(t) {
+        let e = bcache.secure.load(mut net.wall, t)
+        if e != "" { bcache.net.say("${e}\nNew encrypted connections go on with the certificate that was there.\n") }
+    }
+    net.wall.terms = t
+    let _ = listen_anew(mut s, mut net)
+}

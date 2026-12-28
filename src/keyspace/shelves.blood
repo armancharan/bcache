@@ -1,0 +1,289 @@
+namespace bcache;
+
+// Numbered databases. A database is a shelf: its rows, their deadlines, the keys that are watched, and how far the walk of a
+// rewrite has got in it. What rows point to lives in pools that all databases share. The shelf in use lies open in Keyspace, so
+// commands know nothing of the others. `turn_to` puts it away and takes another.
+
+priv struct Shelf {
+    priv cache: Table, priv blessed: Table, priv floor: u64, priv dates: Dates, priv hunt: u64, priv cursor: u64, priv swept: u64, priv next: u64,
+    priv watched: std.SecureMap<std.Vec<u8>, Watched>, priv walk: Progress,
+}
+// How far a rewrite has got in one database. Rows from cursor on are settled: the new log has them. early: settled ones below it.
+// part, stamp, at, tries: the collection being written, its last edit then, how far it got, and how often an edit made it start again.
+priv struct Progress { priv cursor: u64, priv early: std.SecureMap<std.Vec<u8>, bool>, priv part: std.Vec<u8>, priv stamp: u64, priv at: u64, priv tries: u64 }
+
+priv const DATABASES: u64 = 16
+priv const MOST_DATABASES: u64 = 10000
+priv const BAD_DATABASE: str = "-ERR DB index is out of range\r\n"
+priv const SAME_OBJECT: str = "-ERR source and destination objects are the same\r\n"
+
+priv fn no_progress(seed: std.crypto.SipKey) -> Progress { Progress { cursor: 0, early: std.SecureMap.with_key<std.Vec<u8>, bool>(seed), part: std.Vec.new<u8>(), stamp: 0, at: 0, tries: 0 } }
+priv fn new_shelf(seed: std.crypto.SipKey) -> Shelf {
+    Shelf { cache: new_table(seed,0), blessed: new_table(seed,0), floor: NONE, dates: new_dates(), hunt: 0, cursor: 0, swept: 0, next: NONE, watched: std.SecureMap.with_key<std.Vec<u8>, Watched>(seed), walk: no_progress(seed) }
+}
+priv fn trade(mut s: Keyspace, mut x: Shelf) {
+    std.mem.swap(mut s.cache,mut x.cache)
+    std.mem.swap(mut s.blessed,mut x.blessed)
+    std.mem.swap(mut s.dates,mut x.dates)
+    std.mem.swap(mut s.watched,mut x.watched)
+    std.mem.swap(mut s.walk,mut x.walk)
+    let floor=s.floor; s.floor=x.floor; x.floor=floor
+    let hunt=s.hunt; s.hunt=x.hunt; x.hunt=hunt
+    let cursor=s.cursor; s.cursor=x.cursor; x.cursor=cursor
+    let swept=s.swept; s.swept=x.swept; x.swept=swept
+    let next=s.next; s.next=x.next; x.next=next
+}
+priv fn ensure_shelf(mut s: Keyspace, last: u64) {
+    while s.others.len() <= last { s.others.push(new_shelf(s.seed)) }
+}
+
+// Opens another database. Places of rows found before mean nothing after it.
+priv fn turn_to(mut s: Keyspace, n: u64) {
+    if n == s.db { return }
+    ensure_shelf(mut s, if n > s.db { n } else { s.db })
+    // An empty shelf stands where the open one belongs.
+    let all=std.mem.replace(mut s.others,std.Vec.new<Shelf>())
+    trade(mut s,mut all[n])
+    all.swap(n,s.db)
+    if all[s.db].dates.soonest < s.away_field { s.away_field=all[s.db].dates.soonest }
+    if all[s.db].floor < s.away_floor { s.away_floor=all[s.db].floor }
+    std.mem.swap(mut all,mut s.others)
+    s.db=n
+}
+// How many databases may hold something.
+priv fn shelves(s: Keyspace) -> u64 { if s.others.len() > s.db { s.others.len() } else { s.db+1 } }
+priv fn rows_in(s: Keyspace, n: u64) -> u64 { if n == s.db { s.cache.rows.len() } else if n < s.others.len() { s.others[n].cache.rows.len() } else { 0 } }
+priv fn all_rows(s: Keyspace) -> u64 { let n=0u64; for i in 0..shelves(s) { n += rows_in(s,i) }; n }
+priv fn clear_all(mut s: Keyspace) {
+    let home=s.db
+    for i in 0..shelves(s) { if rows_in(s,i) > 0 { turn_to(mut s,i); clear(mut s) } }
+    turn_to(mut s,home)
+}
+
+// ---- time and room, in every database
+
+// The earliest date of a field or member.
+priv fn soonest_field(s: Keyspace) -> u64 { if s.away_field < s.dates.soonest { s.away_field } else { s.dates.soonest } }
+priv fn lowest_floor(s: Keyspace) -> u64 { if s.away_floor < s.floor { s.away_floor } else { s.floor } }
+// Finds the earliest dates in the databases that were put away. Between two such looks they may be too early, never too late.
+priv fn look_away(mut s: Keyspace) {
+    s.away_field=NONE
+    s.away_floor=NONE
+    for i in 0..s.others.len() {
+        if i == s.db { continue }
+        if s.others[i].dates.soonest < s.away_field { s.away_field=s.others[i].dates.soonest }
+        if s.others[i].floor < s.away_floor { s.away_floor=s.others[i].floor }
+    }
+}
+priv fn fade_all(mut s: Keyspace, now: u64) {
+    if s.others.len() == 0 { fade(mut s,now); return }
+    let home=s.db
+    for i in 0..shelves(s) { if i == s.db || s.others[i].dates.soonest <= now { turn_to(mut s,i); fade(mut s,now) } }
+    turn_to(mut s,home)
+    look_away(mut s)
+}
+// A few rows of the open database, and of one other at a time.
+priv fn sweep_some(mut s: Keyspace, count: u64, now: u64) {
+    sweep(mut s,count,now)
+    if s.others.len() == 0 { return }
+    s.spin += 1
+    let i=s.spin%s.others.len()
+    if i == s.db || s.others[i].floor > now || s.others[i].cache.rows.len() == 0 { return }
+    let home=s.db
+    turn_to(mut s,i)
+    sweep(mut s,count,now)
+    turn_to(mut s,home)
+}
+priv fn salvage_all(mut s: Keyspace, now: u64) {
+    if s.others.len() == 0 { salvage(mut s,now); return }
+    let home=s.db
+    for i in 0..shelves(s) { if rows_in(s,i) > 0 { turn_to(mut s,i); salvage(mut s,now) } }
+    turn_to(mut s,home)
+}
+
+// ---- moving between them
+
+// The database that a word names, or NONE with the reply written.
+priv fn database(s: Keyspace, d: [u8], wrong: str, mut out: std.bytes.Bytes) -> u64 {
+    let .Some(v) = int(d) else { out.push_str(wrong); return NONE }
+    if v > 2147483647 || v < -2147483648 { out.push_str(if wrong == NOT_INT { "-ERR value is out of range, value must between -2147483648 and 2147483647\r\n" } else { wrong }); return NONE }
+    if v < 0 || v.to_u64() >= s.databases { out.push_str(BAD_DATABASE); return NONE }
+    v.to_u64()
+}
+priv fn select(d: [u8], mut s: State, mut out: std.bytes.Bytes) {
+    if s.c.on && !s.k.applying && !s.fx.replaying && (int(d) ?? 0) != 0 { say_fault(mut out,"SELECT is not allowed in cluster mode"); return }
+    let n=database(s.k,d,NOT_INT,mut out)
+    if n == NONE { return }
+    s.client.db=n
+    out.push_str("+OK\r\n")
+}
+// Where a command writes its second key: COPY can name another database. Wrong options leave it at home.
+priv fn database_of(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace) -> u64 {
+    let to=s.db
+    if name != "copy" { return to }
+    let j: u64 = 3
+    while j+1 < n {
+        if eq(arg(d,a,j),"db") { let v=int(arg(d,a,j+1)) ?? -1; if v >= 0 && v.to_u64() < s.databases { to=v.to_u64() }; j += 2 } else { j += 1 }
+    }
+    to
+}
+// The names and dates of the fields of a hash or set that have one.
+priv fn dated_fields(s: Keyspace, h: At<Hashes>) -> std.Vec<(std.Vec<u8>,u64)> {
+    let v=std.Vec.new<(std.Vec<u8>,u64)>()
+    if !is_dated(s,h) { return v }
+    for (date,_,name) in lapsed_fields(s,h,NONE) { v.push((name.clone(),date)) }
+    v
+}
+// The row goes over, and what it points to stays where it is.
+priv fn carry_over(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if s.c.on && !s.k.applying && !s.fx.replaying { say_fault(mut out,"MOVE is not allowed in cluster mode"); return }
+    let to=database(s.k,arg(d,a,2),NOT_INT,mut out)
+    if to == NONE { return }
+    let home=s.k.db
+    if to == home { out.push_str(SAME_OBJECT); return }
+    let k=key(d,a,1)
+    if live(mut s.k,k,now) == NONE { count(mut out,0); return }
+    turn_to(mut s.k,to)
+    if s.k.dates.soonest <= now { fade_key(mut s.k,k,true,now) }
+    if s.k.walk.cursor > s.k.cache.rows.len() { s.k.walk.cursor=s.k.cache.rows.len() }
+    let there=live(mut s.k,k,now)
+    turn_to(mut s.k,home)
+    if there != NONE { count(mut out,0); return }
+    let i=seek(s.k.cache,k)
+    let what=kind(s.k,i)
+    let h=if what == HASH || what == SET { slot<Hashes>(s.k,i) } else { nowhere<Hashes>() }
+    let dates=if lacks(h) { std.Vec.new<(std.Vec<u8>,u64)>() } else { dated_fields(s.k,h) }
+    if dates.len() > 0 { let before=hash_bytes(s.k,h); undate_all(mut s.k,h); reweigh(mut s.k,before,hash_bytes(s.k,h)) }
+    mark(mut s.k,k)
+    let form = text_form(s.k.cache,i)
+    let value=owned(value_of(s.k.cache,i))
+    let expiry=date_of(s.k.cache,i)
+    let seen=s.k.cache.rows[i].seen
+    let tag=s.k.cache.rows[i].tag
+    let before=entry_bytes(s.k.cache,i)
+    remove(mut s.k.cache,i)
+    let kept=unbless_key(mut s.k,k)
+    turn_to(mut s.k,to)
+    mark(mut s.k,k)
+    if counts_uses(s.k.policy) { seen=first_use(s.k,now) }
+    let dest = insert(mut s.k.cache,k,value,expiry,seen,kind_of(tag))
+    reweigh(mut s.k,before,entry_bytes(s.k.cache,dest))
+    set_form(mut s.k.cache,dest,form)
+    if kept { bless_key(mut s.k,k) }
+    due(mut s.k,expiry)
+    for (name,date) in dates { date_field(mut s.k,k,h,name,date) }
+    if s.b.live > 0 { touch(mut s,k) }
+    turn_to(mut s.k,home)
+    count(mut out,1)
+}
+priv fn swapdb(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if s.c.on { say_fault(mut out,"SWAPDB is not allowed in cluster mode"); return }
+    for (i,wrong) in [(1u64,"-ERR invalid first DB index\r\n"),(2u64,"-ERR invalid second DB index\r\n")] {
+        let v=int(arg(d,a,i)) ?? NEITHER
+        if v > 2147483647 || v < -2147483648 { out.push_str(wrong); return }
+    }
+    let x=database(s.k,arg(d,a,1),NOT_INT,mut out)
+    if x == NONE { return }
+    let y=database(s.k,arg(d,a,2),NOT_INT,mut out)
+    if y == NONE { return }
+    pass_on(mut s)
+    if x != y { swap_shelves(mut s,x,y,now) }
+    s.k.dirty += 1
+    if s.fx.on {
+        let e=words(["SWAPDB","${x}","${y}"])
+        s.fx.out.push_bytes(e.view_of())
+        s.fx.wrote=true
+        if s.copy.busy { s.copy.twin.push_bytes(e.view_of()) }
+    }
+    out.push_str("+OK\r\n")
+}
+priv const NEITHER: i64 = 9223372036854775807
+/// Watch lists stay with their database when the contents change.
+priv fn has_watches(k: Keyspace, db: u64) -> bool {
+    if db == k.db { k.watched.len() > 0 }
+    else { db < k.others.len() && k.others[db].watched.len() > 0 }
+}
+
+priv fn swap_shelves(mut s: State, first: u64, second: u64, now: u64) {
+    let home = s.k.db
+    for (own, other) in [(first, second), (second, first)] {
+        lapse_watched(mut s.k, own, other, now)
+    }
+    for (own, other) in [(first, second), (second, first)] {
+        if has_watches(s.k, own) { mark_swapped(mut s.k, own, other) }
+    }
+    exchange_shelves(mut s.k, first, second)
+    turn_to(mut s.k, home)
+    wake_swapped(mut s, first, second)
+}
+
+/// Take a copy before turning to another database.
+priv fn copy_watched_names(k: Keyspace) -> std.Vec<std.Vec<u8>> {
+    let names = std.Vec.new<std.Vec<u8>>()
+    for name in k.watched.keys_view() { names.push(name.clone()) }
+    move names
+}
+
+/// Expired keys on the other shelf count as absent for this shelf's watchers.
+priv fn lapse_watched(mut k: Keyspace, own: u64, other: u64, now: u64) {
+    turn_to(mut k, own)
+    let names = copy_watched_names(k)
+    turn_to(mut k, other)
+    for name in names {
+        let i = seek(k.cache, name)
+        if i != NONE && past_due(k, i, now) && k.decides && !k.applying {
+            lapse(mut k, i)
+        }
+    }
+}
+
+/// Mark the watched names present on either shelf without notifying tracking clients.
+priv fn mark_swapped(mut k: Keyspace, own: u64, other: u64) {
+    turn_to(mut k, own)
+    let names = copy_watched_names(k)
+    let hit = std.Vec.new<std.Vec<u8>>()
+    for name in names { if seek(k.cache, name) != NONE { hit.push(name.clone()) } }
+    turn_to(mut k, other)
+    for name in names { if seek(k.cache, name) != NONE { hit.push(name.clone()) } }
+    turn_to(mut k, own)
+    let traced = k.traced
+    k.traced = false
+    for name in hit { mark(mut k, name) }
+    k.traced = traced
+}
+
+/// Exchange the contents while keeping each watch with its database.
+priv fn exchange_shelves(mut k: Keyspace, first: u64, second: u64) {
+    turn_to(mut k, first)
+    ensure_shelf(mut k, second)
+    let shelf = new_shelf(k.seed)
+    std.mem.swap(mut shelf, mut k.others[second])
+    trade(mut k, mut shelf)
+    std.mem.swap(mut k.watched, mut shelf.watched)
+    std.mem.swap(mut shelf, mut k.others[second])
+}
+
+/// Wake clients queued on either exchanged database.
+priv fn wake_swapped(mut s: State, first: u64, second: u64) {
+    if s.b.live == 0 { return }
+    for i in 0..s.b.lines.len() {
+        let line = s.b.lines.keys_view()[i].clone()
+        let db = line_db(line)
+        if db == first || db == second { make_ready(mut s, db, line[LINE_HEAD..line.len()]) }
+    }
+}
+
+// ---- the stream of effects
+
+// Names the open database in the effects, when the last one was for another.
+priv fn aim(mut s: State) {
+    if !s.fx.on || s.fx.db == s.k.db { return }
+    s.fx.out.push_bytes(words(["SELECT","${s.k.db}"]).view_of())
+    s.fx.db=s.k.db
+}
+// The same in what a rewrite or a follower's first copy gets.
+priv fn aim_twin(mut s: State, n: u64) {
+    if s.copy.db == n { return }
+    s.copy.twin.push_bytes(words(["SELECT","${n}"]).view_of())
+    s.copy.db=n
+}

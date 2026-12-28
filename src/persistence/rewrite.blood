@@ -1,0 +1,295 @@
+namespace bcache;
+// Writes a fresh log holding only what is stored now, a piece between every two rounds, while the
+// old log goes on receiving everything. The walk goes down from the last entry. Entries from cursor
+// on are settled: the new log has them, and what commands do to them is copied there. Entries below
+// are still to come, so commands on them are left out. Removing an entry moves the last one into the
+// gap, where it is at worst written twice; each entry is written after a deletion of its key.
+// Each database keeps its own `Progress`, so two can be swapped while the walk goes on.
+// twin: what goes to the new log next. db: the database that its last command was for. ready:
+// every key of the command being run is settled.
+// away: the walk fills followers, not a file. wanted: asked for. again: no automatic try before this. stored: the time of the last success.
+priv struct Rewrite {
+    priv busy: bool, priv away: bool, priv wanted: bool, priv fd: i32, priv size: u64, priv synced: u64, priv twin: std.bytes.Bytes,
+    priv db: u64, priv ready: bool,
+    priv began: u64, priv took: u64, priv count: u64, priv failures: u64, priv ok: bool, priv stored: u64, priv again: u64,
+}
+
+priv const OFTEN: u64 = 4194304 // sync the new file this often, so no sync has much to do
+priv const TRIES: u64 = 3
+priv const CANNOT_REWRITE: str = "Can't execute an AOF background rewriting. Please check the server logs for more information."
+
+priv fn new_rewrite() -> Rewrite {
+    Rewrite { busy: false, away: false, wanted: false, fd: -1, size: 0, synced: 0, twin: std.bytes.Bytes.new(), db: 0, ready: true, began: 0, took: NONE, count: 0, failures: 0, ok: true, stored: 0, again: 0 }
+}
+
+// ---- following what commands do
+
+priv fn settled(s: State, key: [u8]) -> bool {
+    let i=seek(s.k.cache,key)
+    if i == NONE { return true }
+    i >= s.k.walk.cursor || s.k.walk.early.index_of_slice_opt(key) is .Some(_)
+}
+// A command that reads one key and writes another needs both in the new log.
+priv fn pairing(name: str) -> bool {
+    match name { "msetnx" | "rename" | "renamenx" | "smove" | "lmove" | "lmovem" | "zmove" | "zmovemember" | "rpoplpush" | "sinterstore" | "sunionstore" | "sdiffstore" | "bitop" | "bitroarop" => true, _ => false }
+}
+// The last change to what a key holds. Only collections, which are copied in portions, need one.
+priv fn pace(s: Keyspace, key: [u8]) -> u64 {
+    let i=seek(s.cache,key)
+    if i != NONE && kind(s,i) == STREAM { s.streams[slot<Streams>(s,i).at].turn } else { stamp(s,key) }
+}
+priv fn prepare_copy(name: str, d: [u8], a: std.Vec<u64>, n: u64, step: u64, mut s: State) {
+    if !s.copy.busy { return }
+    if s.k.walk.cursor > s.k.cache.rows.len() { s.k.walk.cursor=s.k.cache.rows.len() }
+    // What these leave behind does not depend on what was there.
+    let w=keys_in(name,d,a,n,step)
+    s.copy.ready=w.first == 0 || name == "del" || name == "unlink" || name == "mset" || name == "msetex" || settled(s,key(d,a,w.first))
+    if !pairing(name) && (name != "xreadgroup" || w.end-w.first < 2) { return }
+    s.copy.ready=true
+    let i=w.first
+    while i != 0 {
+        let k=key(d,a,i)
+        if !settled(s,k) {
+            let e=std.bytes.Bytes.new()
+            entire(s.k,k,mut e)
+            let db=s.k.db
+            aim_twin(mut s,db)
+            s.copy.twin.push_bytes(e.view_of())
+            let _ = s.k.walk.early.put(owned(k),true)
+        }
+        i=next_key(w.end,w.step,i)
+    }
+}
+priv fn follow(k: [u8], mut s: State, e: std.bytes.Bytes) {
+    if !s.copy.busy { return }
+    let db=s.k.db
+    if s.copy.ready { aim_twin(mut s,db); s.copy.twin.push_bytes(e.view_of()); return }
+    if seek(s.k.cache,k) != NONE && !settled(s,k) { return }
+    let t=std.bytes.Bytes.new()
+    entire(s.k,k,mut t)
+    aim_twin(mut s,db)
+    s.copy.twin.push_bytes(t.view_of())
+}
+priv fn follow_loss(mut s: State, key: [u8]) { if s.copy.busy { let db=s.k.db; aim_twin(mut s,db); deletion(mut s.copy.twin,key) } }
+// A field that lapsed. A key that is still to be copied will be copied without it.
+priv fn follow_fade(mut s: State, set: bool, key: [u8], name: [u8]) {
+    if !s.copy.busy { return }
+    let db=s.k.db
+    aim_twin(mut s,db)
+    if seek(s.k.cache,key) == NONE { deletion(mut s.copy.twin,key) } else if settled(s,key) { field_gone(mut s.copy.twin,set,key,name) }
+}
+priv fn follow_flush(mut s: State) {
+    if !s.copy.busy { return }
+    array(mut s.copy.twin,1); word(mut s.copy.twin,"FLUSHALL")
+    let home=s.k.db
+    for i in 0..shelves(s.k) { turn_to(mut s.k,i); s.k.walk.cursor=0; s.k.walk.at=0 }
+    turn_to(mut s.k,home)
+}
+
+// ---- the walk
+
+priv fn start_walk(mut s: State) {
+    s.copy.twin.clear()
+    s.copy.db=0
+    let home=s.k.db
+    for i in 0..shelves(s.k) { turn_to(mut s.k,i); s.k.walk.early.clear(); s.k.walk.cursor=s.k.cache.rows.len(); s.k.walk.at=0 }
+    turn_to(mut s.k,home)
+}
+priv fn forget_walk(mut s: State) {
+    let home=s.k.db
+    for i in 0..shelves(s.k) { turn_to(mut s.k,i); s.k.walk=no_progress(s.k.seed) }
+    turn_to(mut s.k,home)
+}
+// The next database that is not all written, or NONE.
+priv fn unwalked(s: State) -> u64 {
+    if s.k.walk.cursor > 0 { return s.k.db }
+    for i in 0..s.k.others.len() { if i != s.k.db && s.k.others[i].walk.cursor > 0 { return i } }
+    NONE
+}
+// Writes the next piece, of one database.
+priv fn copy_some(mut s: State) {
+    let next=unwalked(s)
+    if next == NONE { return }
+    let home=s.k.db
+    turn_to(mut s.k,next)
+    let e=std.bytes.Bytes.new()
+    while s.k.walk.cursor > 0 && e.len() < PIECE {
+        if s.k.walk.cursor > s.k.cache.rows.len() { s.k.walk.cursor=s.k.cache.rows.len(); continue }
+        let i=s.k.walk.cursor-1
+        let key=owned(name_of(s.k.cache,i))
+        if s.k.walk.early.index_of_slice_opt(key) is .Some(_) { s.k.walk.cursor=i; continue }
+        let stamp=pace(s.k,key)
+        let same=s.k.walk.at != 0 && s.k.walk.part == key
+        if !same || s.k.walk.stamp != stamp {
+            s.k.walk.tries=if same { s.k.walk.tries+1 } else { 0 }
+            s.k.walk.at=0
+            s.k.walk.stamp=stamp
+            s.k.walk.part=key.clone()
+            deletion(mut e,key)
+        }
+        let at=portion(s.k,i,s.k.walk.at,mut e)
+        while at != NONE && s.k.walk.tries >= TRIES { at=portion(s.k,i,at,mut e) }
+        if at == NONE { blessing(s.k,key,mut e); s.k.walk.cursor=i; s.k.walk.at=0 } else { s.k.walk.at=at }
+    }
+    if e.len() > 0 { aim_twin(mut s,next) }
+    s.copy.twin.push_bytes(e.view_of())
+    turn_to(mut s.k,home)
+}
+// Whoever goes on after the walk gets what comes next for the database that the effects are at.
+priv fn end_aimed(mut s: State, db: u64) { if unwalked(s) == NONE && db != NONE { aim_twin(mut s,db) } }
+
+// ---- the file
+
+priv fn fresh(s: State) -> str { "${s.save.path}.new" }
+priv fn clear_way(s: State) needs { std.os.Libc } {
+    try { std.os.Libc.unlink(fresh(s))?; () } catch { std.os.Errno { code: _ } => () }
+}
+priv fn mode(fd: i32) -> u32 needs { std.os.Libc } fails { std.os.Errno } {
+    let st=std.sys.zero_stat()
+    std.os.Libc.fstat(fd,mut st)?
+    (std.sys.stat_mode(st) & 511u16).to_u32()
+}
+
+/// One round of a rewrite: starts one that is due, or writes the next piece and, after the last, puts the new log in place.
+priv fn rewriting(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if s.copy.away { return }
+    if !s.copy.busy {
+        if rewrite_due(s,now) { begin_rewrite(mut s,now) }
+        return
+    }
+    let failed=write_piece(mut s)
+    if failed != 0 { abandon(mut s,failed,now); return }
+    if unwalked(s) != NONE {
+        let unsynced=sync_ahead(mut s)
+        if unsynced != 0 { abandon(mut s,unsynced,now) }
+        return
+    }
+    let refused=install_rewrite(s)
+    if refused != 0 { abandon(mut s,refused,now); return }
+    take_over(mut s,now)
+    finish_rewrite(mut s)
+}
+
+/// Whether one was asked for, the log has grown enough, or what it holds is in doubt.
+priv fn rewrite_due(s: State, now: u64) -> bool {
+    let grown=s.save.size >= s.save.least && s.save.growth > 0 && (s.save.size-s.save.root)/(s.save.root/100+1) >= s.save.growth && now >= s.copy.again
+    let needed=s.save.suspect && now >= s.save.retry
+    s.copy.wanted || grown || needed
+}
+
+priv fn begin_rewrite(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    let code=try {
+        // Whatever has the name goes first: a link there would send the new log somewhere else.
+        clear_way(s)
+        let fd=open_file(fresh(s),std.os.O_EXCL)?
+        s.copy.fd=fd
+        std.os.Libc.flock(fd,ALONE)?
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+    s.copy.wanted=false
+    s.copy.busy=true
+    s.copy.began=bcache.net.wall()
+    retune(mut s)
+    if code != 0 { abandon(mut s,code,now); return }
+    let (_,e)=pour(s.copy.fd,letters(MAGIC).view_of())
+    if e != 0 { abandon(mut s,e,now); return }
+    s.copy.size=MAGIC.len()
+    s.copy.synced=0
+    start_walk(mut s)
+    put_libraries(mut s.copy.twin,s)
+}
+
+/// Walks on, and writes what there is for the new log. 0, or why it could not be written.
+priv fn write_piece(mut s: State) -> i32 needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    copy_some(mut s)
+    let db=s.fx.db
+    end_aimed(mut s,db)
+    if s.copy.twin.len() == 0 { return 0 }
+    let r=std.bytes.Bytes.with_capacity(HEAD+s.copy.twin.len())
+    seal(mut r,s.copy.size,s.copy.twin.view_of())
+    if s.copy.twin.cap() > 4*PIECE { s.copy.twin=std.bytes.Bytes.new() } else { s.copy.twin.clear() }
+    let (n,e)=pour(s.copy.fd,r.view_of())
+    if e == 0 { s.copy.size += n }
+    e
+}
+
+/// Syncs the new file while it grows. 0, or why it could not be synced.
+priv fn sync_ahead(mut s: State) -> i32 needs { std.os.Libc } {
+    if s.copy.size-s.copy.synced < OFTEN { return 0 }
+    try {
+        std.os.Libc.fsync(s.copy.fd)?
+        s.copy.synced=s.copy.size
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+}
+
+/// Gives the whole new log the old one's permissions and name. 0, or why it could not.
+/// In this order a crash at any point leaves the old log or the whole new one under the name.
+priv fn install_rewrite(s: State) -> i32 needs { std.os.Libc, Disk, Drive } {
+    try {
+        let given=mode(s.save.fd)?
+        if mode(s.copy.fd)? != given { Disk.fchmod(s.copy.fd,given)?; () }
+        Drive.sync(s.copy.fd)?
+        std.os.Libc.rename(fresh(s),s.save.path)?
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+}
+
+/// Goes on in the new log, once it has the name.
+priv fn take_over(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    let _ = bcache.net.Mac.close(s.save.fd)
+    s.save.fd=s.copy.fd
+    s.save.size=s.copy.size
+    s.save.root=s.copy.size
+    s.save.held.clear()
+    // Until the directory is on disk too, a power cut could bring back the old log.
+    s.save.dirty=true
+    s.save.folder=true
+    let error=try { folder_to_disk(s.save.path)?; 0i32 } catch { std.os.Errno { code: c } => c }
+    if error == 0 {
+        s.save.dirty=false
+        s.save.folder=false
+        s.save.synced=now
+        s.save.suspect=false
+        landed(mut s)
+        working(mut s)
+    } else {
+        s.save.suspect=true
+        failing(mut s,error,"sync",now)
+    }
+}
+
+priv fn finish_rewrite(mut s: State) needs { bcache.net.Mac } {
+    s.copy.busy=false
+    s.copy.fd=-1
+    forget_walk(mut s)
+    s.copy.ok=true
+    s.copy.failures=0
+    s.copy.count += 1
+    let wall=bcache.net.wall()
+    s.copy.took=gone_by(wall,s.copy.began)/1000
+    if !s.snap.on { s.copy.stored=wall/1000000 }
+}
+
+priv fn abandon(mut s: State, code: i32, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    if s.save.suspect { failing(mut s,code,"rewrite",now) }
+    else { tell_log(s,WARNING,"BC_SAVE: rewriting ${s.save.name} failed: ${reason(code)}. The old log stays in use.\n") }
+    if s.copy.fd >= 0 {
+        let _ = bcache.net.Mac.close(s.copy.fd)
+        clear_way(s)
+    }
+    s.copy.fd=-1
+    s.copy.busy=false
+    s.copy.twin=std.bytes.Bytes.new()
+    forget_walk(mut s)
+    s.copy.ok=false
+    s.copy.failures += 1
+    s.copy.again=now+60000
+}
+
+priv fn ask_rewrite(mut s: State, mut out: std.bytes.Bytes) {
+    if !s.save.on || s.save.plain { if !rewrite_waits(mut s,mut out) { s.asks.push(new_query(Asked.Rewrite,.Some(out.len()))) }; return }
+    if s.copy.busy && !s.copy.away { out.push_str("-ERR Background append only file rewriting already in progress\r\n"); return }
+    s.copy.wanted=true
+    out.push_str(if s.tx.whole { "+Background append only file rewriting scheduled\r\n" } else { "+Background append only file rewriting started\r\n" })
+}

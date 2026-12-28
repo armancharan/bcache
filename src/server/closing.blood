@@ -1,0 +1,506 @@
+namespace bcache;
+
+// Coming to rest: SHUTDOWN, FAILOVER, and the pause in which writes wait for both.
+//
+// While writes pause, the stream of changes stands still, so followers can catch up with all of it. A client that sends
+// a write is not served until the pause ends, and what it sent stays unread. Everyone else goes on.
+
+/// The pause that CLIENT PAUSE asked for.
+@derive(Copy)
+priv struct Pause {
+    priv until: u64,
+    /// Whether everything is held back, and not only writes.
+    priv all: bool,
+}
+/// The words that say how to shut down.
+@derive(Copy)
+priv struct Farewell {
+    priv saves: bool,
+    priv spares: bool,
+    priv now: bool,
+    priv force: bool,
+}
+
+/// Where another server is.
+priv struct Endpoint { priv host: str, priv port: u64 }
+
+/// What a FAILOVER waits for, until some follower has everything.
+priv struct FailoverAim {
+    /// The follower that was named, or any.
+    priv to: Option<Endpoint>,
+    priv limit: Option<u64>,
+    /// Whether the named follower takes over at the limit, caught up or not.
+    priv forced: bool,
+}
+/// What FAILOVER is doing. Catching: a follower must have everything. Handing: one was asked to take over.
+priv enum Failover { Off, Catching(FailoverAim), Handing }
+priv struct Rest {
+    /// Writes wait.
+    priv paused: bool,
+    /// The client that is being served must wait with its next command.
+    priv held: bool,
+    /// Whether replies to other clients wait for the end of this round, and whether they must go before the next command, which may
+    /// take long.
+    priv others: bool,
+    priv lets: bool,
+    priv pause: Option<Pause>,
+    /// How long SHUTDOWN waits for followers at most, while one is under way.
+    priv ends_by: Option<u64>,
+    /// The words of the last shutdown that was begun. DEBUG RESTART goes by them too.
+    priv how: Farewell,
+    /// The clients that sent SHUTDOWN.
+    priv callers: std.Vec<u64>,
+    /// How long a shutdown may wait, in milliseconds.
+    priv patience: u64,
+    /// Where the stream stood when writes stopped, once that is known.
+    priv target: Option<u64>,
+    priv failover: Failover,
+    /// When followers were last asked how far they are, or 0.
+    priv asked: u64,
+    priv filling: Filling, // see loading.blood
+}
+priv fn new_rest() -> Rest {
+    Rest {
+        paused: false,
+        held: false,
+        others: false,
+        lets: false,
+        pause: .None,
+        ends_by: .None,
+        how: Farewell { saves: false, spares: false, now: false, force: false },
+        callers: std.Vec.new<u64>(),
+        patience: 10000,
+        target: .None,
+        failover: .Off,
+        asked: 0,
+        filling: not_filling(),
+    }
+}
+priv fn failing_over(s: State) -> bool { match s.z.failover { .Off => false, .Catching(_) => true, .Handing => true } }
+priv fn handing_over(s: State) -> bool { match s.z.failover { .Off => false, .Catching(_) => false, .Handing => true } }
+
+// ---- the pause
+
+// Starts or ends the pause, by what still needs it. Keys do not lapse in it, since that would be a change.
+priv fn hush(mut s: State) {
+    let ending=s.z.ends_by.is_some() || failing_over(s)
+    s.z.paused=ending || s.z.pause.is_some() || s.c.frozen != 0
+    if !ending { s.z.target=.None }
+    s.k.decides=!follows(s) && !s.z.paused
+    s.k.evicts_too=follows(s) && s.r.evicts && !s.z.paused
+}
+// CLIENT PAUSE. A longer pause is not cut short, and one for everything stays one for everything.
+priv fn pause_clients(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let all=n == 3 || eq(arg(d,a,3),"all")
+    if !all && !eq(arg(d,a,3),"write") { say_fault(mut out,"CLIENT PAUSE mode must be WRITE or ALL"); return }
+    let .Some(ms) = wait_of(arg(d,a,2), x_clock(s.k), mut out) else { return }
+    let _ = cancel_task(mut s,"client pause requested")
+    end_pause(mut s,now)
+    let old=match s.z.pause { .Some(p) => p, .None => Pause { until: 0, all: false } }
+    let until=if ms > 0 && now+ms > old.until { now+ms } else { old.until }
+    s.z.pause=if until > 0 { .Some(Pause { until, all: all || old.all }) } else { .None }
+    hush(mut s)
+    out.push_str("+OK\r\n")
+}
+priv fn end_pause(mut s: State, now: u64) {
+    if s.z.pause is .Some(p) {
+        if now >= p.until {
+            s.z.pause=.None
+            hush(mut s)
+        }
+    }
+}
+// The pending command if it must wait for the pause to end.
+priv fn postponed(d: [u8], a: std.Vec<u64>, n: u64, s: State) -> Option<Spec> {
+    if !s.z.paused || leads_to(s,s.client.id) { return .None }
+    let .Some(x) = command(s.commands,arg(d,a,0)) else { return .None }
+    if n < x.min || n > x.max { return .None }
+    if s.z.pause is .Some(p) { if p.all && s.client.entered { return .Some(x) } }
+    let name=command_name(x)
+    let waits=if name == "exec" {
+        let at=mine(s)
+        at != NONE && s.tx.sessions[at].queueing && s.tx.sessions[at].holds
+    } else {
+        // PFCOUNT writes in Redis, so it waits there.
+        held_back(name,x,d,a,s)
+    }
+    if waits { .Some(x) } else { .None }
+}
+priv fn held_back(name: str, x: Spec, d: [u8], a: std.Vec<u64>, s: State) -> bool {
+    if x.scripts { return !reads_only(name,d,a,s) }
+    if name == "function" { let sub=lowered(arg(d,a,1)); return sub == "load" || sub == "delete" || sub == "flush" || sub == "restore" }
+    x.writes || name == "publish" || name == "spublish" || name == "pfcount"
+}
+// Whether this connection is a follower, and not one that only said a port.
+priv fn leads_to(s: State, id: u64) -> bool { let i=peer_at(s,id); i != NONE && s.r.peers[i].step != Step.Greeting }
+// How far the stream goes, once everything written before the pause is in it.
+priv fn stood_still(mut s: State) -> Option<u64> {
+    if s.r.feeding && s.fx.out.len() > 0 { return .None }
+    if s.z.target.is_none() { s.z.target=.Some(s.r.offset) }
+    s.z.target
+}
+// Asks followers how far they are, once a second.
+priv fn ask_around(mut s: State, now: u64) {
+    if s.z.asked == 0 || now >= s.z.asked+1000 || now < s.z.asked {
+        s.z.asked=now
+        s.r.asking=true
+    }
+}
+priv fn rest_alarm(s: State, now: u64) -> u64 {
+    // What was just decided, to ask the followers or to call the one that takes over, is done in the next round.
+    if (s.z.ends_by.is_some() || failing_over(s)) && (s.r.asking || s.r.cut) { return now+1 }
+    let waits_until: Option<u64> = match s.z.ends_by {
+        .Some(until) => .Some(until),
+        .None => match s.z.failover {
+            .Catching(aim) => match aim.limit { .Some(limit) => .Some(limit), .None => .Some(now+1000) },
+            .Off => .None,
+            .Handing => .None,
+        },
+    }
+    let .Some(at) = waits_until else {
+        let .Some(p) = s.z.pause else { return 0 }
+        return soon(p.until,now,LONG_NAP)
+    }
+    let first=match s.z.pause { .Some(p) if p.until < at => p.until, _ => at }
+    soon(first,now,1000)
+}
+// The moment to wake for `at`: after now, and at most a nap away.
+priv fn soon(at: u64, now: u64, nap: u64) -> u64 { if at <= now { now+1 } else if at > now+nap { now+nap } else { at } }
+
+// ---- SHUTDOWN
+
+priv fn shutdown(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let how=Farewell { saves: false, spares: false, now: false, force: false }
+    let stops=false
+    for j in 1..n {
+        let o=arg(d,a,j)
+        if eq(o,"save") { how.saves=true }
+        else if eq(o,"nosave") { how.spares=true }
+        else if eq(o,"now") { how.now=true }
+        else if eq(o,"force") { how.force=true }
+        else if eq(o,"abort") { stops=true }
+        else { out.push_str(SYNTAX); return }
+    }
+    if (stops && (how.saves || how.spares || how.now || how.force)) || (how.saves && how.spares) { out.push_str(SYNTAX); return }
+    if s.l.busy && !stops {
+        if !how.spares { out.push_str(busy_with(s)); return }
+        how.now=true
+    }
+    if stops {
+        if s.z.ends_by.is_none() { say_fault(mut out,"No shutdown in progress."); return }
+        stay_open(mut s)
+        out.push_str("+OK\r\n")
+        return
+    }
+    if !wait_for(mut s,.Server,false,1,0,0,now) { say_fault(mut out,"SHUTDOWN without NOW or ABORT isn't allowed for DENY BLOCKING client"); return }
+    let id=s.client.id
+    s.z.callers.push(id)
+    // Later callers wait for the original request with its original deadline.
+    if s.z.ends_by.is_some() { return }
+    begin_ending(mut s,how,now)
+}
+// Ctrl-C or `kill`: the same with the words of shutdown-on-sigint and shutdown-on-sigterm. The second one waits for no follower.
+priv fn told_to_end(mut s: State, signal: u64, now: u64) {
+    let words=knob_text(s,row_of(if signal == 2 { "shutdown-on-sigint" } else { "shutdown-on-sigterm" }))
+    if s.z.ends_by.is_some() { s.z.ends_by=.Some(now); return }
+    // A script that takes long is not waited for, and half of what it does is not saved.
+    let how=Farewell {
+        saves: has_word(words,"save"),
+        spares: s.l.busy || has_word(words,"nosave"),
+        now: s.l.busy || has_word(words,"now"),
+        force: has_word(words,"force"),
+    }
+    begin_ending(mut s,how,now)
+}
+priv fn begin_ending(mut s: State, how: Farewell, now: u64) {
+    s.z.how=how
+    s.z.ends_by=.Some(if how.now { now } else { now+s.z.patience })
+    let _ = cancel_task(mut s,"server shutdown")
+    hush(mut s)
+}
+// The server goes on, and those who sent SHUTDOWN hear that.
+priv fn stay_open(mut s: State) {
+    s.z.ends_by=.None
+    let ids=std.mem.replace(mut s.z.callers,std.Vec.new<u64>())
+    for id in ids {
+        for at in 0..s.b.waits.len() {
+            if s.b.waits[at].id != id || !waits_without_keys(s.b.waits[at].reason) { continue }
+            let out=std.bytes.Bytes.new()
+            out.push_str("-ERR Errors trying to SHUTDOWN. Check logs.\r\n")
+            answer_wait(mut s,at,false,move out)
+        }
+    }
+    hush(mut s)
+}
+/// Every downstream replica must acknowledge the shutdown boundary.
+/// During a full copy, the advertised starting offset is not an acknowledgement.
+priv fn caught_up(s: State, target: u64) -> bool {
+    for p in s.r.peers {
+        if p.step == .Greeting { continue }
+        if p.step != .Online || p.acked < target { return false }
+    }
+    true
+}
+// Puts the log and, where they are wanted, a snapshot on the disk before the process ends.
+priv fn keep_everything(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    let good=rewrite_allows_end(s)
+    if good || s.z.how.force {
+        stop_snapshot(mut s)
+        kill_rewrite(mut s)
+    }
+    if settle_log(mut s,now) is .Some(written) { good=written }
+    end_children(mut s)
+    good && save_last_snapshot(mut s,now)
+}
+// Without the first base file nothing of the data is anywhere.
+priv fn rewrite_allows_end(s: State) -> bool needs { std.os.Libc } {
+    if s.aof.child == 0 || s.aof.stand != Stand.Waiting { return true }
+    say_files("the first base file is still being written${if s.z.how.force { ". The server ends all the same" } else { ", so the server cannot end" }}")
+    false
+}
+// Writes what the log still lacks. Where syncing was asked for, this says whether all of it is on the disk.
+priv fn settle_log(mut s: State, now: u64) -> Option<bool> needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    if !s.save.on { return .None }
+    if s.save.plain {
+        // As in Redis, a failure here keeps no server from ending.
+        let code=settle_file(mut s,now)
+        if code != 0 { say_files("the last commands were not all written: ${reason(code)}") }
+        return .None
+    }
+    // Whatever BC_SYNC says, and although a sync was less than a second ago.
+    let sync=s.save.sync
+    s.save.sync=Sync.Always
+    put_down(mut s,now)
+    s.save.sync=sync
+    .Some(s.save.error == 0 && s.save.held.len() == 0 && !s.save.suspect)
+}
+priv fn end_child(pid: i32) needs { Twin } {
+    let _ = Twin.kill(pid,9)
+    let status=Status { v: 0 }
+    let _ = Twin.waitpid(pid,mut status,0)
+}
+priv fn end_children(mut s: State) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    end_debuggers(mut s,true)
+    for (child,_) in s.r.twins { end_child(child) }
+    s.r.twins.clear()
+}
+// False when a snapshot was wanted and could not be written.
+priv fn save_last_snapshot(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    // Half of what a leader sends must not take the place of a whole snapshot.
+    let wanted=!s.z.how.spares && s.r.filled && (s.z.how.saves || (s.snap.on && s.snap.times.len() > 0))
+    if !wanted { return true }
+    if !s.snap.on { tell_log(s,WARNING,"SHUTDOWN SAVE: ${NO_SNAPSHOTS}\n"); return false }
+    s.snap.tried=now
+    let code=write_snapshot(mut s,now)
+    let done=work_done(s.k)
+    saved(mut s,code == 0,done)
+    code == 0
+}
+// Looks after a round whether the server can end. True when it did all that must be done first.
+priv fn ends(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    let .Some(until) = s.z.ends_by else { return false }
+    let stands=stood_still(mut s)
+    let caught=match stands { .Some(target) => caught_up(s,target), .None => false }
+    if now < until && !caught {
+        if stands.is_some() { ask_around(mut s,now) }
+        return false
+    }
+    let good=keep_everything(mut s,now)
+    if good || s.z.how.force {
+        mark_end(mut s)
+        if s.save.on && !s.save.plain { clear_way(s) } // what a rewrite did so far
+        return true
+    }
+    tell_log(s,WARNING,"SHUTDOWN: not everything could be saved, so the server goes on. SHUTDOWN FORCE ends it all the same.\n")
+    stay_open(mut s)
+    false
+}
+
+// ---- FAILOVER
+
+/// What the words after FAILOVER ask for.
+priv struct Request {
+    priv timeout: Option<i64>,
+    /// The host and port after TO.
+    priv to: Option<(str, i64)>,
+    priv force: bool,
+}
+priv fn parse_failover(d: [u8], a: std.Vec<u64>, n: u64) -> Request fails { Refused } {
+    let timeout: Option<i64> = .None
+    let to: Option<(str, i64)> = .None
+    let force=false
+    let j: u64=1
+    while j < n {
+        let o=arg(d,a,j)
+        if eq(o,"timeout") && j+1 < n && timeout.is_none() {
+            let .Some(v)=int(arg(d,a,j+1)) else { fail Refused { reply: NOT_INT } }
+            if v <= 0 { fail Refused { reply: "-ERR FAILOVER timeout must be greater than 0\r\n" } }
+            timeout=.Some(v)
+            j += 2
+        } else if eq(o,"to") && j+2 < n && to.is_none() {
+            let .Some(port)=int(arg(d,a,j+2)) else { fail Refused { reply: NOT_INT } }
+            to=.Some((arg(d,a,j+1).to_str() ?? "", port))
+            j += 3
+        } else if eq(o,"force") && !force {
+            force=true
+            j += 1
+        } else {
+            fail Refused { reply: SYNTAX }
+        }
+    }
+    Request { timeout, to, force }
+}
+// The follower with that address. Of several, the last one.
+priv fn named_follower(s: State, host: str, port: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.r.peers.len() {
+        if s.r.peers[i].step != Step.Greeting && s.r.peers[i].ip == host && s.r.peers[i].port.to_i64() == port { found=.Some(i) }
+    }
+    found
+}
+// Refuses a request that cannot start as things are.
+priv fn check_failover(s: State, request: Request) fails { Refused } {
+    if failing_over(s) { fail Refused { reply: "-ERR FAILOVER already in progress.\r\n" } }
+    if follows(s) { fail Refused { reply: "-ERR FAILOVER is not valid when server is a replica.\r\n" } }
+    if online(s) == 0 { fail Refused { reply: "-ERR FAILOVER requires connected replicas.\r\n" } }
+    if request.force && (request.timeout.is_none() || request.to.is_none()) {
+        fail Refused { reply: "-ERR FAILOVER with force option requires both a timeout and target HOST and IP.\r\n" }
+    }
+    if request.to is .Some(to) {
+        let (host, port) = to
+        let .Some(at) = named_follower(s,host,port) else { fail Refused { reply: "-ERR FAILOVER target HOST and PORT is not a replica.\r\n" } }
+        if s.r.peers[at].step != Step.Online { fail Refused { reply: "-ERR FAILOVER target replica is not online.\r\n" } }
+    }
+}
+priv fn start_failover(request: Request, mut s: State, now: u64) {
+    let to: Option<Endpoint> = match request.to {
+        .Some(named) => {
+            let (host, port) = named
+            .Some(Endpoint { host: host.clone(), port: port.to_u64() })
+        },
+        .None => .None,
+    }
+    let limit: Option<u64> = match request.timeout { .Some(ms) => .Some(now+ms.to_u64()), .None => .None }
+    s.z.failover=.Catching(FailoverAim { to, limit, forced: request.force })
+    s.z.asked=0
+    hush(mut s)
+}
+priv fn failover(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if s.c.on { say_fault(mut out,"FAILOVER not allowed in cluster mode. Use CLUSTER FAILOVER command instead."); return }
+    if n == 2 && eq(arg(d,a,1),"abort") {
+        if !failing_over(s) { say_fault(mut out,"No failover in progress."); return }
+        keep_leading(mut s)
+        out.push_str("+OK\r\n")
+        return
+    }
+    try {
+        let request=parse_failover(d,a,n)?
+        check_failover(s,request)?
+        start_failover(request,mut s,now)
+        out.push_str("+OK\r\n")
+    } catch { Refused { reply } => out.push_str(reply) }
+}
+// Ends a FAILOVER that did not come about.
+priv fn keep_leading(mut s: State) {
+    let handed=handing_over(s)
+    s.z.failover=.Off
+    if handed { lead(mut s) }
+    s.z.asked=0
+    hush(mut s)
+}
+// The first follower that can take over: the named one, or any, with everything written.
+priv fn follower_ready(s: State) -> Option<u64> {
+    let .Catching(aim) = s.z.failover else { return .None }
+    for i in 0..s.r.peers.len() {
+        // It must have the question how far it is too, or the two would not agree where the stream ends.
+        if s.r.peers[i].step != Step.Online || s.r.peers[i].acked < s.r.offset { continue }
+        match aim.to {
+            .Some(t) => { if s.r.peers[i].ip == t.host && s.r.peers[i].port == t.port { return .Some(i) } },
+            .None => return .Some(i),
+        }
+    }
+    .None
+}
+// Looks after a round whether a follower can take over.
+priv fn hand_over(mut s: State, now: u64) needs { std.os.Libc } {
+    let .Catching(aim) = s.z.failover else { return }
+    let stands=stood_still(mut s).is_some()
+    let ready: Option<u64> = if stands { follower_ready(s) } else { .None }
+    let (host,port)=match ready {
+        .Some(i) => (s.r.peers[i].ip.clone(), s.r.peers[i].port),
+        .None => {
+            let late=match aim.limit { .Some(limit) => now >= limit, .None => false }
+            if !late {
+                if stands { ask_around(mut s,now) }
+                return
+            }
+            match aim.to {
+                .Some(t) if aim.forced => (t.host.clone(), t.port),
+                _ => {
+                    tell_log(s,WARNING,"replication: FAILOVER ended, because no follower had everything in time\n")
+                    keep_leading(mut s)
+                    return
+                },
+            }
+        },
+    }
+    tell_log(s,NOTICE,"replication: ${host}:${port} is asked to take over\n")
+    s.z.failover=.Handing
+    // What a Redis server sends is taken more widely than what a bcache does.
+    let native=false
+    for p in s.r.peers { if p.native && p.ip == host && p.port == port { native=true } }
+    follow_server(mut s,host,port,now)
+    s.r.foreign=!native
+}
+// The follower that was asked answered: it leads now.
+priv fn handed_over(mut s: State) {
+    if !handing_over(s) { return }
+    s.z.failover=.Off
+    hush(mut s)
+}
+priv fn handing_name(s: State) -> str {
+    match s.z.failover { .Off => "no-failover", .Catching(_) => "waiting-for-sync", .Handing => "failover-in-progress" }
+}
+
+// ---- WAITAOF
+
+priv const WAITAOF_WITHOUT_LOG: str = "WAITAOF cannot be used when numlocal is set but appendonly is disabled."
+
+// Waits until this server's log, and those of so many followers, have everything written so far on their disks.
+priv fn wait_log(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(here)=int(arg(d,a,1)) else { out.push_str(NOT_INT); return }
+    if here < 0 || here > 1 { say_fault(mut out,"value is out of range, value must between 0 and 1"); return }
+    let want=int(arg(d,a,2)) ?? -1
+    if want < 0 { say_fault(mut out,"value is out of range, must be positive"); return }
+    let .Some(ms) = wait_of(arg(d,a,3), now.to_i64(), mut out) else { return }
+    if follows(s) { say_fault(mut out,"WAITAOF cannot be used with replica instances. Please also note that writes to replicas are just local and are not propagated."); return }
+    if here > 0 && !keeps_log(s) { say_fault(mut out,WAITAOF_WITHOUT_LOG); return }
+    let target=s.r.offset+if s.r.feeding { s.fx.out.len() } else { 0 }
+    // What this round's commands did is not in the log yet, and makes one more record.
+    let record=s.save.records+if s.fx.out.len() > s.save.told { 1 } else { 0 }
+    if (on_disks(s,target) >= want.to_u64() && (here == 0 || is_safe(s,record))) || !wait_for(mut s,.Aof { acks: want.to_u64(), target, record, local: here > 0 },false,1,0,ms,now) { say_logged(s,mut out,target,record); return }
+    s.r.asking=true
+}
+// Disabling appendonly invalidates WAITAOFs that require this server's log.
+priv fn cancel_local_log_waits(mut s: State) {
+    if s.r.waits == 0 { return }
+    for at in 0..s.b.waits.len() {
+        if s.b.waits[at].id == 0 { continue }
+        let local=match s.b.waits[at].reason { .Aof { local, .. } => local, _ => false }
+        if !local { continue }
+        let out=std.bytes.Bytes.new()
+        say_fault(mut out,WAITAOF_WITHOUT_LOG)
+        answer_wait(mut s,at,false,move out)
+    }
+}
+// How many followers have so much of the stream on their disks.
+priv fn on_disks(s: State, target: u64) -> u64 {
+    let c: u64=0
+    for p in s.r.peers { if p.step == Step.Online && p.synced is .Some(x) && x >= target { c += 1 } }
+    c
+}
+priv fn say_logged(s: State, mut out: std.bytes.Bytes, target: u64, record: u64) {
+    array(mut out,2)
+    count(mut out,if keeps_log(s) && is_safe(s,record) { 1 } else { 0 })
+    count(mut out,on_disks(s,target))
+}

@@ -1,0 +1,397 @@
+// Clients that keep copies, pauses and quiet clients: who is told what, beside a real Redis.
+namespace bcache.tracking;
+
+const CLIENTS: u64 = 6
+// One server with its clients. The last one speaks the older protocol. `busy` ones queue a transaction or get no replies.
+struct Side { port: u64, all: std.Vec<bcache.client.Client>, ids: std.Vec<str>, busy: std.Vec<bool> }
+fn side(port: u64) -> Side needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let s = Side { port, all: std.Vec.new<bcache.client.Client>(), ids: std.Vec.new<str>(), busy: std.Vec.new<bool>() }
+    for i in 0u64..CLIENTS {
+        let c = bcache.client.connect(port)?
+        if i+1 < CLIENTS { let _ = bcache.client.ask(mut c,"HELLO 3")? }
+        let id = bcache.client.ask(mut c,"CLIENT ID")?
+        s.ids.push(std.text.trim(id[1..id.len()]))
+        s.all.push(move c)
+        s.busy.push(false)
+    }
+    s
+}
+fn leave(s: Side) needs { bcache.client.Sys } { for c in s.all { bcache.client.close(c) } }
+fn pushed(m: str) -> bool { std.text.starts_with(m,">") || std.text.starts_with(m,"*3\r\n$$7\r\nmessage\r\n") }
+// Numbers of clients become their places, which are the same on both servers.
+fn placed(s: Side, m: str) -> str {
+    let t = m.clone()
+    for i in 0..CLIENTS { t = std.text.replace(t,":${s.ids[i]}\r\n",":@${i}\r\n") }
+    t
+}
+// What one message says, a line for each key. How many messages carry the keys may differ.
+fn said(s: Side, m: str, mut told: std.Vec<str>) {
+    let p = std.text.split(m,"\r\n")
+    let older = std.text.starts_with(m,"*")
+    let at = if older { 5u64 } else { 3 }
+    let news = if older { "message" } else { "push" }
+    if p.len() <= at || !(p[2] == "invalidate" || (older && p[4] == "__redis__:invalidate")) { told.push(placed(s,m)); return }
+    if !std.text.starts_with(p[at],"*") || p[at] == "*-1" { told.push("${news} all"); return }
+    let i = at+2
+    while i < p.len() { told.push("${news} ${p[i]}"); i = i+2 }
+}
+// The next reply of a client. Messages before it go to `told`.
+fn reply(mut s: Side, i: u64, mut told: std.Vec<str>) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    loop {
+        let m = bcache.client.show(bcache.client.read(mut s.all[i])?.view_of())
+        if !pushed(m) { return m }
+        said(s,m,mut told)
+    }
+}
+// What a line of a scene has its client do.
+//  `:` sends and reads the reply. `-` only sends, and leaves the client alone until `=` reads a reply.
+//  `x` closes the client. `s` waits so many milliseconds. `z` leaves a client alone that is about to be closed.
+enum How { Ask, Send, Read, Close, Leave, Wait { ms: i64 } }
+// A line of a scene: a client, how, and a command.
+struct Line { who: u64, how: How, text: str }
+// The line, with `@` and a client's place standing for the number that this server gave the client.
+fn parsed(s: Side, line: str) -> Line {
+    let text = if line.len() > 3 { line[3..line.len()].clone() } else { "" }
+    for k in 0..CLIENTS { text = std.text.replace(text,"@${k}",s.ids[k]) }
+    let how = match line[1..2] {
+        "-" => How.Send
+        "=" => How.Read
+        "x" => How.Close
+        "z" => How.Leave
+        "s" => How.Wait { ms: std.text.parse_i64(text) ?? 100 }
+        _ => How.Ask
+    }
+    Line { who: std.text.parse_u64(line[0..1]) ?? 0, how, text }
+}
+// SUBSCRIBE and UNSUBSCRIBE are answered by messages to clients that speak the newer protocol.
+fn answered_by_messages(l: Line) -> bool {
+    (std.text.starts_with(l.text,"SUBSCRIBE") || std.text.starts_with(l.text,"UNSUBSCRIBE")) && l.who+1 < CLIENTS
+}
+// Does what a line says, and gives the reply that was read, if one was. Messages before it go to `told`.
+fn run(mut s: Side, l: Line, mut told: std.Vec<str>) -> Option<str> needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let i = l.who
+    match l.how {
+        .Wait { ms } => { std.sys.Clock.sleep(std.time.millis(ms)); return Option.None }
+        .Close => { bcache.client.close(s.all[i]); s.busy[i] = true; std.sys.Clock.sleep(std.time.millis(30)); return Option.None }
+        .Leave => { s.busy[i] = true; return Option.None }
+        .Send => {
+            bcache.client.send(s.all[i],bcache.client.frame(l.text))?
+            if !answered_by_messages(l) { s.busy[i] = true; std.sys.Clock.sleep(std.time.millis(30)) }
+            return Option.None
+        }
+        .Ask => {
+            bcache.client.send(s.all[i],bcache.client.frame(l.text))?
+            if answered_by_messages(l) { return Option.None }
+        }
+        .Read => { s.busy[i] = false }
+    }
+    let answer = reply(mut s,i,mut told)?
+    let upper = std.text.ascii_upper_str(l.text)
+    if upper == "MULTI" { s.busy[i] = true }
+    if upper == "EXEC" || upper == "DISCARD" || upper == "RESET" { s.busy[i] = false }
+    Option.Some(answer)
+}
+// A reply without what may differ between the two servers.
+fn comparable(s: Side, command: str, answer: str) -> str {
+    let upper = std.text.ascii_upper_str(command)
+    let all = answer.clone()
+    if std.text.contains(upper,"CLIENT") { all = placed(s,all) }
+    if std.text.starts_with(upper,"HELLO") { all = "" }
+    if std.text.contains(all," laddr=") {
+        // Of a client's line, what this is about. How long it is differs too.
+        let some = ""
+        for w in std.text.split(std.text.replace(all,"\r\n"," ")," ") { if std.text.starts_with(w,"flags=") || std.text.starts_with(w,"multi=") || std.text.starts_with(w,"cmd=") || std.text.starts_with(w,":") || std.text.starts_with(w,"+") { some = "${some} ${w}" } }
+        for k in 0..CLIENTS { if std.text.contains(all," redir=${s.ids[k]} ") { some = "${some} to ${k}" } }
+        all = some
+    }
+    if std.text.starts_with(upper,"OBJECT IDLETIME") { // Redis counts whole seconds, from a clock that it reads now and then.
+        all = if all == ":0\r\n" || all == ":1\r\n" { "just now" } else { "a while ago" } }
+    all
+}
+// What every client that is not left alone has heard. `told` is what `who` heard before its reply.
+fn news(mut s: Side, who: u64, told: std.Vec<str>) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let all = ""
+    for k in 0..CLIENTS {
+        if s.busy[k] { continue }
+        let heard = std.Vec.new<str>()
+        if k == who { for t in told { heard.push(t.clone()) } }
+        bcache.client.send(s.all[k],b"PING\r\nPING\r\n")?
+        for _ in 0..2 { let _ = reply(mut s,k,mut heard)? }
+        heard.sort()
+        if heard.len() > 0 { all = "${all} | ${k}: ${std.text.join(heard,", ")}" }
+    }
+    all
+}
+// Runs one line: the reply, and then what the clients have heard.
+fn step(mut s: Side, line: str) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let l = parsed(s,line)
+    let told = std.Vec.new<str>()
+    let answer = match run(mut s,l,mut told)? {
+        .Some(r) => comparable(s,l.text,r)
+        .None => ""
+    }
+    "${answer}${news(mut s,l.who,told)?}"
+}
+// A blank line ends a scene. Each starts with new clients and no keys.
+fn scenes(lines: [str]) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+        let (ours,theirs) = p.ports
+        let at = 0u64
+        while at < lines.len() {
+            let a = side(ours)?
+            let b = side(theirs)?
+            let _ = step(mut a,"0: FLUSHALL")?
+            let _ = step(mut b,"0: FLUSHALL")?
+            let before = ""
+            while at < lines.len() && lines[at] != "" {
+                let x = try { step(mut a,lines[at])? } catch { e => { bcache.client.same("${before}bcache at ${lines[at]}","lost","a reply"); fail e } }
+                let y = try { step(mut b,lines[at])? } catch { e => { bcache.client.same("${before}Redis at ${lines[at]}","lost","a reply"); fail e } }
+                p.compared += 1
+                if x != y { p.differ.push("${before}${lines[at]}: ${bcache.client.short(x)} and not ${bcache.client.short(y)}"); std.os.write_stderr("DIFF ${before}${lines[at]}\n  B ${x}\n  R ${y}\n") }
+                before = "${before}${lines[at]} / "
+                at = at+1
+            }
+            at = at+1
+            leave(a); leave(b)
+        }
+    })?
+}
+
+test "clients that keep copies are told what those of Redis are told" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        scenes([
+            // By default: of keys that were read, once, whoever changes them.
+            "0: CLIENT TRACKING ON","0: GET k","1: SET k 1","1: SET k 2","0: MGET k j","0: SET j 1","0: DEL k","0: GET none","1: EXPIRE none 100","0: LRANGE l 0 -1","1: RPUSH l a","1: RPUSH l b","0: TYPE l","1: RENAME l m","0: EXISTS m m","1: COPY m o","1: UNLINK m","0: CLIENT TRACKINGINFO","0: CLIENT GETREDIR","0: CLIENT INFO","0: CLIENT TRACKING OFF","0: CLIENT GETREDIR","0: CLIENT TRACKINGINFO","1: SET j 2","",
+            "0: CLIENT TRACKING ON","0: GET k","0: CLIENT TRACKING OFF","0: CLIENT TRACKING ON","1: SET k 1","0: GET k","0: CLIENT TRACKING OFF","1: SET k 1","0: CLIENT TRACKING ON","1: SET k 1","0: GET k","0: CLIENT TRACKING OFF","0: CLIENT TRACKING ON BCAST PREFIX x","1: SET k 2","1: SET xy 2","",
+            // Its own changes, after its own replies.
+            "0: CLIENT TRACKING ON","0: GET k","0: SET k 1","0: MULTI","0: GET k","0: SET k 2","0: GET k","0: DEL k","0: CLIENT INFO","0: EXEC","0: CLIENT TRACKING ON NOLOOP","0: GET k","0: SET k 1","0: MULTI","0: GET k","0: SET k 2","0: EXEC","1: SET k 3","0: CLIENT TRACKINGINFO","0: CLIENT TRACKING ON","0: GET k","0: SET k 1","",
+            "0: CLIENT TRACKING ON NOLOOP","0: EVAL 'redis.call(\"get\",KEYS[1]) return redis.call(\"set\",KEYS[2],1)' 2 a b","1: SET a 1","0: EVAL 'redis.call(\"get\",KEYS[1]) return redis.call(\"set\",KEYS[1],1)' 1 c","0: CLIENT TRACKING OFF","0: CLIENT TRACKING ON BCAST NOLOOP","0: SET d 1","0: EVAL 'return redis.call(\"set\",KEYS[1],1)' 1 d","1: SET d 1","",
+            // Only what is asked for.
+            "0: CLIENT CACHING YES","0: CLIENT TRACKING ON","0: CLIENT CACHING YES","0: CLIENT CACHING NO","0: CLIENT CACHING X","0: CLIENT CACHING","0: CLIENT CACHING YES NO","0: CLIENT TRACKING ON OPTIN","0: CLIENT TRACKING OFF","0: CLIENT TRACKING ON OPTIN","0: CLIENT CACHING NO","0: GET a","1: SET a 1","0: CLIENT CACHING YES","0: CLIENT TRACKINGINFO","0: GET a","1: SET a 1","",
+            "0: CLIENT TRACKING ON OPTIN","0: MULTI","0: CLIENT CACHING YES","0: GET a","0: GET b","0: EXEC","0: GET c","1: MSET a 1 b 1 c 1","0- CLIENT CACHING YES","0- MULTI","0- GET a","0- GET b","0- EXEC","0= one","0= two","0= three","0= four","0= five","1: MSET a 1 b 1 c 1","",
+            "0- CLIENT TRACKING ON OPTIN","0- CLIENT CACHING YES","0- PING","0- GET a","0- CLIENT CACHING YES","0- NOSUCH","0- GET b","0- CLIENT CACHING YES","0- CLIENT NOSUCH","0- GET c","0- CLIENT CACHING YES","0- CLIENT ID","0- GET d","0- CLIENT CACHING YES","0- GET","0- GET e","0- CLIENT CACHING YES","0- EVAL 'return redis.call(\"get\",KEYS[1])' 1 f",
+            "0= 1","0= 2","0= 3","0= 4","0= 5","0= 6","0= 7","0= 8","0= 9","0= 10","0= 11","0= 12","0= 13","0= 14","0= 15","0= 16","0= 17","0= 18","1: MSET a 1 b 1 c 1 d 1 e 1 f 1","",
+            "0: CLIENT TRACKING ON OPTOUT","0: CLIENT CACHING YES","0: GET a","1: SET a 1","0- CLIENT CACHING NO","0- GET a","0= one","0= two","1: SET a 1","0: CLIENT TRACKING ON OPTIN","0: CLIENT TRACKING ON","0: CLIENT TRACKINGINFO","",
+            // By prefix.
+            "0: CLIENT TRACKING ON BCAST PREFIX a PREFIX b","1: MSET a1 1 b1 1 c1 1","1: MSET a1 1 b1 1 c1 1","0: SET a1 2","0: GET a1","0: CLIENT TRACKING ON BCAST PREFIX c","1: SET c1 1","0: CLIENT TRACKINGINFO","0: CLIENT TRACKING ON BCAST PREFIX a","0: CLIENT TRACKING ON BCAST PREFIX ab","0: CLIENT TRACKING ON BCAST","0: CLIENT TRACKING ON","0: CLIENT TRACKINGINFO","0: CLIENT INFO","0: CLIENT TRACKING OFF","0: CLIENT TRACKING ON BCAST","1: SET z 1","0: CLIENT TRACKINGINFO","0: CLIENT TRACKING ON BCAST","1: SET z 1","0: CLIENT TRACKING OFF","0: CLIENT TRACKING ON BCAST PREFIX x PREFIX xy","0: CLIENT TRACKING ON BCAST PREFIX x PREFIX x","0: CLIENT TRACKING ON PREFIX x","0: CLIENT TRACKING ON BCAST PREFIX","",
+            "0: CLIENT TRACKING ON BCAST NOLOOP PREFIX a","2: CLIENT TRACKING ON BCAST PREFIX a","0: SET a 1","1: SET a 1","0: MULTI","0: SET a 1","0: SET ab 1","0: EXEC","1: FLUSHALL","0: FLUSHDB","",
+            // Through another client.
+            "5: SUBSCRIBE __redis__:invalidate","0: CLIENT TRACKING ON REDIRECT @5","0: CLIENT GETREDIR","0: CLIENT TRACKINGINFO","0: GET k","1: SET k 1","0: GET k","0: SET k 1","1: FLUSHALL","0: CLIENT INFO","0: CLIENT TRACKING ON REDIRECT @4","0: GET k","1: SET k 1","0: CLIENT TRACKING ON","0: GET k","1: SET k 1","0: CLIENT TRACKING ON REDIRECT @0","0: CLIENT TRACKING ON REDIRECT 999999","0: CLIENT TRACKING ON REDIRECT x","0: CLIENT TRACKING ON REDIRECT","0: CLIENT TRACKING ON REDIRECT @1 REDIRECT @2","0: CLIENT TRACKING ON REDIRECT 0","0: CLIENT TRACKING ON REDIRECT -1","0: CLIENT TRACKINGINFO","",
+            "0: CLIENT TRACKING ON REDIRECT @4","0: GET k","0: GET j","4x","1: SET k 1","0: CLIENT TRACKINGINFO","0: CLIENT INFO","1: SET j 1","0: CLIENT TRACKING ON REDIRECT @3","0: CLIENT TRACKINGINFO","0: GET j","1: SET j 1","0: CLIENT TRACKING OFF","0: CLIENT TRACKING ON BCAST REDIRECT @2","1: SET j 1","2x","1: SET j 1","",
+            "5: SUBSCRIBE __redis__:invalidate","5: CLIENT TRACKING ON","5: CLIENT TRACKING OFF","5: CLIENT TRACKING ON REDIRECT @5","0: MULTI","0: CLIENT TRACKING ON REDIRECT @5","0: GET k","0: EXEC","1: SET k 1","0: MULTI","0: CLIENT TRACKING ON REDIRECT @4","0: EXEC","0: CLIENT GETREDIR","0: GET k","1: SET k 1","",
+            // The older protocol, and changing it.
+            "5: CLIENT TRACKING ON","5: GET k","1: SET k 1","5: GET k","5: HELLO 3","1: SET k 1","5: GET k","5: HELLO 2","1: SET k 1","0: CLIENT TRACKING ON","0: GET k","0: RESET","0: HELLO 3","1: SET k 2","0: CLIENT TRACKINGINFO","0: CLIENT TRACKING ON BCAST","0: SUBSCRIBE news","1: SET k 2","1: PUBLISH news hi","0: UNSUBSCRIBE news","1: SET k 2","",
+            // Lapses, databases, flushes, waiting.
+            "0: CLIENT TRACKING ON","2: CLIENT TRACKING ON BCAST","1: SET k 1 PX 60","0: GET k","0s 600","1: HSET h a 1 b 2","1: HPEXPIRE h 60 FIELDS 1 a","0: HGETALL h","0s 600","1: EXPIRE h 0","1: EXPIRE h 0","",
+            "0: CLIENT TRACKING ON","1: SELECT 1","0: GET k","1: SET k 1","0: GET k","1: FLUSHDB","0: SWAPDB 0 1","0: GET k","1: SWAPDB 0 1","0: LLEN l","0- BLPOP l 0","1: SELECT 0","1: RPUSH l a","0= popped","0: LLEN l","1: RPUSH l a b","0: BLPOP l 0","1: FLUSHALL","1: FLUSHALL","",
+            // After scripts that name no key, and from one that is slow.
+            "0: CLIENT TRACKING ON","2: CLIENT TRACKING ON BCAST","5: SUBSCRIBE __redis__:invalidate","0: EVAL 'return redis.call(\"time\")[3] and 1' 0","2: EVAL 'return redis.call(\"ping\")' 0","0: GET d","1: SET d 1","0: EVAL 'return redis.call(\"dbsize\")' 0","0: GET d","1: SET d 2","0: EVAL 'redis.call(\"select\",1) redis.call(\"select\",0) return redis.call(\"publish\",\"n\",\"m\")' 0","0: GET d","1: FLUSHALL","0: SUBSCRIBE news","0: EVAL 'return redis.call(\"ping\")' 0","1: PUBLISH news hi","",
+            "1: CONFIG SET busy-reply-threshold 20","0: CLIENT TRACKING ON","2: CLIENT TRACKING ON","2: GET other","0: GET k","0- EVAL 'for i=1,400000 do redis.call(\"exists\",\"z\") end redis.call(\"set\",\"k\",1) return 1' 0","0= ran","2: PING","2: GET other","0: PING","1: CONFIG SET busy-reply-threshold 5000","",
+            // Mistakes.
+            "0: CLIENT TRACKING","0: CLIENT TRACKING X","0: CLIENT TRACKING ON X","0: CLIENT TRACKING ON BCAST OPTIN","0: CLIENT TRACKING ON OPTIN OPTOUT","0: CLIENT TRACKING ON BCAST OPTOUT","0: CLIENT TRACKING OFF OPTIN","0: CLIENT TRACKING OFF X","0: CLIENT TRACKINGINFO X","0: CLIENT GETREDIR X","0: CLIENT","0: CLIENT NOSUCH","0: CLIENT HELP","0: CLIENT HELP X","0: CLIENT PAUSE","0: CLIENT PAUSE x","0: CLIENT PAUSE -1","0: CLIENT PAUSE 10 X","0: CLIENT PAUSE 10 WRITE X","0: CLIENT UNPAUSE X","0: CLIENT REPLY","0: CLIENT REPLY X","0: CLIENT NO-TOUCH","0: CLIENT NO-TOUCH X","0: CLIENT NO-EVICT X","0: CLIENT UNBLOCK","0: CLIENT UNBLOCK 1 X","0: CLIENT UNBLOCK 999999","0: CONFIG GET tracking-table-max-keys","0: CONFIG SET tracking-table-max-keys -1","0: CONFIG SET tracking-table-max-keys x",
+        ])?
+    }
+}
+test "a client that ends its tracking in a transaction hears of what came before, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        scenes([
+            "0: CLIENT TRACKING ON","0: MGET a b c","0: MULTI","0: SET a 1","0: CLIENT TRACKING OFF","0: SET b 1","0: EXEC","0: PING","1: SET c 1","",
+            "0: CLIENT TRACKING ON REDIRECT @4","0: MGET a b c","0: MULTI","0: SET a 1","0: CLIENT TRACKING OFF","0: CLIENT TRACKING ON","0: SET b 1","0: GET a","0: EXEC","0: PING","1: MSET a 2 c 1","",
+            "5: SUBSCRIBE __redis__:invalidate","0: CLIENT TRACKING ON REDIRECT @5","0: GET a","0: MULTI","0: FLUSHALL","0: CLIENT TRACKING OFF","0: EXEC","0: PING","",
+            "0: CLIENT TRACKING ON NOLOOP","0: GET a","0: MULTI","0: SET a 1","0: CLIENT TRACKING OFF","0: EXEC","0: PING","",
+            "0: CLIENT TRACKING ON BCAST","2: CLIENT TRACKING ON","2: GET a","0: MULTI","0: SET a 1","0: CLIENT TRACKING OFF","0: EXEC","0: PING"])?
+    }
+}
+test "a client hears by prefix only of keys that its user may read, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        scenes([
+            "0: ACL SETUSER u on nopass ~a* +@all","1: AUTH u x","1: CLIENT TRACKING ON BCAST","2: CLIENT TRACKING ON BCAST","0: MSET a1 1 b1 1","0: SET b1 1","0: ACL SETUSER u ~b*","0: MSET a1 1 b1 1","0: ACL SETUSER u resetkeys %W~* %R~c*","0: MSET a1 1 b1 1 c1 1","0: MULTI","0: ACL SETUSER u allkeys","0: SET b1 1","0: EXEC","0: MULTI","0: SET b1 1","0: ACL SETUSER u resetkeys","0: EXEC","1: AUTH default x","0: SET b1 1","",
+            "0: ACL SETUSER u on nopass ~a* +@all","1: CLIENT TRACKING ON BCAST","1: AUTH u x","0: MSET a1 1 b1 1","0: ACL SETUSER w on nopass ~a* +@all -client","2: AUTH w x","2: CLIENT TRACKING ON","2: CLIENT CACHING YES","1z","2z","0: ACL DELUSER u w","0: MSET a1 1 b1 1",
+        ])?
+    }
+}
+test "pauses, quiet clients and reads without a trace behave as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        scenes([
+            "0: CLIENT PAUSE 60000 WRITE","0: GET k","1- SET k 1","2: GET k","2: PING","2: EVAL_RO 'return redis.call(\"get\",KEYS[1])' 1 k","3- EVAL 'return 1' 0","4- MULTI","4- SET k 2","4- EXEC","2: GET k","2: CLIENT UNPAUSE","1= set","3= eval","4= multi","4= queued","4= exec","2: GET k","2: CLIENT UNPAUSE","",
+            "0: CLIENT PAUSE 200 WRITE","1- SET k 1","1= set","1: GET k","0: CLIENT PAUSE 0","1: SET k 2","0: CLIENT PAUSE 200 WRITE","1- PUBLISH c x","1= published","0: CLIENT PAUSE 200 write","1- PFCOUNT p","1= counted","0: CLIENT PAUSE 60000 WRITE","0: CLIENT PAUSE 10 WRITE","1- SET k 3","0: GET k","0: CLIENT UNPAUSE","1= set","",
+            "1: SET k 1 PX 100","0: CLIENT PAUSE 60000 WRITE","0s 300","1: GET k","1: EXISTS k","1: DBSIZE","0: CLIENT UNPAUSE","0s 300","1: DBSIZE","2- BLPOP l 0.1","2= nothing","0: CLIENT PAUSE 60000 WRITE","2- BLPOP l 0","3- LPUSH l a","0: CLIENT UNPAUSE","3= pushed","2= popped","",
+            "0- CLIENT REPLY OFF","0- SET k 1","0- PING","0- NOSUCH","0- CLIENT REPLY ON","0= on","0: GET k","0- CLIENT REPLY SKIP","0- SET k 2","0- GET k","0= got","0- CLIENT REPLY SKIP","0- CLIENT REPLY ON","0= on","0: GET k","0- CLIENT REPLY OFF","0- CLIENT REPLY SKIP","0- PING","0- CLIENT REPLY ON","0= on","0: PING","0- CLIENT REPLY OFF","0- CLIENT INFO","0- CLIENT LIST","0- CLIENT ID","0- CLIENT KILL ID 999999","0- CLIENT TRACKING ON REDIRECT @1","0- CLIENT REPLY ON","0= on","0: CLIENT GETREDIR","",
+            "0: CLIENT TRACKING ON","0: GET k","0: GET j","0- CLIENT REPLY OFF","1: SET k 1","0- SET j 1","0- CLIENT REPLY ON","0= on","2: SUBSCRIBE c","2- CLIENT REPLY OFF","1: PUBLISH c one","2- PING","2- CLIENT REPLY ON","2= on","3- CLIENT REPLY OFF","3- MULTI","3- SET q 1","3- EXEC","3- CLIENT REPLY ON","3= on","1: GET q","",
+            "0- CLIENT REPLY OFF","0- BLPOP l 0","1: RPUSH l a b","1: LLEN l","0- CLIENT REPLY ON","0= on","0- CLIENT REPLY SKIP","0- BLPOP m 0","1: RPUSH m a","0- PING","0= pong","0: PING","0- MULTI","0- CLIENT REPLY OFF","0- PING","0- EXEC","0- PING","0- CLIENT REPLY ON","0= multi","0= queued","0= queued",
+            "",
+            "0: SET k 1","0: RPUSH l a","0s 3300","1: CLIENT NO-TOUCH ON","1: GET k","1: LRANGE l 0 -1","0: OBJECT IDLETIME k","0: OBJECT IDLETIME l","1: TOUCH k","0: OBJECT IDLETIME k","1: CLIENT INFO","1: CLIENT NO-TOUCH OFF","1: GET l","1: LLEN l","0: OBJECT IDLETIME l","1: CLIENT INFO",
+        ])?
+    }
+}
+
+const KEYS: [str; 6] = ["a","b","c","ab","bc","abc"]
+// A capital stands for a random word: K a key, V a value, D a database, C a client.
+const SHAPES: [str; 86] = ["SET K V","GET K","GET K","MGET K K","INCR K","APPEND K V","DEL K K","LPUSH K V V","RPOP K","LRANGE K 0 -1","HSET K V V","HGETALL K","HDEL K V","ZADD K 1 V","ZRANGE K 0 -1","SADD K V","SMEMBERS K","SUNIONSTORE K K K","SINTER K K",
+    "RENAME K K","TYPE K","EXISTS K K","EXPIRE K 100","EXPIRE K 0","EXPIRE K -1","PERSIST K","GETDEL K","COPY K K REPLACE","MSET K V K V","TTL K","STRLEN K","EVAL_RO 'return redis.pcall(\"get\",KEYS[1])' 1 K","EVAL 'redis.call(\"get\",KEYS[1]) return redis.call(\"set\",KEYS[2],\"s\")' 2 K K",
+    "MOVE K 1","SELECT D","SELECT 0","FLUSHDB","FLUSHALL","SWAPDB 0 1","DBSIZE","SORT K ALPHA STORE K","LMOVE K K LEFT RIGHT","XADD K 5-5 f V","XRANGE K - +","SETRANGE K 0 ''","UNLINK K","HINCRBY K V 1","OBJECT ENCODING K","XREAD COUNT 1 STREAMS K 0","GETEX K","MULTI","MULTI","EXEC","EXEC","EXEC",
+    "CLIENT TRACKING ON","CLIENT TRACKING ON","CLIENT TRACKING OFF","CLIENT TRACKING ON BCAST","CLIENT TRACKING ON BCAST PREFIX K PREFIX K","CLIENT TRACKING ON BCAST NOLOOP","CLIENT TRACKING ON NOLOOP","CLIENT TRACKING ON OPTIN","CLIENT TRACKING ON OPTOUT","CLIENT TRACKING ON OPTIN NOLOOP","CLIENT TRACKING ON REDIRECT C","CLIENT TRACKING ON BCAST REDIRECT C","CLIENT CACHING YES","CLIENT CACHING YES","CLIENT CACHING NO","CLIENT GETREDIR","CLIENT TRACKINGINFO",
+    "CLIENT TRACKING ON PREFIX a","CLIENT TRACKING ON OPTIN OPTOUT","CLIENT TRACKING ON BCAST OPTIN","CLIENT TRACKING ON REDIRECT 999999","CLIENT TRACKING ON REDIRECT @1 REDIRECT @2","CLIENT INFO","CLIENT NO-TOUCH ON","PING","NOSUCH","GET","RESET","HELLO 3","HELLO 3","HELLO 2"]
+fn random_line(mut r: std.rand.Rng) -> str {
+    let shape = bcache.compat.pick(mut r,SHAPES)
+    bcache.compat.filled(mut r,shape,|mut r: std.rand.Rng, w: str| -> str {
+        match w {
+            "K" => bcache.compat.pick(mut r,KEYS)
+            "V" => bcache.compat.pick(mut r,["1","2","x","y"])
+            "D" => bcache.compat.pick(mut r,["0","1"])
+            "C" => bcache.compat.pick(mut r,["@0","@1","@2","@3","@4","@5"])
+            _ => w.clone()
+        }
+    })
+}
+
+fn random_round(seed: u64, rounds: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+        let (ours,theirs) = p.ports
+        let rng = std.rand.seeded(seed)
+        let a = side(ours)?
+        let b = side(theirs)?
+        let _ = step(mut a,"5: SUBSCRIBE __redis__:invalidate")?
+        let _ = step(mut b,"5: SUBSCRIBE __redis__:invalidate")?
+        let messages = 0u64
+        let before = std.Vec.new<str>()
+        for r in 0..rounds {
+            let i = rng.below(CLIENTS-1)
+            let text = random_line(mut rng)
+            // Inside a transaction these would change what its other replies look like.
+            if a.busy[i] && (text == "RESET" || std.text.starts_with(text,"HELLO") || text == "CLIENT TRACKING OFF" || text == "CLIENT INFO") { text = "EXEC" }
+            let line = "${i}: ${text}"
+            let m = step(mut a,line)?
+            let n = step(mut b,line)?
+            p.compared += 1
+            if std.text.contains(m," | ") { messages = messages+1 }
+            before.push(line)
+            // Sets come in another order, so only what CLIENT answers is compared, and what was told.
+            let own = std.text.starts_with(text,"CLIENT")
+            let (m,n) = if own { (m,n) } else { (heard(m),heard(n)) }
+            if before.len() > 400 { let v = std.Vec.new<str>(); for k in before.len()-400..before.len() { v.push(before[k].clone()) }; before = v }
+            if m != n { p.differ.push("seed ${seed}, round ${r}: ${std.text.join(before," / ")}: ${bcache.client.short(m)} and not ${bcache.client.short(n)}"); std.os.write_stderr("DIFF ${std.text.join(before," / ")}\n  B ${m}\n  R ${n}\n"); break }
+        }
+        assert p.differ.len() > 0 || messages > rounds/20
+        leave(a); leave(b)
+    })?
+}
+fn heard(m: str) -> str { let p = std.text.split(m," | "); let v = std.Vec.new<str>(); for i in 1..p.len() { v.push(p[i].clone()) }; std.text.join(v," | ") }
+test "random commands of six clients that keep copies tell the same as in Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        random_round(seed,2500)?
+    }
+}
+
+test "copies are taken back when keys are evicted, forgotten, or changed by a leader" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=2mb BC_EVICTION=allkeys-lru",|port: u64| -> () {
+            let s = side(port)?
+            let _ = step(mut s,"0: CLIENT TRACKING ON")?
+            for i in 0u64..200 { let _ = bcache.client.ask(mut s.all[1],"SET k${i} 1")?; let _ = bcache.client.ask(mut s.all[0],"GET k${i}")? }
+            assert bcache.client.fill(mut s.all[1],60000)?
+            let told = std.Vec.new<str>()
+            bcache.client.send(s.all[0],b"PING\r\n")?
+            let _ = reply(mut s,0,mut told)?
+            let left = 0u64
+            for i in 0u64..200 { if bcache.client.ask(mut s.all[1],"EXISTS k${i}")? == ":1\r\n" { left = left+1 } }
+            bcache.client.send(s.all[0],b"PING\r\n")?
+            let _ = reply(mut s,0,mut told)?
+            assert "told of ${told.len()}, ${left} left" == "told of ${200-left}, ${left} left" && told.len() > 100
+            // No more keys are remembered than the setting allows.
+            let _ = step(mut s,"1: FLUSHALL")?
+            let _ = step(mut s,"1: CONFIG SET tracking-table-max-keys 10")?
+            let told = std.Vec.new<str>()
+            for i in 0u64..50 { bcache.client.send(s.all[0],bcache.client.frame("GET k${i}"))?; let _ = reply(mut s,0,mut told)? }
+            bcache.client.send(s.all[0],b"PING\r\n")?
+            let _ = reply(mut s,0,mut told)?
+            assert told.len() == 40
+            // A pause for everyone holds back reads too, and one for writes does not.
+            for (how,held) in [("WRITE",false),("ALL",true)] {
+                let from = std.sys.Clock.now()
+                let _ = bcache.client.ask(mut s.all[1],"CLIENT PAUSE 400 ${how}")?
+                let _ = bcache.client.ask(mut s.all[2],"GET k1")?
+                assert "${how} ${(std.sys.Clock.now()-from)/1000000 >= 390}" == "${how} ${held}"
+                let _ = bcache.client.ask(mut s.all[1],"CLIENT UNPAUSE")?
+            }
+            bcache.client.expect(mut s.all[1],[("SET p 1 PX 50","+OK\r\n")])?
+            let _ = bcache.client.ask(mut s.all[3],"CLIENT TRACKING ON")?
+            let _ = bcache.client.ask(mut s.all[3],"GET p")?
+            bcache.client.same("a key that lapsed",bcache.client.show(bcache.client.read(mut s.all[3])?.view_of()),">2\r\n$$10\r\ninvalidate\r\n*1\r\n$$1\r\np\r\n")
+            leave(s)
+        })?
+        bcache.client.served(|leader: u64| -> () {
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${leader}",|port: u64| -> () {
+                let c = bcache.client.connect(leader)?
+                let s = side(port)?
+                bcache.client.until(mut s.all[1],"INFO replication","master_link_status:up")?
+                for line in ["0: CLIENT TRACKING ON","2: CLIENT TRACKING ON BCAST NOLOOP","0: GET k"] { let _ = step(mut s,line)? }
+                // The news comes without being asked for.
+                bcache.client.expect(mut c,[("SET j 1","+OK\r\n")])?
+                bcache.client.same("SET at the leader",bcache.client.show(bcache.client.read(mut s.all[2])?.view_of()),">2\r\n$$10\r\ninvalidate\r\n*1\r\n$$1\r\nj\r\n")
+                bcache.client.expect(mut c,[("SET k 1","+OK\r\n"),("WAIT 1 5000",":1\r\n")])?
+                bcache.client.same("SET at the leader",step(mut s,"1: GET k")?,"$$1\r\n1\r\n | 0: push k | 2: push k")
+                // Collections that are there already, by commands that change a part of them.
+                for (made,read,change,k) in [("HSET h f 1","HGETALL h","HSET h f 2","h"),("RPUSH l a b c","LRANGE l 0 -1","RPUSH l d","l"),("RPUSH m a b c","LLEN m","LMOVE m n LEFT LEFT","m"),("ZADD z 1 a 2 b","ZCARD z","ZPOPMIN z","z"),("XADD x 1-1 f v","XLEN x","XADD x 2-1 f v","x"),("XADD y 1-1 f v","XLEN y","XDEL y 1-1","y"),("SADD t a b c","SCARD t","SPOP t","t"),("HSET i f 1","HLEN i","HPEXPIRE i 100000 FIELDS 1 f","i"),("ARSET r 0 a","ARCOUNT r","ARSET r 1 b","r"),("VADD v VALUES 1 1 e","VCARD v","VADD v VALUES 1 1 g","v")] {
+                    let _ = bcache.client.ask(mut c,made)?
+                    bcache.client.expect(mut c,[("WAIT 1 5000",":1\r\n")])?
+                    let _ = step(mut s,"0: ${read}")?
+                    let _ = bcache.client.ask(mut c,change)?
+                    bcache.client.expect(mut c,[("WAIT 1 5000",":1\r\n")])?
+                    let told = step(mut s,"1: PING")?
+                    bcache.client.same("${change} at the leader",if std.text.contains(told,"0: push ${k}") && std.text.contains(told,"2: push") { "told" } else { told },"told")
+                }
+                let _ = step(mut s,"0: GET k")?
+                bcache.client.expect(mut c,[("FLUSHALL","+OK\r\n"),("WAIT 1 5000",":1\r\n")])?
+                bcache.client.same("FLUSHALL at the leader",step(mut s,"1: GET k")?,"_\r\n | 0: push all | 2: push all")
+                bcache.client.close(c); leave(s)
+            })?
+        })?
+    }
+}
+
+test "a script neither makes its client deaf nor sends its news to another" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let other = bcache.client.connect(port)?
+            // No PING here: it would put right what a script left wrong.
+            for word in ["\"time\"","\"ping\"","\"select\",0","\"swapdb\",1,2","\"dbsize\"","\"publish\",\"n\",\"m\""] {
+                let c = bcache.client.connect(port)?
+                for line in ["HELLO 3","CLIENT TRACKING ON","EVAL 'redis.call(${word}) return 1' 0","GET d"] { let _ = bcache.client.ask(mut c,line)? }
+                bcache.client.expect(mut other,[("SET d 1","+OK\r\n")])?
+                bcache.client.send(c,bcache.client.frame("GET none"))?
+                bcache.client.same("after ${word}",bcache.client.show(bcache.client.read(mut c)?.view_of()),">2\r\n$$10\r\ninvalidate\r\n*1\r\n$$1\r\nd\r\n")
+                bcache.client.close(c)
+            }
+            bcache.client.expect(mut other,[("CONFIG SET busy-reply-threshold 20","+OK\r\n")])?
+            let c = bcache.client.connect(port)?
+            let b = bcache.client.connect(port)?
+            for line in ["HELLO 3","CLIENT TRACKING ON"] { let _ = bcache.client.ask(mut c,line)?; let _ = bcache.client.ask(mut b,line)? }
+            for i in 0u64..5 {
+                let _ = bcache.client.ask(mut c,"GET k")?
+                bcache.client.send(c,bcache.client.frame("EVAL 'for i=1,30000000 do end redis.call(\"set\",\"k\",${i}) return 7' 0"))?
+                std.sys.Clock.sleep(std.time.millis(40))
+                bcache.client.send(b,bcache.client.frame("GET other"))?
+                bcache.client.same("the script",bcache.client.show(bcache.client.read(mut c)?.view_of()),":7\r\n")
+                let answer = bcache.client.show(bcache.client.read(mut b)?.view_of())
+                assert "${i} ${answer}" == "${i} _\r\n" || std.text.starts_with(answer,"-BUSY")
+                bcache.client.same("its own change",bcache.client.show(bcache.client.read(mut c)?.view_of()),">2\r\n$$10\r\ninvalidate\r\n*1\r\n$$1\r\nk\r\n")
+                bcache.client.same("the other",bcache.client.ask(mut b,"GET other")?,"_\r\n")
+            }
+            for x in [other,c,b] { bcache.client.close(x) }
+        })?
+    }
+}
+
+test "flush notifications follow the redirect in effect at EXEC completion" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        scenes([
+            "0: CLIENT TRACKING ON REDIRECT @1", "0: MULTI", "0: FLUSHALL",
+            "0: CLIENT TRACKING ON REDIRECT @2", "0: FLUSHDB", "0: EXEC", "",
+            "5: SUBSCRIBE __redis__:invalidate", "0: CLIENT TRACKING ON REDIRECT @5",
+            "0: MULTI", "0: FLUSHDB", "0: CLIENT TRACKING ON", "0: EXEC", "",
+            "0: CLIENT TRACKING ON REDIRECT @1", "0: MULTI", "0: FLUSHALL",
+            "0: CLIENT TRACKING OFF", "0: CLIENT TRACKING ON REDIRECT @2", "0: EXEC"
+        ])?
+    }
+}

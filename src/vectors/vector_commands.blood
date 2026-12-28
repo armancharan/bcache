@@ -1,0 +1,750 @@
+namespace bcache;
+
+// The commands on vector sets.
+
+priv const V_ERROR: str = "-ERR invalid vector specification\r\n"
+priv const V_COUNT: u64 = 10 // answers, unless VSIM says how many
+priv const V_SEARCH: u64 = 100 // candidates looked at to answer
+priv const V_BUILD: u64 = 200 // and to place a new element
+priv const V_MATRIX: u64 = 134217728 // the most numbers in the matrix of REDUCE
+
+/// The name by which VINFO and VEMB tell a kind.
+priv fn quant_name(quant: Quant) -> str {
+    match quant {
+        .Float => "f32",
+        .Byte => "int8",
+        .Bit => "bin",
+    }
+}
+
+/// The VADD option that asks for a kind.
+priv fn quant_option(quant: Quant) -> str {
+    match quant {
+        .Float => "NOQUANT",
+        .Byte => "Q8",
+        .Bit => "BIN",
+    }
+}
+priv fn yes_no(mut out: std.bytes.Bytes, proto: u64, x: bool) { out.push_str(if proto == 3 { if x { "#t\r\n" } else { "#f\r\n" } } else if x { ":1\r\n" } else { ":0\r\n" }) }
+priv fn vectors_changed(mut s: Keyspace, h: At<VectorSets>, before: u64) {
+    s.edits += 1
+    s.vectors[h.at].edits=s.edits
+    reweigh(mut s,before,s.vectors[h.at].bytes)
+}
+priv fn copy_vectors(mut s: Keyspace, from: At<VectorSets>, to: At<VectorSets>) {
+    let t=s.vectors[from.at].clone()
+    hold_vectors(mut s,to,move t)
+}
+// Puts a whole set in the place of an empty one.
+priv fn hold_vectors(mut s: Keyspace, to: At<VectorSets>, move t: VectorSet) {
+    t.bytes=vectors_bytes(t)
+    s.vector_sets += 1
+    t.uid=s.vector_sets
+    end_searches(mut s,to)
+    let before=s.vectors[to.at].bytes
+    s.vectors[to.at]=move t
+    vectors_changed(mut s,to,before)
+}
+// A layer for a new element: each layer has a fraction of the one below.
+priv fn some_level(mut s: Keyspace, links: u64) -> u64 {
+    let part=if links < 32 { links } else { 32 }
+    let level=0u64
+    while level < V_LEVELS && dice(mut s,part) == 0 { level += 1 }
+    level
+}
+
+// A vector among the words of a command, from word `at` on, and how many words it takes: 0 when it is wrong.
+priv struct VectorArg { v: std.Vec<f32>, words: u64, reduce: u64 }
+priv fn vector_arg(d: [u8], a: std.Vec<u64>, n: u64, at: u64, reduces: bool) -> VectorArg {
+    let no=VectorArg { v: std.Vec.new<f32>(), words: 0, reduce: 0 }
+    let i=at
+    let reduce=0u64
+    if reduces && n > at+2 && eq(arg(d,a,at),"reduce") {
+        let .Some(x) = int(arg(d,a,at+1)) else { return no }
+        if x <= 0 { return no }
+        reduce=x.to_u64()
+        i += 2
+    }
+    if i+1 >= n { return no }
+    let v=std.Vec.new<f32>()
+    if eq(arg(d,a,i),"fp32") {
+        let raw=arg(d,a,i+1)
+        if raw.len()%4 != 0 || raw.len() == 0 || raw.len()/4 > V_DIMS { return no }
+        for j in 0..raw.len()/4 { v.push(std.f32.from_bits(std.bytes.load_u32_le(raw,j*4))) }
+        i += 2
+    } else if eq(arg(d,a,i),"values") {
+        let .Some(x) = int(arg(d,a,i+1)) else { return no }
+        if x < 1 || x > V_DIMS.to_i64() || n < i+2+x.to_u64() { return no }
+        for j in 0..x.to_u64() { let .Some(y) = float(arg(d,a,i+2+j)) else { return no }; v.push(y.to_f32()) }
+        i=i+2+x.to_u64()
+    } else { return no }
+    if reduce > v.len() { return no }
+    VectorArg { v: move v, words: i-at, reduce }
+}
+priv fn dims_differ(mut out: std.bytes.Bytes, got: u64, has: u64) { out.push_str("-ERR Vector dimension mismatch - got ${got} but set has ${has}\r\n") }
+
+/// VADD options after the element name. The attribute index points into the request.
+priv struct AddOptions { quant: Quant, links: u64, effort: u64, note: Option<u64> }
+
+/// Reads VADD options in command order, preserving the first error.
+priv fn add_options(d: [u8], a: std.Vec<u64>, n: u64, first: u64, mut out: std.bytes.Bytes) -> Option<AddOptions> {
+    let options = AddOptions { quant: .Byte, links: 16, effort: V_BUILD, note: .None }
+    let j = first
+    while j < n {
+        let word = arg(d, a, j)
+        if eq(word, "cas") {}
+        else if eq(word, "ef") && j + 1 < n {
+            j += 1
+            match int(arg(d, a, j)) {
+                .Some(x) if x > 0 && x <= 1000000 => { options.effort = x.to_u64() },
+                _ => { out.push_str("-ERR invalid EF\r\n"); return .None },
+            }
+        } else if eq(word, "m") && j + 1 < n {
+            j += 1
+            match int(arg(d, a, j)) {
+                .Some(x) if x >= 4 && x <= 4096 => { options.links = x.to_u64() },
+                _ => { out.push_str("-ERR invalid M\r\n"); return .None },
+            }
+        } else if eq(word, "setattr") && j + 1 < n {
+            j += 1
+            options.note = .Some(j)
+        } else if eq(word, "noquant") { options.quant = .Float }
+        else if eq(word, "bin") { options.quant = .Bit }
+        else if eq(word, "q8") { options.quant = .Byte }
+        else { out.push_str("-ERR invalid option after element\r\n"); return .None }
+        j += 1
+    }
+    .Some(options)
+}
+
+/// Checks an existing set before projecting or coding the vector.
+priv fn vector_add_refused(t: VectorSet, options: AddOptions, dim: u64, reduce: u64, projected: bool, mut out: std.bytes.Bytes) -> bool {
+    if t.quant != options.quant { out.push_str("-ERR asked quantization mismatch with existing vector set\r\n"); return true }
+    if t.links != options.links { out.push_str("-ERR asked M value mismatch with existing vector set\r\n"); return true }
+    if projected { return false }
+    if (t.input == 0 && t.dim != dim) || (t.input != 0 && t.dim != reduce) {
+        dims_differ(mut out, dim, t.dim)
+        return true
+    }
+    if reduce != 0 && t.input == 0 { out.push_str("-ERR cannot add projection to existing set without projection\r\n"); return true }
+    if t.input != 0 && dim != t.input {
+        out.push_str("-ERR Input dimension mismatch for projection - got ${dim} but projection expects ${t.input}\r\n")
+        return true
+    }
+    false
+}
+
+/// Installs the coded vector and reports whether its name was new.
+priv fn put_element(mut s: Keyspace, h: At<VectorSets>, name: [u8], note: [u8], options: AddOptions, value: Coded) -> bool {
+    end_searches(mut s, h)
+    let before = s.vectors[h.at].bytes
+    let had = element_of(s.vectors[h.at], name)
+    let noted = options.note is .Some(_)
+    let level = some_level(mut s, options.links)
+    if had == NONE { add_vector(mut s.vectors[h.at], name, note, noted, value, level, options.effort) }
+    else {
+        let old = if noted { owned(note) } else { s.vectors[h.at].nodes[had].note.clone() }
+        let keeps = if noted { note.len() > 0 } else { s.vectors[h.at].nodes[had].noted }
+        remove_vector(mut s.vectors[h.at], had)
+        add_vector(mut s.vectors[h.at], name, old, keeps, value, level, options.effort)
+    }
+    vectors_changed(mut s, h, before)
+    had == NONE
+}
+
+priv fn vector_add(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let given = vector_arg(d, a, n, 2, true)
+    if given.words == 0 { out.push_str(V_ERROR); return }
+    let at = 2 + given.words
+    if at >= n { wrong_count(mut out, "vadd"); return }
+    let .Some(options) = add_options(d, a, n, at + 1, mut out) else { return }
+    let k = key(d, a, 1)
+    let .Some(h) = open<VectorSets>(mut s.k, k, now, mut out) else { return }
+    let v = given.v.clone()
+    let dim = v.len()
+    if !lacks(h) {
+        let t = s.k.vectors[h.at]
+        // A replay or a leader may supply a vector already in the stored dimensions.
+        let projected = (s.k.applying || now == 0) && t.input != 0 && given.reduce == 0 && dim == t.dim
+        if vector_add_refused(t, options, dim, given.reduce, projected, mut out) { return }
+        if !projected && t.input != 0 { v = shortened(t, v) }
+    } else {
+        if name_too_long(k, mut out) { return }
+        if given.reduce * dim > V_MATRIX { out.push_str("-ERR REDUCE takes at most 134217728 numbers in both dimensions together\r\n"); return }
+    }
+    let fresh = new_vectors(options.quant, if given.reduce == 0 { dim } else { given.reduce }, options.links)
+    if lacks(h) && given.reduce != 0 { fresh.input = dim; v = shortened(fresh, v) }
+    let .Some(value) = coded(options.quant, v) else { out.push_str(V_ERROR); return }
+    if lacks(h) { h = make<VectorSets>(mut s.k, k, now); hold_vectors(mut s.k, h, move fresh) }
+    let note = if options.note is .Some(j) { arg(d, a, j) } else { d[0..0] }
+    let added = put_element(mut s.k, h, arg(d, a, at), note, options, value)
+    yes_no(mut out, s.client.proto, added)
+}
+// The name and the kind of a value share 32 bits (see table.blood), which leaves 8 bytes less for the names of this kind.
+priv const V_NAME: u64 = 536870905
+priv fn name_too_long(k: [u8], mut out: std.bytes.Bytes) -> bool { too_long_for("a vector set",k,mut out) }
+priv fn too_long_for(what: str, k: [u8], mut out: std.bytes.Bytes) -> bool {
+    if k.len() < V_NAME { return false }
+    say_fault(mut out,"the name is too long for $what")
+    true
+}
+
+priv fn vector_change(name: str, d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k=key(d,a,1)
+    let .Some(h) = open<VectorSets>(mut s.k,k,now,mut out) else { return }
+    let at=if lacks(h) { NONE } else { element_of(s.k.vectors[h.at],arg(d,a,2)) }
+    yes_no(mut out,s.client.proto,at != NONE)
+    if at == NONE { return }
+    end_searches(mut s.k,h)
+    let before=s.k.vectors[h.at].bytes
+    if name == "vrem" { remove_vector(mut s.k.vectors[h.at],at) } else { let note=arg(d,a,3); set_note(mut s.k.vectors[h.at],at,note,note.len() > 0) }
+    vectors_changed(mut s.k,h,before)
+    if s.k.vectors[h.at].nodes.len() == 0 { drop(mut s.k,k) }
+}
+
+/// Returns the query vector in the set's dimensions and the position of the first option.
+priv fn query_vector(t: VectorSet, d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) -> Option<(std.Vec<f32>, u64)> {
+    if eq(arg(d, a, 2), "ele") {
+        let at = element_of(t, arg(d, a, 3))
+        if at == NONE { out.push_str("-ERR element not found in set\r\n"); return .None }
+        return .Some((vector_of(t, at), 4))
+    }
+    let given = vector_arg(d, a, n, 2, false)
+    if given.words == 0 { out.push_str(V_ERROR); return .None }
+    let v = given.v.clone()
+    if t.input != 0 && v.len() != t.dim {
+        if v.len() != t.input {
+            out.push_str("-ERR Input dimension mismatch for projection - got ${v.len()} but projection expects ${t.input}\r\n")
+            return .None
+        }
+        v = shortened(t, v)
+    }
+    if v.len() != t.dim { dims_differ(mut out, v.len(), t.dim); return .None }
+    .Some((move v, 2 + given.words))
+}
+
+priv struct SimOptions {
+    scores: bool, notes: bool, all: bool, alone: bool,
+    most: u64, effort: u64, looks: Option<u64>, within: f64, filter: Option<Filter>,
+}
+
+/// Reads VSIM options, including validation of each filter as it appears.
+priv fn sim_options(d: [u8], a: std.Vec<u64>, n: u64, first: u64, mut out: std.bytes.Bytes) -> Option<SimOptions> {
+    let options = SimOptions {
+        scores: false, notes: false, all: false, alone: false,
+        most: V_COUNT, effort: V_SEARCH, looks: .None, within: 2.0, filter: .None,
+    }
+    let j = first
+    while j < n {
+        let word = arg(d, a, j)
+        j += 1
+        if eq(word, "withscores") { options.scores = true; continue }
+        if eq(word, "withattribs") { options.notes = true; continue }
+        if eq(word, "truth") { options.all = true; continue }
+        if eq(word, "nothread") { options.alone = true; continue }
+        if j == n { out.push_str("-ERR syntax error in VSIM command\r\n"); return .None }
+        let value = arg(d, a, j)
+        j += 1
+        if eq(word, "count") {
+            match int(value) {
+                .Some(x) if x > 0 => { options.most = x.to_u64() },
+                _ => { out.push_str("-ERR invalid COUNT\r\n"); return .None },
+            }
+        } else if eq(word, "epsilon") {
+            match float(value) {
+                .Some(x) if x > 0.0 => { options.within = x },
+                _ => { out.push_str("-ERR invalid EPSILON\r\n"); return .None },
+            }
+        } else if eq(word, "ef") {
+            match int(value) {
+                .Some(x) if x > 0 && x <= 1000000 => { options.effort = x.to_u64() },
+                _ => { out.push_str("-ERR invalid EF\r\n"); return .None },
+            }
+        } else if eq(word, "filter-ef") {
+            match int(value) {
+                .Some(x) if x > 0 => { options.looks = .Some(x.to_u64()) },
+                _ => { out.push_str("-ERR invalid FILTER-EF\r\n"); return .None },
+            }
+        } else if eq(word, "filter") {
+            try { options.filter = .Some(read_filter(value)?) } catch {
+                BadFilter { at } => {
+                    out.push_str("-ERR syntax error in FILTER expression near: ")
+                    quote(mut out, value[at..value.len()], NONE)
+                    out.push_str("\r\n")
+                    return .None
+                }
+            }
+        } else { out.push_str("-ERR syntax error in VSIM command\r\n"); return .None }
+    }
+    .Some(move options)
+}
+
+priv fn vector_near(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(h) = open<VectorSets>(mut s.k, key(d, a, 1), now, mut out) else { return }
+    if lacks(h) { array(mut out, 0); return }
+    let t = s.k.vectors[h.at]
+    let proto = s.client.proto
+    let .Some((v, first)) = query_vector(t, d, a, n, mut out) else { return }
+    let .Some(options) = sim_options(d, a, n, first, mut out) else { return }
+    let SimOptions { scores, notes, all, alone, most, effort: requested_effort, looks: requested_looks, within, filter } = move options
+    let effort = requested_effort
+    let looks = requested_looks ?? (if most < 1000000000000 { most * 100 } else { NONE })
+    if most > effort { effort = most }
+    if effort > t.nodes.len() { effort = t.nodes.len() }
+    let .Some(q) = coded(t.quant, v) else { out.push_str(V_ERROR); return }
+    let filtered = filter is .Some(_)
+    let x = Search {
+        h, id: s.client.id, done: false, out: std.bytes.Bytes.new(), filter: move filter,
+        most, within: within.to_f32(), scores, notes, proto, look: look_at_all(q, effort),
+    }
+    if !all && t.nodes.len() > 0 {
+        let from = std.Vec.new<Near>()
+        from.push(descend(t, q, 0))
+        x.look = look_around(t, q, from, effort, 0, if filtered { looks } else { NONE }, |y: u32| -> bool { passes(t, x, y) })
+    }
+    // Most answers are there after the first share of work. A longer search goes on between other commands, unless it may not wait.
+    if search_more(mut x, t, if alone { NONE } else { share_of(t, filtered) }) || !wait_for(mut s, .Server, false, 1, 0, 0, now) {
+        let _ = search_more(mut x, s.k.vectors[h.at], NONE)
+        out.push_bytes(x.out.view_of())
+        return
+    }
+    s.k.searches.push(move x)
+}
+
+// ---- searches that take long
+//
+// Such a search does its work in shares between the commands of other clients, while its own client waits. It reads the set as
+// it was when the command came: whatever changes the set or takes it away lets the search end first.
+
+// id: the client that waits. out: the reply, once done. within: the largest distance that is shown.
+priv struct Search {
+    h: At<VectorSets>, id: u64, done: bool, out: std.bytes.Bytes,
+    look: Look, filter: Option<Filter>, most: u64, within: f32, scores: bool, notes: bool, proto: u64,
+}
+priv const V_SHARE: u64 = 4000000 // bytes of vectors looked at in one share, which takes about a millisecond
+priv fn share_of(t: VectorSet, filtered: bool) -> u64 { V_SHARE/(vector_size(t.quant,t.dim)+(if filtered { 4096 } else { 512 }))+1 }
+/// A candidate without attributes cannot satisfy a filter.
+priv fn passes(t: VectorSet, x: Search, y: u32) -> bool {
+    let .Some(filter) = x.filter else { return true }
+    let at = y.to_u64()
+    t.nodes[at].noted && meets(filter, t.nodes[at].note)
+}
+// Goes on with a search for about so many comparisons, and writes the reply when it ends.
+priv fn search_more(mut x: Search, t: VectorSet, work: u64) -> bool {
+    if x.done { return true }
+    let look=look_at_all(x.look.q,0)
+    std.mem.swap(mut look,mut x.look)
+    let ended=look_on(mut look,t,work,|y: u32| -> bool { passes(t,x,y) })
+    if !ended { std.mem.swap(mut look,mut x.look); return false }
+    x.done=true
+    let found=looked_out(mut look)
+    let total=0u64
+    while total < found.len() && total < x.most && !(found[total].gap/2.0 > x.within) { total += 1 }
+    if x.proto == 3 && (x.scores || x.notes) { pairs(mut x.out,x.proto,total) } else { array(mut x.out,total*(1+(if x.scores { 1 } else { 0 })+(if x.notes { 1 } else { 0 }))) }
+    for i in 0..total {
+        let y=t.nodes[found[i].at.to_u64()]
+        bulk(mut x.out,y.name)
+        if x.proto == 3 && x.scores && x.notes { array(mut x.out,2) }
+        if x.scores { score(mut x.out,x.proto,1.0-found[i].gap.to_f64()/2.0) }
+        if x.notes { if y.noted { bulk(mut x.out,y.note) } else { nil(mut x.out,x.proto) } }
+    }
+    true
+}
+// Called before a set changes or goes: what still searches it ends now.
+priv fn end_searches(mut s: Keyspace, h: At<VectorSets>) {
+    if s.searches.len() == 0 { return }
+    let all=std.mem.replace(mut s.searches,std.Vec.new<Search>())
+    for i in 0..all.len() { if all[i].h == h { let _ = search_more(mut all[i],s.vectors[h.at],NONE) } }
+    s.searches=move all
+}
+// Between commands: a share of the search whose turn it is, and the replies of those that ended. A search whose client has gone goes too.
+priv fn search_on(mut s: State) {
+    if s.k.searches.len() == 0 { return }
+    let all=std.mem.replace(mut s.k.searches,std.Vec.new<Search>())
+    let .Some(x) = all.try_remove(0) else { return }
+    let at=NONE
+    for w in 0..s.b.waits.len() { if s.b.waits[w].id == x.id && waits_without_keys(s.b.waits[w].reason) { at=w } }
+    if at != NONE {
+        let h=x.h
+        if search_more(mut x,s.k.vectors[h.at],share_of(s.k.vectors[h.at],x.filter is .Some(_))) { answer_wait(mut s,at,false,move x.out) } else { all.push(move x) }
+    }
+    s.k.searches=move all
+}
+
+// Where a range of VRANGE starts or ends. low and high denote the unbounded ends.
+@derive(Copy)
+priv struct NameEnd { inside: bool, low: bool, high: bool, bad: bool }
+priv fn name_end(v: [u8]) -> NameEnd {
+    let one=v.len() == 1
+    let low=one && v[0] == 45
+    let high=one && v[0] == 43
+    NameEnd { inside: v.len() > 0 && v[0] == 91, low, high, bad: !low && !high && (v.len() < 2 || (v[0] != 91 && v[0] != 40)) }
+}
+priv fn vector_range(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let most=NONE
+    if n == 5 {
+        let .Some(x) = int(arg(d,a,4)) else { out.push_str("-ERR invalid COUNT value\r\n"); return }
+        if x >= 0 { most=x.to_u64() }
+    }
+    let x=name_end(arg(d,a,2))
+    let y=name_end(arg(d,a,3))
+    if x.bad { out.push_str("-ERR invalid start range format\r\n"); return }
+    if y.bad { out.push_str("-ERR invalid end range format\r\n"); return }
+    if x.high || y.low { out.push_str("-ERR '-' can only be used as first argument, '+' only as second\r\n"); return }
+    let .Some(h) = open<VectorSets>(mut s.k,key(d,a,1),now,mut out) else { return }
+    if lacks(h) { array(mut out,0); return }
+    let t=s.k.vectors[h.at]
+    let first=NameSpot { page: 0, at: 0, found: false }
+    if !x.low { let v=arg(d,a,2); first=find_name(t,v[1..v.len()]); if first.found && !x.inside { first.at += 1 } }
+    let last=arg(d,a,3)
+    let inner=std.bytes.Bytes.new()
+    let total=0u64
+    let on=true
+    let from=first.at
+    for p in first.page..t.order.len() {
+        if !on { break }
+        for i in from..t.order[p].len() {
+            if total >= most { on=false; break }
+            let name: [u8] = t.nodes[t.order[p][i].to_u64()].name
+            if !y.high {
+                let way=std.bytes.cmp(name,last[1..last.len()])
+                if way == .Greater || (way == .Equal && !y.inside) { on=false; break }
+            }
+            bulk(mut inner,name)
+            total += 1
+        }
+        from=0
+    }
+    array(mut out,total)
+    out.push_bytes(inner.view_of())
+}
+
+priv fn vector_random(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let many=n == 3
+    let most=1i64
+    if n > 3 { wrong_count(mut out, "vrandmember"); return }
+    if many {
+        let .Some(x) = int(arg(d,a,2)) else { out.push_str("-ERR COUNT value is not an integer\r\n"); return }
+        most=x
+        if most == 0 { array(mut out,0); return }
+        if most < -9223372036854775807 { out.push_str("-ERR COUNT value is out of range\r\n"); return }
+    }
+    let .Some(h) = open<VectorSets>(mut s.k,key(d,a,1),now,mut out) else { return }
+    if lacks(h) { if many { array(mut out,0) } else { nil(mut out,s.client.proto) }; return }
+    let len=s.k.vectors[h.at].nodes.len()
+    if !many { let i=dice(mut s.k,len); bulk(mut out,s.k.vectors[h.at].nodes[i].name); return }
+    let mark=out.len()
+    let chosen=if most < 0 { std.Vec.new<u64>() } else { picks(mut s.k,len,most.to_u64()) }
+    let total=if most < 0 { (0-most).to_u64() } else { chosen.len() }
+    array(mut out,total)
+    for j in 0..total {
+        let i=if most < 0 { dice(mut s.k,len) } else { chosen[j] }
+        bulk(mut out,s.k.vectors[h.at].nodes[i].name)
+        if huge(mut out,mark) { return }
+    }
+}
+
+priv fn vector_read(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let proto=s.client.proto
+    let option=n > 3
+    if name == "vemb" { for j in 3..n { if !eq(arg(d,a,j),"raw") { out.push_str("-ERR invalid option\r\n"); return } } }
+    if name == "vlinks" && (n > 4 || (option && !eq(arg(d,a,3),"withscores"))) { wrong_count(mut out, "vlinks"); return }
+    let .Some(h) = open<VectorSets>(mut s.k,key(d,a,1),now,mut out) else { return }
+    if lacks(h) {
+        match name {
+            "vcard" => count(mut out,0),
+            "vdim" => out.push_str("-ERR key does not exist\r\n"),
+            "vismember" => yes_no(mut out,proto,false),
+            "vinfo" => out.push_str(if proto == 3 { "_\r\n" } else { "*-1\r\n" }),
+            _ => nil(mut out,proto),
+        }
+        return
+    }
+    let t=s.k.vectors[h.at]
+    match name {
+        "vcard" => { count(mut out,t.nodes.len()); return }
+        "vdim" => { count(mut out,t.dim); return }
+        "vinfo" => {
+            pairs(mut out,proto,9)
+            out.push_str("+quant-type\r\n+${quant_name(t.quant)}\r\n+hnsw-m\r\n:${t.links}\r\n+vector-dim\r\n:${t.dim}\r\n+projection-input-dim\r\n:${t.input}\r\n+size\r\n:${t.nodes.len()}\r\n")
+            out.push_str("+max-level\r\n:${t.top}\r\n+attributes-count\r\n:${t.noted}\r\n+vset-uid\r\n:${t.uid}\r\n+hnsw-max-node-uid\r\n:${t.last}\r\n")
+            return
+        }
+        _ => {}
+    }
+    let at=element_of(t,arg(d,a,2))
+    if name == "vismember" { yes_no(mut out,proto,at != NONE); return }
+    if at == NONE { nil(mut out,proto); return }
+    let x=t.nodes[at]
+    if name == "vgetattr" { if x.noted { bulk(mut out,x.note) } else { nil(mut out,proto) } }
+    else if name == "vlinks" {
+        array(mut out,x.far.len()+1)
+        let l=x.far.len()
+        loop {
+            let all=node_links(t,at.to_u32(),l)
+            if option { pairs(mut out,proto,all.len()) } else { array(mut out,all.len()) }
+            for y in all {
+                bulk(mut out,t.nodes[y.to_u64()].name)
+                if option { score(mut out,proto,(1.0-gap_in(t,at.to_u32(),y).to_f64()/2.0).to_f32().to_f64()) }
+            }
+            if l == 0 { return }
+            l -= 1
+        }
+    } else if option {
+        array(mut out,if t.quant is .Byte { 4 } else { 3 })
+        out.push_str("+${quant_name(t.quant)}\r\n")
+        bulk(mut out,stored(t,at))
+        score(mut out,proto,x.length.to_f64())
+        if t.quant is .Byte { score(mut out,proto,x.range.to_f64()) }
+    } else {
+        let v=vector_of(t,at)
+        array(mut out,v.len())
+        for y in v { score(mut out,proto,y.to_f64()) }
+    }
+}
+// The bytes of an element's vector, as Redis has them.
+priv fn stored(t: VectorSet, at: u64) -> [u8] from { t } { let from=(at&((1<<t.bits)-1))*t.stride; t.pages[at>>t.bits][from..from+vector_size(t.quant,t.dim)] }
+
+// ---- snapshots
+
+// The number by which Redis knows data of vector sets: a name of nine letters, six bits each, and a version.
+priv fn vectors_id() -> u64 {
+    let n=0u64
+    let raw: [u8] = "vectorset"
+    for c in raw { n=n<<6|(c.to_u64()-97+26) }
+    n<<10
+}
+priv fn put_part(mut out: std.bytes.Bytes, x: u64) { put_len(mut out,2); put_len(mut out,x) }
+priv fn put_words(mut out: std.bytes.Bytes, v: [u8]) { put_len(mut out,5); put_text(mut out,v) }
+// One set, up to its element number `end`.
+priv fn put_vectors(mut out: std.bytes.Bytes, t: VectorSet, end: u64) {
+    put_len(mut out,vectors_id())
+    put_part(mut out,t.dim)
+    put_part(mut out,end)
+    put_part(mut out,quant_code(t.quant)|t.links<<8)
+    put_part(mut out,(if t.input != 0 { 1 } else { 0 })+(if t.noted > 0 { 2 } else { 0 }))
+    if t.input != 0 {
+        put_part(mut out,t.input)
+        if t.matrix.len() > 0 { put_words(mut out,t.matrix) } else {
+            put_len(mut out,5)
+            put_len(mut out,t.input*t.dim*4)
+            let scale: f32 = (1.0/std.f64.sqrt(t.input.to_f64())).to_f32()
+            for i in 0..t.dim { for j in 0..t.input { out.push_u32_le(std.f32.to_bits(matrix_at(t,scale,i,j))) } }
+        }
+    }
+    for at in 0..end {
+        let x=t.nodes[at]
+        put_words(mut out,x.name)
+        if t.noted > 0 { put_words(mut out,if x.noted { x.note[0..x.note.len()] } else { x.note[0..0] }) }
+        put_words(mut out,stored(t,at))
+        let whole=end == t.nodes.len()
+        let total=3u64
+        for l in 0..x.far.len()+1 { total=total+2+(if whole { node_links(t,at.to_u32(),l).len() } else { 0 }) }
+        put_part(mut out,total)
+        put_part(mut out,x.id)
+        put_part(mut out,x.far.len())
+        for l in 0..x.far.len()+1 {
+            let all=node_links(t,at.to_u32(),l)
+            let n=if whole { all.len() } else { 0 }
+            let room=room_for_links(t,l)
+            put_part(mut out,n)
+            put_part(mut out,if n > room { n } else { room })
+            if whole { for y in all { put_part(mut out,t.nodes[y.to_u64()].id) } }
+        }
+        put_part(mut out,std.f32.to_bits(x.range).to_u64()<<32|std.f32.to_bits(x.length).to_u64())
+    }
+    put_len(mut out,0)
+}
+priv fn part_of(d: [u8], mut c: Cur) -> u64 { if len_of(d,mut c) != 2 { spoiled(mut c); return 0 }; len_of(d,mut c) }
+priv fn words_of(d: [u8], mut c: Cur) -> std.Vec<u8> { if len_of(d,mut c) != 5 { spoiled(mut c); return std.Vec.new<u8>() }; text_of(d,mut c) }
+// Reads a set, and refuses one whose links do not hold: each must lead to another element of that layer, once, and back.
+/// Reads a projection and keeps its coefficients only if they differ from the standard matrix.
+priv fn read_matrix(d: [u8], mut c: Cur, mut t: VectorSet) {
+    t.input = part_of(d, mut c)
+    let matrix = words_of(d, mut c)
+    if stopped(c) { return }
+    if t.input < t.dim || t.input > V_DIMS || t.input * t.dim > V_MATRIX || matrix.len() != t.input * t.dim * 4 {
+        spoiled(mut c)
+        return
+    }
+    let usual = true
+    let scale: f32 = (1.0 / std.f64.sqrt(t.input.to_f64())).to_f32()
+    for i in 0..t.dim {
+        if !usual { break }
+        for j in 0..t.input {
+            if std.bytes.load_u32_le(matrix, (i * t.input + j) * 4) != std.f32.to_bits(matrix_at(t, scale, i, j)) {
+                usual = false
+                break
+            }
+        }
+    }
+    if !usual { t.matrix = move matrix }
+}
+
+/// Reads one node and retains its sorted link IDs for validation after every node has been read.
+priv fn read_vector_node(d: [u8], mut c: Cur, mut t: VectorSet, flags: u64, size: u64, mut ids: std.Vec<(u64, u32)>, mut ties: std.Vec<std.Vec<std.Vec<u64>>>) {
+    let name = words_of(d, mut c)
+    let note = if flags & 2 == 2 { words_of(d, mut c) } else { std.Vec.new<u8>() }
+    let data = words_of(d, mut c)
+    let left = part_of(d, mut c)
+    let id = part_of(d, mut c)
+    let level = part_of(d, mut c)
+    if stopped(c) || data.len() != size || level >> 24 & 255 > 1 || level & 255 > V_LEVELS { spoiled(mut c); return }
+    let worst = level >> 24 & 255 == 1
+    level = level & 255
+    let read = 2u64
+    let mine = std.Vec.new<std.Vec<u64>>()
+    for l in 0..level + 1 {
+        let n = part_of(d, mut c)
+        let room = part_of(d, mut c)
+        if stopped(c) || n > room || room > (if l == 0 { t.links * 3 } else { t.links * 2 }) { spoiled(mut c); break }
+        let some = std.Vec.with_capacity<u64>(n)
+        for _ in 0..n { some.push(part_of(d, mut c)) }
+        if worst { let _ = part_of(d, mut c); read += 1 }
+        read = read + 2 + n
+        some.sort()
+        mine.push(move some)
+    }
+    let ends = part_of(d, mut c)
+    if stopped(c) || left != read + 1 { spoiled(mut c); return }
+    let v = Coded {
+        data: move data, length: std.f32.from_bits((ends & 4294967295).to_u32()), range: std.f32.from_bits((ends >> 32).to_u32()),
+    }
+    while v.data.len() < t.stride { v.data.push(0) }
+    ids.push((id, t.nodes.len().to_u32()))
+    ties.push(move mine)
+    let _ = append_node(mut t, name, note, note.len() > 0, v, level, id)
+    if id > t.last { t.last = id }
+    if level > t.top || t.nodes.len() == 1 { t.top = level; t.entry = t.nodes.len() - 1 }
+}
+
+/// Installs links only after checking node identities, layers, uniqueness and reciprocity.
+priv fn tie_nodes(mut c: Cur, mut t: VectorSet, ids: std.Vec<(u64, u32)>, ties: std.Vec<std.Vec<std.Vec<u64>>>) {
+    for i in 1..ids.len() {
+        if ids[i].0 == ids[i-1].0 { spoiled(mut c); return }
+    }
+    for at in 0..ties.len() {
+        let id = t.nodes[at].id
+        for layer in 0..ties[at].len() {
+            for j in 0..ties[at][layer].len() {
+                let to = ties[at][layer][j]
+                let there = by_id(ids, to)
+                if to == id || there == NONE || (j > 0 && ties[at][layer][j-1] == to)
+                    || ties[there].len() <= layer || !has_sorted(ties[there][layer], id) {
+                        spoiled(mut c)
+                        return
+                    }
+                half_link(mut t, at.to_u32(), there.to_u32(), layer)
+            }
+        }
+    }
+}
+
+/// Renumbers exhausted IDs while preserving their relative ages.
+priv fn renumber_vector_ids(mut t: VectorSet, ids: std.Vec<(u64, u32)>) {
+    if t.last <= LONGEST.to_u64() { return }
+    for i in 0..ids.len() { t.nodes[ids[i].1.to_u64()].id = i + 1 }
+    t.last = ids.len()
+}
+
+/// Rebuilds the name index after rejecting duplicate element names.
+priv fn order_vector_names(mut c: Cur, mut t: VectorSet) {
+    let names = std.Vec.with_capacity<u32>(t.nodes.len())
+    for i in 0..t.nodes.len() { names.push(i.to_u32()) }
+    names.sort_by(|x: u32, y: u32| -> std.Ordering { std.bytes.cmp(t.nodes[x.to_u64()].name, t.nodes[y.to_u64()].name) })
+    for i in 1..names.len() {
+        if t.nodes[names[i].to_u64()].name == t.nodes[names[i-1].to_u64()].name { spoiled(mut c); return }
+    }
+    for i in 0..names.len() {
+        if i % (V_ORDER / 2) == 0 { t.order.push(std.Vec.with_capacity<u32>(V_ORDER)) }
+        let p = t.order.len() - 1
+        t.order[p].push(names[i])
+    }
+}
+
+priv fn read_vectors(d: [u8], mut c: Cur) -> VectorSet {
+    let none = new_vectors(V_FLOAT, 0, 4)
+    let dim = part_of(d, mut c)
+    let total = part_of(d, mut c)
+    let how = part_of(d, mut c)
+    let flags = part_of(d, mut c)
+    if stopped(c) { return none }
+    let links = if how >> 8 & 65535 == 0 { 16 } else { how >> 8 & 65535 }
+    if dim == 0 || dim > V_DIMS || total == 0 || total > 4000000000 || links < 4 || links > 4096 {
+        spoiled(mut c)
+        return none
+    }
+    let .Some(quant) = quant_of(how & 255) else {
+        spoiled(mut c)
+        return none
+    }
+    let t = new_vectors(quant, dim, links)
+    if flags & 1 == 1 {
+        read_matrix(d, mut c, mut t)
+        if stopped(c) { return none }
+    }
+    let size = vector_size(quant, dim)
+    let ids = std.Vec.new<(u64, u32)>()
+    let ties = std.Vec.new<std.Vec<std.Vec<u64>>>()
+    while t.nodes.len() < total && !stopped(c) { read_vector_node(d, mut c, mut t, flags, size, mut ids, mut ties) }
+    if stopped(c) || len_of(d, mut c) != 0 { spoiled(mut c); return none }
+    ids.sort_by(|x: (u64, u32), y: (u64, u32)| -> std.Ordering {
+        if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal }
+    })
+    tie_nodes(mut c, mut t, ids, ties)
+    if stopped(c) { return none }
+    renumber_vector_ids(mut t, ids)
+    order_vector_names(mut c, mut t)
+    if stopped(c) { return none }
+    move t
+}
+priv fn by_id(ids: std.Vec<(u64,u32)>, id: u64) -> u64 {
+    let low=0u64
+    let high=ids.len()
+    while low < high { let mid=(low+high)/2; if ids[mid].0 < id { low=mid+1 } else { high=mid } }
+    if low < ids.len() && ids[low].0 == id { ids[low].1.to_u64() } else { NONE }
+}
+priv fn has_sorted(v: std.Vec<u64>, x: u64) -> bool {
+    let low=0u64
+    let high=v.len()
+    while low < high { let mid=(low+high)/2; if v[mid] < x { low=mid+1 } else { high=mid } }
+    low < v.len() && v[low] == x
+}
+
+// ---- the log
+
+priv const V_WHOLE: u64 = 400000000 // a set of up to about so many bytes goes into one RESTORE
+
+// A set for the log or a follower, with its links, so that nobody has to find them again. One that is too large for a single
+// command starts with one element, and the others are added.
+priv fn vectors_portion(mut out: std.bytes.Bytes, k: [u8], t: VectorSet, from: u64, most: u64) -> u64 {
+    if from == 0 {
+        // A link takes 4 bytes in memory, and more in a payload when ids are large.
+        let ties=0u64
+        for x in t.nodes { ties += x.near.len(); for f in x.far { ties += f.len() } }
+        let whole=t.bytes+t.input*t.dim*4+ties*(if t.last > 4294967295 { 6 } else { 2 }) < most
+        let v=std.bytes.Bytes.new()
+        v.push_byte(T_MODULE.to_u8())
+        put_vectors(mut v,t,if whole { t.nodes.len() } else { 1 })
+        v.push_byte(OLDEST_VERSION.to_u8())
+        for _ in 0u64..9 { v.push_byte(0) } // no checksum
+        array(mut out,4); word(mut out,"RESTORE"); bulk(mut out,k); word(mut out,"0"); bulk(mut out,v.view_of())
+        return if whole { NONE } else { 1 }
+    }
+    let at=from
+    let start=out.len()
+    while at < t.nodes.len() && out.len()-start < PIECE {
+        let x=t.nodes[at]
+        let v=vector_of(t,at)
+        let raw=std.Vec.with_capacity<u8>(v.len()*4)
+        let scale: f32 = if t.quant is .Bit { x.length/std.f64.sqrt(t.dim.to_f64()).to_f32() } else { 1.0 }
+        for y in v { push_float(mut raw,y*scale) }
+        array(mut out,if x.noted { 10 } else { 8 })
+        word(mut out,"VADD"); bulk(mut out,k); word(mut out,"FP32"); bulk(mut out,raw); bulk(mut out,x.name)
+        word(mut out,quant_option(t.quant))
+        word(mut out,"M"); bulk(mut out,place_text(t.links).view_of())
+        if x.noted { word(mut out,"SETATTR"); bulk(mut out,x.note) }
+        at += 1
+    }
+    if at == t.nodes.len() { NONE } else { at }
+}

@@ -1,0 +1,281 @@
+namespace bcache;
+
+// A cluster's file on disk, in the format of Redis: a line for each server as CLUSTER NODES shows it, with a few more names
+// after the address, and one with the epochs. Either server can start with the file of the other.
+
+priv fn at_wall(s: Keyspace, at: u64) -> u64 { if at == 0 { 0 } else { at+s.base } }
+// The last one, since an IPv6 address has some of its own.
+priv fn last_colon(v: str) -> u64 { let at=0u64; for i in 0..v.len() { if v.byte(i) == 58 { at=i } }; at }
+// The host and the port in BC_REPLICAOF: with a blank or a colon between, and an address with colons perhaps in brackets.
+// ("",0) for none, and a port that cannot be when there is no telling.
+priv fn leader_named(v: str) -> (str,u64) needs { bcache.net.Mac } {
+    if v == "" { return ("",0) }
+    let end=if v.byte(0) == 91 { std.text.find(v,"]") ?? 0 } else { 0 }
+    if v.byte(0) == 91 && (end == 0 || end+1 >= v.len || (v.byte(end+1) != 58 && v.byte(end+1) != 32) || bcache.net.ip_on(v[1..end].clone()) is .None) { return ("",65536) }
+    let cut=if end > 0 { end+1 } else { std.text.find(v," ") ?? last_colon(v) }
+    let port=std.text.parse_u64(v[cut+1..v.len]) ?? 0
+    let host=if end > 0 { v[1..end].clone() } else { v[0..cut].clone() }
+    if cut == 0 || port == 0 || (std.text.contains(host,":") && bcache.net.ip_on(host) is .None) { return ("",65536) }
+    (host,port)
+}
+priv fn node_flags(s: State, i: u64) -> str {
+    let x=s.c.nodes[i]
+    let t=""
+    for (on,name) in [(i == 0,"myself"),(!x.slave && x.intro == .Known,"master"),(x.slave && x.intro == .Known,"slave"),(x.health == .Doubted,"fail?"),(x.health is .Failed(_),"fail"),(x.intro != .Known,"handshake"),(x.lost,"noaddr"),(x.stays || (i == 0 && s.c.stays),"nofailover")] {
+        if !on { continue }
+        if t != "" { t.push(",") }
+        t.push(name)
+    }
+    t
+}
+// filed: for the file, which has more. Clients see the port of the kind that they came by.
+priv fn node_line(s: State, i: u64, filed: bool) -> str {
+    let x=s.c.nodes[i]
+    let t="${x.id} ${x.addr.ip}:${if filed { x.addr.port } else { client_port(s,i) }}@${x.addr.bus}"
+    if x.host != "" || filed { t.push(",${x.host}") }
+    if filed { t.push(",tls-port=${x.addr.tls}"); if x.human != "" { t.push(",nodename=${x.human}") }; t.push(",shard-id=${x.shard}") }
+    let h=boss_of(s,i)
+    t.push(" ${node_flags(s,i)} ${dash(x.leader)} ${at_wall(s.k,x.pinged)} ${at_wall(s.k,x.ponged)} ${if h == NONE { x.epoch } else { s.c.nodes[h].epoch }} ")
+    t.push(if i == 0 || x.call.id != 0 { "connected" } else { "disconnected" })
+    if x.count > 0 { t.push(" "); t.push(show_ranges(ranges(s,i)," ")) }
+    if i == 0 && s.c.moving > 0 {
+        for j in 0..SLOTS {
+            if s.c.going[j] != NOBODY { t.push(" [${j}->-${s.c.nodes[s.c.going[j].to_u64()].id}]") }
+            if s.c.coming[j] != NOBODY { t.push(" [${j}-<-${s.c.nodes[s.c.coming[j].to_u64()].id}]") }
+        }
+    }
+    t
+}
+priv fn firm_part(s: State) -> str { "${s.c.epoch} ${s.c.voted} ${s.c.nodes[0].epoch} ${s.c.nodes[0].id}" }
+// The epochs must outlast a power cut, so a change to them waits for the disk. Any other change only has to
+// reach the disk in order: a power cut may then bring back the file from before it, whole.
+priv fn keep_config(mut s: State) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    if !s.c.unsaved { return true }
+    let t=std.bytes.Bytes.new()
+    for i in 0..s.c.nodes.len() { if s.c.nodes[i].intro == .Known { t.push_str(node_line(s,i,true)); t.push_str("\n") } }
+    t.push_str("vars currentEpoch ${s.c.epoch} lastVoteEpoch ${s.c.voted}\n")
+    let firm=s.c.kept != firm_part(s)
+    let code=try {
+        let fd=std.os.Libc.open("${s.c.path}.new",std.os.O_RDWR|std.os.O_CREAT|std.os.O_TRUNC|std.os.O_CLOEXEC,MODE)?
+        let (_,e)=pour(fd,t.view_of())
+        let bad=e
+        // The lock is on the file itself, so the new one has it before it takes the place of the old one.
+        if bad == 0 { try { std.os.Libc.flock(fd,ALONE)?; if firm || !in_order(fd) { to_disk(fd)? }; std.os.Libc.rename("${s.c.path}.new",s.c.path)?; () } catch { std.os.Errno { code: c } => { bad=c } } }
+        if bad != 0 { let _ = bcache.net.Mac.close(fd); fail std.os.Errno { code: bad } }
+        if s.c.lock >= 0 { let _ = bcache.net.Mac.close(s.c.lock) }
+        s.c.lock=fd
+        if firm { folder_to_disk(s.c.path)? }
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+    if code != 0 { bcache.net.say("BC_CLUSTER: cannot write ${s.c.path}: ${reason(code)}. The server stops.\n"); return false }
+    s.c.unsaved=false
+    if firm { s.c.kept=firm_part(s) }
+    true
+}
+// Has the disk write this file before anything that comes later. False where the system has no such thing.
+priv fn in_order(fd: i32) -> bool needs { std.os.Libc } {
+    if std.os.linux() { return false }
+    try { std.os.Libc.fcntl(fd,BARRIER,0)?; true } catch { std.os.Errno { code: _ } => false }
+}
+// bus: the port for the other servers.
+priv fn begin_cluster(mut s: State, path: str, bus: u64, now: u64) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
+    s.c.on=true
+    s.c.path=path.clone()
+    s.c.begun=now
+    // Measure the first pause from startup, not from the boot of the machine.
+    s.c.ticked=now
+    s.c.owners=std.Vec.filled<u16>(SLOTS,NOBODY)
+    s.c.going=std.Vec.filled<u16>(SLOTS,NOBODY)
+    s.c.coming=std.Vec.filled<u16>(SLOTS,NOBODY)
+    s.c.said_out=std.Vec.filled<u64>(M_KINDS,0)
+    s.c.said_in=std.Vec.filled<u64>(M_KINDS,0)
+    s.c.secret=new_secret(s)
+    chain_up(mut s.k.cache)
+    let text=std.bytes.Bytes.new()
+    let step="open"
+    let code=try {
+        // Two servers of this kind that start at once are kept apart by the first lock, and one that runs keeps out the other by the second.
+        let lock=std.os.Libc.open("${path}.lock",std.os.O_RDWR|std.os.O_CREAT|std.os.O_CLOEXEC,MODE)?
+        step="lock"
+        std.os.Libc.flock(lock,ALONE)?
+        step="read"
+        let fd=std.os.Libc.open(path,std.os.O_RDWR|std.os.O_CREAT|std.os.O_CLOEXEC,MODE)?
+        s.c.lock=fd
+        step="lock"
+        std.os.Libc.flock(fd,ALONE)?
+        step="read"
+        let size=Disk.lseek(fd,0,2)?.to_u64()
+        text=std.bytes.Bytes.zeroed(size)
+        fetch(fd,mut text,0,size)
+    } catch { std.os.Errno { code: c } => c }
+    if code != 0 {
+        if step == "lock" && code == std.os.EAGAIN { bcache.net.say("BC_CLUSTER: another server is using ${path}\n") }
+        else { bcache.net.say("BC_CLUSTER: cannot ${step} ${path}: ${reason(code)}\n") }
+        return false
+    }
+    if text.len() == 0 { s.c.nodes.push(new_node(new_stream_name(mut s.k),Address { ip: "", port: s.r.own, tls: 0, bus },new_stream_name(mut s.k),now)); s.c.unsaved=true }
+    else {
+        let damaged=try { read_config(mut s,text.to_str() ?? "",now)?; false } catch { Damaged {} => true }
+        if damaged { bcache.net.say("BC_CLUSTER: ${path} is not the file of a cluster, or is damaged\n"); return false }
+    }
+    if s.c.nodes[0].addr.bus != bus { s.c.unsaved=true }
+    s.c.nodes[0].addr.bus=bus
+    s.c.door=bus
+    announce(mut s)
+    s.c.next=0
+    keep_config(mut s)
+}
+// The port of a server for the client that runs now, and the one for whoever copies it or takes its slots.
+priv fn client_port(s: State, i: u64) -> u64 { if s.c.sealed { s.c.nodes[i].addr.tls } else { s.c.nodes[i].addr.port } }
+priv fn copy_port(s: State, i: u64) -> u64 { if says_yes(s,"tls-replication") { s.c.nodes[i].addr.tls } else { s.c.nodes[i].addr.port } }
+priv fn new_secret(s: State) -> str {
+    let t=hex_of(std.crypto.hmac_sha256(s.who.dice.view_of(),std.bytes.of_str("cluster ${s.f.run}")))
+    t[0..40].clone()
+}
+/// A file of a cluster that is cut short or says what makes no sense.
+priv struct Damaged {}
+// What stands after a port: the name of its computer, and more names with values.
+priv fn read_names(mut x: Node, t: str) fails { Damaged } {
+    let parts=std.text.split(t,",")
+    for k in 1..parts.len() {
+        if k == 1 { x.host=parts[1].clone(); if !is_host(x.host) { fail Damaged {} }; continue }
+        let cut=std.text.find(parts[k],"=") ?? 0
+        if cut == 0 { fail Damaged {} }
+        let v=parts[k][cut+1..parts[k].len()].clone()
+        match parts[k][0..cut].clone() {
+            "shard-id" => { if !is_id(v) { fail Damaged {} }; x.shard=v }
+            "nodename" => { if !is_plain(v) { fail Damaged {} }; x.human=v }
+            "tls-port" => { x.addr.tls=std.text.parse_u64(v) ?? 65536; if x.addr.tls > 65535 { fail Damaged {} } }
+            "tcp-port" => { x.addr.port=std.text.parse_u64(v) ?? 65536; if x.addr.port > 65535 { fail Damaged {} } }
+            _ => { fail Damaged {} }
+        }
+    }
+}
+// A file cut short has no last line with the epochs, and is refused.
+priv fn read_config(mut s: State, text: str, now: u64) fails { Damaged } {
+    let lines=std.text.split(text,"\n")
+    let old=old_shard(lines)
+    // This server's line goes first, and slots name servers by place, so the lines are read twice.
+    for own in [true,false] { add_nodes(mut s,lines,old,own,now)? }
+    settle_self(mut s)
+    let done=false
+    for line in lines {
+        let w=std.text.split(line," ")
+        if w[0] == "vars" {
+            if done { fail Damaged {} }
+            read_epochs(mut s,w)?
+            done=true
+        } else if w.len() >= 8 && w[0] != "taking" { read_claims(mut s,w,old)? }
+    }
+    if old != "" { share_shard(mut s,old) }
+    let m=most_epoch(s)
+    if m > s.c.epoch { s.c.epoch=m }
+    s.c.unsaved=old != ""
+    if !done { fail Damaged {} }
+}
+// Files of bcache before it spoke to Redis name the shard of this server in the last line, and give the port of clients twice.
+// "" for a file of the newer kind.
+priv fn old_shard(lines: std.Vec<str>) -> str {
+    let old=""
+    for line in lines { let w=std.text.split(line," "); if w[0] == "vars" && w.len() == 7 && w[5] == "shard" && is_id(w[6]) { old=w[6].clone() } }
+    old
+}
+// Adds this server, or all the others.
+priv fn add_nodes(mut s: State, lines: std.Vec<str>, old: str, own: bool, now: u64) fails { Damaged } {
+    for line in lines {
+        let w=std.text.split(line," ")
+        if w[0] == "vars" || w[0] == "taking" || line.len() == 0 { continue }
+        if w.len() < 8 || !is_id(w[0]) || (w[3] != "-" && !is_id(w[3])) { fail Damaged {} }
+        let flags=std.text.split(w[2],",")
+        if flags.contains("myself") != own { continue }
+        let x=node_of(mut s,w,flags,old,own,now)?
+        s.c.nodes.push(move x)
+    }
+    if own && s.c.nodes.len() != 1 { fail Damaged {} }
+}
+// The server that the words of a line tell about.
+priv fn node_of(mut s: State, w: std.Vec<str>, flags: std.Vec<str>, old: str, own: bool, now: u64) -> Node fails { Damaged } {
+    let end=std.text.find(w[1],",") ?? w[1].len()
+    // A server that nobody has spoken to yet does not know its address.
+    let colon=last_colon(w[1][0..end].clone())
+    if colon == 0 && !std.text.starts_with(w[1],":") { fail Damaged {} }
+    let port=std.text.split(w[1][colon+1..end].clone(),"@")
+    let x=new_node(w[0],Address { ip: w[1][0..colon].clone(), port: std.text.parse_u64(port[0]) ?? 65536, tls: 0, bus: 0 },new_stream_name(mut s.k),now)
+    x.addr.bus=if port.len() < 2 || old != "" { x.addr.port+BUS_STEP } else { std.text.parse_u64(port[1]) ?? 65536 }
+    if x.addr.port > 65535 || (x.addr.bus > 65535 && old == "") || node_at(s,w[0]) != NONE { fail Damaged {} }
+    read_names(mut x,w[1][end..w[1].len()].clone())?
+    for f in flags { set_flag(mut x,f,now)? }
+    x.leader=undash(w[3])
+    if x.leader != "" { x.slave=true }
+    if old != "" && own { x.shard=old.clone() }
+    if w[4] != "0" { x.pinged=now }
+    if w[5] != "0" { x.ponged=now }
+    if !x.slave { x.epoch=std.text.parse_u64(w[6]) ?? NONE; if x.epoch > EPOCH_MOST { fail Damaged {} } }
+    x
+}
+priv fn set_flag(mut x: Node, flag: str, now: u64) fails { Damaged } {
+    match flag {
+        "slave" => { x.slave=true }
+        "fail?" => { if x.health == .Fine { x.health=.Doubted } }
+        "fail" => { x.health=.Failed(now) }
+        "handshake" => { x.intro=.Greeting }
+        "noaddr" => { x.lost=true }
+        "nofailover" => { x.stays=true }
+        "myself" | "master" | "noflags" => {}
+        _ => { fail Damaged {} }
+    }
+}
+// This server is here, whatever the file says of it.
+priv fn settle_self(mut s: State) {
+    s.c.nodes[0].health=.Fine; s.c.nodes[0].pinged=0; s.c.nodes[0].ponged=0; s.c.nodes[0].lost=false
+}
+// The last line: names, each with a number. Both epochs must be there.
+priv fn read_epochs(mut s: State, w: std.Vec<str>) fails { Damaged } {
+    if w.len()%2 == 0 { fail Damaged {} }
+    let current=false
+    let voted=false
+    let k: u64 = 1
+    while k+1 < w.len() {
+        let v=std.text.parse_u64(w[k+1]) ?? NONE
+        if w[k] == "currentEpoch" { if v > EPOCH_MOST { fail Damaged {} }; s.c.epoch=v; current=true }
+        else if w[k] == "lastVoteEpoch" { if v > EPOCH_MOST { fail Damaged {} }; s.c.voted=v; voted=true }
+        k += 2
+    }
+    if !current || !voted { fail Damaged {} }
+}
+// What the line of a server says about others: whom it follows, and its slots. All servers have been added by now.
+priv fn read_claims(mut s: State, w: std.Vec<str>, old: str) fails { Damaged } {
+    let i=node_at(s,w[0])
+    link_leader(mut s,i,old)
+    for k in 8..w.len() {
+        if std.text.starts_with(w[k],"[") { read_move(mut s,i,w[k])?; continue }
+        let .Some(v) = read_ranges(w[k]) else { fail Damaged {} }
+        for r in v { for j in r.from..r.to+1 { give_slot(mut s,j,i) } }
+    }
+}
+priv fn link_leader(mut s: State, i: u64, old: str) {
+    if s.c.nodes[i].leader == "" { return }
+    let j=node_at(s,s.c.nodes[i].leader)
+    // The line of a leader may be missing: the others will name it again.
+    if j == NONE { s.c.nodes[i].leader=""; return }
+    s.c.nodes[j].had=true
+    if old != "" && i == 0 { s.c.nodes[j].shard=old.clone() } else { s.c.nodes[i].shard=s.c.nodes[j].shard.clone() }
+}
+// "[slot->-id]" or "[slot-<-id]": a slot that is moving, which only the line of this server says.
+priv fn read_move(mut s: State, i: u64, word: str) fails { Damaged } {
+    if i != 0 { fail Damaged {} }
+    let out_to=std.text.find(word,"->-") ?? 0
+    let in_from=std.text.find(word,"-<-") ?? 0
+    let cut=if out_to > 0 { out_to } else { in_from }
+    if cut == 0 || word.len() < cut+4 { fail Damaged {} }
+    let slot=std.text.parse_u64(word[1..cut]) ?? NONE
+    let other=node_at(s,word[cut+3..word.len()-1])
+    if slot >= SLOTS || other == NONE { fail Damaged {} }
+    if out_to > 0 { send_off(mut s,slot,other) } else { expect_slot(mut s,slot,other) }
+}
+// An older file names one shard, which this server has with those that follow the same leader.
+priv fn share_shard(mut s: State, shard: str) {
+    for i in 1..s.c.nodes.len() {
+        if s.c.nodes[i].leader == s.c.nodes[0].id || (s.c.nodes[0].leader != "" && s.c.nodes[i].leader == s.c.nodes[0].leader) { s.c.nodes[i].shard=shard.clone() }
+    }
+}

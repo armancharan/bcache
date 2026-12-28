@@ -1,0 +1,149 @@
+// Large sorted sets, compared with a plain list in order through random changes.
+namespace bcache;
+
+struct Listed { name: str, score: f64 }
+fn seat_of(z: Ranking, x: f64, name: [u8]) -> Rung { seat(z,.PairBelow(x,name)) }
+fn same_name(a: [u8], b: [u8]) -> bool { a == b }
+fn listed_before(a: Listed, x: f64, name: [u8]) -> bool { if a.score != x { a.score < x } else { std.bytes.cmp(a.name,name) == .Less } }
+fn listed_rank(all: std.Vec<Listed>, x: f64, name: [u8]) -> u64 {
+    let low = 0u64
+    let high = all.len()
+    while low < high { let mid = (low+high)/2; if listed_before(all[mid],x,name) { low = mid+1 } else { high = mid } }
+    low
+}
+
+// Everything that a ranking says of itself, counted from its leaves.
+fn check_ranking(z: Ranking, all: std.Vec<Listed>) {
+    assert z.count == all.len() && z.held == ranking_held(z)
+    let r = 0u64
+    let used = 0u64
+    for g in 0..z.groups.len() {
+        let many = 0u64
+        assert z.groups[g].leaves.len() > 0 && z.groups[g].leaves.len() <= GROUP_MOST
+        for x in z.groups[g].leaves {
+            let d = leaf_view(z,x.leaf.to_u64())
+            assert d[0].to_u64() == x.count.to_u64() && x.count > 0 && x.count.to_u64() <= LEAF_MOST
+            let at = LEAF_HEAD
+            let last = at
+            while at < leaf_end(d) {
+                assert same_name(leaf_name(z,d,at),all[r].name) && leaf_score(d,at).to_bits() == all[r].score.to_bits()
+                assert d[at].to_u32() == mark_of(z.seed,all[r].name)&255
+                last = at
+                at = leaf_next(d,at)
+                r += 1
+                many += 1
+            }
+            assert at == leaf_end(d) && at <= LEAF_BYTES && last == leaf_last(d) && x.top.to_bits() == leaf_score(d,last).to_bits()
+            used += 1
+        }
+        assert many == z.groups[g].count
+    }
+    assert r == all.len() && used+z.spare.len() == z.made
+    let taken = 0u64
+    for k in 0..z.slots.count { if slot_at(z.slots,k) != 0 { taken += 1 } }
+    assert taken == z.taken
+    for i in 0..all.len() { assert place_score(z,seek_place(z,all[i].name)).to_bits() == all[i].score.to_bits() }
+    let long = 0u64
+    for x in all { if x.name.len() > LEAF_NAME_MOST { long += 1 } }
+    assert long+z.unnamed.len() == z.longs.len()
+}
+// A scan finds each member once, whatever the steps are.
+fn check_scan(z: Ranking, all: std.Vec<Listed>) {
+    let seen = std.Vec.filled<bool>(all.len(),false)
+    let from = HASH_END
+    let found = 0u64
+    while from > 0 {
+        let down = hash_below(z,from)
+        assert down < from
+        for i in hashed_places(z,from,down) {
+            let r = listed_rank(all,place_score(z,i),place_name(z,i))
+            assert !seen[r]
+            seen[r] = true
+            found += 1
+        }
+        from = down
+    }
+    assert found == all.len()
+}
+
+test "a ranking keeps every member in order as they come, change and go" {
+    provide { std.sys.Random.Live } {
+        // The kinds of score: small whole numbers, large ones, fractions, a mix with infinities and minus zero, and all the same.
+        for kind in 0u64..5 {
+            let r = std.rand.seeded(kind+1)
+            let z = empty_ranking(std.crypto.SipKey.random()?,0)
+            let all = std.Vec.new<Listed>()
+            let names = std.Vec.new<str>()
+            let grows = true
+            let odd: [f64; 7] = [0.0,-0.0,1.5,1.0/0.0,-1.0/0.0,-5.0,1e300]
+            for step in 0u64..24000 {
+                if all.len() >= 5000 { grows = false } else if all.len() < 40 { grows = true }
+                let x = match kind {
+                    0 => r.below(1000).to_f64(),
+                    1 => r.below(9000000000).to_f64()-4000000000.0,
+                    2 => r.below(1000000).to_f64()/7.0,
+                    3 => if r.below(3) == 0 { r.below(100000).to_f64() } else { odd[r.below(7)] },
+                    _ => 1.0,
+                }
+                let what = r.below(10)
+                if all.len() < 3 || what < (if grows { 6u64 } else { 1 }) {
+                    let long = if r.below(100) == 0 { [120u64,121,254,5000][r.below(4)] } else { r.below(12) }
+                    let name = "${r.below(1000000)}:${step}:${std.text.repeat("n",long)}"
+                    assert seek_place(z,name) == NONE
+                    rank_put(mut z,name,x,.None,mark_of(z.seed,name))
+                    all.insert(listed_rank(all,x,name),Listed { name, score: x }) ?? ()
+                } else if what < 8 && grows || what < 3 {
+                    let old = all.remove(r.below(all.len())) ?? Listed { name: "", score: 0.0 }
+                    rank_put(mut z,old.name,x,.Some(old.score),mark_of(z.seed,old.name))
+                    all.insert(listed_rank(all,x,old.name),Listed { name: old.name, score: x }) ?? ()
+                } else {
+                    // One at random, or one at an end, as ZPOPMIN and ZPOPMAX take them.
+                    let i = [r.below(all.len()),0,all.len()-1][r.below(3)]
+                    let old = all.remove(i) ?? Listed { name: "", score: 0.0 }
+                    let p = ranked(z,i)
+                    assert same_name(place_name(z,stand_place(z,p)),old.name) && rank(z,p) == i
+                    rank_take(mut z,p)
+                    assert seek_place(z,old.name) == NONE
+                }
+                if step%1500 == 0 { check_ranking(z,all); check_scan(z,all) }
+                if step%50 == 0 && all.len() > 0 {
+                    let i = r.below(all.len())
+                    let p = seat_of(z,all[i].score,all[i].name)
+                    assert rank(z,p) == i && same_name(place_name(z,stand_place(z,ranked(z,i))),all[i].name)
+                    if i > 0 { assert rank(z,onward(z,p,true)) == i-1 }
+                    if i+1 < all.len() { assert rank(z,onward(z,p,false)) == i+1 }
+                    let low = rank(z,seat(z,.Below(x)))
+                    let high = rank(z,seat(z,.UpTo(x)))
+                    assert (low == 0 || all[low-1].score < x) && (low == all.len() || all[low].score >= x)
+                    assert (high == 0 || all[high-1].score <= x) && (high == all.len() || all[high].score > x)
+                }
+            }
+            check_ranking(z,all)
+            while z.count > 0 { let p = ranked(z,z.count/2); rank_take(mut z,p) }
+            assert z.groups.len() == 0 && z.spare.len() == z.made && z.held == ranking_held(z)
+        }
+    }
+}
+// A scan that began before scores changed still finds every member that was there all along.
+test "a scan of a ranking finds members whose scores change meanwhile" {
+    provide { std.sys.Random.Live } {
+        let r = std.rand.seeded(9)
+        let z = empty_ranking(std.crypto.SipKey.random()?,0)
+        for i in 0u64..2000 { let name = "m${i}"; rank_put(mut z,name,r.below(1000).to_f64(),.None,mark_of(z.seed,name)) }
+        let seen = std.Vec.filled<bool>(2000,false)
+        let from = HASH_END
+        let more = 0u64
+        while from > 0 {
+            let down = hash_below(z,from)
+            for i in hashed_places(z,from,down) {
+                let name = place_name(z,i)
+                if name[0] == 'm' { seen[(int(name[1..name.len()]) ?? 0).to_u64()] = true }
+            }
+            from = down
+            for _ in 0u64..30 { let name = "m${r.below(2000)}"; let old = place_score(z,seek_place(z,name)); rank_put(mut z,name,r.below(1000).to_f64(),.Some(old),mark_of(z.seed,name)) }
+            // The slots grow meanwhile, too.
+            for _ in 0u64..30 { let name = "x${more}"; rank_put(mut z,name,r.below(1000).to_f64(),.None,mark_of(z.seed,name)); more += 1 }
+        }
+        for i in 0u64..2000 { assert seen[i] }
+    }
+}

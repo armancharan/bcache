@@ -1,0 +1,463 @@
+// Scripts and functions: their answers beside those of a real Redis, slow scripts, and what is kept of them.
+namespace bcache.scripting;
+
+const LINES: [str; 405] = [
+    "EVAL 'return 1' 0","EVAL 'return 3.99' 0","EVAL 'return -3.99' 0","EVAL 'return \\x27a\\x27' 0","EVAL 'return nil' 0","EVAL 'return true' 0","EVAL 'return false' 0","EVAL 'return {1,2,{3,\\x27x\\x27,nil,4}}' 0","EVAL 'return {ok=\\x27fine\\x27}' 0",
+    "EVAL 'return {err=\\x27bad\\x27}' 0","EVAL 'return {err=\\x27CODE bad\\x27}' 0","EVAL 'return {err=\\x27-x\\x5cr\\x5cny\\x27}' 0","EVAL 'return {}' 0","EVAL 'return {a=1}' 0","EVAL 'return {double=3.5}' 0","EVAL 'return {map={a=1}}' 0",
+    "EVAL 'return {set={a=true}}' 0","EVAL 'return {big_number=\\x27123\\x27}' 0","EVAL 'return {verbatim_string={string=\\x27x\\x27,format=\\x27txt\\x27}}' 0","EVAL 'return 1e20' 0","EVAL 'return 0/0' 0","EVAL return 0","EVAL 'return function() end' 0",
+    "EVAL 'return redis.status_reply(\\x27X\\x27)' 0","EVAL 'return redis.error_reply(\\x27X y\\x27)' 0","EVAL 'return redis.error_reply(\\x27-X y\\x27)' 0","EVAL 'return redis.status_reply()' 0","EVAL 'return redis.error_reply(1)' 0",
+    "EVAL 'return redis.status_reply({})' 0","EVAL 'return {1,2,nil,3}' 0","EVAL 'return {1.7,\\x272.5\\x27,true,false}' 0","EVAL 'redis.setresp(3) return {map={a=1}}' 0","EVAL 'redis.setresp(3) return {double=3.5}' 0","EVAL 'redis.setresp(3) return redis.call(\\x27hgetall\\x27,\\x27h\\x27)' 0",
+    "EVAL 'redis.setresp(3) return true' 0","EVAL 'redis.setresp(3) return {big_number=\\x2712\\x27}' 0","EVAL redis.setresp(4) 0","EVAL redis.setresp() 0","EVAL redis.setresp(\\x27x\\x27) 0","EVAL 'redis.setresp(3) return {verbatim_string={string=\\x27x\\x27,format=\\x27txt\\x27}}' 0",
+    "EVAL 'redis.setresp(3) return redis.call(\\x27smembers\\x27,\\x27s\\x27)' 0","EVAL 'redis.setresp(3) return redis.call(\\x27zscore\\x27,\\x27z\\x27,\\x27a\\x27)' 0","EVAL 'redis.setresp(3) local r=redis.call(\\x27zscore\\x27,\\x27z\\x27,\\x27a\\x27) return type(r.double)' 0",
+    "EVAL 'redis.setresp(3) return type(redis.call(\\x27get\\x27,\\x27none\\x27))' 0","EVAL 'return type(redis.call(\\x27get\\x27,\\x27none\\x27))' 0","EVAL 'redis.setresp(3) local r=redis.call(\\x27hgetall\\x27,\\x27h\\x27) return r.map.f' 0",
+    "EVAL 'redis.setresp(3) return {set={a=true,b=true}}' 0","EVAL 'return redis.call(\\x27hgetall\\x27,\\x27h\\x27)' 0","EVAL 'return redis.call(\\x27get\\x27,\\x27k\\x27)' 0","EVAL 'return redis.call(\\x27set\\x27,\\x27k2\\x27,\\x27v\\x27)' 0",
+    "EVAL 'return redis.call(\\x27set\\x27,\\x27k2\\x27,\\x27v\\x27).ok' 0","EVAL 'return redis.call(\\x27incr\\x27,\\x27k\\x27)' 0","EVAL 'return redis.pcall(\\x27incr\\x27,\\x27k\\x27)' 0","EVAL 'return redis.pcall(\\x27incr\\x27,\\x27k\\x27).err' 0",
+    "EVAL 'return {redis.pcall(\\x27incr\\x27,\\x27k\\x27)}' 0","EVAL 'return redis.call()' 0","EVAL 'return redis.pcall()' 0","EVAL 'return redis.call({})' 0","EVAL 'return redis.call(\\x27get\\x27,{})' 0","EVAL 'return redis.call(\\x27get\\x27,nil)' 0",
+    "EVAL 'return redis.call(\\x27nosuch\\x27)' 0","EVAL 'return redis.pcall(\\x27nosuch\\x27)' 0","EVAL 'return redis.call(\\x27get\\x27)' 0","EVAL 'return redis.pcall(\\x27get\\x27).err' 0","EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,1.5) and redis.call(\\x27get\\x27,\\x27a\\x27)' 0",
+    "EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,100000000000000000000) and redis.call(\\x27get\\x27,\\x27a\\x27)' 0","EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,1e15) and redis.call(\\x27get\\x27,\\x27a\\x27)' 0","EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,0.1) and redis.call(\\x27get\\x27,\\x27a\\x27)' 0",
+    "EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,-0) and redis.call(\\x27get\\x27,\\x27a\\x27)' 0","EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,1/3) and redis.call(\\x27get\\x27,\\x27a\\x27)' 0","EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,2^53) and redis.call(\\x27get\\x27,\\x27a\\x27)' 0",
+    "EVAL 'return redis.call(\\x27set\\x27,\\x27a\\x27,1/0) and redis.call(\\x27get\\x27,\\x27a\\x27)' 0","EVAL 'local ok,e=pcall(redis.call,\\x27incr\\x27,\\x27k\\x27) return e' 0","EVAL 'local ok,e=pcall(redis.call,\\x27incr\\x27,\\x27k\\x27) return type(e)' 0",
+    "EVAL 'local ok,e=pcall(function() return redis.call(\\x27incr\\x27,\\x27k\\x27) end) return e.err' 0","EVAL 'local ok,e=pcall(redis.call,\\x27incr\\x27,\\x27k\\x27) return {tostring(e.source),tostring(e.line),tostring(e.ignore_error_stats_update)}' 0",
+    "EVAL error(\\x27boom\\x27) 0","EVAL error({err=\\x27boom\\x27}) 0","EVAL 'error({err=\\x27CODE boom\\x27})' 0","EVAL error() 0","EVAL error(5) 0","EVAL error({}) 0","EVAL error(\\x27boom\\x27,0) 0","EVAL error(\\x27boom\\x27,2) 0",
+    "EVAL 'local a=nil; return a.b' 0","EVAL 'return x' 0","EVAL x=1 0","EVAL 'return redis.sha1hex(\\x27\\x27)' 0","EVAL 'return redis.sha1hex(\\x27abc\\x27)' 0","EVAL 'return redis.sha1hex()' 0","EVAL 'return redis.sha1hex(1)' 0","EVAL redis.sha1hex=1 0",
+    "EVAL string.x=1 0","EVAL _G.x=1 0","EVAL 'return _G==nil' 0","EVAL 'KEYS[1]=\\x27x\\x27 return KEYS[1]' 0","EVAL 'return #KEYS' 0","EVAL 'return redis.REDIS_VERSION==nil' 0","EVAL 'return type(redis.REDIS_VERSION_NUM)' 0","EVAL 'return {redis.LOG_DEBUG,redis.LOG_VERBOSE,redis.LOG_NOTICE,redis.LOG_WARNING}' 0",
+    "EVAL 'return {redis.REPL_ALL,redis.REPL_AOF,redis.REPL_SLAVE,redis.REPL_REPLICA,redis.REPL_NONE}' 0","EVAL redis.log(redis.LOG_DEBUG,\\x27x\\x27) 0","EVAL redis.log() 0","EVAL redis.log(1) 0","EVAL redis.log(\\x27a\\x27,\\x27b\\x27) 0",
+    "EVAL redis.log(9,\\x27b\\x27) 0","EVAL redis.log(-1,\\x27b\\x27) 0","EVAL 'return redis.replicate_commands()' 0","EVAL 'return redis.set_repl(redis.REPL_ALL)' 0","EVAL 'return redis.set_repl(9)' 0","EVAL 'return redis.set_repl()' 0",
+    "EVAL 'return redis.set_repl(\\x27x\\x27)' 0","EVAL 'return redis.breakpoint()' 0","EVAL 'return redis.debug(\\x27x\\x27)' 0","EVAL 'return redis.acl_check_cmd(\\x27set\\x27,\\x27a\\x27,\\x27b\\x27)' 0","EVAL 'return redis.acl_check_cmd(\\x27nosuch\\x27)' 0",
+    "EVAL 'return redis.acl_check_cmd(\\x27set\\x27)' 0","EVAL 'return redis.acl_check_cmd()' 0","EVAL 'return redis.acl_check_cmd(\\x27config|get\\x27,\\x27a\\x27)' 0","EVAL 'return redis.acl_check_cmd(\\x27config\\x27,\\x27get\\x27,\\x27a\\x27)' 0",
+    "EVAL 'redis.register_function(\\x27a\\x27,function() end)' 0","EVAL 'return server==redis' 0","EVAL 'return server.call(\\x27get\\x27,\\x27k\\x27)' 0","EVAL 'return type(server)' 0","EVAL 'return cjson.encode({1,2,3})' 0","EVAL 'return cjson.encode({a=1})' 0",
+    "EVAL 'return cjson.encode({})' 0","EVAL 'return cjson.encode({1,2,nil,4})' 0","EVAL 'return cjson.decode(\\x27[1,2,{\"a\":null}]\\x27)[1]' 0","EVAL 'return cjson.decode(\\x27{\"a\":\\x27)' 0","EVAL 'return cjson.encode(1/0)' 0","EVAL 'return cjson.encode({1.5,1e100,\\x27\\x5c0\\x5c1\\x5c\"\\x27})' 0",
+    "EVAL 'return tostring(cjson.decode(\\x27null\\x27)==cjson.null)' 0","EVAL 'return cjson.encode({[1]=1,[1000]=2})' 0","EVAL 'local a={} a.a=a return cjson.encode(a)' 0","EVAL 'return cjson.decode(\\x27[]\\x27)' 0","EVAL 'return cjson.encode(cjson.decode(\\x27[]\\x27))' 0",
+    "EVAL 'return {tostring({}),tostring(tostring)}' 0","EVAL 'return cjson.decode_array_with_array_mt()' 0","EVAL 'return cjson.decode_array_with_array_mt(\\x27x\\x27)' 0","EVAL 'return cjson.decode_array_with_array_mt(true,1)' 0","EVAL 'cjson.decode_array_with_array_mt(true) local r=cjson.encode(cjson.decode(\\x27{\"a\":[[],{}],\"b\":[1]}\\x27)) cjson.decode_array_with_array_mt(false) return r' 0","EVAL 'cjson.decode_array_with_array_mt(true) local t=cjson.decode(\\x27[1,2]\\x27) t[1]=nil t.x=1 local r=cjson.encode(t) cjson.decode_array_with_array_mt(false) return r' 0","EVAL 'cjson.decode_array_with_array_mt(true) local ok,r=pcall(function() getmetatable(cjson.decode(\\x27[]\\x27)).x=1 end) cjson.decode_array_with_array_mt(false) return r' 0",
+    "EVAL 'return cjson.encode(setmetatable({a=1},{__is_cjson_array=1}))' 0","EVAL 'return string.find(string.rep(\\x27a\\x27,199),string.rep(\\x27a?\\x27,199))' 0","EVAL 'return string.find(string.rep(\\x27a\\x27,200),string.rep(\\x27a?\\x27,200))' 0","EVAL 'return string.find(string.rep(\\x27ab\\x27,100),string.rep(\\x27a*b*\\x27,100))' 0","EVAL 'return string.gsub(string.rep(\\x27ab\\x27,200),string.rep(\\x27a-b\\x27,200)..\\x27$\\x27,\\x27\\x27)' 0","EVAL 'return string.find(\\x27b\\x27,string.rep(\\x27a*\\x27,300000)..\\x27b\\x27)' 0","EVAL 'return string.find(\\x27b\\x27,string.rep(\\x27a-\\x27,300000)..\\x27b\\x27)' 0",
+    "EVAL 'cjson.decode_array_with_array_mt(true) local r=cjson.encode(cjson.decode(\\x27[]\\x27)) cjson.decode_array_with_array_mt(false) return r' 0","EVAL cjson.x=1 0","EVAL 'return cmsgpack.pack({1,2,3})' 0","EVAL 'return cmsgpack.pack({a=1},\\x27x\\x27,2.5,nil,true)' 0",
+    "EVAL 'return cmsgpack.unpack(cmsgpack.pack({1,{2,\\x27x\\x27}}))' 0","EVAL 'return cmsgpack.unpack(\\x27\\x5c193\\x27)' 0","EVAL 'return cmsgpack.unpack(\\x27\\x27)' 0","EVAL 'return {cmsgpack.unpack_one(\\x27\\x5c1\\x5c2\\x27)}' 0",
+    "EVAL 'return {cmsgpack.unpack_limit(\\x27\\x5c1\\x5c2\\x5c3\\x27,2)}' 0","EVAL 'return cmsgpack.pack()' 0","EVAL 'return cmsgpack.pack(-1,-33,-129,300,70000,2^40)' 0","EVAL 'return struct.pack(\\x27>I2\\x27,300)' 0","EVAL 'return {struct.unpack(\\x27>I2\\x27,\\x27\\x5c1\\x5c44\\x27)}' 0",
+    "EVAL 'return struct.size(\\x27i4i8\\x27)' 0","EVAL 'return struct.pack(\\x27s\\x27,\\x27a\\x27)' 0","EVAL 'return struct.pack(\\x27q\\x27,1)' 0","EVAL 'return struct.unpack(\\x27>I2\\x27,\\x27a\\x27)' 0","EVAL 'return bit.band(255,15)' 0",
+    "EVAL 'return bit.tohex(255)' 0","EVAL 'return bit.bnot(0)' 0","EVAL 'return bit.lshift(1,31)' 0","EVAL 'return bit.bswap(1)' 0","EVAL 'return bit.ror(1,1)' 0","EVAL 'return bit.tobit(2^40+1)' 0","EVAL 'return bit.x' 0","EVAL 'return math.random(1000)' 0",
+    "EVAL 'math.randomseed(5) return {math.random(1000),math.random(1000),math.random()}' 0","EVAL 'return math.pi' 0","EVAL 'return math.floor(3.7)' 0","EVAL 'return math.fmod(7,3)' 0","EVAL 'return os.clock()>=0' 0","EVAL 'return os.time' 0",
+    "EVAL 'return os.x' 0","EVAL 'return os.execute' 0","EVAL 'return io' 0","EVAL 'return require' 0","EVAL 'return loadfile' 0","EVAL 'return dofile' 0","EVAL 'return print' 0","EVAL 'return debug' 0","EVAL 'return package' 0","EVAL 'return newproxy' 0",
+    "EVAL 'return getfenv' 0","EVAL 'return setfenv(1,{})' 0","EVAL 'return coroutine.x' 0","EVAL 'return type(coroutine)' 0","EVAL 'local c=coroutine.create(function() return redis.call(\\x27get\\x27,\\x27k\\x27) end) return {coroutine.resume(c)}' 0",
+    "EVAL 'local c=coroutine.wrap(function() coroutine.yield(5) end) return c()' 0","EVAL 'return string.format(\\x27%5.2f|%s|%q\\x27,3.14159,\\x27a\\x27,\\x27b\\x5cn\\x27)' 0","EVAL 'return string.rep(\\x27ab\\x27,3)' 0","EVAL 'return (\\x27x\\x27):rep(3)' 0",
+    "EVAL 'return string.gsub(\\x27hello\\x27,\\x27l\\x27,\\x27L\\x27)' 0","EVAL 'return {string.find(\\x27hello\\x27,\\x27l+\\x27)}' 0","EVAL 'return table.concat({1,2,3},\\x27,\\x27)' 0","EVAL 'local t={3,1,2} table.sort(t) return t' 0",
+    "EVAL 'local t={3,1,2} table.sort(t,function(a,b) return a>b end) return t' 0","EVAL 'return unpack({1,2})' 0","EVAL 'return select(\\x27#\\x27,1,2,3)' 0","EVAL 'return select(2,\\x27a\\x27,\\x27b\\x27)' 0","EVAL 'return tostring(1e15)' 0",
+    "EVAL 'return tostring(1e14+0.5)' 0","EVAL 'return tostring(2^63)' 0","EVAL 'return tonumber(\\x270x10\\x27)' 0","EVAL 'return tonumber(\\x27z\\x27,36)' 0","EVAL 'return {type(next),type(pairs),type(rawget),type(rawset),type(rawequal)}' 0",
+    "EVAL 'return rawset(_G,\\x27a\\x27,1)' 0","EVAL 'return setmetatable(_G,nil)' 0","EVAL 'return getmetatable(\\x27\\x27).__index==string' 0","EVAL getmetatable(\\x27\\x27).__index=nil 0","EVAL rawset(string,\\x27x\\x27,1) 0","EVAL 'return loadstring(\\x27return 5\\x27)()' 0",
+    "EVAL 'return loadstring(\\x27return (\\x27)' 0","EVAL 'return load(function() return nil end)' 0","EVAL 'return loadstring(\\x27\\x5c27Lua\\x27)' 0","EVAL 'return string.dump(function() end)' 0","EVAL 'return collectgarbage(\\x27count\\x27)>0' 0",
+    "EVAL 'return gcinfo' 0","EVAL 'return _VERSION' 0","EVAL 'return math.huge' 0","EVAL 'return -math.huge' 0","EVAL 'return ))' 0","EVAL for 0","EVAL 'return \\x27a\\x0ab\\x27' 0","EVAL \\x0a\\x0aerror(\\x27three\\x27) 0","EVAL \\x0a\\x0aredis.call(\\x27incr\\x27,\\x27k\\x27) 0",
+    "EVAL 'local function f() error(\\x27in f\\x27) end f()' 0","EVAL 'return redis.call(\\x27eval\\x27,\\x27return 1\\x27,\\x270\\x27)' 0","EVAL 'return redis.call(\\x27subscribe\\x27,\\x27c\\x27)' 0","EVAL 'return redis.call(\\x27multi\\x27)' 0",
+    "EVAL 'return redis.call(\\x27exec\\x27)' 0","EVAL 'return redis.call(\\x27auth\\x27,\\x27x\\x27)' 0","EVAL 'return redis.call(\\x27config\\x27,\\x27get\\x27,\\x27maxmemory\\x27)' 0","EVAL 'return redis.call(\\x27acl\\x27,\\x27whoami\\x27)' 0",
+    "EVAL 'return redis.call(\\x27client\\x27,\\x27id\\x27)' 0","EVAL 'return redis.call(\\x27script\\x27,\\x27load\\x27,\\x27x\\x27)' 0","EVAL 'return redis.call(\\x27function\\x27,\\x27list\\x27)' 0","EVAL 'return redis.call(\\x27shutdown\\x27)' 0",
+    "EVAL 'return redis.call(\\x27slowlog\\x27,\\x27len\\x27)>=0' 0","EVAL 'return redis.call(\\x27monitor\\x27)' 0","EVAL 'return redis.call(\\x27reset\\x27)' 0","EVAL 'return redis.call(\\x27hello\\x27)' 0","EVAL 'return redis.call(\\x27watch\\x27,\\x27a\\x27)' 0",
+    "EVAL 'return redis.call(\\x27wait\\x27,\\x270\\x27,\\x270\\x27)' 0","EVAL 'return redis.call(\\x27ping\\x27)' 0","EVAL 'return redis.call(\\x27PING\\x27,\\x27x\\x27)' 0","EVAL 'return redis.call(\\x27echo\\x27,\\x27x\\x27)' 0","EVAL 'return redis.call(\\x27dbsize\\x27)' 0",
+    "EVAL 'return redis.call(\\x27blpop\\x27,\\x27none\\x27,0)' 0","EVAL 'return redis.call(\\x27blpop\\x27,\\x27l\\x27,0)' 0","EVAL 'return redis.call(\\x27blpop\\x27,\\x27none\\x27,\\x27l\\x27,1)' 0","EVAL 'return redis.call(\\x27brpoplpush\\x27,\\x27none\\x27,\\x27l\\x27,0)' 0",
+    "EVAL 'return redis.call(\\x27xread\\x27,\\x27block\\x27,0,\\x27streams\\x27,\\x27none\\x27,\\x27$$\\x27)' 0","EVAL 'return redis.call(\\x27xread\\x27,\\x27block\\x27,0,\\x27streams\\x27,\\x27x\\x27,\\x270\\x27)' 0","EVAL 'return redis.call(\\x27publish\\x27,\\x27c\\x27,\\x27m\\x27)' 0",
+    "EVAL 'return redis.call(\\x27object\\x27,\\x27encoding\\x27,\\x27k\\x27)' 0","EVAL 'return redis.call(\\x27object\\x27,\\x27nosuch\\x27,\\x27k\\x27)' 0","EVAL 'return redis.call(\\x27latency\\x27,\\x27reset\\x27)' 0","EVAL 'return #redis.call(\\x27time\\x27)' 0",
+    "EVAL 'return redis.call(\\x27cluster\\x27,\\x27info\\x27)==nil' 0","EVAL 'return redis.call(\\x27memory\\x27,\\x27usage\\x27,\\x27none\\x27)' 0","EVAL 'return redis.call(\\x27config|get\\x27,\\x27x\\x27)' 0","EVAL 'return redis.call(\\x27lastsave\\x27)>0' 0",
+    "EVAL 'return redis.call(\\x27failover\\x27)' 0","EVAL 'return redis.call(\\x27waitaof\\x27,0,0,0)' 0","EVAL 'return redis.call(\\x27role\\x27)[1]' 0","EVAL 'return redis.call(\\x27replicaof\\x27,\\x27no\\x27,\\x27one\\x27)' 0","EVAL 'return redis.call(\\x27psync\\x27,\\x27a\\x27,\\x271\\x27)' 0",
+    "EVAL 'return redis.call(\\x27geosearch\\x27,\\x27g\\x27,\\x27frommember\\x27,\\x27a\\x27,\\x27byradius\\x27,1,\\x27km\\x27,\\x27withdist\\x27)' 0","EVAL 'redis.setresp(3) return redis.call(\\x27geosearch\\x27,\\x27g\\x27,\\x27frommember\\x27,\\x27a\\x27,\\x27byradius\\x27,1,\\x27km\\x27,\\x27withdist\\x27)' 0",
+    "EVAL 'return redis.call(\\x27lpos\\x27,\\x27l\\x27,\\x27zz\\x27)' 0","EVAL 'return redis.call(\\x27zadd\\x27,\\x27z\\x27,\\x27x\\x27,\\x27a\\x27)' 0","EVAL 'return redis.call(\\x27mget\\x27,\\x27k\\x27,\\x27none\\x27,\\x27l\\x27)' 0",
+    "EVAL 'return redis.call(\\x27hmget\\x27,\\x27h\\x27,\\x27f\\x27,\\x27q\\x27)' 0","EVAL 'return redis.call(\\x27zrange\\x27,\\x27z\\x27,0,-1,\\x27withscores\\x27)' 0","EVAL 'redis.setresp(3) return redis.call(\\x27zrange\\x27,\\x27z\\x27,0,-1,\\x27withscores\\x27)' 0",
+    "EVAL 'return redis.call(\\x27zscore\\x27,\\x27z\\x27,\\x27a\\x27)' 0","EVAL 'return redis.call(\\x27exists\\x27,\\x27none\\x27)' 0","EVAL 'return redis.call(\\x27keys\\x27,\\x27nosuch*\\x27)' 0","EVAL 'return redis.call(\\x27select\\x27,0)' 0",
+    "EVAL 'return redis.call(\\x27type\\x27,\\x27k\\x27)' 0","EVAL '#!lua\\x0areturn 1' 0","EVAL #!lua 0","EVAL '#!lua flags=no-writes\\x0areturn redis.call(\\x27set\\x27,\\x27a\\x27,\\x27b\\x27)' 0","EVAL '#!lua flags=no-writes\\x0areturn redis.call(\\x27get\\x27,\\x27k\\x27)' 0",
+    "EVAL '#!lua flags=no-writes,allow-stale\\x0areturn 1' 0","EVAL '#!lua flags=nosuch\\x0areturn 1' 0","EVAL '#!lua flags=\\x0areturn 1' 0","EVAL '#!lua flags=no-writes,\\x0areturn 1' 0","EVAL '#!lua x=1\\x0areturn 1' 0","EVAL '#!js\\x0areturn 1' 0",
+    "EVAL '#!\\x0areturn 1' 0","EVAL '#!lua name=x\\x0areturn 1' 0","EVAL '#!lua flags=allow-cross-slot-keys\\x0areturn 1' 0","EVAL '#!lua \\x27flags=no-writes\\x27\\x0areturn 7' 0","EVAL '#!lua \"flags=no-writes\\x0areturn 7' 0","EVAL '#!lua flags=no-writes\\x0areturn redis.call(\\x27publish\\x27,\\x27a\\x27,\\x27b\\x27)' 0",
+    "EVAL '#!lua flags=no-writes\\x0areturn redis.call(\\x27pfcount\\x27,\\x27hl\\x27)' 0","EVAL '#!lua flags=no-writes\\x0aerror(\\x27l2\\x27)' 0","EVAL '#!lua FLAGS=no-writes\\x0areturn 1' 0","EVAL '#!LUA\\x0areturn 1' 0","EVAL '#!lua flags=no-writes flags=allow-oom\\x0areturn 1' 0",
+    "EVAL 'return redis.call(\\x27expire\\x27,\\x27k\\x27,100) and redis.call(\\x27ttl\\x27,\\x27k\\x27)' 0","EVAL 'return redis.call(\\x27persist\\x27,\\x27k\\x27)' 0","EVAL 'redis.call(\\x27set\\x27,\\x27ex\\x27,\\x271\\x27,\\x27px\\x27,5) local t=0 for i=1,30000000 do t=t+1 end return redis.call(\\x27get\\x27,\\x27ex\\x27)' 0",
+    "EVAL 'return redis.call(\\x27get\\x27,\\x27ex\\x27)' 0","EVAL 'return {KEYS[1],ARGV[1]}' 0","EVAL 'return table.getn({1,2})' 0","EVAL 'return pcall(error)' 0","EVAL 'return {pcall(error,\\x27x\\x27)}' 0","EVAL 'return xpcall(function() error(\\x27q\\x27) end,function(m) return \\x27H:\\x27..tostring(m) end)' 0",
+    "EVAL 'return {xpcall(function() error(\\x27q\\x27) end,function(m) return \\x27H:\\x27..tostring(m) end)}' 0","EVAL 'local t=setmetatable({},{__index=function() return redis.call(\\x27get\\x27,\\x27k\\x27) end}) return t.x' 0","EVAL 'local t=setmetatable({},{__tostring=function() return \\x27T\\x27 end}) return tostring(t)' 0",
+    "EVAL 'local function r() return r() end' 0","EVAL 'local function r() return 1+r() end return r()' 0","EVAL 'return string.rep(\\x27x\\x27,100):len()' 0","EVAL 'local t={} for i=1,8000 do t[i]=i end return #{unpack(t,1,7000)}' 0",
+    "EVAL 'local t={} for i=1,9000 do t[i]=i end return #{unpack(t)}' 0","EVAL 'return {redis.call(\\x27get\\x27,\\x27k\\x27),redis.call(\\x27hgetall\\x27,\\x27h\\x27)}' 0","EVAL 'local t={} local r=t for i=1,150 do t[1]={} t=t[1] end return r' 0",
+    "EVAL 'return {KEYS[1],KEYS[2],ARGV[1],ARGV[2]}' 2 a b c d","EVAL 'return {KEYS,ARGV}' 1 a b c","EVAL 'return 1' x","EVAL 'return 1' -1","EVAL 'return 1' 2 a","EVAL 'return 1' 99999999999999999999","EVAL 'return 1' 1","EVAL 'return 1' 1.5",
+    "EVAL 'return 1' ' 1' a","EVAL 'return 1' ''","EVAL","EVAL 'return 1'","EVALSHA x","EVALSHA x 0","EVALSHA ffffffffffffffffffffffffffffffffffffffff 0","EVALSHA ffffffffffffffffffffffffffffffffffffffff x","EVALSHA x x","EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0",
+    "EVALSHA E0E1F9FABFC9D4800C877A703B823AC0578FF8DB 0","EVALSHA 1f71dc1cd0b838440b29a02b9ecb8480e01af28a 0","EVALSHA_RO e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0","EVAL_RO 'return redis.call(\\x27get\\x27,\\x27k\\x27)' 0","EVAL_RO 'return redis.call(\\x27set\\x27,\\x27k\\x27,\\x27k\\x27)' 0",
+    "EVAL_RO 'return redis.pcall(\\x27set\\x27,\\x27k\\x27,\\x27k\\x27)' 0","EVAL_RO '#!lua\\x0areturn 1' 0","EVAL_RO '#!lua flags=no-writes\\x0areturn 1' 0","EVAL_RO 'return redis.call(\\x27publish\\x27,\\x27k\\x27,\\x27k\\x27)' 0","EVAL_RO 'return redis.call(\\x27xread\\x27,\\x27streams\\x27,\\x27x\\x27,\\x270\\x27)' 0",
+    "EVAL_RO 'return redis.call(\\x27sort\\x27,\\x27l\\x27,\\x27alpha\\x27)' 0","EVAL_RO 'return redis.call(\\x27sort_ro\\x27,\\x27l\\x27,\\x27alpha\\x27)' 0","EVAL_RO 'return redis.call(\\x27getex\\x27,\\x27k\\x27)' 0","SCRIPT","SCRIPT LOAD",
+    "SCRIPT EXISTS","SCRIPT NOSUCH","SCRIPT HELP","SCRIPT HELP x","SCRIPT KILL","SCRIPT KILL x","SCRIPT FLUSH x","SCRIPT FLUSH SYNC x","SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db x E0E1F9FABFC9D4800C877A703B823AC0578FF8DB",
+    "SCRIPT DEBUG","SCRIPT LOAD 'return 77'","EVALSHA 2f769f654f08d29e246d971112563bd01abfe584 0","SCRIPT LOAD 'return ('","SCRIPT LOAD ''","SCRIPT LOAD '#!lua flags=x\\x0areturn 1'","SCRIPT LOAD '#!lua\\x0areturn 1'",
+    "EVAL '' 0","SCRIPT FLUSH","EVALSHA 2f769f654f08d29e246d971112563bd01abfe584 0","SCRIPT EXISTS 2f769f654f08d29e246d971112563bd01abfe584","SCRIPT FLUSH ASYNC","MULTI","EVAL 'redis.call(\\x27incr\\x27,\\x27n\\x27) return redis.call(\\x27incr\\x27,\\x27n\\x27)' 0",
+    "EVAL error(\"x\") 0","EVALSHA x 0","SCRIPT LOAD 'return 1'","SCRIPT KILL","EXEC","MULTI","EVAL x","EXEC","COMMAND GETKEYS EVAL x 2 a b c","COMMAND GETKEYS EVAL_RO x 2 a b c","COMMAND GETKEYS EVALSHA x 2 a b c","COMMAND GETKEYS EVALSHA_RO x 2 a b c",
+    "COMMAND GETKEYS FCALL x 2 a b c","COMMAND GETKEYS FCALL_RO x 2 a b c","COMMAND GETKEYS SCRIPT x 2 a b c","COMMAND GETKEYS FUNCTION x 2 a b c","COMMAND GETKEYS EVAL x 0","COMMAND GETKEYS EVAL x 5 a"]
+const LIBRARIES: [str; 104] = [
+    "FUNCTION LOAD '#!lua name=l1\\x0aredis.register_function(\\x27f1\\x27,function(k,a) return {k,a} end)'","FUNCTION LOAD '#!lua name=l1\\x0aredis.register_function(\\x27f1\\x27,function(k,a) return {k,a} end)'","FUNCTION LOAD REPLACE '#!lua name=l1\\x0aredis.register_function(\\x27f1\\x27,function(k,a) return {k,a} end)'",
+    "FUNCTION LOAD replace replace '#!lua name=l1\\x0aredis.register_function(\\x27f1\\x27,function(k,a) return {k,a} end)'","FUNCTION LOAD x '#!lua name=l1\\x0aredis.register_function(\\x27f1\\x27,function(k,a) return {k,a} end)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(\\x27f1\\x27,function(k,a) return {k,a} end)'",
+    "FUNCTION LOAD '#!lua name=l2\\x0a'","FUNCTION LOAD '#!lua name=l2\\x0areturn 1'","FUNCTION LOAD '#!lua name=l2\\x0aerror(\"x\")'","FUNCTION LOAD '#!lua name=l2\\x0aerror({err=\"x\"})'","FUNCTION LOAD '#!lua name=l2\\x0areturn ('",
+    "FUNCTION LOAD x","FUNCTION LOAD ''","FUNCTION LOAD #!lua","FUNCTION LOAD #!lua\\x0ax","FUNCTION LOAD '#!lua name=\\x0ax'","FUNCTION LOAD '#!lua name=a-b\\x0ax'","FUNCTION LOAD '#!lua name=a name=b\\x0ax'","FUNCTION LOAD '#!lua foo=b\\x0ax'",
+    "FUNCTION LOAD '#!js name=b\\x0ax'","FUNCTION LOAD '#!LUA NAME=upper\\x0aredis.register_function(\\x27up\\x27,function(k,a) return {k,a} end)'","FUNCTION LOAD '#!lua name=\"a\\x0ax'","FUNCTION LOAD '#!lua name=a\\x0d\\x0ax'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(\\x27a-b\\x27,function() end)'",
+    "FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(\\x27\\x27,function() end)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(\\x27a\\x27)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function()'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(\\x27a\\x27,1)'",
+    "FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(1,function() end)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(\\x27a\\x27,function() end,1)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(\\x27a\\x27,function() end,1,2)'",
+    "FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{function_name=\\x27a\\x27}'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{callback=function() end}'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{function_name=\\x27a\\x27,callback=1}'",
+    "FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{function_name=1,callback=function() end}'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{function_name=\\x27a\\x27,callback=function() end,x=1}'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{function_name=\\x27a\\x27,callback=function() end,flags=1}'",
+    "FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{function_name=\\x27a\\x27,callback=function() end,flags={\\x27x\\x27}}'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{function_name=\\x27a\\x27,callback=function() end,flags={1}}'",
+    "FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{function_name=\\x27a\\x27,callback=function() end,description=1}'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(\\x27a\\x27)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function({1})'",
+    "FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function{1}'","FUNCTION LOAD '#!lua name=l2\\x0aredis.register_function(\\x27a\\x27,function() return 1 end) redis.register_function(\\x27a\\x27,function() return 2 end)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.call(\\x27get\\x27,\\x27k\\x27)'",
+    "FUNCTION LOAD '#!lua name=l2\\x0aredis.pcall(\\x27get\\x27,\\x27k\\x27)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.setresp(3)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.set_repl(3)'","FUNCTION LOAD '#!lua name=l2\\x0aredis.log(redis.LOG_DEBUG,\\x27x\\x27)'",
+    "FUNCTION LOAD '#!lua name=l2\\x0amath.random()'","FUNCTION LOAD '#!lua name=l2\\x0ax=1'","FUNCTION LOAD '#!lua name=l2\\x0areturn x'","FUNCTION LOAD '#!lua name=l2\\x0aredis.foo()'","FUNCTION LOAD '#!lua name=l2\\x0aredis.sha1hex(\\x27a\\x27)'",
+    "FUNCTION LOAD '#!lua name=l2\\x0aredis.acl_check_cmd(\\x27get\\x27,\\x27a\\x27)'","FUNCTION LOAD '#!lua name=l2\\x0areturn redis.REDIS_VERSION'","FUNCTION LOAD '#!lua name=l2\\x0areturn KEYS'","FUNCTION LOAD REPLACE '#!lua name=l3\\x0alocal n=0 redis.register_function{function_name=\\x27cnt\\x27,callback=function() n=n+1 return n end,description=\\x27counts\\x27,flags={\\x27no-writes\\x27,\\x27allow-stale\\x27}} redis.register_function(\\x27wr\\x27,function(k,a) return redis.call(\\x27set\\x27,k[1],a[1]) end) redis.register_function{function_name=\\x27rw\\x27,callback=function(k,a) return redis.call(\\x27set\\x27,k[1],a[1]) end,flags={\\x27no-writes\\x27}} redis.register_function(\\x27er\\x27,function() error(\\x27E\\x27) end) redis.register_function(\\x27gl\\x27,function() y=1 end) redis.register_function(\\x27rg\\x27,function() redis.register_function(\\x27z\\x27,function() end) end) redis.register_function(\\x27kk\\x27,function() return KEYS end) redis.register_function(\\x27ce\\x27,function() return redis.call(\\x27incr\\x27,\\x27k\\x27) end) redis.register_function{function_name=\\x27all\\x27,callback=function() return 1 end,flags={\\x27allow-oom\\x27,\\x27allow-stale\\x27,\\x27no-cluster\\x27,\\x27allow-cross-slot-keys\\x27,\\x27no-writes\\x27}}'",
+    "FUNCTION LIST LIBRARYNAME l1","FUNCTION LIST LIBRARYNAME no","FUNCTION LIST x","FUNCTION LIST LIBRARYNAME a LIBRARYNAME b","FUNCTION STATS x","FUNCTION KILL","FUNCTION KILL x","FUNCTION HELP","FUNCTION HELP x","FUNCTION ''","FUNCTION nosuch",
+    "FUNCTION DELETE","FUNCTION DELETE nosuch","FUNCTION DELETE l1 x","FUNCTION DUMP x","FUNCTION RESTORE","FUNCTION RESTORE x","FUNCTION RESTORE x y","FUNCTION RESTORE x FLUSH z","FUNCTION FLUSH x","FUNCTION FLUSH SYNC x","FUNCTION LOAD",
+    "FCALL f1 1 a b c","FCALL f1 0","FCALL f1 x","FCALL f1 -1","FCALL f1 3 a","FCALL nosuch 0","FCALL nosuch x","FCALL F1 0","FCALL cnt 0","FCALL cnt 0","FCALL wr 1 fk fv","FCALL rw 1 fk fv","FCALL er 0","FCALL gl 0","FCALL rg 0","FCALL kk 0",
+    "FCALL ce 0","FCALL all 0","FCALL f1","FCALL up 0","FCALL_RO f1 0","FCALL_RO cnt 0","FCALL_RO wr 1 fk fv","FCALL_RO rw 1 fk fv"]
+
+const MORE: [str; 9] = ["SET k v","HSET h f v","SADD s m","ZADD z 1.5 a","RPUSH l a b c","GEOADD g 13.361389 38.115556 a","XADD x 1-1 f v","PFADD hl a","SET n 5"]
+
+test "scripts answer as those of Redis, in both protocols" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            bcache.compat.both(proto,|mut p: bcache.compat.Pair| -> () {
+                bcache.compat.compare(mut p,"",MORE)?
+                bcache.compat.compare(mut p,"",LINES)?
+            })?
+        }
+    }
+}
+test "functions load, run and fail as those of Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3] {
+            bcache.compat.both(proto,|mut p: bcache.compat.Pair| -> () {
+                bcache.compat.compare(mut p,"",MORE)?
+                bcache.compat.compare(mut p,"",LIBRARIES)?
+            })?
+        }
+    }
+}
+
+fn begin(port: u64, line: str) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    bcache.client.send(c,bcache.client.frame(line))?
+    std.sys.Clock.sleep(std.time.millis(150))
+    c
+}
+fn answer(mut c: bcache.client.Client) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } { bcache.client.show(bcache.client.read(mut c)?.view_of()) }
+const FOREVER: str = "'while true do end'"
+// One match that no line of the script ends.
+const MATCHING: str = "'return string.find(string.rep(\"a\",300),string.rep(\".-\",7)..\"b\")'"
+// Loops in two coroutines, where pcall catches what ends the inner one.
+const CAUGHT: str = "'local co=coroutine.wrap(function() while true do end end) pcall(co) while true do pcall(function() while true do end end) end'"
+// Matches that look at many characters for each item of the pattern.
+const BALANCED: str = "'return string.find(string.rep(\"(\",300000),\"%b()\")'"
+const LITERAL: str = "'return string.find(string.rep(\"a\",300000),string.rep(\"a\",150000)..\"b.?\")'"
+const LONG: str = "'redis.call(\"rpush\",\"q\",1) local n=0 for i=1,60000000 do n=n+1 end redis.call(\"rpush\",\"q\",2) return n'"
+const BUSY: str = "-BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.\r\n"
+
+test "a script that takes long lets others in, and can be stopped until it writes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("CONFIG SET busy-reply-threshold 30","+OK\r\n"),("SCRIPT KILL","-NOTBUSY No scripts in execution right now.\r\n")])?
+            let q = bcache.client.connect(port)?
+            bcache.client.expect(mut q,[("MULTI","+OK\r\n"),("SET x 1","+QUEUED\r\n")])?
+            let a = begin(port,"EVAL ${FOREVER} 0")?
+            for line in ["PING","GET a","SET a b","EVAL 'return 1' 0","SCRIPT FLUSH","FUNCTION KILL","SHUTDOWN","CLIENT ID"] { bcache.client.expect(mut c,[(line.clone(),BUSY)])? }
+            bcache.client.expect(mut q,[("EXEC","-EXECABORT Transaction discarded because of: BUSY ")])?
+            bcache.client.expect(mut c,[("SCRIPT KILL","+OK\r\n")])?
+            bcache.client.expect(mut q,[("EXEC","-ERR EXEC without MULTI\r\n")])?
+            assert std.text.starts_with(answer(mut a)?,"-ERR Script killed by user with SCRIPT KILL")
+            bcache.client.expect(mut a,[("GET x","$$-1\r\n")])?
+            for script in [MATCHING,BALANCED,LITERAL,CAUGHT] {
+                let m = begin(port,"EVAL ${script} 0")?
+                bcache.client.expect(mut c,[("PING",BUSY),("SCRIPT KILL","+OK\r\n")])?
+                assert std.text.starts_with(answer(mut m)?,"-ERR Script killed by user with SCRIPT KILL")
+                bcache.client.close(m)
+            }
+            // A kill applies only to the interrupted invocation, even across a Lua clock check.
+            bcache.client.expect(mut c, [("FUNCTION LOAD '#!lua name=afterkill\nlocal x=0 for i=1,150000 do x=x+1 end redis.register_function(\"afterkill\",function() return x end)'", "$$9\r\nafterkill"), ("FCALL afterkill 0", ":150000")])?
+            // After its first write a script runs to its end, and nobody sees half of it.
+            let b = begin(port,"EVAL ${LONG} 0")?
+            bcache.client.expect(mut c,[("LLEN q",BUSY),("SCRIPT KILL","-UNKILLABLE Sorry the script already executed write commands against the dataset.")])?
+            bcache.client.same("the long one",answer(mut b)?,":60000000\r\n")
+            bcache.client.expect(mut c,[("LLEN q",":2\r\n")])?
+            // One whose client leaves still ends, and still counts.
+            let gone = begin(port,"EVAL ${LONG} 0")?
+            bcache.client.close(gone)
+            bcache.client.until(mut c,"PING","+PONG\r\n")?
+            bcache.client.expect(mut c,[("LLEN q",":4\r\n")])?
+            // A transaction goes on after its slow script.
+            let t = bcache.client.connect(port)?
+            bcache.client.expect(mut t,[("MULTI","+OK\r\n"),("EVAL ${LONG} 0","+QUEUED\r\n"),("LLEN q","+QUEUED\r\n"),("EXEC","*2\r\n:60000000\r\n:6\r\n")])?
+            for one in [a,b,c,q,t] { bcache.client.close(one) }
+        })?
+    }
+}
+
+const FIRST: str = "'#!lua name=one\nredis.register_function(\"f1\",function(k,a) redis.call(\"set\",k[1],a[1]) redis.call(\"incr\",\"count\") return redis.call(\"get\",k[1]) end)'"
+const SECOND: str = "'#!lua name=two\nredis.register_function(\"f2\",function(k) return 2 end)'"
+fn write_some(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.client.expect(mut c,[("FUNCTION LOAD ${FIRST}","$$3\r\none\r\n"),("FUNCTION LOAD ${SECOND}","$$3\r\ntwo\r\n"),("FUNCTION LOAD '#!lua name=gone\nredis.register_function(\"g\",function() end)'","$$4\r\n"),("FUNCTION DELETE gone","+OK\r\n"),
+        ("FCALL f1 1 a v","$$1\r\nv\r\n"),("EVAL 'for i=1,5 do redis.call(\"rpush\",KEYS[1],i) end return 1' 1 l",":1\r\n"),("EVAL 'redis.call(\"set\",\"before\",1) error(\"x\")' 0","-")])?
+}
+const HAVE: [(str,str); 4] = [("GET a","$$1\r\nv\r\n"),("GET count","$$1\r\n1\r\n"),("LRANGE l 0 -1","*5\r\n"),("GET before","$$1\r\n1\r\n")]
+fn listed(mut c: bcache.client.Client) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } { "${bcache.client.ask(mut c,"FUNCTION LIST LIBRARYNAME one WITHCODE")?}${bcache.client.ask(mut c,"FUNCTION LIST LIBRARYNAME two WITHCODE")?}${bcache.client.ask(mut c,"FUNCTION LIST LIBRARYNAME gone")?}" }
+
+test "functions and what scripts wrote survive a restart, by the log, its rewrite, and a snapshot" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let before = ""
+        for (settings,last) in [("BC_SAVE=${dir}/log BC_SYNC=always",""),("BC_SAVE=${dir}/log BC_SYNC=always","BGREWRITEAOF"),("BC_SAVE=${dir}/log BC_SYNC=always",""),("BC_SNAPSHOT=${dir}/s.rdb","SAVE"),("BC_SNAPSHOT=${dir}/s.rdb","")] {
+            bcache.client.served_with(settings,|port: u64| -> () {
+                let c = bcache.client.connect(port)?
+                if bcache.client.ask(mut c,"DBSIZE")? == ":0\r\n" { write_some(mut c)? }
+                let now_is = listed(mut c)?
+                if before == "" { before=now_is.clone() }
+                bcache.client.same(settings,now_is,before)
+                bcache.client.expect(mut c,HAVE)?
+                bcache.client.expect(mut c,[("FCALL f2 0",":2\r\n")])?
+                if last != "" { assert !std.text.starts_with(bcache.client.ask(mut c,last)?,"-") }
+                if last == "BGREWRITEAOF" { bcache.client.until(mut c,"INFO persistence","aof_rewrite_in_progress:0")? }
+                bcache.client.close(c)
+            })?
+        }
+    }
+}
+test "followers get functions and what scripts wrote, whole, and run what only reads" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            write_some(mut c)?
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port}",|other: u64| -> () {
+                let f = bcache.client.connect(other)?
+                bcache.client.until(mut f,"INFO replication","master_link_status:up")?
+                // The first copy.
+                bcache.client.same("functions",listed(mut f)?,listed(mut c)?)
+                bcache.client.expect(mut f,HAVE)?
+                bcache.client.expect(mut f,[("FCALL f1 1 a w","-READONLY"),("EVAL 'return redis.call(\"set\",\"a\",1)' 0","-READONLY"),("EVAL_RO 'return redis.call(\"get\",\"a\")' 0","$$1\r\nv\r\n"),("FUNCTION FLUSH","-READONLY")])?
+                // What comes after it, and a slow script that shows nothing until it ends.
+                bcache.client.expect(mut c,[("CONFIG SET busy-reply-threshold 30","+OK\r\n"),("FUNCTION DELETE two","+OK\r\n"),("FCALL f1 1 a w","$$1\r\nw\r\n"),("WAIT 1 5000",":1\r\n")])?
+                bcache.client.expect(mut f,[("GET a","$$1\r\nw\r\n"),("FCALL f2 0","-ERR Function not found\r\n")])?
+                let b = begin(port,"EVAL ${LONG} 0")?
+                bcache.client.expect(mut f,[("LLEN q",":0\r\n")])?
+                bcache.client.same("the long one",answer(mut b)?,":60000000\r\n")
+                bcache.client.expect(mut c,[("FUNCTION FLUSH","+OK\r\n"),("WAIT 1 5000",":1\r\n")])?
+                bcache.client.expect(mut f,[("LRANGE q 0 -1","*2\r\n$$1\r\n1\r\n$$1\r\n2\r\n"),("FUNCTION LIST","*0\r\n")])?
+                for one in [b,f] { bcache.client.close(one) }
+            })?
+            bcache.client.close(c)
+        })?
+    }
+}
+
+fn odd(index: str) -> str { "EVAL 'error(setmetatable({err=\"e\"},{__index=function() ${index} end,__newindex=function() end}))' 0" }
+test "an error with a metatable of its own cannot end, hold or confuse the server" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("SET x v","+OK\r\n"),("EVAL 'error(setmetatable({},{__index=function() error(\"x\") end}))' 0","-"),("PING","+PONG\r\n")])?
+            for index in ["while true do end","return \"a\\x5cr\\x5cn+INJ\"","return redis.call(\"get\",\"x\")","error(\"x\")"] { bcache.client.expect(mut c,[(odd(index),"-e\r\n"),("PING","+PONG\r\n")])? }
+            bcache.client.close(c)
+        })?
+    }
+}
+test "a number that is none, odd headers, and names that differ in case are taken as Redis takes them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let lines = ["EVAL 'redis.call(\"set\",\"a\",0/0) redis.call(\"rpush\",\"n\",0/0,1/0) return {redis.call(\"get\",\"a\"),redis.pcall(\"zadd\",\"z\",0/0,\"m\")}' 0","LRANGE n 0 -1","EVAL 'redis.setresp(3) return {double=0/0}' 0",
+            "FUNCTION LOAD '#!lua name=a\\x00b\nredis.register_function(\"f\",function() return 1 end)'","FUNCTION LIST","FUNCTION LOAD '#!lua name=a\nredis.register_function(\"x\",function() return 1 end) redis.register_function(\"X\",function() return 2 end)'","FUNCTION LIST","FCALL x 0","FCALL X 0","FUNCTION STATS"]
+        for proto in [2u64,3] { bcache.compat.both(proto,|mut p: bcache.compat.Pair| -> () { bcache.compat.compare(mut p,"",lines)? })? }
+    }
+}
+test "what a slow script held up comes right after it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port}",|other: u64| -> () {
+                let c = bcache.client.connect(port)?
+                let f = bcache.client.connect(other)?
+                bcache.client.until(mut f,"INFO replication","master_link_status:up")?
+                bcache.client.expect(mut c,[("CONFIG SET busy-reply-threshold 20","+OK\r\n")])?
+                bcache.client.expect(mut f,[("CONFIG SET busy-reply-threshold 20","+OK\r\n")])?
+                // The stream of a leader, on a follower that reads.
+                let r = begin(other,"EVAL_RO 'for i=1,40000000 do end return 1' 0")?
+                bcache.client.expect(mut c,[("SET late 1","+OK\r\n")])?
+                bcache.client.same("reads",answer(mut r)?,":1\r\n")
+                std.sys.Clock.sleep(std.time.millis(300))
+                bcache.client.expect(mut f,[("GET late","$$1\r\n1\r\n")])?
+                // A client whose patience ends meanwhile still gets what the script gives.
+                let w = bcache.client.connect(port)?
+                bcache.client.send(w,bcache.client.frame("BLPOP gift 0.3"))?
+                let b = begin(port,"EVAL 'for i=1,80000000 do end return redis.call(\"rpush\",\"gift\",1)' 0")?
+                bcache.client.same("gives",answer(mut b)?,":1\r\n")
+                bcache.client.same("gift",answer(mut w)?,"*2\r\n$$4\r\ngift\r\n$$1\r\n1\r\n")
+                for one in [c,f,r,b,w] { bcache.client.close(one) }
+            })?
+        })?
+    }
+}
+
+test "a function gets its keys and arguments right after its library was loaded again" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let load="FUNCTION LOAD REPLACE '#!lua name=l\\x0aredis.register_function(\\x27f\\x27,function(k,a) return {#k,#a,k[1],a[1]} end)'"
+            for _ in 0..3 { bcache.compat.compare(mut p,"loaded again",["FCALL f 1 a b",load.clone(),"FCALL f 1 a b","FCALL f 2 a b c d","EVAL 'return {#KEYS,#ARGV,KEYS[1]}' 1 a b",load.clone(),"EVAL 'return {#KEYS,#ARGV,KEYS[1]}' 1 a b","FUNCTION DELETE l",load.clone(),"FCALL f 0"])? }
+        })?
+    }
+}
+const OLD: [str; 26] = ["EVAL 'return {type(newproxy),type(setfenv),type(getfenv),type(print),type(dofile),type(loadfile),type(debug)}' 0","EVAL 'return newproxy' 0","EVAL 'return setfenv' 0","EVAL 'return getfenv' 0",
+    "EVAL 'return type(newproxy())' 0","EVAL 'local p=newproxy(true) getmetatable(p).__index=function(_,k) return k..\"!\" end return p.x' 0","EVAL 'return type(newproxy(newproxy(true)))' 0","EVAL 'return newproxy(1)' 0",
+    "EVAL 'local f=function() return x end setfenv(f,{x=5}) return f()' 0","EVAL 'setfenv(1,{redis=redis}) y=3 return y' 0","EVAL 'setfenv(1,{redis=redis}) y=3 return y' 0","EVAL 'return type(getfenv(1).redis)' 0","EVAL 'getfenv(0).z=1' 0","EVAL 'getfenv().z=1' 0",
+    "EVAL 'return setfenv(pcall,{})' 0","EVAL 'return setfenv(9,{})' 0","EVAL 'return getfenv(1)==_G' 0","EVAL 'local e=setmetatable({},{__index=getfenv(1)}) setfenv(1,e) q=redis.call(\"PING\") return q' 0",
+    "FUNCTION LOAD '#!lua name=o\nlocal e={v=7} local function f() return v end setfenv(f,e) redis.register_function(\"o\",f)'","FUNCTION LOAD '#!lua name=o\nredis.register_function(\"o\",function() return {type(newproxy),type(setfenv),type(getfenv)} end)'","FCALL o 0",
+    "FUNCTION LOAD '#!lua name=p\nredis.register_function(\"p\",function() local f=function() return x end setfenv(f,{x=6}) return f() end)'","FCALL p 0","CONFIG GET lua-enable-deprecated-api","CONFIG GET lua-enable*","CONFIG SET lua-enable-deprecated-api no"]
+test "newproxy, setfenv and getfenv are there with lua-enable-deprecated-api only, and do what they do in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for value in ["no","yes"] { bcache.starting.two([],"--port $$BC_PORT --bind 127.0.0.1 --save '' --lua-enable-deprecated-api ${value}",|mut t: bcache.starting.Two| -> () { bcache.starting.both(mut t,OLD)? })? }
+        // Another table in the place of the globals stays there.
+        bcache.starting.two([],"--port $$BC_PORT --bind 127.0.0.1 --save '' --lua-enable-deprecated-api yes",|mut t: bcache.starting.Two| -> () {
+            bcache.starting.both(mut t,["EVAL 'setfenv(0,setmetatable({mine=1},{__index=_G})) return 1' 1 k","EVAL 'return {mine,KEYS[1],ARGV[1]}' 1 k a","EVAL 'return nothing' 0","EVAL 'error(5)' 0"])?
+        })?
+    }
+}
+test "what a finalizer does cannot end the server" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.starting.two([],"--port $$BC_PORT --bind 127.0.0.1 --save '' --lua-enable-deprecated-api yes",|mut t: bcache.starting.Two| -> () {
+            for body in ["redis.call(\"INCR\",\"n\")","error(\"x\")","redis.log(3,\"x\")","redis.sha1hex(\"x\")","local t={} for i=1,99 do t[i]=newproxy(true) end"] {
+                for _ in 0u64..30 {
+                    let _ = bcache.client.ask(mut t.ours.client,"EVAL 'for i=1,300 do getmetatable(newproxy(true)).__gc=function() ${body} end end return redis.call(\"GET\",\"n\")' 0")?
+                    let _ = bcache.client.ask(mut t.ours.client,"SCRIPT LOAD 'return {${body.len()},\"${body.len()}\"}'")?
+                }
+                let _ = bcache.client.ask(mut t.ours.client,"FUNCTION LOAD REPLACE '#!lua name=g\nredis.register_function(\"g\",function() for i=1,300 do getmetatable(newproxy(true)).__gc=function() ${body} end end setfenv(0,{}) return 1 end)'")?
+                // An error of a finalizer ends the function that runs at the time.
+                for _ in 0u64..5 { let _ = bcache.client.ask(mut t.ours.client,"FCALL g 0")?; bcache.client.same("alive",bcache.client.ask(mut t.ours.client,"PING")?,"+PONG\r\n") }
+                bcache.client.same("flush",bcache.client.ask(mut t.ours.client,"SCRIPT FLUSH")?,"+OK\r\n")
+                bcache.client.same("flush",bcache.client.ask(mut t.ours.client,"FUNCTION FLUSH")?,"+OK\r\n")
+            }
+            // Globals whose metatable refuses everything.
+            let _ = bcache.client.ask(mut t.ours.client,"EVAL 'setfenv(0,setmetatable({},{__newindex=function() error(1) end,__index=function() error(2) end})) return 1' 0")?
+            let _ = bcache.client.ask(mut t.ours.client,"EVAL 'error(3)' 1 k a")?
+            let _ = bcache.client.ask(mut t.ours.client,"SCRIPT FLUSH")?
+            bcache.client.same("alive",bcache.client.ask(mut t.ours.client,"EVAL 'return 9' 0")?,":9\r\n")
+        })?
+    }
+}
+
+test "a finalizer leaves what the script asks and hears as it is" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.starting.two([],"--port $$BC_PORT --bind 127.0.0.1 --save '' --lua-enable-deprecated-api yes",|mut t: bcache.starting.Two| -> () {
+            let _ = bcache.client.ask(mut t.ours.client,"EVAL 'for i=1,3000 do redis.call(\"RPUSH\",\"big\",\"value-\"..i) end' 0")?
+            let make = "local function make() for i=1,30 do getmetatable(newproxy(true)).__gc=function() pcall(redis.call,\"ECHO\",string.rep(\"Z\",200000)) end end end"
+            let body = "local function body() local bad=0 for i=1,40 do make() local r=redis.call(\"LRANGE\",\"big\",0,-1) for k=1,3000 do if r[k]~=\"value-\"..k then bad=bad+1 end end make() if redis.call(\"ECHO\",i+0.5)~=tostring(i+0.5) then bad=bad+1 end end return bad end"
+            for start in ["return body()","return coroutine.wrap(body)()"] {
+                bcache.client.same(start,bcache.client.ask(mut t.ours.client,"EVAL '${make} ${body} ${start}' 0")?,":0\r\n")
+            }
+        })?
+    }
+}
+
+test "TIME goes on for a script that has let others in" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("CONFIG SET busy-reply-threshold 20","+OK\r\n")])?
+            let s = begin(port,"EVAL 'local function ms() local t=redis.call(\"TIME\") return t[1]*1000+t[2]/1000 end local from=ms() while ms()-from < 400 do end return 1' 0")?
+            bcache.client.expect(mut c,[("PING",BUSY)])?
+            std.sys.Clock.sleep(std.time.millis(1000))
+            let said = bcache.client.ask(mut c,"PING")?
+            if said != "+PONG\r\n" { let _ = bcache.client.ask(mut c,"SCRIPT KILL")? }
+            bcache.client.same("after a second",said,"+PONG\r\n")
+            bcache.client.same("the script",answer(mut s)?,":1\r\n")
+            bcache.client.close(c)
+            bcache.client.close(s)
+        })?
+    }
+}
+
+test "EXEC keeps both deferred replies across a yielding script" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [("CONFIG SET busy-reply-threshold 1", "+OK")])?
+            let input = bcache.client.frames(["MULTI", "CLIENT INFO", "EVAL 'for i=1,3000000 do end return 42' 0", "CLIENT INFO", "EXEC", "PING", "QUIT"])
+            let reply = bcache.client.talk(port, input.view_of())?
+            assert std.text.starts_with(reply, "+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n$$")
+            assert std.text.split(reply, "id=").len() >= 3
+            assert std.text.contains(reply, "\r\n:42\r\n$$")
+            assert std.text.ends_with(reply, "\r\n+PONG\r\n+OK\r\n")
+        })?
+    }
+}
+
+test "two restored libraries can exchange function names across a restart" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let settings = "BC_SAVE=${dir}/log BC_SYNC=always"
+        bcache.client.served_with(settings, |port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            for (lib, name, value) in [("alpha", "g", 1u64), ("beta", "f", 2)] {
+                bcache.client.expect(mut c, [("FUNCTION LOAD '#!lua name=${lib}\nredis.register_function(\"${name}\",function() return ${value} end)'", bcache.client.bulk(lib))])?
+            }
+            bcache.client.send(c, bcache.client.frame("FUNCTION DUMP"))?
+            let dump = bcache.client.read(mut c)?
+            bcache.client.expect(mut c, [("FUNCTION FLUSH", "+OK")])?
+            for (lib, name, value) in [("alpha", "f", 3u64), ("beta", "g", 4)] {
+                bcache.client.expect(mut c, [("FUNCTION LOAD '#!lua name=${lib}\nredis.register_function(\"${name}\",function() return ${value} end)'", bcache.client.bulk(lib))])?
+            }
+            let restore = std.bytes.Bytes.new()
+            restore.push_str("*4\r\n$$8\r\nFUNCTION\r\n$$7\r\nRESTORE\r\n")
+            restore.push_bytes(dump.view_of())
+            restore.push_str("$$7\r\nREPLACE\r\n")
+            bcache.client.send(c, restore.view_of())?
+            assert bcache.client.read(mut c)?.view_of() == b"+OK\r\n"
+            bcache.client.expect(mut c, [("FCALL f 0", ":2\r\n"), ("FCALL g 0", ":1\r\n")])?
+        })?
+        bcache.client.served_with(settings, |port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            bcache.client.expect(mut c, [("FCALL f 0", ":2\r\n"), ("FCALL g 0", ":1\r\n")])?
+        })?
+    }
+}
+
+test "scripts may ask for MODULE HELP but not list the modules" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.1, p.ports.0] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [
+                    ("EVAL 'return #redis.call(\"module\",\"help\") > 0' 0", ":1"),
+                    ("EVAL 'return redis.call(\"module\",\"list\")' 0", "-ERR This Redis command is not allowed from script")
+                ])?
+            }
+            bcache.compat.compare(mut p, "ordinary command", ["PING"])?
+        })?
+    }
+}
+
+test "FCALL errors use the registered function name" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let load = "FUNCTION LOAD '#!lua name=l\\x0aredis.register_function(\"MyFunc\",function() return redis.call(\"nope\") end)'"
+            let error = "-ERR Unknown Redis command called from script script: MyFunc, on @user_function:2.\r\n"
+            for port in [p.ports.0,p.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[(load.clone(),"$$1\r\nl\r\n"),("FCALL MyFunc 0",error.clone()),("FCALL MYFUNC 0",error.clone()),("FCALL myfunc 0",error.clone())])?
+            }
+            p.compared += 4
+        })?
+    }
+}
+
+test "SCRIPT LOAD on an EVAL cache hit keeps its existing eviction order" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let first = "e0e1f9fabfc9d4800c877a703b823ac0578ff8db"
+            let second = "7f923f79fe76194c868d7e1d0820de36700eb649"
+            let loaded = "2f769f654f08d29e246d971112563bd01abfe584"
+            bcache.compat.compare(mut p,"prepare cache",["SCRIPT FLUSH","CONFIG RESETSTAT","SCRIPT LOAD 'return 77'",
+                "EVAL 'return 77' 0","EVAL 'return 1' 0","EVAL 'return 2' 0","SCRIPT LOAD 'return 1'","SCRIPT LOAD 'return 1'"])?
+            let body=std.Vec.new<str>()
+            // 499 new EVAL scripts and the two existing EVAL scripts fill the 500-entry cache and evict one.
+            for i in 1000..1499 { body.push("EVAL 'return ${i}' 0") }
+            bcache.compat.compare(mut p,"fill EVAL cache",body)?
+            for port in [p.ports.0,p.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("SCRIPT EXISTS ${first} ${second} ${loaded}","*3\r\n:0\r\n:1\r\n:1\r\n"),
+                    ("EVALSHA ${first} 0","-NOSCRIPT No matching script. Please use EVAL.\r\n"),
+                    ("EVALSHA ${second} 0",":2\r\n"),("EVALSHA ${loaded} 0",":77\r\n")])?
+                assert bcache.client.told(mut c,"evicted_scripts")? == "1"
+            }
+            p.compared += 5
+        })?
+    }
+}

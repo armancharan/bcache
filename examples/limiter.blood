@@ -1,0 +1,19 @@
+/// A limit on how often somebody may do something.
+namespace bcache.examples.limiter;
+
+@derive(std.Eq)
+pub enum Verdict {
+    /// Go ahead. left: how many more there may be.
+    Allowed { left: u64 },
+    /// Too many. The count starts again after `wait`.
+    Refused { wait: std.time.Duration },
+}
+
+/// Counts one more by `who`, who may do `most` in each `window`. A window starts with the first one, so around its end
+/// somebody can do up to twice as many in a short time.
+pub fn allow(who: str, most: u64, window: std.time.Duration) -> Verdict needs { bcache.Store } fails { bcache.Error } {
+    let key="limit:${who}"
+    let count=bcache.Store.count_for(key,window)?.to_u64()
+    if count <= most { return Verdict.Allowed { left: most-count } }
+    Verdict.Refused { wait: bcache.Store.ttl(key)? ?? std.time.millis(1) }
+}

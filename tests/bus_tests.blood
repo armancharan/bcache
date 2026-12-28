@@ -1,0 +1,661 @@
+// What servers of a cluster say to each other, with Redis servers among them, and with messages that nobody should send.
+namespace bcache.cluster;
+
+const PING: u64 = 0
+const PONG: u64 = 1
+const MEET: u64 = 2
+const ASK_VOTE: u64 = 5
+const LEADER: u64 = 1
+const FOLLOWER: u64 = 2
+const TOP: u64 = 2256 // bytes of a message before its body
+
+fn padded(mut b: std.bytes.Bytes, v: str, room: u64) { b.push_str(v); for _ in v.len()..room { b.push_byte(0) } }
+// A message as a server that listens at `port` would send it, with the slots from the first to the last of `slots`.
+fn letter(kind: u64, from: str, port: u64, slots: (u64,u64), leader: str, flags: u64) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    b.push_str("RCmb"); b.push_u32_be(TOP.to_u32()); b.push_u16_be(1); b.push_u16_be(port.to_u16()); b.push_u16_be(kind.to_u16()); b.push_u16_be(0)
+    for _ in 0..24 { b.push_byte(0) }
+    padded(mut b,from,40)
+    let (first,last)=slots
+    for i in 0..2048 { let x=0u8; for j in 0..8 { let k: u64 = i*8+j; if k >= first && k <= last { x=x|(1u8<<j.to_u8()) } }; b.push_byte(x) }
+    padded(mut b,leader,40)
+    padded(mut b,"",46+34)
+    b.push_u16_be((port+10000).to_u16()); b.push_u16_be(flags.to_u16())
+    for _ in 0..4 { b.push_byte(0) }
+    b
+}
+fn figure(port: u64, name: str) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.client.required(one(port,"CLUSTER INFO")?, name)?
+}
+fn votes_given(port: u64) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } { bcache.client.figure(one(port,"CLUSTER INFO")?, "cluster_stats_messages_auth-ack_sent") ?? "0" }
+// How many votes a server has given once `its`, which follows `leader`, has asked for one.
+fn polled(port: u64, follower: u64, its: str, leader: str, epoch: u64, known: u64, forced: bool) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let b=letter(ASK_VOTE,its,follower,(0,5460),leader,FOLLOWER)
+    b.put_u64_be(16,epoch); b.put_u64_be(24,known)
+    if forced { b.set(2253,2) }
+    let c=bcache.client.connect(port+10000)?
+    defer bcache.client.close(c)
+    bcache.client.send(c,b.view_of())?
+    std.sys.Clock.sleep(std.time.millis(150))
+    votes_given(port)?
+}
+// What a server tells every member of its cluster, and what moves of slots begin with. as_one: a member.
+fn secret_of(port: u64, as_one: Member) -> str needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let c=bcache.client.connect(port+10000)?
+    defer bcache.client.close(c)
+    let b=letter(PING,id(as_one.port)?,as_one.port,(1,0),"",LEADER)
+    b.set(2253,4)
+    bcache.client.send(c,b.view_of())?
+    while c.buf.len() < TOP || c.buf.len() < std.bytes.load_u32_be(c.buf.view_of(),4).to_u64() { bcache.client.more(mut c,5000)? }
+    let v=c.buf.view_of()
+    let at=TOP+104*std.bytes.load_u16_be(v,14).to_u64()
+    for _ in 0..std.bytes.load_u16_be(v,2214).to_u64() {
+        if std.bytes.load_u16_be(v,at+4) == 4 { return v[at+8..at+48].to_str() ?? "" }
+        at=at+std.bytes.load_u32_be(v,at).to_u64()
+    }
+    assert "no secret" == ""
+    ""
+}
+
+test "bcache and Redis form one cluster, and followers of either kind replace leaders of the other" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        mix("brbrbr",|mut g: Group| -> () {
+            // Slots 5061, 12182 and 7629 are of three leaders.
+            for tag in ["bar","foo","k"] { for i in 0..20 { bcache.client.same("set",go(g,g.all[0].port,"SET {${tag}}${i} ${i}"),"+OK\r\n") } }
+            for i in 0..3 { until(g.all[i+3].port,"DBSIZE",":20\r\n")? }
+            // Everyone sees the same.
+            for i in 0..6 { bcache.client.same("size",figure(g.all[i].port,"cluster_size")?,"3"); for j in 0..6 { until(g.all[i].port,"CLUSTER NODES","${id(g.all[j].port)?} 127.0.0.1:${g.all[j].port}@${g.all[j].port+10000}")? } }
+            for i in 0..2 {
+                crash(g.all[i])
+                until(g.all[i+3].port,"INFO replication","role:master")?
+                until(g.all[2].port,"CLUSTER INFO","cluster_state:ok")?
+            }
+            for tag in ["bar","foo","k"] { for i in 0..20 { bcache.client.same("get",go(g,g.all[2].port,"GET {${tag}}${i}"),bcache.client.bulk("${i}")) } }
+            // The old leaders come back as followers of the other kind.
+            let one_back=begin_as("b",g.dir,0)?
+            defer bcache.client.stop(move one_back)
+            let two_back=begin_as("r",g.dir,1)?
+            defer bcache.client.stop(move two_back)
+            for port in [one_back.port,two_back.port] {
+                bcache.client.ready(port)?
+                until(port,"INFO replication","master_link_status:up")?
+                until(port,"DBSIZE",":20\r\n")?
+            }
+        })?
+    }
+}
+
+test "the cluster file of either kind brings the other back" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        mix("brb",|mut g: Group| -> () {
+            let names=[id(g.all[0].port)?,id(g.all[1].port)?]
+            let shards=[one(g.all[0].port,"CLUSTER MYSHARDID")?,one(g.all[1].port,"CLUSTER MYSHARDID")?]
+            crash(g.all[0])
+            let a=begin_as("r",g.dir,0)?
+            defer bcache.client.stop(move a)
+            bcache.client.ready(a.port)?
+            up(a.port)?
+            until(g.all[1].port,"CLUSTER NODES","127.0.0.1:${a.port}@")?
+            crash(g.all[1])
+            let b=begin_as("b",g.dir,1)?
+            defer bcache.client.stop(move b)
+            bcache.client.ready(b.port)?
+            up(b.port)?
+            until(a.port,"CLUSTER NODES","127.0.0.1:${b.port}@")?
+            bcache.client.same("name",id(a.port)?,names[0]); bcache.client.same("name",id(b.port)?,names[1])
+            bcache.client.same("shard",one(a.port,"CLUSTER MYSHARDID")?,shards[0]); bcache.client.same("shard",one(b.port,"CLUSTER MYSHARDID")?,shards[1])
+            bcache.client.same("slots",one(b.port,"SET {bar} 1")?,"-MOVED 5061 127.0.0.1:${a.port}\r\n")
+            bcache.client.same("slots",one(a.port,"SET k 1")?,"-MOVED 7629 127.0.0.1:${b.port}\r\n")
+        })?
+    }
+}
+
+test "slots move as a whole between bcache and Redis both ways, while clients write" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        // The second pair are followers, which must end up with the same keys.
+        mix("rbbrrb",|mut g: Group| -> () {
+            for m in g.all { assert one(m.port,"CONFIG SET cluster-node-timeout 5000")? == "+OK\r\n" }
+            let first=bcache.client.connect(g.all[0].port)?
+            for x in ["SET {bar}text ${std.text.repeat("x",300000)}","SET {bar}timed v PX 900000","RPUSH {bar}list a b c","HSET {bar}hash f 1 g 2","HPEXPIRE {bar}hash 900000 FIELDS 1 f","SADD {bar}set a b","SADD {bar}ints 1 2 3","ZADD {bar}zset 1 a 2.5 b","PFADD {bar}log a b c","SETBIT {bar}bits 9999 1",
+                "XADD {bar}stream 1-1 f v","XGROUP CREATE {bar}stream grp 0","XREADGROUP GROUP grp me STREAMS {bar}stream >","FUNCTION LOAD REPLACE '#!lua name=lib\nredis.register_function(\"f\",function(k) return 7 end)'"] {
+                    let r=bcache.client.ask(mut first,x)?
+                    assert !std.text.starts_with(r,"-")
+                }
+            for i in 0..100 { assert bcache.client.ask(mut first,"EVAL 'for i=1,100 do redis.call(\"SET\",\"{bar}${i}:\"..i,i) end return 1' 1 {bar}")? == ":1\r\n" }
+            bcache.client.close(first)
+            let looks=["STRLEN {bar}text","LRANGE {bar}list 0 -1","HMGET {bar}hash f g","SCARD {bar}set","SMEMBERS {bar}ints","ZRANGE {bar}zset 0 -1 WITHSCORES","PFCOUNT {bar}log","BITCOUNT {bar}bits","XRANGE {bar}stream - +","XPENDING {bar}stream grp","GET {bar}99:100","PEXPIRETIME {bar}timed","HPEXPIRETIME {bar}hash FIELDS 2 f g","FCALL f 0"]
+            let seen: std.Vec<str> = std.Vec.new()
+            for x in looks { seen.push(go(g,g.all[0].port,x)) }
+            let n=0u64
+            for (from,to) in [(0u64,1u64),(1u64,0u64),(0u64,1u64)] {
+                let (a,b)=(g.all[from].port,g.all[to].port)
+                // Slot 5460 stays with the first: a leader that loses its last slot follows whoever took it.
+                let move_id=import(b,"0 5459")?
+                let after=0u64
+                while after < 30 {
+                    n=n+1
+                    assert go_once(g,a,"INCR {bar}count","INCRBY {bar}count 0",n) == ":${n}\r\n"
+                    assert go_once(g,a,"RPUSH {bar}long ${n}","LLEN {bar}long",n) == ":${n}\r\n"
+                    assert go(g,a,"HSET {bar}hash g 2") == ":0\r\n"
+                    if field(one(b,"CLUSTER MIGRATION STATUS ID ${move_id}")?,"state") == "completed" { after=after+1 }
+                    assert n < 100000
+                }
+                let done=state(b,move_id,"completed")?
+                let sent=state(a,move_id,"completed")?
+                for x in [done.clone(),sent.clone()] { assert field(x,"slots") == "0-5459" && field(x,"last_error") == "" && field(x,"source") == id(a)? && field(x,"dest") == id(b)? }
+                assert field(done,"operation") == "import" && field(sent,"operation") == "migrate"
+                for i in 0..looks.len() { bcache.client.same(looks[i],one(b,looks[i])?,seen[i]) }
+                // Two from the writes, ten kinds, and the rest.
+                until(b,"DBSIZE",":10012\r\n")?
+                until(a,"DBSIZE",":0\r\n")?
+                until(g.all[to+3].port,"DBSIZE",":10012\r\n")?
+                until(g.all[from+3].port,"DBSIZE",":0\r\n")?
+                for m in g.all { if m.port != b { until(m.port,"GET {bar}count","-MOVED 5061 127.0.0.1:${b}\r\n")? } }
+            }
+        })?
+    }
+}
+
+test "slots move one at a time between bcache and Redis both ways" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        mix("brb",|mut g: Group| -> () {
+            let ports=[g.all[0].port,g.all[1].port]
+            let names=[id(ports[0])?,id(ports[1])?]
+            for x in ["SET {bar}text v","SET {bar}timed v PX 900000","RPUSH {bar}list a b c","HSET {bar}hash f 1 g 2","HPEXPIRE {bar}hash 900000 FIELDS 1 f","SADD {bar}set a b","ZADD {bar}zset 1 a 2.5 b","XADD {bar}stream 1-1 f v"] { assert !std.text.starts_with(one(ports[0],x)?,"-") }
+            let looks=["GET {bar}text","LRANGE {bar}list 0 -1","HMGET {bar}hash f g","SCARD {bar}set","ZRANGE {bar}zset 0 -1 WITHSCORES","XRANGE {bar}stream - +","HPEXPIRETIME {bar}hash FIELDS 2 f g"]
+            let seen: std.Vec<str> = std.Vec.new()
+            for x in looks { seen.push(one(ports[0],x)?) }
+            for (a,b) in [(0u64,1u64),(1u64,0u64)] {
+                bcache.client.same("importing",one(ports[b],"CLUSTER SETSLOT 5061 IMPORTING ${names[a]}")?,"+OK\r\n")
+                bcache.client.same("migrating",one(ports[a],"CLUSTER SETSLOT 5061 MIGRATING ${names[b]}")?,"+OK\r\n")
+                bcache.client.same("half",one(ports[a],"MIGRATE 127.0.0.1 ${ports[b]} '' 0 5000 KEYS {bar}text {bar}list {bar}none")?,"+OK\r\n")
+                bcache.client.same("asked",one(ports[a],"GET {bar}text")?,"-ASK 5061 127.0.0.1:${ports[b]}\r\n")
+                bcache.client.same("found",go(g,ports[a],"GET {bar}text"),"$$1\r\nv\r\n")
+                bcache.client.same("rest",one(ports[a],"MIGRATE 127.0.0.1 ${ports[b]} '' 0 5000 KEYS {bar}timed {bar}hash {bar}set {bar}zset {bar}stream")?,"+OK\r\n")
+                for i in [b,a] { bcache.client.same("node",one(ports[i],"CLUSTER SETSLOT 5061 NODE ${names[b]}")?,"+OK\r\n") }
+                for i in 0..looks.len() { bcache.client.same(looks[i],one(ports[b],looks[i])?,seen[i]) }
+                let left=bcache.save.date(one(ports[b],"PTTL {bar}timed")?)
+                assert left > 800000 && left <= 900000
+                until(g.all[2].port,"GET {bar}text","-MOVED 5061 127.0.0.1:${ports[b]}\r\n")?
+                until(ports[a],"GET {bar}text","-MOVED 5061 127.0.0.1:${ports[b]}\r\n")?
+            }
+        })?
+    }
+}
+
+// Asks a server of each kind the same, over connections that know the secret when there is one.
+fn both(g: Group, i: u64, j: u64, secret: str, asked: std.Vec<str>) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    for x in asked {
+        let got: std.Vec<str> = std.Vec.new()
+        for at in [i,j] {
+            let c=bcache.client.connect(g.all[at].port)?
+            if secret != "" { bcache.client.same("secret",bcache.client.ask(mut c,"AUTH 'internal connection' ${secret}")?,"+OK\r\n") }
+            got.push(std.text.replace(bcache.client.ask(mut c,x)?,"${g.all[at].port}","(port)"))
+            bcache.client.close(c)
+        }
+        bcache.client.same(x,got[0],got[1])
+    }
+}
+fn list(v: [str]) -> std.Vec<str> { let w: std.Vec<str> = std.Vec.new(); for x in v { w.push(x.clone()) }; w }
+
+test "refusals between servers of a cluster are those of Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        // Two leaders and two followers of each kind, of which the third leader is left out.
+        mix("brbrbb",|mut g: Group| -> () {
+            let no=std.text.repeat("a",40)
+            let (leader,follower)=(id(g.all[2].port)?,id(g.all[5].port)?)
+            // 0 and 1 lead. 4 follows 1, and 3 follows 0.
+            both(g,0,1,"",list(["CLUSTER REPLICATE ${follower}","CLUSTER REPLICATE ${leader}","CLUSTER REPLICAS ${follower}","CLUSTER SETSLOT 12182 MIGRATING ${leader}","CLUSTER SETSLOT 12182 IMPORTING ${follower}","CLUSTER SETSLOT 12182 NODE ${follower}","CLUSTER SETSLOT 12182 NODE ${no}",
+                "CLUSTER SET-CONFIG-EPOCH 9","CLUSTER FAILOVER","CLUSTER FAILOVER FORCE x","CLUSTER RESET HARD x","CLUSTER MEET 1 2 3 4 5","CLUSTER SYNCSLOTS SNAPSHOT-EOF","CLUSTER SYNCSLOTS SYNC ${no} 0 1","TRIMSLOTS RANGES 1 12182 16383"]))?
+            both(g,4,3,"",list(["CLUSTER REPLICATE ${follower}","CLUSTER SETSLOT 1 STABLE","CLUSTER MIGRATION IMPORT 1 2","CLUSTER REPLICAS ${follower}","CLUSTER FORGET ${id(g.all[4].port)?}x"]))?
+            for (i,master) in [(4u64,1u64),(3u64,0u64)] {
+                bcache.client.same("its leader",one(g.all[i].port,"CLUSTER FORGET ${id(g.all[master].port)?}")?,"-ERR Can't forget my master!\r\n")
+                bcache.client.same("itself",one(g.all[i].port,"CLUSTER FORGET ${id(g.all[i].port)?}")?,"-ERR I tried hard but I can't forget myself...\r\n")
+            }
+            let secret=secret_of(g.all[0].port,g.all[2])?
+            bcache.client.same("one secret",secret_of(g.all[1].port,g.all[2])?,secret)
+            assert secret.len() == 40
+            both(g,0,1,secret,list(["CLUSTER SYNCSLOTS","CLUSTER SYNCSLOTS x","CLUSTER SYNCSLOTS SYNC ${no} 1","CLUSTER SYNCSLOTS SYNC ${no} 0 1 2","CLUSTER SYNCSLOTS SYNC ${no} 5 1","CLUSTER SYNCSLOTS SYNC ${no} x 1","CLUSTER SYNCSLOTS SYNC ${no} 12182 12183","CLUSTER SYNCSLOTS SYNC ${no} 0 16383",
+                "CLUSTER SYNCSLOTS RDBCHANNEL x","CLUSTER SYNCSLOTS RDBCHANNEL ${no}","CLUSTER SYNCSLOTS CONF","CLUSTER SYNCSLOTS CONF NODE-ID","CLUSTER SYNCSLOTS CONF NODE-ID x","CLUSTER SYNCSLOTS CONF NODE-ID ${no}","CLUSTER SYNCSLOTS CONF NODE-ID ${leader}","CLUSTER SYNCSLOTS CONF SLOT-INFO x",
+                "CLUSTER SYNCSLOTS CONF SLOT-INFO 1:2:3","CLUSTER SYNCSLOTS CONF SLOT-INFO 99999:2:3","CLUSTER SYNCSLOTS CONF SNAPSHOT-INFO x","CLUSTER SYNCSLOTS CONF SNAPSHOT-INFO 5","CLUSTER SYNCSLOTS CONF ASM-TASK x","CLUSTER SYNCSLOTS CONF CAPA x","CLUSTER SYNCSLOTS ACK x"]))?
+            // A follower of the same leader has the same secret.
+            both(g,4,3,secret,list(["CLUSTER SYNCSLOTS SNAPSHOT-EOF","CLUSTER SYNCSLOTS SYNC ${no} 0 1"]))?
+            // A move that stands still: its other end never opens the second connection.
+            let said: std.Vec<str> = std.Vec.new()
+            for (i,slots) in [(0u64,"0 5"),(1u64,"5461 5466")] {
+                let p=g.all[i].port
+                let first=slots[0..std.text.find(slots," ") ?? 0]
+                let c=bcache.client.connect(p)?
+                let d=bcache.client.connect(p)?
+                let t=""
+                bcache.client.expect(mut c,[("AUTH 'internal connection' ${secret}","+OK\r\n"),("CLUSTER SYNCSLOTS CONF NODE-ID ${follower}","+OK\r\n")])?
+                std.text.push(mut t,bcache.client.ask(mut c,"CLUSTER SYNCSLOTS SYNC ${no} ${slots}")?)
+                bcache.client.expect(mut c,[("CLUSTER SYNCSLOTS CONF NODE-ID ${leader}","+OK\r\n"),("CLUSTER SYNCSLOTS SYNC ${no} ${slots}","+RDBCHANNELSYNCSLOTS\r\n")])?
+                bcache.client.expect(mut d,[("AUTH 'internal connection' ${secret}","+OK\r\n")])?
+                for x in ["CLUSTER SYNCSLOTS SYNC ${no} ${slots}","CLUSTER SYNCSLOTS RDBCHANNEL ${std.text.repeat("b",40)}","CLUSTER SETSLOT ${first} STABLE","CLUSTER MIGRATION IMPORT ${first} ${first}","CLUSTER MIGRATION IMPORT 12182 12183"] { std.text.push(mut t,std.text.replace(bcache.client.ask(mut d,x)?,first,"(slot)")) }
+                let st=one(p,"CLUSTER MIGRATION STATUS ALL")?
+                std.text.push(mut t,"${field(st,"operation")} ${field(st,"state")} ${field(st,"retries")} ${field(st,"phase")}")
+                bcache.client.close(c)
+                std.text.push(mut t,field(state(p,no,"failed")?,"last_error"))
+                bcache.client.close(d)
+                said.push(t)
+            }
+            bcache.client.same("a move that stands still",said[0],said[1])
+            // Followers whose leader is gone, and that may not take over by themselves.
+            for i in [3u64,4u64] { assert one(g.all[i].port,"CONFIG SET cluster-replica-no-failover yes")? == "+OK\r\n" }
+            for i in [0u64,1u64] { crash(g.all[i]) }
+            for i in [3u64,4u64] {
+                until(g.all[i].port,"INFO replication","master_link_status:down")?
+                until(g.all[i].port,"CLUSTER FAILOVER","-ERR Master is down or failed, please use CLUSTER FAILOVER FORCE\r\n")?
+            }
+        })?
+    }
+}
+
+test "damaged messages, and those of servers that nobody knows, change nothing" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        form(3,|mut g: Group| -> () {
+            let p=g.all[0].port
+            let its=id(g.all[1].port)?
+            let stranger=std.text.repeat("e",40)
+            let slots=one(p,"CLUSTER SLOTS")?
+            let c=bcache.client.connect(p+10000)?
+            bcache.client.close(c)
+            // Unknown senders: every kind of message, whatever it claims.
+            for kind in 0..12 {
+                if kind == MEET { continue }
+                let b=letter(kind,stranger,g.all[1].port,(0,16383),"",LEADER)
+                b.put_u64_be(16,99); b.put_u64_be(24,99)
+                for i in 0..200 { b.push_byte((i%251).to_u8()) }
+                b.put_u32_be(4,b.len().to_u32())
+                let c=bcache.client.connect(p+10000)?
+                bcache.client.send(c,b.view_of())?
+                bcache.client.send(c,b.view_of())?
+                assert one(p,"PING")? == "+PONG\r\n"
+                bcache.client.close(c)
+            }
+            // In the name of one that is known: lengths and counts that do not fit.
+            let long: u64 = 4000000000
+            let wrong: [(u64,u64,u64,u64); 14] = [(PING,4,4,0u64),(PING,4,4,5u64),(PING,4,4,TOP-1),(PONG,4,4,long),(PING,14,2,1u64),(PING,14,2,65535u64),(PING,2214,2,3u64),(PING,2214,2,65535u64),(3u64,4,4,TOP),(4u64,4,4,TOP),(7u64,4,4,TOP),(10u64,4,4,TOP),(PING,0,4,7u64),(PING,8,2,9u64)]
+            for (kind,at,size,v) in wrong {
+                let b=letter(kind,its,g.all[1].port,(5461,10922),"",LEADER)
+                b.set(2253,4)
+                if size == 4 { b.put_u32_be(at,v.to_u32()) } else { b.put_u16_be(at,v.to_u16()) }
+                let c=bcache.client.connect(p+10000)?
+                bcache.client.send(c,b.view_of())?
+                assert one(p,"PING")? == "+PONG\r\n"
+                bcache.client.close(c)
+            }
+            // Messages to clients whose lengths reach past the end.
+            for (channel,text) in [(5u64,long),(long,5u64),(4294967295u64,4294967295u64),(0u64,9u64)] { for kind in [4u64,10u64] {
+                let b=letter(kind,its,g.all[1].port,(5461,10922),"",LEADER)
+                b.push_u32_be(channel.to_u32()); b.push_u32_be(text.to_u32()); b.push_str("12345678")
+                b.put_u32_be(4,b.len().to_u32())
+                let c=bcache.client.connect(p+10000)?
+                bcache.client.send(c,b.view_of())?
+                assert one(p,"PING")? == "+PONG\r\n"
+                bcache.client.close(c)
+            } }
+            std.sys.Clock.sleep(std.time.millis(300))
+            bcache.client.same("slots",one(p,"CLUSTER SLOTS")?,slots)
+            bcache.client.same("servers",figure(p,"cluster_known_nodes")?,"3")
+            bcache.client.same("epoch",figure(p,"cluster_current_epoch")?,"3")
+            up(p)?
+        })?
+    }
+}
+
+test "a server does not open its port for other servers until it is told that the port is safe" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir=bcache.save.folder()
+        let said=bcache.save.refusal("BC_BIND=127.0.0.1 BC_CLUSTER=${dir}/n")
+        assert std.text.contains(said,"BC_CLUSTER_PROTECTED=no") && std.text.contains(said,"exit 1")
+        let redis=bcache.client.run("\"$${REDIS_SERVER:-redis-server}\" --port 1 --bind 127.0.0.1 --cluster-enabled yes --dir ${dir} 2>&1; echo exit $$?")
+        assert std.text.contains(redis,"cluster-bus-port-protected-mode") && std.text.contains(redis,"exit 1")
+        mix("brb",|mut g: Group| -> () {
+            both(g,0,1,"",list(["CONFIG GET cluster-bus-port-protected-mode","CONFIG SET cluster-bus-port-protected-mode yes","CONFIG GET cluster-bus-port-protected-mode"]))?
+        })?
+    }
+}
+
+test "a follower without need moves to a leader that has none" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        mix("brbbrbr",|mut g: Group| -> () {
+            // The fourth and the seventh follow the first.
+            let to=id(g.all[1].port)?
+            crash(g.all[4])
+            let found=""
+            for _ in 0..2500 { found=""; for i in [3u64,6u64] { if std.text.contains(one(g.all[i].port,"CLUSTER NODES")?,"myself,slave ${to}") { found="${i}" } }; if found != "" { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            assert found == "3" || found == "6"
+            until(g.all[std.text.parse_u64(found) ?? 3].port,"INFO replication","master_link_status:up")?
+        })?
+    }
+}
+
+test "reads continue while a follower asks for a handover" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for kinds in ["rrrr","bbbb"] {
+            mix(kinds,|mut g: Group| -> () {
+                let (p,f)=(g.all[0].port,g.all[3].port)
+                assert one(p,"SET {bar} v")? == "+OK\r\n"
+                let bus=bcache.client.connect(p+10000)?
+                defer bcache.client.close(bus)
+                let w=bcache.client.connect(p)?
+                defer bcache.client.close(w)
+                let r=bcache.client.connect(p)?
+                defer bcache.client.close(r)
+                let b=letter(8,id(f)?,f,(0,5460),id(p)?,FOLLOWER)
+                bcache.client.send(bus,b.view_of())?
+                std.sys.Clock.sleep(std.time.millis(100))
+                bcache.client.send(w,b"SET {bar} changed\r\nPING\r\n")?
+                assert !bcache.client.pong(mut w,100)
+                assert bcache.client.ping(mut r,500)
+                assert bcache.client.ask(mut r,"GET {bar}")? == "$$1\r\nv\r\n"
+                assert std.text.contains(bcache.client.ask(mut r,"INFO replication")?,"role:master")
+            })?
+        }
+    }
+}
+
+test "a large publish arrives on a fresh bus connection" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for kinds in ["rrr","bbb"] {
+            mix(kinds,|mut g: Group| -> () {
+                let (p,f)=(g.all[0].port,g.all[1].port)
+                let r=bcache.client.connect(p)?
+                defer bcache.client.close(r)
+                let _ = bcache.client.ask(mut r,"SUBSCRIBE q")?
+                let bus=bcache.client.connect(p+10000)?
+                defer bcache.client.close(bus)
+                let b=letter(4,id(f)?,f,(5461,10922),"",LEADER)
+                b.push_u32_be(1); b.push_u32_be(16777216); b.push_str("q")
+                b.put_u32_be(4,b.len().to_u32()+16777216)
+                bcache.client.send(bus,b.view_of())?
+                let chunk=std.text.repeat("a",65536)
+                for _ in 0..256 { bcache.client.send(bus,std.bytes.of_str(chunk))? }
+                let msg=bcache.client.read(mut r)?
+                assert msg.view_of().starts_with(std.bytes.of_str("*3\r\n$$7\r\nmessage\r\n$$1\r\nq\r\n$$16777216\r\na"))
+                assert msg.len() == 16777216+37
+            })?
+        }
+    }
+}
+
+test "an epoch bump never writes an unreadable cluster file" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for kinds in ["rrr","bbb"] {
+            mix(kinds,|mut g: Group| -> () {
+                let (p,f)=(g.all[0].port,g.all[1].port)
+                let bus=bcache.client.connect(p+10000)?
+                defer bcache.client.close(bus)
+                let b=letter(PING,id(f)?,f,(5461,10922),"",LEADER)
+                b.put_u64_be(16,18446744069414584320)
+                b.put_u64_be(24,2)
+                bcache.client.send(bus,b.view_of())?
+                until(p,"CLUSTER INFO","cluster_current_epoch:18446744069414584320")?
+                let _ = one(p,"CLUSTER BUMPEPOCH")?
+                assert one(p,"CLUSTER SAVECONFIG")? == "+OK\r\n"
+                crash(g.all[0])
+                let back=begin_as(kinds[0..1],g.dir,0)?
+                defer bcache.client.stop(move back)
+                bcache.client.ready(back.port)?
+                assert one(back.port,"PING")? == "+PONG\r\n"
+            })?
+        }
+    }
+}
+
+test "a torn vote line is refused on restart" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for kind in ["r","b"] {
+            let dir=bcache.save.folder()
+            let s=begin_as(kind,dir,0)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            crash(Member { port: s.port, pid: s.pid })
+            let _ = bcache.client.run("sed -e '/^vars /d' -e 's/ :/ 127.0.0.1:/' ${dir}/n0 > ${dir}/n1; printf 'vars currentEpoch 10 last' >> ${dir}/n1")
+            let back=begin_as(kind,dir,1)?
+            defer bcache.client.stop(move back)
+            for _ in 0..200 {
+                if bcache.client.Sys.kill(back.pid,0) != 0 { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert bcache.client.Sys.kill(back.pid,0) != 0
+            if kind == "r" { assert std.text.contains(bcache.client.run("cat ${dir}/redis1.log"), "corrupted cluster config file") }
+            else { assert std.text.contains(bcache.client.run("cat ${dir}/err"), "n1 is not the file of a cluster, or is damaged") }
+        }
+    }
+}
+
+test "a new node restarts before learning its address" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for kind in ["r","b"] {
+            let dir=bcache.save.folder()
+            let s=begin_as(kind,dir,0)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let was=id(s.port)?
+            crash(Member { port: s.port, pid: s.pid })
+            let back=begin_as(kind,dir,0)?
+            defer bcache.client.stop(move back)
+            bcache.client.ready(back.port)?
+            assert id(back.port)? == was
+        }
+    }
+}
+
+// ---- what DEBUG breaks
+
+// A name whose slot is the one asked for.
+fn tag_of(slot: u64, port: u64) -> str needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let c=bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    for i in 0u64..200000 { if bcache.client.ask(mut c,"CLUSTER KEYSLOT ${i}")? == ":${slot}\r\n" { return "{${i}}" } }
+    assert "no name for ${slot}" == ""
+    ""
+}
+const BREAKS: [(str,str); 17] = [("import-main-channel","connecting"),("import-main-channel","auth-reply"),("import-main-channel","handshake-reply"),("import-main-channel","syncslots-reply"),("import-main-channel","accumulate-buffer"),("import-main-channel","streaming-buffer"),("import-main-channel","wait-stream-eof"),
+    ("import-rdb-channel","connecting"),("import-rdb-channel","auth-reply"),("import-rdb-channel","rdbchannel-reply"),("import-rdb-channel","rdbchannel-transfer"),
+    ("migrate-main-channel","wait-rdbchannel"),("migrate-main-channel","send-bulk-and-stream"),("migrate-main-channel","send-stream"),("migrate-main-channel","handoff"),("migrate-rdb-channel","wait-bgsave-start"),("migrate-rdb-channel","send-bulk-and-stream")]
+test "a move of slots breaks off where DEBUG says, and is made once it may" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        mix("brb",|mut g: Group| -> () {
+            // Slots 0 to 9 go around: from bcache to Redis, to bcache, and to the first.
+            let tag=tag_of(3,g.all[0].port)?
+            for i in 0..30 { bcache.client.same("set",one(g.all[0].port,"SET ${tag}${i} ${std.text.repeat("x",100)}")?,"+OK\r\n") }
+            for q in ["ASM-FAILPOINT","ASM-FAILPOINT a","ASM-FAILPOINT x none","ASM-FAILPOINT import-main-channel x","ASM-FAILPOINT '' none","ASM-FAILPOINT import-main-channel ''","ASM-FAILPOINT IMPORT-main-channel NONE","ASM-FAILPOINT '' ''","ASM-TRIM-METHOD","ASM-TRIM-METHOD x","ASM-TRIM-METHOD ''","ASM-TRIM-METHOD ACTIVE x","ASM-TRIM-METHOD active 1 2","ASM-TRIM-METHOD default"] {
+                bcache.client.same(q,one(g.all[0].port,"DEBUG ${q}")?,one(g.all[1].port,"DEBUG ${q}")?)
+            }
+            for (from,to) in [(0u64,1u64),(1u64,2u64),(2u64,0u64)] {
+                for (channel,stage) in BREAKS {
+                    let at=if std.text.starts_with(channel,"import") { to } else { from }
+                    if at == 1 { continue }
+                    let port=g.all[at].port
+                    assert one(port,"DEBUG ASM-FAILPOINT ${channel} ${stage}")? == "+OK\r\n"
+                    let move_id=import(g.all[to].port,"0 9")?
+                    let error=""
+                    for _ in 0..800 { error=field(one(port,"CLUSTER MIGRATION STATUS ID ${move_id}")?,"last_error"); if std.text.contains(error,stage) { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+                    bcache.client.same("${from} to ${to}, ${channel} ${stage}",if std.text.contains(error,stage) { "broke off" } else { error.clone() },"broke off")
+                    assert one(port,"DEBUG ASM-FAILPOINT '' ''")? == "+OK\r\n"
+                    assert one(g.all[to].port,"CLUSTER MIGRATION CANCEL ID ${move_id}")? == ":1\r\n"
+                    // All is still there, and nothing is left where it went.
+                    until(g.all[to].port,"CLUSTER COUNTKEYSINSLOT 3",":0\r\n")?
+                    until(g.all[from].port,"CLUSTER COUNTKEYSINSLOT 3",":30\r\n")?
+                }
+                if from != 1 {
+                    assert one(g.all[from].port,"DEBUG ASM-FAILPOINT migrate-main-channel none")? == "+OK\r\n"
+                    let move_id=import(g.all[to].port,"0 9")?
+                    // The old owner says that it is not ready, and is asked again.
+                    std.sys.Clock.sleep(std.time.millis(500))
+                    bcache.client.same("not ready",field(one(g.all[to].port,"CLUSTER MIGRATION STATUS ID ${move_id}")?,"state"),"send-syncslots")
+                    assert one(g.all[from].port,"DEBUG ASM-FAILPOINT '' ''")? == "+OK\r\n"
+                    until(g.all[to].port,"CLUSTER MIGRATION STATUS ID ${move_id}","completed")?
+                } else { let move_id=import(g.all[to].port,"0 9")?; until(g.all[to].port,"CLUSTER MIGRATION STATUS ID ${move_id}","completed")? }
+                until(g.all[to].port,"CLUSTER COUNTKEYSINSLOT 3",":30\r\n")?
+                until(g.all[from].port,"CLUSTER COUNTKEYSINSLOT 3",":0\r\n")?
+            }
+        })?
+    }
+}
+test "keys that wait to be removed after a move are hidden and hold their slots as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let all: std.Vec<str> = std.Vec.new()
+        for kinds in ["bbb","rrr"] {
+            let said=""
+            mix(kinds,|mut g: Group| -> () {
+                let (a,b)=(g.all[0].port,g.all[1].port)
+                let (x,y)=(id(a)?,id(b)?)
+                let tag=tag_of(3,a)?
+                let secret=secret_of(a,g.all[2])?
+                for way in ["none","active -1","active 500","bg","default"] {
+                    for i in 0..20 { bcache.client.same("set",one(a,"SET ${tag}${i} ${i}")?,"+OK\r\n") }
+                    let _=one(a,"BLESS SET ${tag}7 NO-EVICT")?
+                    assert one(a,"DEBUG ASM-TRIM-METHOD ${way}")? == "+OK\r\n"
+                    let there=import(b,"0 100")?
+                    until(b,"CLUSTER MIGRATION STATUS ID ${there}","completed")?
+                    std.sys.Clock.sleep(std.time.millis(200))
+                    let stay=way == "none" || way == "active -1"
+                    let asked: std.Vec<str> = std.Vec.new()
+                    for q in ["DBSIZE","RANDOMKEY","KEYS *","BLESS SCAN 0 NO-EVICT","CLUSTER COUNTKEYSINSLOT 3","CLUSTER GETKEYSINSLOT 3 9","GET ${tag}1","SET ${tag}1 2","CLUSTER INFO"] { asked.push(q.clone()) }
+                    if stay { for q in ["CLUSTER SETSLOT 3 NODE ${x}","CLUSTER SETSLOT 3 IMPORTING ${y}","CLUSTER SETSLOT 3 STABLE","TRIMSLOTS RANGES 1 0 5","TRIMSLOTS RANGES 1 200 201"] { asked.push(q.clone()) } }
+                    for q in asked {
+                        let r=one(a,q)?
+                        if q == "CLUSTER INFO" { let keep=""; for l in std.text.split(r,"\r\n") { if std.text.contains(l,"trim") { keep.push(l); keep.push("\n") } }; r=keep }
+                        said.push("${way}, ${q}: ${r}\n")
+                    }
+                    if stay {
+                        // The slots cannot come back before.
+                        let back=import(a,"0 100")?
+                        std.sys.Clock.sleep(std.time.millis(1300))
+                        said.push("${way}, back: ${field(one(a,"CLUSTER MIGRATION STATUS ID ${back}")?,"state")} ${field(one(a,"CLUSTER MIGRATION STATUS ID ${back}")?,"last_error")}\n")
+                        let _=one(a,"CLUSTER MIGRATION CANCEL ID ${back}")?
+                        // One that takes a slot back by hand, while its keys wait, reads there and neither writes nor sends.
+                        let c=bcache.client.connect(a)?
+                        bcache.client.same("secret",bcache.client.ask(mut c,"AUTH 'internal connection' ${secret}")?,"+OK\r\n")
+                        let hand=["CLUSTER DELSLOTS 3","CLUSTER ADDSLOTS 3","SET ${tag}1 2","CLUSTER SYNCSLOTS SYNC ${std.text.repeat("b",40)} 3 3","GET ${tag}1"]
+                        // In one piece, so that the new owner has no time to say that the slot is its own.
+                        let piece=std.bytes.Bytes.new()
+                        for q in hand { piece.push_bytes(bcache.client.frame(q)) }
+                        bcache.client.send(c,piece.view_of())?
+                        for q in hand { said.push("${way}, by hand, ${q}: ${bcache.client.show(bcache.client.read(mut c)?.view_of())}\n") }
+                        bcache.client.close(c)
+                        // Until the new owner says again that the slot is its own.
+                        for _ in 0..500 { if std.text.contains(one(a,"GET ${tag}1")?,"-MOVED") { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+                        said.push("${way}, after: ${one(a,"GET ${tag}1")?}\n")
+                    }
+                    assert one(a,"DEBUG ASM-TRIM-METHOD default")? == "+OK\r\n"
+                    std.sys.Clock.sleep(std.time.millis(300))
+                    said.push("${way}, later: ${one(a,"DBSIZE")?} ${figure(a,"cluster_slot_migration_stats_active_trim_completed")?}\n")
+                    let back=import(a,"0 100")?
+                    until(a,"CLUSTER MIGRATION STATUS ID ${back}","completed")?
+                    until(a,"CLUSTER COUNTKEYSINSLOT 3",":20\r\n")?
+                }
+                said=std.text.replace(std.text.replace(std.text.replace(said,x,"X"),y,"Y"),"${b}","PORT")
+            })?
+            all.push(said)
+        }
+        bcache.client.same("what they said",all[0],all[1])
+        for text in ["TRYAGAIN Slot is being trimmed","There is a pending trim job for slot 3","Trim job in progress for the slots"] { assert "${text} ${std.text.contains(all[1],text)}" == "${text} true" }
+    }
+}
+test "a server that DEBUG makes deaf to one kind of message hears the others" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        mix("brb",|mut g: Group| -> () {
+            for q in ["x","","1 2"] { bcache.client.same(q,one(g.all[0].port,"DEBUG DROP-CLUSTER-PACKET-FILTER ${q}")?,one(g.all[1].port,"DEBUG DROP-CLUSTER-PACKET-FILTER ${q}")?) }
+            for i in 0u64..2 {
+                let port=g.all[i].port
+                let c=bcache.client.connect(port)?
+                let _=bcache.client.ask(mut c,"SUBSCRIBE news")?
+                for (kind,text) in [(4i64,"lost"),(PONG.to_i64(),"heard"),(-1i64,"heard")] {
+                    assert one(port,"DEBUG DROP-CLUSTER-PACKET-FILTER ${kind}")? == "+OK\r\n"
+                    let _=one(g.all[2].port,"PUBLISH news ${text}")?
+                    std.sys.Clock.sleep(std.time.millis(150))
+                }
+                for _ in 0..2 { assert std.text.contains(heard(mut c)?,"heard") }
+                bcache.client.close(c)
+                for m in g.all { up(m.port)? }
+            }
+        })?
+    }
+}
+test "a server that was forgotten can come back after a minute, however often the others speak" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        form(6,|mut g: Group| -> () {
+            let (a,b)=(g.all[0].port,g.all[1].port)
+            let gone=id(g.all[2].port)?
+            for m in g.all { assert one(m.port,"CONFIG SET cluster-ping-interval 50")? == "+OK\r\n" }
+            assert one(a,"CLUSTER FORGET ${gone}")? == "+OK\r\n"
+            // The other one hears of it.
+            for _ in 0..300 { if !std.text.contains(one(b,"CLUSTER NODES")?,gone) { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            assert !std.text.contains(one(b,"CLUSTER NODES")?,gone)
+            std.sys.Clock.sleep(std.time.millis(50000))
+            assert !std.text.contains(one(b,"CLUSTER NODES")?,gone)
+            // Its follower knew it all the time, and speaks of it.
+            std.sys.Clock.sleep(std.time.millis(16000))
+            for _ in 0..40 {
+                for p in [a,b] { assert std.text.contains(one(p,"CLUSTER NODES")?,gone) }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            for m in g.all { up(m.port)? }
+        })?
+    }
+}
+test "a follower whose leader is not known any more cannot take over, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir=std.text.trim(bcache.client.run("mktemp -d"))
+        let (me,leader)=("0123456789abcdef0123456789abcdef01234567","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        // The leader has not finished its handshake, so it is forgotten once cluster-node-timeout is over.
+        for f in ["a","b"] { let _ = bcache.client.run("printf '${me} 127.0.0.1:1@2 myself,slave ${leader} 0 0 0 connected\\n${leader} 127.0.0.1:3@4 master,handshake - 0 0 0 connected\\nvars currentEpoch 0 lastVoteEpoch 0\\n' > ${dir}/${f}") }
+        let a=bcache.client.launch_on(.Cluster,"BC_BIND=127.0.0.1 BC_CLUSTER_PROTECTED=no BC_CLUSTER_TIMEOUT=1000 BC_CLUSTER=${dir}/a ${bcache.client.BCACHE}")?
+        defer bcache.client.stop(move a)
+        let b=bcache.client.launch_on(.Cluster,"cd ${dir}; exec \"$${REDIS_SERVER:-redis-server}\" --port $$BC_PORT --bind 127.0.0.1 --save '' --cluster-enabled yes --cluster-config-file b --cluster-bus-port-protected-mode no --cluster-node-timeout 1000 >said")?
+        defer bcache.client.stop(move b)
+        bcache.client.ready(a.port)?
+        bcache.client.ready(b.port)?
+        bcache.client.same("before",one(a.port,"CLUSTER FAILOVER")?,one(b.port,"CLUSTER FAILOVER")?)
+        for port in [a.port,b.port] { until(port,"CLUSTER INFO","cluster_known_nodes:1\r\n")? }
+        for c in ["CLUSTER FAILOVER","CLUSTER FAILOVER FORCE","CLUSTER FAILOVER TAKEOVER","CLUSTER FAILOVER x"] { bcache.client.same(c,one(a.port,c)?,one(b.port,c)?) }
+        bcache.client.same("the error",one(b.port,"CLUSTER FAILOVER")?,"-ERR I'm a replica but my master is unknown to me\r\n")
+    }
+}
+
+test "a line about a slot that was being taken over does not keep a cluster from starting" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let file=std.text.trim(bcache.client.run("mktemp"))
+        let me="0123456789abcdef0123456789abcdef01234567"
+        let _ = bcache.client.run("printf '${me} 127.0.0.1:1@2 myself,master - 0 0 1 connected 7\\ntaking 1 2 3 4 5 6 7 8 9\\nvars currentEpoch 1 lastVoteEpoch 0\\n' > ${file}")
+        let a=bcache.client.launch_on(.Cluster,"BC_BIND=127.0.0.1 BC_CLUSTER_PROTECTED=no BC_CLUSTER=${file} ${bcache.client.BCACHE}")?
+        defer bcache.client.stop(move a)
+        bcache.client.ready(a.port)?
+        assert std.text.contains(one(a.port,"CLUSTER NODES")?,"${me} ")
+        assert std.text.contains(one(a.port,"CLUSTER INFO")?,"cluster_slots_assigned:1\r\n")
+    }
+}
+
+test "script writes to a slot still being trimmed report the trim" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for kinds in ["rrr", "bbb"] {
+            mix(kinds, |mut g: Group| -> () {
+                let (a, b) = (g.all[0].port, g.all[1].port)
+                let tag = tag_of(3, a)?
+                let key = "${tag}1"
+                assert one(a, "SET ${key} old")? == "+OK\r\n"
+                assert one(a, "DEBUG ASM-TRIM-METHOD active -1")? == "+OK\r\n"
+                let task = import(b, "0 100")?
+                until(b, "CLUSTER MIGRATION STATUS ID ${task}", "completed")?
+                until(a, "GET ${key}", "-MOVED")?
+                let c = bcache.client.connect(a)?
+                defer bcache.client.close(c)
+                // Reassign and query in one batch before the ownership update arrives.
+                let script = "EVAL 'return redis.call(\"set\",ARGV[1],1)' 0 ${key}"
+                bcache.client.send(c, bcache.client.frames(["CLUSTER DELSLOTS 3", "CLUSTER ADDSLOTS 3", "SET ${key} new", script]))?
+                for _ in 0..2 { assert bcache.client.show(bcache.client.read(mut c)?.view_of()) == "+OK\r\n" }
+                assert bcache.client.show(bcache.client.read(mut c)?.view_of()) == "-TRYAGAIN Slot is being trimmed\r\n"
+                let reply = bcache.client.show(bcache.client.read(mut c)?.view_of())
+                let expected = "-ERR Script attempted to access a slot being trimmed"
+                if !std.text.starts_with(reply, expected) { bcache.client.same(kinds, reply, expected) }
+                assert one(b, "GET ${key}")? == "$$3\r\nold\r\n"
+            })?
+        }
+    }
+}

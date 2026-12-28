@@ -1,0 +1,2 @@
+# Lua comes from others, and GitHub does not know Blood yet, so without this it calls the whole project C.
+lua/** linguist-vendored

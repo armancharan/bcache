@@ -1,0 +1,516 @@
+namespace bcache;
+
+// The debugger for scripts, as `redis-cli --ldb` speaks to it. SCRIPT DEBUG marks a client, and the next EVAL of that client runs
+// line by line under its orders: glue.c asks `at_line` before each line, and looks up variables for it. The event loop runs the
+// session, because it needs the connection: normally in a copy of the process, whose changes are lost, or in the server itself.
+
+// fd: the client's connection, -1 when no session is open. lines: where each line of the script is in `text`. stops: the lines with a
+// breakpoint. step: stop at the next line, and tell of commands meanwhile. line: the one that runs. most: longer values are cut,
+// 0 for never. hinted: the client knows that they are. heard: orders that are not complete. logs, count: what the client is to
+// read next. began: when the script last went on. asked: what glue.c looks up.
+priv struct Debugger {
+    priv fd: i32, priv text: std.Vec<u8>, priv lines: std.Vec<(u64,u64)>, priv stops: std.Vec<i64>, priv step: bool, priv line: i64,
+    priv asked: Proceed, priv most: u64, priv hinted: bool, priv heard: std.bytes.Bytes, priv logs: std.bytes.Bytes, priv count: u64, priv began: u64,
+}
+priv fn no_session() -> Debugger {
+    Debugger {
+        fd: -1, text: std.Vec.new<u8>(), lines: std.Vec.new<(u64,u64)>(), stops: std.Vec.new<i64>(), step: true, line: 0,
+        asked: .On, most: 256, hinted: false, heard: std.bytes.Bytes.new(), logs: std.bytes.Bytes.new(), count: 0, began: 0,
+    }
+}
+priv const MOST_STOPS: u64 = 64
+priv const MOST_HEARD: u64 = 1048576
+/// What glue.c is to do before the script goes on.
+@derive(Copy, Eq)
+priv enum Proceed { On, Stop, Local, Locals, Trace, Typed, Call }
+/// The number that glue.c knows each by.
+priv fn glue_code(next: Proceed) -> i32 {
+    match next {
+        .On => 0,
+        .Stop => 1,
+        .Local => 2,
+        .Locals => 3,
+        .Trace => 4,
+        .Typed => 5,
+        .Call => 6,
+    }
+}
+priv const DEBUGGER_HELP: [str; 30] = [
+    "Redis Lua debugger help:","[h]elp               Show this help.","[s]tep               Run current line and stop again.",
+    "[n]ext               Alias for step.","[c]ontinue           Run till next breakpoint.","[l]ist               List source code around current line.",
+    "[l]ist [line]        List source code around [line].","                     line = 0 means: current position.",
+    "[l]ist [line] [ctx]  In this form [ctx] specifies how many lines","                     to show before/after [line].",
+    "[w]hole              List all source code. Alias for 'list 1 1000000'.","[p]rint              Show all the local variables.",
+    "[p]rint <var>        Show the value of the specified variable.","                     Can also show global vars KEYS and ARGV.",
+    "[b]reak              Show all breakpoints.","[b]reak <line>       Add a breakpoint to the specified line.",
+    "[b]reak -<line>      Remove breakpoint from the specified line.","[b]reak 0            Remove all breakpoints.",
+    "[t]race              Show a backtrace.","[e]val <code>        Execute some Lua code (in a different callframe).",
+    "[r]edis <cmd>        Execute a Redis command.","[m]axlen [len]       Trim logged Redis replies and Lua var dumps to len.",
+    "                     Specifying zero as <len> means unlimited.","[a]bort              Stop the execution of the script. In sync",
+    "                     mode dataset changes will be retained.","","Debugger functions you can call from Lua scripts:",
+    "redis.debug()        Produce logs in the debugger console.","redis.breakpoint()   Stop execution like if there was a breakpoint in the",
+    "                     next line of code.",
+]
+
+// ---- which clients debug
+
+priv fn watch_place(s: State, id: u64) -> u64 { for i in 0..s.dbg.watched.len() { if s.dbg.watched[i].0 == id { return i } }; NONE }
+priv fn forget_debugger(mut s: State, id: u64) { let i=watch_place(s,id); if i != NONE { let _ = s.dbg.watched.swap_remove(i) ?? (0u64,false) } }
+priv fn script_debug(choice: [u8], mut s: State, mut out: std.bytes.Bytes) {
+    if out.len() > 0 { say_fault(mut out,"SCRIPT DEBUG must be called outside a pipeline"); return }
+    let sync=eq(choice,"sync")
+    let id=s.client.id
+    if eq(choice,"no") { forget_debugger(mut s,id) }
+    else if sync || eq(choice,"yes") { forget_debugger(mut s,id); s.dbg.watched.push((id,sync)) }
+    else { say_fault(mut out,"Use SCRIPT DEBUG YES/SYNC/NO"); return }
+    out.push_str("+OK\r\n")
+}
+// Whether the client debugs, so that the event loop is to run this EVAL. sha: it is EVALSHA.
+priv fn leaves_to_debugger(sha: bool, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) -> bool {
+    if s.dbg.session.fd >= 0 || watch_place(s,s.client.id) == NONE { return false }
+    if sha { say_fault(mut out,"Please use EVAL instead of EVALSHA for debugging"); return true }
+    let words=std.Vec.new<std.Vec<u8>>()
+    for i in 0..n { words.push(owned(arg(d,a,i))) }
+    leave_chore(.Debug { words: move words },mut s,mut out)
+    true
+}
+
+// ---- a session
+
+// Runs the EVAL in words. out: the replies to what came before it. False when it could not start, with the reply written.
+priv fn debug_session(words: std.Vec<std.Vec<u8>>, mut s: State, mut net: bcache.net.Net, mut out: std.bytes.Bytes, now: u64) -> bool needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
+    let i=watch_place(s,s.client.id)
+    let sync=i != NONE && s.dbg.watched[i].1
+    let id=s.client.id
+    forget_debugger(mut s,id)
+    let place=bcache.net.place(net)
+    let fd=bcache.net.handle(net,place)
+    let sealed=bcache.net.sealed(net,place)
+    // What the replies before it tell of goes to the log before they are sent.
+    if s.save.on && s.fx.wrote { put_down(mut s,now) }
+    let refusal="Fork() failed: can't run EVAL in debugging mode: ${reason(std.os.EAGAIN)}"
+    // The copy that carries an encrypted connection starts first: when it cannot, this process can still answer.
+    if sealed { fd=ferried(mut s,mut net,place,fd); if fd < 0 { say_fault(mut out,refusal); return false } }
+    if !sync {
+        let pid=Twin.fork()
+        if pid < 0 {
+            say_fault(mut out,refusal)
+            if !sealed { return false }
+            tell_through(mut s,net,place,fd,out)
+            return true
+        }
+        if pid > 0 {
+            s.dbg.debuggers.push(pid)
+            s.dbg.left=true
+            if sealed { bcache.net.shut(fd) } else { bcache.net.hand_off(mut net,place) }
+            return true
+        }
+        close_all_but(s,fd,fd)
+        let _ = bcache.net.Mac.signal(15,1)
+        let _ = bcache.net.Mac.signal(2,1)
+        bcache.net.say("Redis forked for debugging eval\n")
+        s.save.on=false
+        s.r.feeding=false
+    } else { bcache.net.say("Redis synchronous debugging eval session started\n") }
+    s.dbg.session=no_session()
+    s.dbg.session.fd=fd
+    let body=words[1].clone()
+    let end=body.len()
+    while end > 0 && (body[end-1] == 10 || body[end-1] == 13) { end -= 1 }
+    let from=0u64
+    while end > 0 { let to=body[0..end].find_byte(from,end,10); s.dbg.session.lines.push((from,to)); if to >= end { break }; from=to+1 }
+    s.dbg.session.text=body
+    let w=no_words()
+    for v in words { add_word(mut w,v) }
+    let n=words.len()
+    let ends=std.Vec.new<u64>()
+    std.mem.swap(mut ends,mut w.ends)
+    run_code(lowered(words[0]),w.text.view_of(),ends,n,mut s,mut out,now)
+    pass_on(mut s)
+    note(mut s,"<endsession>")
+    send_logs(mut s)
+    s.dbg.session=no_session()
+    if !sync {
+        // As in Redis, replies to what came before go after what the debugger said.
+        let first=bcache.net.unsent(net,place)
+        first.push_bytes(out.view_of())
+        let _ = Lua.tell(fd,first.view_of())
+        bcache.net.say("Lua debugging session child exiting\n")
+        Twin.leave(0)
+    }
+    if sealed { tell_through(mut s,net,place,fd,out) }
+    bcache.net.say("Redis synchronous debugging eval session ended\n")
+    true
+}
+/// The connection is the ferry's now, so the last replies go through it as well, and this process lets go.
+priv fn tell_through(mut s: State, net: bcache.net.Net, place: u64, fd: i32, out: std.bytes.Bytes) needs { Lua, bcache.net.Mac } {
+    let first=bcache.net.unsent(net,place)
+    first.push_bytes(out.view_of())
+    let _ = Lua.tell(fd,first.view_of())
+    bcache.net.shut(fd)
+    s.dbg.left=true
+}
+// Orders are read and answered in the middle of a script, by one that knows a socket only. So another copy of this process opens and
+// seals for an encrypted connection meanwhile, and this one talks to that. The socket to it, or -1.
+priv fn ferried(mut s: State, mut net: bcache.net.Net, place: u64, fd: i32) -> i32 needs { bcache.net.Mac, std.os.Libc, Twin } {
+    let (mine,its)=bcache.net.both_ends()
+    if mine < 0 { return -1 }
+    let pid=Twin.fork()
+    if pid == 0 {
+        close_all_but(s,fd,its)
+        bcache.net.ferry(mut net,place,its)
+        Twin.leave(0)
+    }
+    bcache.net.shut(its)
+    if pid < 0 { bcache.net.shut(mine); return -1 }
+    s.dbg.debuggers.push(pid)
+    bcache.net.hand_off(mut net,place)
+    mine
+}
+// Copies that have ended are let go. all: they are to end now.
+priv fn end_debuggers(mut s: State, all: bool) needs { Twin } {
+    let i=0u64
+    while i < s.dbg.debuggers.len() {
+        let pid=s.dbg.debuggers[i]
+        if all { let _ = Twin.kill(pid,9) }
+        let status=Status { v: 0 }
+        if Twin.waitpid(pid,mut status,if all { 0 } else { 1 }) == 0 { i += 1; continue }
+        let _ = s.dbg.debuggers.swap_remove(i) ?? 0i32
+    }
+}
+
+// ---- what the client reads
+
+// Adds one line. Each is a simple string, so line ends within it become spaces.
+priv fn note_bytes(mut s: State, v: [u8]) {
+    s.dbg.session.count += 1
+    s.dbg.session.logs.push_byte(43)
+    for c in v { s.dbg.session.logs.push_byte(if c == 10 || c == 13 { 32 } else { c }) }
+    s.dbg.session.logs.push_str("\r\n")
+}
+priv fn note(mut s: State, v: str) { note_bytes(mut s,std.bytes.of_str(v)) }
+priv fn note_cut(mut s: State, v: [u8]) {
+    if s.dbg.session.most == 0 || v.len() <= s.dbg.session.most { note_bytes(mut s,v); return }
+    let b=std.bytes.Bytes.new()
+    b.push_bytes(v[0..s.dbg.session.most])
+    b.push_str(" ...")
+    note_bytes(mut s,b.view_of())
+    if s.dbg.session.hinted { return }
+    s.dbg.session.hinted=true
+    note(mut s,"<hint> The above reply was trimmed. Use 'maxlen 0' to disable trimming.")
+}
+priv fn note_line(mut s: State, line: i64) {
+    let here=s.dbg.session.line == line
+    let marked=stops_at(s,line)
+    let b=std.bytes.Bytes.new()
+    b.push_str(if here { "->" } else { "  " })
+    b.push_str(if marked { "#" } else { " " })
+    let shown="${line}"
+    b.push_str(shown)
+    for _ in shown.len..3 { b.push_str(" ") }
+    b.push_str(" ")
+    if line < 1 || line > s.dbg.session.lines.len().to_i64() { b.push_str("<out of range source code line>") }
+    else { let (from,to)=s.dbg.session.lines[(line-1).to_u64()]; b.push_bytes(s.dbg.session.text[from..to]) }
+    note_bytes(mut s,b.view_of())
+}
+priv fn note_lines(mut s: State, around: i64, context: i64) {
+    for j in 1..s.dbg.session.lines.len()+1 {
+        let far=around-j.to_i64()
+        if (if far < 0 { -far } else { far }) <= context { note_line(mut s,j.to_i64()) }
+    }
+}
+priv fn send_logs(mut s: State) needs { Lua, Outside } {
+    let b=std.bytes.Bytes.new()
+    array(mut b,s.dbg.session.count)
+    b.push_bytes(s.dbg.session.logs.view_of())
+    let _ = Lua.tell(s.dbg.session.fd,b.view_of())
+    s.dbg.session.logs.clear()
+    s.dbg.session.count=0
+}
+priv fn stops_at(s: State, line: i64) -> bool { for x in s.dbg.session.stops { if x == line { return true } }; false }
+// Before a command that the script sends.
+priv fn note_command(d: [u8], a: std.Vec<u64>, n: u64, mut s: State) {
+    let b=std.bytes.Bytes.new()
+    b.push_str("<redis>")
+    for i in 0..n {
+        if i == 10 { b.push_str(" ... (${n-11} more)"); break }
+        b.push_str(" ")
+        b.push_bytes(arg(d,a,i))
+    }
+    note_bytes(mut s,b.view_of())
+}
+// What the script, or glue.c for it, says: an error, a line from redis.debug, or a reply. Only the second is always heard.
+priv fn note_said(engine: i32, mut s: State) needs { Lua, Outside } {
+    let what=Lua.number(engine,0)
+    let n=take_text(engine,mut s)
+    if what != 1 && !s.dbg.session.step { return }
+    let b=std.bytes.Bytes.new()
+    if what == 2 { b.push_str("<reply> "); let _ = show_reply(mut b,s.l.text[0..n],0); note_cut(mut s,b.view_of()); return }
+    b.push_bytes(s.l.text[0..n])
+    note_bytes(mut s,b.view_of())
+}
+// Adds a reply as people read it. Where it ends.
+priv fn show_reply(mut b: std.bytes.Bytes, d: [u8], at: u64) -> u64 {
+    if at >= d.len() { return at }
+    let end=at
+    while end < d.len() && d[end] != 13 { end += 1 }
+    let next=end+2
+    let line=d[at+1..end]
+    match d[at] {
+        58 => b.push_bytes(line),
+        43 | 45 => quoted(mut b,d[at..end]),
+        95 => b.push_str("(null)"),
+        35 => b.push_str(if line.len() > 0 && line[0] == 116 { "#true" } else { "#false" }),
+        44 => { b.push_str("(double) "); b.push_bytes(line) }
+        36 => {
+            let n=int(line) ?? -1
+            if n < 0 { b.push_str("NULL") } else { quoted(mut b,d[next..next+n.to_u64()]); next=next+n.to_u64()+2 }
+        }
+        42 | 126 | 37 => {
+            let n=int(line) ?? -1
+            if n < 0 { b.push_str("NULL"); return next }
+            b.push_str(match d[at] { 42 => "[", 126 => "~(", _ => "{" })
+            for j in 0i64..n {
+                if j > 0 { b.push_str(",") }
+                next=show_reply(mut b,d,next)
+                if d[at] == 37 { b.push_str(" => "); next=show_reply(mut b,d,next) }
+            }
+            b.push_str(match d[at] { 42 => "]", 126 => ")", _ => "}" })
+        }
+        _ => return at
+    }
+    next
+}
+
+// ---- at a line
+
+/// Why a script stops before a line.
+@derive(Copy, Eq)
+priv enum Halt { Called, Marked, Step, Endless }
+/// The reason to stop before the line that the script is about to run, or None to go on. how: the bits that glue.c gives.
+priv fn stops_here(line: i64, how: i64, mut s: State) -> Option<Halt> {
+    s.dbg.session.line = line
+    let halt = if how&1 != 0 {
+        Halt.Called
+    } else if stops_at(s, line) {
+        Halt.Marked
+    } else if s.dbg.session.step {
+        Halt.Step
+    } else if how&2 != 0 && ms_since(s.dbg.session.began) >= (if s.l.slow == 0 { 5000 } else { s.l.slow }) {
+        Halt.Endless
+    } else {
+        return .None
+    }
+    s.dbg.session.step = false
+    .Some(halt)
+}
+priv enum Heard { Words { words: std.Vec<std.Vec<u8>> }, Gone, TooMuch, Wrong }
+/// Takes the next order of the debugger's client, waiting for all of it.
+priv fn next_order(mut s: State) -> Heard needs { Lua } {
+    loop {
+        match read_order(s.dbg.session.heard.view_of()) {
+            .Whole { words } => {
+                let order = move words
+                s.dbg.session.heard.clear()
+                return .Words { words: move order }
+            }
+            .Wrong => return .Wrong,
+            .Partial => {}
+        }
+        let b = std.bytes.Bytes.zeroed(4096)
+        let n = Lua.hear(s.dbg.session.fd, mut b.slice_mut(0, 4096))
+        if n <= 0 { return .Gone }
+        s.dbg.session.heard.push_bytes(b.view_range(0, n.to_u64()))
+        if s.dbg.session.heard.len() > MOST_HEARD {
+            s.dbg.session.heard.clear()
+            return .TooMuch
+        }
+    }
+}
+// What glue.c is to do before the script goes on, with more in `answer`.
+priv fn at_line(engine: i32, mut s: State, mut answer: std.bytes.Bytes) -> i32 needs { Lua, Outside } {
+    let how = Lua.number(engine, 1)
+    let endless = false
+    if how&4 != 0 {
+        found(engine, mut s)
+    } else {
+        let .Some(halt) = stops_here(Lua.number(engine, 0), how, mut s) else { return glue_code(.On) }
+        endless = halt == .Endless
+        let why = match halt {
+            .Called => "redis.breakpoint() called",
+            .Marked => "break point",
+            .Step => "step over",
+            .Endless => "timeout reached, infinite loop?",
+        }
+        let line = s.dbg.session.line
+        note(mut s, "* Stopped at ${line}, stop reason = ${why}")
+        note_line(mut s, line)
+        send_logs(mut s)
+    }
+    loop {
+        match next_order(mut s) {
+            .Words { words } => {
+                if obey(words, mut s, mut answer) is .Some(next) { return glue_code(next) }
+                send_logs(mut s)
+            }
+            .Gone => {
+                // Nobody is there any more: the script runs to its end, unless it is one that does not end.
+                s.dbg.session.stops.clear()
+                if endless {
+                    answer.push_str("timeout during Lua debugging with client closing connection")
+                    return glue_code(.Stop)
+                }
+                s.dbg.session.began = std.perf.now_ns()
+                return glue_code(.On)
+            }
+            .TooMuch => {
+                answer.push_str("max client buffer reached")
+                return glue_code(.Stop)
+            }
+            .Wrong => {
+                answer.push_str("protocol error")
+                return glue_code(.Stop)
+            }
+        }
+    }
+}
+/// Does what an order says. What glue.c is to do for it, or None when the next order can be taken at once.
+priv fn obey(order: std.Vec<std.Vec<u8>>, mut s: State, mut answer: std.bytes.Bytes) -> Option<Proceed> needs { Lua, Outside } {
+    let n = order.len()
+    match lowered(order[0]) {
+        "h" | "help" => { for i in 0u64..30 { note(mut s, DEBUGGER_HELP[i]) } }
+        "s" | "step" | "n" | "next" => {
+            s.dbg.session.step = true
+            s.dbg.session.began = std.perf.now_ns()
+            return .Some(.On)
+        }
+        "c" | "continue" => {
+            s.dbg.session.began = std.perf.now_ns()
+            return .Some(.On)
+        }
+        "a" | "abort" => {
+            answer.push_str("script aborted for user request")
+            return .Some(.Stop)
+        }
+        "t" | "trace" => {
+            s.dbg.session.asked = .Trace
+            return .Some(.Trace)
+        }
+        "p" | "print" => {
+            s.dbg.session.asked = .Local
+            if n != 2 { return .Some(.Locals) }
+            answer.push_bytes(order[1])
+            return .Some(.Local)
+        }
+        "e" | "eval" => {
+            for i in 1..n {
+                if i > 1 { answer.push_str(" ") }
+                answer.push_bytes(order[i])
+            }
+            s.dbg.session.asked = .Typed
+            return .Some(.Typed)
+        }
+        "r" | "redis" if n > 1 => {
+            array(mut answer, n-1)
+            for i in 1..n { bulk(mut answer, order[i]) }
+            s.dbg.session.asked = .Call
+            s.dbg.session.step = true // so that the command and its reply are told
+            return .Some(.Call)
+        }
+        "m" | "maxlen" => {
+            if n == 2 {
+                let x = number_at_start(order[1])
+                s.dbg.session.hinted = true
+                s.dbg.session.most = if x == 0 { 0 } else if x <= 60 { 60 } else { x.to_u64() }
+            }
+            let most = s.dbg.session.most
+            if most == 0 { note(mut s, "<value> replies are unlimited.") } else { note(mut s, "<value> replies are truncated at ${most} bytes.") }
+        }
+        "b" | "break" => set_stops(order, mut s),
+        "l" | "list" => {
+            let around = if n > 1 { number_at_start(order[1]) } else { 0 }
+            if around <= 0 { around = s.dbg.session.line }
+            note_lines(mut s, around, if n > 2 { number_at_start(order[2]) } else { 5 })
+        }
+        "w" | "whole" => note_lines(mut s, 1, 1000000),
+        _ => note(mut s, "<error> Unknown Redis Lua debugger command or wrong number of arguments."),
+    }
+    .None
+}
+// What glue.c found for the last order.
+priv fn found(engine: i32, mut s: State) needs { Lua, Outside } {
+    let n=Lua.words(engine)
+    let _ = take_text(engine,mut s)
+    let words=std.Vec.new<std.Vec<u8>>()
+    for i in 0..n { words.push(owned(s.l.text[s.l.ends[2*i]..s.l.ends[2*i+1]])) }
+    match s.dbg.session.asked {
+        .Trace => {
+            if n == 0 { note(mut s,"<error> Can't retrieve Lua stack.") }
+            for i in 0..n/2 { note_bytes(mut s,words[2*i]); note_line(mut s,number_at_start(words[2*i+1])) }
+        }
+        .Call => s.dbg.session.step=false,
+        // Errors and remarks are never cut.
+        _ => for w in words { if w.len() > 0 && w[0] == 60 && !(w.len() > 7 && same(w[0..7],"<error>")) { note_cut(mut s,w) } else { note_bytes(mut s,w) } }
+    }
+    send_logs(mut s)
+}
+priv fn set_stops(order: std.Vec<std.Vec<u8>>, mut s: State) {
+    if order.len() == 1 {
+        if s.dbg.session.stops.len() == 0 { note(mut s,"No breakpoints set. Use 'b <line>' to add one."); return }
+        note(mut s,"${s.dbg.session.stops.len()} breakpoints set:")
+        let stops=s.dbg.session.stops.clone()
+        for x in stops { note_line(mut s,x) }
+        return
+    }
+    for i in 1..order.len() {
+        let .Some(line) = int(order[i]) else {
+            let b=std.bytes.Bytes.new()
+            b.push_str("Invalid argument:'"); b.push_bytes(order[i]); b.push_str("'")
+            note_bytes(mut s,b.view_of())
+            continue
+        }
+        if line == 0 { s.dbg.session.stops.clear(); note(mut s,"All breakpoints removed."); continue }
+        if line > 0 {
+            if s.dbg.session.stops.len() == MOST_STOPS { note(mut s,"Too many breakpoints set."); continue }
+            if line > s.dbg.session.lines.len().to_i64() || stops_at(s,line) { note(mut s,"Wrong line number."); continue }
+            s.dbg.session.stops.push(line)
+            note_lines(mut s,line,1)
+            continue
+        }
+        let at=NONE
+        for j in 0..s.dbg.session.stops.len() { if -s.dbg.session.stops[j] == line { at=j } }
+        if at == NONE { note(mut s,"No breakpoint in the specified line."); continue }
+        try { let _ = s.dbg.session.stops.remove(at)?; () } catch { _ => () }
+        note(mut s,"Breakpoint removed.")
+    }
+}
+priv enum Order { Partial, Whole { words: std.Vec<std.Vec<u8>> }, Wrong }
+
+// Discard partial words. The caller keeps all input until a full order arrives.
+priv fn read_order(d: [u8]) -> Order {
+    let words = std.Vec.new<std.Vec<u8>>()
+    if d.len() == 0 { return .Partial }
+    let at=d.find_byte(0,d.len(),42)
+    if at >= d.len() { return .Wrong }
+    let line=order_end(d,at)
+    if line == NONE { return .Partial }
+    let count=number_at_start(d[at+1..line])
+    if count <= 0 || count > 1024 { return .Wrong }
+    at=line+2
+    for _ in 0i64..count {
+        if at >= d.len() { return .Partial }
+        if d[at] != 36 { return .Wrong }
+        line=order_end(d,at)
+        if line == NONE { return .Partial }
+        let n=number_at_start(d[at+1..line])
+        if n <= 0 || n > 1024 { return .Wrong }
+        at=line+2
+        let to=at+n.to_u64()
+        if to+2 > d.len() { return .Partial }
+        if d[to] != 13 || d[to+1] != 10 { return .Wrong }
+        words.push(owned(d[at..to]))
+        at=to+2
+    }
+    .Whole { words: move words }
+}
+priv fn order_end(d: [u8], from: u64) -> u64 { for i in from+1..d.len() { if d[i] == 10 && d[i-1] == 13 { return i-1 } }; NONE }

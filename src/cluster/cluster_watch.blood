@@ -1,0 +1,319 @@
+namespace bcache;
+
+// What a server of a cluster does by itself: it looks after the others, replaces a leader that failed, and follows the right one.
+// See cluster.blood for the rules.
+
+priv const LONE: u64 = 5000 // ms that a leader is without followers before another shard lends it one
+
+priv fn dash(v: str) -> str { if v.len() == 0 { "-" } else { v.clone() } }
+priv fn undash(v: str) -> str { if v == "-" { "" } else { v.clone() } }
+priv fn text_at(d: [u8], a: std.Vec<u64>, i: u64) -> str { arg(d,a,i).to_str() ?? "" }
+
+priv fn follow_node(mut s: State, i: u64, now: u64) {
+    give_all(mut s,0,NONE)
+    settle_slots(mut s)
+    s.c.nodes[0].slave=true
+    s.c.nodes[0].leader=s.c.nodes[i].id.clone()
+    s.c.nodes[0].shard=s.c.nodes[i].shard.clone()
+    s.c.nodes[0].had=false
+    s.c.nodes[i].had=true
+    s.c.unsaved=true
+    s.c.tell=true
+    s.c.moved=true
+    freeze_writes(mut s,0)
+    let _ = cancel_task(mut s,"switching to replica")
+    drop_trims(mut s)
+    s.c.veiled=true
+    calm(mut s)
+    tie(mut s,now)
+}
+// Ends an election and a planned change of leader.
+priv fn calm(mut s: State) {
+    if s.c.heir != "" { freeze_writes(mut s,0); s.c.heir="" }
+    s.c.at=0; s.c.sent=false; s.c.voters.clear(); s.c.hand=0; s.c.goal=0; s.c.ready=false
+}
+// Copies the data of the server that this one follows by the rules of the cluster.
+priv fn tie(mut s: State, now: u64) {
+    if leading(s) { if follows(s) { lead(mut s) }; return }
+    let i=node_at(s,s.c.nodes[0].leader)
+    if i == NONE || s.c.nodes[i].lost || s.c.nodes[i].addr.ip == "" { return }
+    let port=copy_port(s,i)
+    if s.r.host != s.c.nodes[i].addr.ip || s.r.port != port {
+        let host=s.c.nodes[i].addr.ip.clone()
+        follow_server(mut s,host,port,now)
+    }
+}
+priv fn report(mut s: State, j: u64, from: str, bad: bool, now: u64) {
+    let at=NONE
+    for r in 0..s.c.nodes[j].reports.len() { if s.c.nodes[j].reports[r].id == from { at=r } }
+    if bad { if at == NONE { s.c.nodes[j].reports.push(Report { id: from.clone(), at: now }) } else { s.c.nodes[j].reports[at].at=now } }
+    else if at != NONE { let _ = s.c.nodes[j].reports.swap_remove(at) ?? Report { id: "", at: 0 } }
+}
+priv fn reported(s: State, j: u64, now: u64) -> u64 {
+    let c: u64 = 0
+    for r in s.c.nodes[j].reports { if now <= r.at+2*s.c.patience { c += 1 } }
+    c
+}
+
+// A leader that starts without data, while followers may still have it, must not lead: they would copy the
+// emptiness. It answers no server until one of them has replaced it, or until it is clear that none will.
+priv fn sit_out(mut s: State, now: u64) {
+    if !leading(s) || s.c.nodes[0].count == 0 || s.k.cache.rows.len() > 0 { return }
+    for i in 1..s.c.nodes.len() { if follows_node(s,i,0) { s.c.absent=now+4*s.c.patience+5000 } }
+}
+
+// ---- who is there
+
+priv fn fail_node(mut s: State, j: u64, now: u64) {
+    s.c.nodes[j].health=.Failed(now)
+    s.c.unsaved=true
+    s.c.moved=true
+    s.c.next=0
+}
+// Whether enough leaders doubt a server for it to count as failed. Then everyone is told.
+priv fn agree(mut s: State, i: u64, now: u64) {
+    if s.c.nodes[i].health != .Doubted || reported(s,i,now)+(if leading(s) { 1 } else { 0 }) < s.c.size/2+1 { return }
+    fail_node(mut s,i,now)
+    let id=s.c.nodes[i].id.clone()
+    say_failed(mut s,id)
+}
+priv fn look_for_failures(mut s: State, now: u64) {
+    for i in 1..s.c.nodes.len() {
+        let x=s.c.nodes[i]
+        if x.intro != .Known || x.lost || x.health is .Failed(_) || x.pinged == 0 { continue }
+        if x.health != .Doubted {
+            if now <= x.pinged+s.c.patience || now <= x.heard+s.c.patience { continue }
+            s.c.nodes[i].health=.Doubted
+            s.c.unsaved=true
+        }
+        agree(mut s,i,now)
+    }
+}
+// Whether keys can be served: every slot has an owner that works, and most leaders can be reached.
+priv fn judge(mut s: State, now: u64) {
+    // Partial coverage tolerates unassigned slots, never a leader waiting for recovery.
+    let up = s.c.absent == 0
+    if !s.c.partial { for j in 0..SLOTS { let o=owner(s,j); if o == NONE || s.c.nodes[o].health is .Failed(_) { up=false; break } } }
+    let size: u64 = 0
+    let near: u64 = 0
+    for i in 0..s.c.nodes.len() {
+        if !votes(s,i) { continue }
+        size += 1
+        // One that has said nothing since this server started does not count.
+        if i == 0 || (s.c.nodes[i].heard != 0 && s.c.nodes[i].health == .Fine) { near += 1 }
+    }
+    s.c.size=size
+    if leading(s) && now < s.c.begun+EARLY { up=false } else if near < size/2+1 { up=false; s.c.lonely=now }
+    if up == s.c.up { return }
+    // A leader that was cut off waits a little, to hear whether it was replaced.
+    let pause=if s.c.patience > 5000 { 5000 } else if s.c.patience < 500 { 500 } else { s.c.patience }
+    if up && leading(s) && s.c.lonely != 0 && now < s.c.lonely+pause { return }
+    s.c.up=up
+    s.c.moved=true
+}
+priv fn followers_ahead(s: State) -> u64 {
+    let c: u64 = 0
+    for i in 1..s.c.nodes.len() { let x=s.c.nodes[i]; if x.slave && x.leader == s.c.nodes[0].leader && !x.stays && x.offset > s.r.offset { c += 1 } }
+    c
+}
+// Schedules a new bid and tells the other followers how much data this one has.
+priv fn schedule_election(mut s: State, now: u64) {
+    s.c.rank = if s.c.hand != 0 { 0 } else { followers_ahead(s) }
+    s.c.at = if s.c.hand != 0 { now } else { now + 500 + dice(mut s.k, 500) + 1000 * s.c.rank }
+    s.c.sent = false
+    s.c.voters.clear()
+    let near = std.Vec.new<bcache.net.Call>()
+    for j in 1..s.c.nodes.len() {
+        if s.c.nodes[j].slave && s.c.nodes[j].leader == s.c.nodes[0].leader && s.c.nodes[j].call.id != 0 {
+            near.push(s.c.nodes[j].call)
+        }
+    }
+    let b = tidings(mut s, .Pong, NONE, now)
+    mail_all(mut s, move near, move b)
+}
+
+// Records and sends a vote request for the current bid.
+priv fn ask_election_votes(mut s: State) {
+    if s.c.epoch >= EPOCH_MOST { return }
+    s.c.epoch += 1
+    s.c.bid = s.c.epoch
+    s.c.sent = true
+    s.c.unsaved = true
+    let to = everyone(s)
+    say_plain(mut s, move to, .AskVote, s.c.hand != 0)
+}
+
+// Replaces the leader when it failed, or when that is asked for.
+priv fn elect(mut s: State, now: u64) {
+    if s.c.hand != 0 && now > s.c.hand { calm(mut s) }
+    if leading(s) { return }
+    let i = node_at(s, s.c.nodes[0].leader)
+    if i == NONE || s.c.nodes[i].count == 0 { return }
+    if s.c.hand != 0 && !s.c.ready && s.c.goal != 0 && s.r.offset + 1 >= s.c.goal { s.c.ready = true }
+    let planned = s.c.hand != 0 && s.c.ready
+    if !(s.c.nodes[i].health is .Failed(_)) && !planned { return }
+    // Without all the data, or with data that is too old, it is not fit to lead.
+    if !s.r.known || !s.r.filled || (!planned && (s.c.stays || (s.c.stale_by > 0 && since_heard(s) > (s.c.stale_by + 1) * s.c.patience + s.r.beat))) { return }
+    let wait = if s.c.patience < 1000 { 2000 } else { 2 * s.c.patience }
+    if s.c.at == 0 || now > s.c.at + 2 * wait {
+        schedule_election(mut s, now)
+        if s.c.hand == 0 { return }
+    }
+    if !s.c.sent && s.c.hand == 0 {
+        let rank = followers_ahead(s)
+        if rank > s.c.rank {
+            s.c.at = s.c.at + 1000 * (rank - s.c.rank)
+            s.c.rank = rank
+        }
+    }
+    if now < s.c.at || now > s.c.at + wait { return }
+    if !s.c.sent { ask_election_votes(mut s); return }
+    if s.c.voters.len() >= s.c.size / 2 + 1 {
+        if s.c.nodes[0].epoch < s.c.bid { s.c.nodes[0].epoch = s.c.bid }
+        replace_leader(mut s, i)
+    }
+}
+// How old the data of this follower may be, in milliseconds: attempts to reach the leader do not make it newer.
+priv fn since_heard(s: State) -> u64 {
+    let wall=s.k.wall/1000
+    let from=if s.r.link == Link.Live { s.r.heard } else { s.k.base+s.r.down }
+    if wall > from { wall-from } else { 0 }
+}
+priv fn replace_leader(mut s: State, i: u64) {
+    s.c.nodes[0].slave=false
+    s.c.nodes[0].leader=""
+    s.c.nodes[0].had=true
+    give_all(mut s,i,0)
+    calm(mut s)
+    lead(mut s)
+    // Keys of a move that did not end may have come from the old leader.
+    s.c.trims.clear()
+    trim_strays(mut s,every_slot())
+    s.c.veiled=true
+    s.c.unsaved=true
+    s.c.tell=true
+    s.c.moved=true
+}
+priv fn working_followers(s: State, i: u64) -> u64 {
+    let c: u64 = 0
+    for j in 0..s.c.nodes.len() { if follows_node(s,j,i) && !(s.c.nodes[j].health is .Failed(_)) { c += 1 } }
+    c
+}
+// Goes to a leader that lost all its followers, when this server's own leader has more than it needs.
+priv fn roam(mut s: State, now: u64) {
+    if leading(s) || !s.c.roams { return }
+    let mine=node_at(s,s.c.nodes[0].leader)
+    let lone=NONE
+    let most: u64 = 0
+    for i in 1..s.c.nodes.len() {
+        if s.c.nodes[i].slave || s.c.nodes[i].intro != .Known || s.c.nodes[i].health is .Failed(_) { s.c.nodes[i].orphan=0; continue }
+        let c=working_followers(s,i)
+        if c > most { most=c }
+        if c > 0 || !s.c.nodes[i].had { s.c.nodes[i].orphan=0; continue }
+        if s.c.nodes[i].orphan == 0 { s.c.nodes[i].orphan=now }
+        if lone == NONE && s.c.nodes[i].count > 0 { lone=i }
+    }
+    if !s.c.up || lone == NONE || mine == NONE || most < 2 || working_followers(s,mine) != most { return }
+    let fine: u64 = 0
+    for j in 0..s.c.nodes.len() { if follows_node(s,j,mine) && s.c.nodes[j].health == .Fine { fine += 1 } }
+    if fine <= s.c.barrier || now <= s.c.nodes[lone].orphan+LONE { return }
+    // Of all the followers that could go, the one with the lowest name does.
+    for j in 1..s.c.nodes.len() {
+        let h=boss_of(s,j)
+        if s.c.nodes[j].slave && h != NONE && !(s.c.nodes[j].health is .Failed(_)) && working_followers(s,h) == most && precedes(s.c.nodes[j].id,s.c.nodes[0].id) { return }
+    }
+    follow_node(mut s,lone,now)
+}
+// Removes expired greeting records and ban entries, including while the bus is absent.
+priv fn expire_bus_records(mut s: State, now: u64) {
+    let least = if s.c.patience < 1000 { 1000 } else { s.c.patience }
+    let i: u64 = 1
+    while i < s.c.nodes.len() {
+        if s.c.nodes[i].intro != .Known && now > s.c.nodes[i].since + least { remove_node(mut s, i) }
+        else { i += 1 }
+    }
+    i = 0
+    while i < s.c.banned.len() {
+        if now >= s.c.banned[i].at { let _ = s.c.banned.swap_remove(i) ?? Report { id: "", at: 0 } }
+        else { i += 1 }
+    }
+}
+
+// Drops overfull connections before reconnecting each affected node.
+priv fn refresh_bus_links(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.sys.Dns, std.os.Libc, bcache.net.Mac } {
+    for i in 1..s.c.nodes.len() {
+        for c in [s.c.nodes[i].call, s.c.nodes[i].back] {
+            if s.c.link_room > 0 && c.id != 0 && bcache.net.owed(net, c) > s.c.link_room {
+                s.c.burst += 1
+                cut_call(mut s, c)
+            }
+        }
+        if s.c.nodes[i].call.id != 0 || s.c.nodes[i].lost || s.c.nodes[i].addr.ip == "" { continue }
+        // Some commands bring the next round forward. A server that refuses is still called no more often.
+        if now < s.c.nodes[i].made + pace_of(s) { continue }
+        // Keep asking a server to get to know this one until it answers.
+        let kind = if s.c.nodes[i].intro == .Meeting { Kind.Meet } else { Kind.Ping }
+        let first = tidings(mut s, kind, i, now)
+        if s.c.nodes[i].pinged == 0 { s.c.nodes[i].pinged = now }
+        let .Some(at) = whereabouts(s.c.nodes[i].addr.ip) else { continue }
+        if bcache.net.reach(mut net, at, s.c.nodes[i].addr.bus, first.view_of()) is .Some(c) {
+            s.c.nodes[i].call = c
+            s.c.nodes[i].made = now
+            s.c.said_out[kind.number()] = s.c.said_out[kind.number()] + 1
+        }
+    }
+}
+
+// Sends a requested PONG to established peers.
+priv fn announce_bus_state(mut s: State, now: u64) {
+    if !s.c.tell { return }
+    s.c.tell = false
+    for i in 1..s.c.nodes.len() {
+        if s.c.nodes[i].call.id == 0 || s.c.nodes[i].intro != .Known { continue }
+        let b = tidings(mut s, .Pong, i, now)
+        mail_to(mut s, s.c.nodes[i].call, move b)
+    }
+}
+
+// Once a second, probes the least recently heard from among a sample of peers.
+priv fn probe_sampled_peer(mut s: State, now: u64) {
+    if now < s.c.dealt + 1000 { return }
+    s.c.dealt = now
+    let pick = NONE
+    for _ in 0..5 {
+        let i = dice(mut s.k, s.c.nodes.len())
+        if i == 0 || s.c.nodes[i].call.id == 0 || s.c.nodes[i].pinged != 0 || s.c.nodes[i].intro != .Known { continue }
+        if pick == NONE || s.c.nodes[i].ponged < s.c.nodes[pick].ponged { pick = i }
+    }
+    if pick != NONE { inquire(mut s, pick, now) }
+}
+
+// Closes stale links or probes peers whose ping interval has passed.
+priv fn check_bus_silence(mut s: State, now: u64) {
+    for i in 1..s.c.nodes.len() {
+        let x = s.c.nodes[i]
+        if x.lost || x.intro != .Known || x.call.id == 0 { continue }
+        if now > x.made + s.c.patience && x.pinged != 0 && now > x.pinged + s.c.patience / 2 && now > x.heard + s.c.patience / 2 {
+            cut_call(mut s, x.call)
+            continue
+        }
+        if (x.pinged == 0 && now > x.ponged + (if s.c.pings > 0 { s.c.pings } else { s.c.patience / 2 })) || (s.c.hand != 0 && x.id == s.c.heir) {
+            inquire(mut s, i, now)
+        }
+    }
+}
+
+// Connects to peers, probes them and closes connections that went silent.
+priv fn speak(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.sys.Dns, std.os.Libc, bcache.net.Mac } {
+    expire_bus_records(mut s, now)
+    if s.c.absent != 0 { s.c.tell = false; return }
+    refresh_bus_links(mut s, mut net, now)
+    announce_bus_state(mut s, now)
+    probe_sampled_peer(mut s, now)
+    check_bus_silence(mut s, now)
+}
+priv fn inquire(mut s: State, i: u64, now: u64) {
+    let b=tidings(mut s,.Ping,i,now)
+    s.c.nodes[i].pinged=now
+    mail_to(mut s,s.c.nodes[i].call,move b)
+}

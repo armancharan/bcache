@@ -1,0 +1,210 @@
+namespace bcache;
+
+// Which key goes when the memory limit is reached. Like Redis, a few are picked at random and the worst of them goes.
+//
+// An entry's `seen` says how it was used. Under Frequent its low byte counts uses, on a scale where each step takes more
+// of them than the last, and the next two bytes hold the minute of the last one: the count falls by one for each minute
+// without any. Otherwise it is the time of the last use.
+
+// Recent, Frequent, Written and Any choose among all keys, the others only among those with a date.
+// Written goes by the last change instead of the last use, and Any by chance.
+@derive(Eq, Copy)
+priv enum Policy { Recent, Frequent, Written, Any, FadingRecent, FadingFrequent, FadingWritten, FadingAny, Soonest }
+priv const POLICIES: [(str,Policy); 9] = [("volatile-lru",Policy.FadingRecent),("volatile-lfu",Policy.FadingFrequent),("volatile-random",Policy.FadingAny),("volatile-ttl",Policy.Soonest),("volatile-lrm",Policy.FadingWritten),
+    ("allkeys-lru",Policy.Recent),("allkeys-lfu",Policy.Frequent),("allkeys-random",Policy.Any),("allkeys-lrm",Policy.Written)]
+priv const POLICY_NAMES: str = "volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction"
+priv const PICKS: u64 = 20 // picks before a few keys with dates among many others are looked for one after another
+priv const BARRED_MOST: u64 = 1000
+priv const FRESH: u64 = 5 // the count of a new key, so that it does not go at once
+
+// Whether uses are counted.
+priv fn counts_uses(p: Policy) -> bool { p == Policy.Frequent || p == Policy.FadingFrequent }
+priv fn by_change(p: Policy) -> bool { p == Policy.Written || p == Policy.FadingWritten }
+priv fn policy_name(s: Keyspace) -> str {
+    if s.evicts { for (name,p) in POLICIES { if p == s.policy { return name.clone() } } }
+    "noeviction"
+}
+priv fn set_policy(mut s: Keyspace, name: str, now: u64) -> bool {
+    let evicts=name != "noeviction"
+    for (known,p) in POLICIES {
+        // Without eviction the last use is noted, for OBJECT IDLETIME.
+        if known != (if evicts { name } else { "allkeys-lru" }) { continue }
+        let other=counts_uses(p) != counts_uses(s.policy)
+        s.evicts=evicts
+        s.policy=p
+        // What was noted under one kind of policy means nothing under the other.
+        if other {
+            let home=s.db
+            for n in 0..shelves(s) { turn_to(mut s,n); for i in 0..s.cache.rows.len() { s.cache.rows[i].seen=first_use(s,now) } }
+            turn_to(mut s,home)
+        }
+        return true
+    }
+    false
+}
+priv fn tick(now: u64) -> u64 { (now/16)%4294967296 }
+priv fn age(s: Keyspace, i: u64, now: u64) -> u64 {
+    (tick(now)+4294967296-s.cache.rows[i].seen.to_u64())%4294967296
+}
+priv fn minute(now: u64) -> u64 { (now/60000)%65536 }
+// How often a key is used, from 0 to 255.
+priv fn frequency(s: Keyspace, i: u64, now: u64) -> u64 {
+    let v=s.cache.rows[i].seen.to_u64()
+    let idle=if s.fading == 0 { 0 } else { (minute(now)+65536-v/256)%65536/s.fading }
+    if v%256 > idle { v%256-idle } else { 0 }
+}
+priv fn first_use(s: Keyspace, now: u64) -> u32 { (if counts_uses(s.policy) { minute(now)*256+FRESH } else { tick(now) }).to_u32() }
+priv fn used_now(mut s: Keyspace, i: u64, now: u64) {
+    if by_change(s.policy) { return }
+    if !counts_uses(s.policy) { s.cache.rows[i].seen=tick(now).to_u32(); return }
+    let n=frequency(s,i,now)
+    // Ten more uses than the step before, on average, for each step past the first count.
+    if n < 255 && (n <= FRESH || s.chance.below((n-FRESH)*s.steep+1) == 0) { n += 1 }
+    s.cache.rows[i].seen=(minute(now)*256+n).to_u32()
+}
+
+// A key that got another value, which is a use and a change.
+priv fn replaced_now(mut s: Keyspace, i: u64, now: u64) { if by_change(s.policy) { s.cache.rows[i].seen=tick(now).to_u32() } else { used_now(mut s,i,now) } }
+// After a command that changed something, when the policy goes by that: the keys that it writes.
+priv fn changed_now(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, now: u64) {
+    let place=s.who.places[x.id]
+    // RESTORE says itself how long ago the last change was.
+    if place == NONE || name == "restore" { return }
+    let said=s.who.rules.all[place].2
+    for (i,rights) in keys_touched(name,x,said,d,a,n) {
+        // Access rules call the streams of XREADGROUP read, but their groups change.
+        if rights&MAY_WRITE == 0 && name != "xreadgroup" { continue }
+        let home=s.k.db
+        if name == "copy" { let there=database_of(name,d,a,n,s.k); turn_to(mut s.k,there) }
+        let r=seek(s.k.cache,key(d,a,i))
+        if r != NONE { s.k.cache.rows[r].seen=tick(now).to_u32() }
+        turn_to(mut s.k,home)
+    }
+}
+
+// The more, the sooner it goes.
+priv fn worth_losing(s: Keyspace, i: u64, now: u64) -> u64 {
+    match s.policy {
+        Policy.Frequent | Policy.FadingFrequent => 255-frequency(s,i,now),
+        Policy.Any | Policy.FadingAny => 0,
+        Policy.Soonest => NONE-expiry(s,i),
+        _ => age(s,i,now),
+    }
+}
+// Removes one key. False when none may go. Every database puts one forward, and by chance they take turns.
+priv fn evict(mut s: Keyspace, now: u64) -> bool {
+    if !s.evicts || !(s.decides || s.evicts_too) { return false }
+    if s.others.len() == 0 {
+        let i=candidate(mut s,now)
+        if i == NONE { return false }
+        s.tallies.evicted += 1
+        lapse_as(mut s,i,TELL_EVICTED,"evicted")
+        return true
+    }
+    let home=s.db
+    let turns=s.policy == Policy.Any || s.policy == Policy.FadingAny
+    let count=shelves(s)
+    s.spin += 1 // so that equals take turns as well
+    let from=s.spin
+    let (db,row,worst)=(NONE,NONE,0u64)
+    for k in 0..count {
+        let x=(from+k)%count
+        if rows_in(s,x) == 0 { continue }
+        turn_to(mut s,x)
+        let i=candidate(mut s,now)
+        if i == NONE { continue }
+        let bad=worth_losing(s,i,now)
+        if db == NONE || bad > worst { db=x; row=i; worst=bad }
+        if turns { break }
+    }
+    if db != NONE { turn_to(mut s,db); s.tallies.evicted += 1; lapse_as(mut s,row,TELL_EVICTED,"evicted") }
+    turn_to(mut s,home)
+    db != NONE
+}
+// The row of the open database that goes first, or NONE.
+priv fn candidate(mut s: Keyspace, now: u64) -> u64 {
+    let n=s.cache.rows.len()
+    if n == 0 { return NONE }
+    let dated=match s.policy { Policy.Recent | Policy.Frequent | Policy.Written | Policy.Any => false, _ => true }
+    let sample=if s.policy == Policy.Any || s.policy == Policy.FadingAny { 1 } else { s.sample }
+    if dated && s.floor == NONE { return NONE }
+    let worst=NONE
+    let picked: u64 = 0
+    let tries: u64 = 0
+    while picked < sample && tries < PICKS+sample {
+        tries += 1
+        let i=s.chance.below(n)
+        if dated && expiry(s,i) == 0 { continue }
+        if veiled(s,i) { continue }
+        if blessed(s,name_of(s.cache,i)) { s.barred=true; continue }
+        picked += 1
+        if worst == NONE || worth_losing(s,i,now) > worth_losing(s,worst,now) { worst=i }
+    }
+    if worst == NONE {
+        // Goes on where the last search ended, so that a few such keys do not cost a full search each.
+        // Among many blessed ones only so many are passed over.
+        let kept=s.blessed.rows.len() == n
+        let left=if kept { 0 } else if dated || n < BARRED_MOST { n } else { BARRED_MOST }
+        while left > 0 && picked < sample {
+            left -= 1
+            s.hunt=if s.hunt == 0 || s.hunt > n { n-1 } else { s.hunt-1 }
+            let i=s.hunt
+            if dated && expiry(s,i) == 0 { continue }
+            if veiled(s,i) { continue }
+            if blessed(s,name_of(s.cache,i)) { kept=true; s.barred=true; continue }
+            picked += 1
+            if worst == NONE || worth_losing(s,i,now) > worth_losing(s,worst,now) { worst=i }
+        }
+        // No key has a date, and the next one that gets one lowers this again.
+        if worst == NONE && (kept || !dated) { return NONE }
+        if worst == NONE { s.floor=NONE; s.next=NONE; return NONE }
+    }
+    worst
+}
+// Makes room under the memory limit. False when the limit is still passed. A follower holds what it is sent, unless replica-ignore-maxmemory is no.
+priv fn make_room(mut s: State, now: u64) -> bool {
+    if s.o.least == 0 { return relieve(mut s.k,now) }
+    let start=std.perf.now_ns()
+    let made=relieve(mut s.k,now)
+    spike_since(mut s,"eviction-cycle",start)
+    made
+}
+priv fn relieve(mut s: Keyspace, now: u64) -> bool {
+    if !s.decides && !s.evicts_too { return true }
+    salvage_all(mut s,now)
+    // When only blessed keys were found, the limit may be passed by a quarter.
+    s.barred=false
+    if !full(s) { roomy(mut s); return true }
+    let start=std.perf.now_ns()
+    let gone=0u64
+    while full(s) {
+        if !evict(mut s,now) {
+            s.behind=false
+            if s.over_since == 0 { s.over_since=start }
+            return s.barred && s.used+s.held <= s.limit+s.limit/4
+        }
+        gone += 1
+        // The rest waits, so that no command takes long. See maxmemory-eviction-tenacity.
+        if gone%16 == 0 && s.budget != NONE && std.perf.now_ns()-start > s.budget && full(s) {
+            s.behind=true
+            if s.over_since == 0 { s.over_since=start }
+            return true
+        }
+    }
+    roomy(mut s)
+    true
+}
+priv fn roomy(mut s: Keyspace) {
+    s.behind=false
+    if s.over_since == 0 { return }
+    s.over_time=s.over_time+std.perf.now_ns()-s.over_since
+    s.over_since=0
+}
+// How long eviction may take at once, in ns: evenly more up to 10, then 15% more for each step, and no limit at 100.
+priv fn budget_for(tenacity: u64) -> u64 {
+    if tenacity >= 100 { return NONE }
+    if tenacity <= 10 { return tenacity*50000 }
+    let ns: f64=500000.0
+    for _ in 10u64..tenacity { ns *= 1.15 }
+    ns.to_u64()
+}

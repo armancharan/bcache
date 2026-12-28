@@ -1,0 +1,611 @@
+namespace bcache;
+// Commands that wait until a key holds what they ask for.
+//
+// A command that finds nothing asks to wait. Its words are kept, its client is parked, and the client's
+// later commands stay unread. Commands that may have put something under a key others wait for put its
+// name on the ready list. After each command, or a whole EXEC, the kept commands behind those names run
+// again in queue order. A stream reader that blocks again rejoins its other queues at the back
+// without extending its original deadline.
+
+@derive(Copy)
+priv enum WaitReason {
+    Keys(u8),
+    Replicas { acks: u64, target: u64 },
+    Aof { acks: u64, target: u64, record: u64, local: bool },
+    Server,
+}
+
+priv fn counts_followers(reason: WaitReason) -> bool {
+    (reason is .Replicas { .. }) || (reason is .Aof { .. })
+}
+
+// Server jobs have always searched all waits without a key by client ID.
+priv fn waits_without_keys(reason: WaitReason) -> bool { !(reason is .Keys(_)) }
+
+// The part of a command that waits. id: the client, or 0 when the place is free. place: where the network
+// code holds the client. until: when to give up, or 0. lone: also
+// wakes when a key stops being that kind. queues: the names it stands in line at, each after its kind and the number of its database.
+priv struct Wait {
+    priv id: u64, priv user: u64, priv place: u64, priv db: u64, priv proto: u64, priv until: u64, priv reason: WaitReason, priv lone: bool,
+    priv words: std.bytes.Bytes, priv ends: std.Vec<u64>, priv queues: std.Vec<std.Vec<u8>>, priv held: u64,
+    // claims: XREADGROUP with CLAIM. look: when it may find something although no command comes, or 0.
+    priv claims: bool, priv look: u64,
+    // spent: how long it ran so far, in nanoseconds. from, door: the address of its client.
+    priv name: std.bytes.Bytes, priv spent: u64, priv from: bcache.net.At, priv door: u64,
+}
+// What a command that found nothing asks for: its keys, and words to replace when it is kept.
+priv struct Ask { priv on: bool, priv until: u64, priv reason: WaitReason, priv lone: bool, priv first: u64, priv count: u64, priv swaps: std.Vec<Swap>, priv claims: bool, priv look: u64 }
+priv struct Swap { priv at: u64, priv text: std.bytes.Bytes }
+priv struct Answer { priv place: u64, priv id: u64, priv db: u64, priv doubt: bool, priv out: std.bytes.Bytes }
+// live: clients waiting. lone: how many of them have `lone`. fading: a stream they wait for has a date.
+// listed: the names on the ready list that were not looked at yet. claims: how many of the clients wait with CLAIM. looked: when those dates were last checked. again: a kept command is running. nested: pairs in the
+// reply of ZPOPMIN and ZPOPMAX stand in arrays of their own. parked: the place, plus one, that the
+// current client was given. timers: a deadline and a place in one number, soonest on top; some are stale.
+priv struct Blocking {
+    priv waits: std.Vec<Wait>, priv free: std.Vec<u64>, priv live: u64, priv lone: u64, priv lines: std.SecureMap<std.Vec<u8>, std.Vec<u64>>,
+    priv ready: std.Vec<std.Vec<u8>>, priv answers: std.Vec<Answer>, priv ask: Ask, priv again: bool, priv nested: bool, priv parked: u64, priv place: u64,
+    priv timers: std.BinaryHeap<u64>, priv fading: bool, priv looked: u64, priv claims: u64, priv listed: std.SecureMap<std.Vec<u8>, bool>,
+}
+priv const TIMER: u64 = 1048576 // places a timer can name
+priv const NEVER: u64 = 8796093022208 // ms, 278 years: a deadline past it is no deadline
+priv const MODEST: u64 = 4096 // bytes a waiting command may take even in a full cache
+priv const LOOK: u64 = 100 // ms between looks at the dates of streams
+
+priv fn new_blocking(seed: std.crypto.SipKey) -> Blocking {
+    Blocking {
+        waits: std.Vec.new<Wait>(), free: std.Vec.new<u64>(), live: 0, lone: 0, lines: std.SecureMap.with_key<std.Vec<u8>, std.Vec<u64>>(seed),
+        ready: std.Vec.new<std.Vec<u8>>(), answers: std.Vec.new<Answer>(), ask: no_ask(), again: false, nested: false, parked: 0, place: 0,
+        timers: std.BinaryHeap.new<u64>(), fading: false, looked: 0, claims: 0, listed: std.SecureMap.with_key<std.Vec<u8>, bool>(seed),
+    }
+}
+priv fn no_ask() -> Ask { Ask { on: false, until: 0, reason: .Keys(TEXT), lone: false, first: 0, count: 0, swaps: std.Vec.new<Swap>(), claims: false, look: 0 } }
+priv fn no_wait() -> Wait {
+    Wait { id: 0, user: 0, place: 0, db: 0, proto: 2, until: 0, reason: .Keys(TEXT), lone: false, words: std.bytes.Bytes.new(), ends: std.Vec.new<u64>(), queues: std.Vec.new<std.Vec<u8>>(), held: 0, claims: false, look: 0, name: std.bytes.Bytes.new(), spent: 0, from: bcache.net.At.Local, door: 0 }
+}
+priv fn line_name(kind: u8, db: u64, name: [u8]) -> std.Vec<u8> {
+    let v=std.Vec.with_capacity<u8>(name.len()+LINE_HEAD)
+    v.push(kind); v.push((db%256).to_u8()); v.push((db/256).to_u8())
+    for c in name { v.push(c) }
+    v
+}
+priv const LINE_HEAD: u64 = 3
+priv fn line_db(line: [u8]) -> u64 { line[1].to_u64()+256*line[2].to_u64() }
+
+// ---- the commands
+
+// Reads a timeout in seconds, with a fraction, into milliseconds rounded up. None, with the error written, when it is unusable.
+priv fn patience(d: [u8], now: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let .Some(x) = float(d) else { say_fault(mut out,"timeout is not a float or out of range"); return .None }
+    let t=x*1000.0
+    if t > 9223372036854774784.0 { say_fault(mut out,"timeout is out of range"); return .None }
+    if t <= -1.0 { say_fault(mut out,"timeout is negative"); return .None }
+    let whole=if t <= 0.0 { 0i64 } else { t.to_i64() }
+    if whole.to_f64() < t { whole += 1 }
+    if whole > LONGEST-now.to_i64() { say_fault(mut out,"timeout is out of range"); return .None }
+    .Some(whole.to_u64())
+}
+// Waits for `wait` ms (zero means forever). Key waits cover `count` keys starting at argument `first`.
+// Inside a transaction, or when the log is read back, nothing waits.
+priv fn wait_for(mut s: State, reason: WaitReason, lone: bool, first: u64, count: u64, wait: u64, now: u64) -> bool {
+    if s.tx.whole || s.fx.replaying { return false }
+    s.b.ask.on=true
+    s.b.ask.until=if wait == 0 || wait > NEVER-now { 0 } else { now+wait }
+    s.b.ask.reason=reason
+    s.b.ask.lone=lone
+    s.b.ask.first=first
+    s.b.ask.count=count
+    s.b.ask.claims=false
+    s.b.ask.look=0
+    true
+}
+priv fn put_word(mut words: std.bytes.Bytes, mut a: std.Vec<u64>, w: [u8]) { a.push(words.len()); words.push_bytes(w); a.push(words.len()) }
+
+/// What the numkeys, the side and the count of LMPOP and its kind ask for.
+priv struct Many { priv first: u64, priv keys: u64, priv from_end: bool, priv most: i64 }
+// Reads them into asked, from numkeys at argument at. False, with the error written, when they are unusable.
+priv fn read_many(d: [u8], a: std.Vec<u64>, n: u64, at: u64, want: u8, mut asked: Many, mut out: std.bytes.Bytes) -> bool {
+    let .Some(v) = int(arg(d,a,at)) else { say_fault(mut out,"numkeys should be greater than 0"); return false }
+    if v < 1 { say_fault(mut out,"numkeys should be greater than 0"); return false }
+    if v.to_u64() >= n-at-1 { out.push_str(SYNTAX); return false }
+    let first=at+1
+    let keys=v.to_u64()
+    let side=arg(d,a,first+keys)
+    let near=if want == LIST { "left" } else { "min" }
+    let from_end=eq(side,if want == LIST { "right" } else { "max" })
+    if !from_end && !eq(side,near) { out.push_str(SYNTAX); return false }
+    let rest=n-first-keys-1
+    let most: i64 = 1
+    if rest > 0 {
+        if rest != 2 || !eq(arg(d,a,n-2),"count") {
+            // Redis reads the options in order, so a bad count is reported before the words after it.
+            if rest > 2 && eq(arg(d,a,first+keys+1),"count") && (int(arg(d,a,first+keys+2)) ?? 0) < 1 { say_fault(mut out,"count should be greater than 0"); return false }
+            out.push_str(SYNTAX)
+            return false
+        }
+        most=int(arg(d,a,n-1)) ?? 0
+        if most < 1 { say_fault(mut out,"count should be greater than 0"); return false }
+    }
+    asked.first=first
+    asked.keys=keys
+    asked.from_end=from_end
+    asked.most=most
+    true
+}
+// Followers see how many there were to take, not how many were asked for.
+priv fn put_count(mut words: std.bytes.Bytes, mut spans: std.Vec<u64>, want: u8, name: [u8], most: i64, mut s: State) {
+    let i=seek(s.k.cache,name)
+    let there=(if want == LIST { length(s.k,slot(s.k,i)) } else { ranked_count(s.k,slot(s.k,i)) }).to_i64()
+    let t=std.bytes.Bytes.new()
+    t.push_i64(if most > there { there } else { most })
+    put_word(mut words,mut spans,t.view_of())
+}
+// The first of the keys that exists decides: its elements are taken by the plain command, run as if the
+// client had sent it, so a log or a copy of the data only ever sees plain commands.
+priv fn take_first(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    if name == "blmovem" || name == "bzmove" { move_later(name,d,a,n,mut s,mut out,now); return }
+    let want=match name { "bzpopmin" | "bzpopmax" | "zmpop" | "bzmpop" => ZSET, _ => LIST }
+    let waits=name != "lmpop" && name != "zmpop"
+    let moves=name == "blmove" || name == "brpoplpush"
+    let many=name == "lmpop" || name == "blmpop" || name == "zmpop" || name == "bzmpop"
+    let first: u64 = 1
+    let keys: u64 = if moves { 1 } else { n-2 }
+    let wait: u64 = 0
+    let from_end=name == "brpop" || name == "bzpopmax"
+    let most: i64 = 1
+    if name == "blmove" {
+        for j in 3..5 { if !eq(arg(d,a,j),"left") && !eq(arg(d,a,j),"right") { out.push_str(SYNTAX); return } }
+    }
+    if many {
+        let asked = Many { first, keys, from_end, most }
+        if !read_many(d,a,n,if waits { 2 } else { 1 },want,mut asked,mut out) { return }
+        first=asked.first
+        keys=asked.keys
+        from_end=asked.from_end
+        most=asked.most
+    }
+    if waits {
+        let .Some(v) = patience(arg(d,a,if many { 1 } else { n-1 }),now,mut out) else { return }
+        wait=v
+    }
+    let found: u64 = 0
+    let j=first
+    while j < first+keys && found == 0 {
+        let i=live(mut s.k,key(d,a,j),now)
+        if i != NONE {
+            if kind(s.k,i) != want { out.push_str(WRONGTYPE); return }
+            found=j
+        }
+        j += 1
+    }
+    if found == 0 {
+        if waits && wait_for(mut s,.Keys(want),false,first,keys,wait,now) { return }
+        if moves { nil(mut out,s.client.proto) } else { null_list(mut out,s.client.proto) }
+        return
+    }
+    let words=std.bytes.Bytes.new()
+    let spans=std.Vec.new<u64>()
+    if moves {
+        put_word(mut words,mut spans,if name == "blmove" { "lmove" } else { "rpoplpush" })
+        for k in 1..n-1 { put_word(mut words,mut spans,arg(d,a,k)) }
+        run_inside(words.view_of(),spans,spans.len()/2,mut s,mut out,now)
+        return
+    }
+    put_word(mut words,mut spans,if want == LIST { if from_end { "rpop" } else { "lpop" } } else if from_end { "zpopmax" } else { "zpopmin" })
+    put_word(mut words,mut spans,key(d,a,found))
+    if many { put_count(mut words,mut spans,want,key(d,a,found),most,mut s) }
+    let body=std.bytes.Bytes.new()
+    s.b.nested=many
+    run_inside(words.view_of(),spans,spans.len()/2,mut s,mut body,now)
+    s.b.nested=false
+    let v=body.view_of()
+    if v.len() == 0 || v[0] == 45 { out.push_bytes(v); return }
+    // One member with its score goes straight into the reply, without the array it came in.
+    let flat=want == ZSET && !many
+    array(mut out,if flat { 3 } else { 2 })
+    bulk(mut out,key(d,a,found))
+    let from: u64 = if flat { 4 } else { 0 }
+    out.push_bytes(v[from..v.len()])
+}
+
+// ---- waiting
+
+// Keeps the command that asked to wait. Its client is parked by the caller.
+priv fn stay(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    s.b.ask.on=false
+    let swaps=std.Vec.new<Swap>()
+    std.mem.swap(mut swaps,mut s.b.ask.swaps)
+    let held: u64 = 16*n+HOLD+s.client.name.len()
+    for i in 0..n { held += arg(d,a,i).len() }
+    for j in s.b.ask.first..s.b.ask.first+s.b.ask.count { held=held+WAIT+2*key(d,a,j).len() }
+    if held > MODEST && !s.l.busy && s.k.used+s.k.held+held > s.k.limit { out.push_str(FULL); return }
+    let w=no_wait()
+    w.id=s.client.id
+    w.user=s.client.user
+    w.place=s.b.place
+    w.db=s.client.db
+    w.proto=s.client.proto
+    w.until=s.b.ask.until
+    w.reason=s.b.ask.reason
+    w.lone=s.b.ask.lone
+    w.held=held
+    w.claims=s.b.ask.claims
+    w.look=s.b.ask.look
+    w.name.push_bytes(s.client.name.view_of())
+    w.from=s.o.from
+    w.door=s.o.door
+    if w.claims { s.b.claims += 1 }
+    if counts_followers(w.reason) { s.r.waits += 1 }
+    for i in 0..n {
+        let at=NONE
+        for k in 0..swaps.len() { if swaps[k].at == i { at=k } }
+        if at == NONE { put_word(mut w.words,mut w.ends,arg(d,a,i)) } else { put_word(mut w.words,mut w.ends,swaps[at].text.view_of()) }
+    }
+    let at=if s.b.free.len() > 0 { s.b.free.pop() ?? 0 } else { s.b.waits.push(no_wait()); s.b.waits.len()-1 }
+    if w.reason is .Keys(kind) {
+        for j in s.b.ask.first..s.b.ask.first+s.b.ask.count {
+            let line=line_name(kind,s.k.db,key(d,a,j))
+            if s.b.lines.index_of_slice_opt(line) is .Some(q) {
+                // A key named twice needs one place in line, and that one is the last.
+                let v=s.b.lines.values_view()[q].len()
+                if s.b.lines.values_view()[q][v-1] == at { continue }
+                s.b.lines.with_value_mut(q,|mut v: std.Vec<u64>| { v.push(at) })
+            } else {
+                let first=std.Vec.new<u64>()
+                first.push(at)
+                let _ = s.b.lines.put(line.clone(),move first)
+            }
+            w.queues.push(move line)
+            if w.lone && expiry(s.k,seek(s.k.cache,key(d,a,j))) != 0 { s.b.fading=true }
+        }
+    }
+    if w.until != 0 { s.b.timers.push(timer(w.until,at)) }
+    if w.look != 0 { s.b.timers.push(timer(w.look,at)) }
+    if w.lone { s.b.lone += 1; retell(mut s) }
+    charge_aside(mut s.k,held)
+    s.b.live += 1
+    s.b.waits[at]=move w
+    s.b.parked=at+1
+    if s.l.busy { s.l.at=at }
+    trim_timers(mut s)
+}
+// The heap has its greatest number on top, so sooner deadlines count down from the end.
+priv fn timer(until: u64, at: u64) -> u64 { NONE-(until*TIMER+at) }
+// Each client has two at most, and what is left over goes.
+priv fn trim_timers(mut s: State) { if s.b.timers.len() > 4*s.b.live+1024 { fresh_timers(mut s) } }
+priv fn fresh_timers(mut s: State) {
+    let v=std.Vec.new<u64>()
+    for i in 0..s.b.waits.len() {
+        if s.b.waits[i].id != 0 && s.b.waits[i].until != 0 { v.push(timer(s.b.waits[i].until,i)) }
+        if s.b.waits[i].id != 0 && s.b.waits[i].look != 0 { v.push(timer(s.b.waits[i].look,i)) }
+    }
+    s.b.timers=std.BinaryHeap.from_vec<u64>(move v)
+}
+// Forgets a waiting command, whether it was answered or its client went.
+priv fn unwait(mut s: State, at: u64) {
+    let w=no_wait()
+    std.mem.swap(mut w,mut s.b.waits[at])
+    for line in w.queues {
+        let .Some(q) = s.b.lines.index_of_slice_opt(line) else { continue }
+        s.b.lines.with_value_mut(q,|mut v: std.Vec<u64>| {
+            let j=0u64
+            while j < v.len() && v[j] != at { j += 1 }
+            let _ = v.remove_copy(j) ?? 0
+        })
+        if s.b.lines.values_view()[q].len() == 0 { let _ = s.b.lines.remove(line) }
+    }
+    if w.lone { s.b.lone -= 1; retell(mut s) }
+    if counts_followers(w.reason) { s.r.waits -= 1 }
+    if w.claims { s.b.claims -= 1 }
+    refund_aside(mut s.k,w.held)
+    s.b.live -= 1
+    s.b.free.push(at)
+}
+priv fn answer_wait(mut s: State, at: u64, doubt: bool, move out: std.bytes.Bytes) {
+    // One that also listens gets what was published until now first.
+    let heard=pub_slot(s,s.b.waits[at].id)
+    let kept=if heard == NONE { 0 } else { s.p.clients[heard].pending.len() }
+    if kept > 0 {
+        let both=std.bytes.Bytes.new()
+        std.mem.swap(mut both,mut s.p.clients[heard].pending)
+        pub_refund(mut s,kept)
+        both.push_bytes(out.view_of())
+        std.mem.swap(mut out,mut both)
+    }
+    let place=s.b.waits[at].place
+    let id=s.b.waits[at].id
+    let db=s.b.waits[at].db
+    waited(mut s,at,out.view_range(kept,out.len()))
+    s.b.answers.push(Answer { place, id, db, doubt, out: move out })
+    unwait(mut s,at)
+}
+
+// ---- waking
+
+priv fn expected(s: State, kind: u8, name: [u8]) -> bool { s.b.lines.index_of_slice_opt(line_name(kind,s.k.db,name)) is .Some(_) }
+// Puts a name on the ready list when someone waits for what it now holds, or for what it no longer does.
+priv fn touch(mut s: State, name: [u8]) {
+    let i=seek(s.k.cache,name)
+    let k=if i == NONE { TEXT } else { kind(s.k,i) }
+    let streams=s.b.lone > 0 && expected(s,STREAM,name)
+    if streams && expiry(s.k,i) != 0 { s.b.fading=true }
+    // Redis tells those who wait for a sorted set only of keys that are new.
+    if !streams && (k == TEXT || (k == ZSET && s.k.old) || !expected(s,k,name)) { return }
+    let db=s.k.db
+    make_ready(mut s,db,name)
+}
+// Once is enough for all who wait: each of them is tried.
+priv fn make_ready(mut s: State, db: u64, name: [u8]) {
+    let line=line_name(TEXT,db,name)
+    if s.b.listed.index_of_slice_opt(line) is .Some(_) { return }
+    let _ = s.b.listed.put(line.clone(),true)
+    s.b.ready.push(move line)
+}
+// A stream that XGROUP CREATE has just made: it has one group and never had an entry.
+priv fn newborn(s: Keyspace, name: [u8]) -> bool {
+    let i=seek(s.cache,name)
+    i != NONE && kind(s,i) == STREAM && s.streams[slot<Streams>(s,i).at].added == 0 && s.streams[slot<Streams>(s,i).at].groups.len() == 1
+}
+// Looks at the keys a command changed. What is left out gives no one who waits anything new: handing out or
+// dropping entries of a stream, a group on a stream that was there, and a new date.
+priv fn touched(x: Spec, name: str, d: [u8], a: std.Vec<u64>, n: u64, step: u64, mut s: State) {
+    match name {
+        // One that starts to wait was handed nothing.
+        "xreadgroup" if s.b.ask.on => { return }
+        // What is handed out can be claimed later.
+        "xreadgroup" | "xclaim" | "xautoclaim" if s.b.claims > 0 && !s.b.again => {}
+        "xreadgroup" | "xack" | "xclaim" | "xautoclaim" | "xdel" | "xtrim" | "xsetid" | "xackdel" | "xdelex" => { return }
+        "xgroup" if !eq(arg(d,a,1),"destroy") && !(eq(arg(d,a,1),"create") && newborn(s.k,key(d,a,2))) => { return }
+        "expire" | "pexpire" | "expireat" | "pexpireat" | "persist" if seek(s.k.cache,key(d,a,1)) != NONE => {
+            if s.b.lone > 0 && expected(s,STREAM,key(d,a,1)) { s.b.fading=true }
+            return
+        }
+        _ => {}
+    }
+    if x.turns || !x.writes { return }
+    let w=keys_in(name,d,a,n,step)
+    let i=w.first
+    let home=s.k.db
+    let there=database_of(name,d,a,n,s.k)
+    turn_to(mut s.k,there)
+    while i != 0 { touch(mut s,key(d,a,i)); i=next_key(w.end,w.step,i) }
+    turn_to(mut s.k,home)
+}
+// After every key of a database, or with NONE of all, is gone: whoever reads streams as part of a group must hear of it.
+priv fn touched_all(mut s: State, db: u64) {
+    if s.b.lone == 0 { return }
+    for i in 0..s.b.lines.len() {
+        let line=s.b.lines.keys_view()[i].clone()
+        let own=line_db(line)
+        if line[0] == STREAM && (db == NONE || own == db) { make_ready(mut s,own,line[LINE_HEAD..line.len()]) }
+    }
+}
+// What a kept command takes over while it runs: the client, where it came from, and the write state.
+priv struct Turn {
+    priv proto: u64, priv id: u64, priv db: u64, priv entered: bool, priv user: u64, priv subscribed: u64,
+    priv wrote: bool, priv from: bcache.net.At, priv door: u64, priv slot: u64,
+}
+// Puts the client of the command that waits at `at` in place of the current one.
+priv fn step_in(mut s: State, at: u64) -> Turn {
+    let turn = Turn {
+        proto: s.client.proto, id: s.client.id, db: s.client.db, entered: s.client.entered, user: s.client.user,
+        subscribed: s.client.subscribed, wrote: s.fx.wrote, from: s.o.from, door: s.o.door, slot: s.c.slot,
+    }
+    s.client.proto = s.b.waits[at].proto
+    s.client.id = s.b.waits[at].id
+    s.client.db = s.b.waits[at].db
+    let kept = s.b.waits[at].user
+    become_user(mut s, kept, true)
+    // A client that listens in the old protocol cannot wait, and this is another one.
+    s.client.subscribed = 0
+    s.fx.wrote = false
+    s.b.again = true
+    s.o.from = s.b.waits[at].from
+    s.o.door = s.b.waits[at].door
+    std.mem.swap(mut s.client.name, mut s.b.waits[at].name)
+    s.o.spent = s.b.waits[at].spent
+    s.o.clock = 0
+    turn
+}
+// Gives the current client its place back. True when the kept command may have written.
+priv fn step_out(mut s: State, at: u64, turn: Turn) -> bool {
+    s.c.slot = turn.slot
+    s.o.clock = 0
+    std.mem.swap(mut s.client.name, mut s.b.waits[at].name)
+    s.b.waits[at].spent = s.o.spent
+    s.o.from = turn.from
+    s.o.door = turn.door
+    s.b.again = false
+    let doubt = s.fx.wrote
+    s.client.proto = turn.proto
+    s.client.id = turn.id
+    s.client.db = turn.db
+    become_user(mut s, turn.user, turn.entered)
+    s.client.subscribed = turn.subscribed
+    s.fx.wrote = turn.wrote || doubt
+    doubt
+}
+// The command found nothing again: keep its words and go on waiting.
+priv fn keep_waiting(mut s: State, at: u64, mut words: std.bytes.Bytes, mut ends: std.Vec<u64>) {
+    let look = s.b.ask.look
+    s.b.ask = no_ask()
+    if look != 0 && look != s.b.waits[at].look { s.b.timers.push(timer(look, at)); trim_timers(mut s) }
+    s.b.waits[at].look = look
+    std.mem.swap(mut words, mut s.b.waits[at].words)
+    std.mem.swap(mut ends, mut s.b.waits[at].ends)
+}
+// Runs a kept command again. True when it is over.
+priv fn try_again(mut s: State, at: u64, now: u64) -> bool needs { Lua, Outside } {
+    let words = std.bytes.Bytes.new()
+    let ends = std.Vec.new<u64>()
+    std.mem.swap(mut words, mut s.b.waits[at].words)
+    std.mem.swap(mut ends, mut s.b.waits[at].ends)
+    let turn = step_in(mut s, at)
+    let out = std.bytes.Bytes.new()
+    let _ = run(words.view_of(), ends, ends.len() / 2, mut s, mut out, now)
+    if s.c.loads & LOAD_NET != 0 && !s.b.ask.on { add_slot_bytes(mut s, sent_as(words.view_of(), ends), out.len(), 0) }
+    let own = take_own(mut s)
+    let doubt = step_out(mut s, at, turn)
+    let who = s.b.waits[at].id
+    if s.b.ask.on {
+        keep_waiting(mut s, at, mut words, mut ends)
+        tell_later(mut s, who, own)
+        return false
+    }
+    if s.b.claims > 0 && s.b.waits[at].reason is .Keys(kind) && kind == STREAM { ready_again(mut s, at) }
+    answer_wait(mut s, at, doubt, move out)
+    tell_later(mut s, who, own)
+    true
+}
+
+priv fn ready_again(mut s: State, at: u64) {
+    for i in 0..s.b.waits[at].queues.len() {
+        let line = s.b.waits[at].queues[i].clone()
+        make_ready(mut s, line_db(line), line[LINE_HEAD..line.len()])
+    }
+}
+
+/// Deliver changes after a command. mine identifies its client, or NONE.
+/// A wakeup can itself write, so defer it while writes are paused.
+priv fn rouse(mut s: State, now: u64, mine: u64) needs { Lua, Outside } {
+    if s.k.timed { spikes_of_keys(mut s) }
+    pass_on(mut s)
+    if s.b.ready.len() > 0 && !s.z.paused && !s.l.busy {
+        wake(mut s, now + s.l.took, mine)
+    }
+    s.l.took = 0
+    spread_news(mut s, mine)
+    if s.k.traced { tell_trackers(mut s, mine, mine) }
+}
+
+/// The wake loop visits the active queue once, leaving its remaining readers
+/// in order. On every other stream a retried reader now waits behind its peers.
+priv fn requeue_reader(mut b: Blocking, at: u64, active: u64) {
+    if b.waits[at].queues.len() < 2 { return }
+    for line in b.waits[at].queues {
+        let .Some(q) = b.lines.index_of_slice_opt(line) else { continue }
+        if q == active { continue }
+        let n = b.lines.values_view()[q].len()
+        if n < 2 || b.lines.values_view()[q][n - 1] == at { continue }
+        let i = b.lines.values_view()[q].index_of(at) ?? NONE
+        if i == NONE { continue }
+        b.lines.with_value_mut(q, |mut waiting: std.Vec<u64>| {
+            let _ = waiting.remove_copy(i) ?? 0
+            waiting.push(at)
+        })
+    }
+}
+
+// Serves whoever waits for the names on the ready list. Commands run here can make more names ready.
+priv fn wake(mut s: State, now: u64, mine: u64) needs { Lua, Outside } {
+    let r: u64 = 0
+    let home=s.k.db
+    while r < s.b.ready.len() {
+        let head=s.b.ready[r].clone()
+        let _ = s.b.listed.remove(head)
+        let db=line_db(head)
+        let name=owned(head[LINE_HEAD..head.len()])
+        r += 1
+        for want in [LIST,ZSET,STREAM] {
+            let line=line_name(want,db,name)
+            let left=if s.b.lines.index_of_slice_opt(line) is .Some(q) { s.b.lines.values_view()[q].len() } else { 0 }
+            let pos: u64 = 0
+            while left > 0 {
+                left -= 1
+                turn_to(mut s.k,db)
+                // A look that leaves no trace: a key that lapsed meanwhile goes when a client asks for it, or in its turn.
+                let i=seek(s.k.cache,name)
+                if i != NONE && past_due(s.k, i, now) { i=NONE }
+                pass_on(mut s)
+                let fits=i != NONE && kind(s.k,i) == want
+                if !fits && want != STREAM { break }
+                let .Some(q) = s.b.lines.index_of_slice_opt(line) else { break }
+                let at=s.b.lines.values_view()[q][pos]
+                if !fits && !s.b.waits[at].lone {
+                    pos += 1
+                } else if !try_again(mut s, at, now) {
+                    if want == STREAM { requeue_reader(mut s.b, at, q) }
+                    pos += 1
+                }
+                spread_news(mut s,mine)
+            }
+        }
+    }
+    s.b.ready.clear()
+    turn_to(mut s.k,home)
+}
+
+// ---- time
+
+// What a client hears that waited in vain.
+priv fn in_vain(s: State, at: u64, mut out: std.bytes.Bytes) {
+    match s.b.waits[at].reason {
+        .Aof { target, record, .. } => say_logged(s,mut out,target,record),
+        .Replicas { target, .. } => count(mut out,reached(s,target)),
+        _ => null_list(mut out,s.b.waits[at].proto),
+    }
+}
+// Answers those whose time is up, and finds streams that lapsed while no command ran.
+priv fn tire(mut s: State, now: u64) {
+    expire_waits(mut s, now)
+    look_at_streams(mut s, now)
+}
+
+priv fn expire_waits(mut s: State, now: u64) {
+    loop {
+        let .Some(top) = s.b.timers.peek_cloned() else { break }
+        let x=NONE-top
+        if x/TIMER > now { break }
+        let _ = s.b.timers.pop()
+        let at=x%TIMER
+        if s.b.waits[at].id != 0 && s.b.waits[at].look == x/TIMER && s.b.waits[at].until != x/TIMER {
+            s.b.waits[at].look=0
+            ready_again(mut s, at)
+            continue
+        }
+        if s.b.waits[at].id == 0 || s.b.waits[at].until != x/TIMER { continue }
+        let out=std.bytes.Bytes.new()
+        in_vain(s,at,mut out)
+        answer_wait(mut s,at,false,move out)
+    }
+}
+
+priv fn look_at_streams(mut s: State, now: u64) {
+    if !s.b.fading || now < s.b.looked+LOOK { return }
+    s.b.looked=now
+    s.b.fading=false
+    if s.b.lone == 0 { return }
+    let home=s.k.db
+    let i: u64 = 0
+    while i < s.b.lines.len() {
+        let line=s.b.lines.keys_view()[i].clone()
+        turn_to(mut s.k,line_db(line))
+        if line[0] == STREAM && expiry(s.k,live(mut s.k,line[LINE_HEAD..line.len()],now)) != 0 { s.b.fading=true }
+        i += 1
+    }
+    turn_to(mut s.k,home)
+}
+// When `tire` has something to do next, or 0.
+priv fn alarm(s: State) -> u64 {
+    let at: u64 = if s.b.timers.peek_cloned() is .Some(top) { (NONE-top)/TIMER } else { 0 }
+    if s.b.fading && (at == 0 || s.b.looked+LOOK < at) { s.b.looked+LOOK } else { at }
+}
+// CLIENT UNBLOCK. True when the client was waiting.
+priv fn unblock(mut s: State, id: i64, failed: bool) -> bool {
+    if id < 1 { return false }
+    for at in 0..s.b.waits.len() {
+        if s.b.waits[at].id != id.to_u64() { continue }
+        if s.b.waits[at].reason is .Server { return false } // the server itself is at work
+        let out=std.bytes.Bytes.new()
+        if failed { out.push_str("-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n"); blame(mut s,b"client|unblock") } else { in_vain(s,at,mut out) }
+        answer_wait(mut s,at,false,move out)
+        return true
+    }
+    false
+}
+// Hands the answers over to the clients that waited for them.
+priv fn deliver(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac } {
+    if s.b.answers.len() == 0 { return }
+    let v=std.Vec.new<Answer>()
+    std.mem.swap(mut v,mut s.b.answers)
+    for x in mut v { bcache.net.answer(mut net,x.place,x.id,x.db,x.doubt,mut x.out) }
+}

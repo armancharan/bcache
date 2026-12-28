@@ -1,0 +1,189 @@
+// Compressed bitmaps answer as those of Redis do, whatever they are made of: lists, tables and runs, and texts beside them.
+namespace bcache.compat;
+
+const BIT_KEYS: [str; 6] = ["a","b","c","t","u","m"]
+// Places on both sides of where parts begin and end, some far apart.
+fn a_bit(mut r: std.rand.Rng) -> u64 { [0u64,65536,131072,327680,400000000,65533][r.below(6)]+[r.below(64),r.below(65536),65535,0][r.below(4)] }
+fn a_place(mut r: std.rand.Rng) -> str { let most = [20u64,9000,70000,600000][r.below(4)]; if r.below(3) == 0 { "-${1+r.below(most)}" } else { "${r.below(most)}" } }
+fn a_bit_field(mut r: std.rand.Rng) -> str {
+    let kind = pick(mut r,["u1","u8","i8","u63","i64","i5","u13"])
+    let at = if r.below(4) == 0 { "#${r.below(3000)}" } else { "${a_bit(mut r)}" }
+    let over = pick(mut r,[""," OVERFLOW SAT"," OVERFLOW FAIL"," OVERFLOW WRAP"])
+    match r.below(3) { 0 => "${over} GET ${kind} ${at}", 1 => "${over} SET ${kind} ${at} ${r.below(300)}", _ => "${over} INCRBY ${kind} ${at} ${pick(mut r,["1","-1","77","-4000000000"])}" }
+}
+fn bit_lines(mut r: std.rand.Rng, mut out: std.Vec<str>) {
+    let k = pick(mut r,BIT_KEYS)
+    match r.below(24) {
+        0 => out.push("CONFIG SET bitmap-default-roaring ${pick(mut r,["yes","yes","no"])}"),
+        1 => out.push("SET ${pick(mut r,["t","u"])} '${std.text.repeat(pick(mut r,["\\x00","\\xff","a","\\x01"]),[0u64,1,5,8191,8192,8193,20000][r.below(7)])}'"),
+        2 => out.push("DEL ${k}"),
+        3 | 4 | 5 | 6 => out.push("SETBIT ${k} ${a_bit(mut r)} ${pick(mut r,["0","1","1"])}"),
+        // Many bits side by side or at even steps, past the bound between a list and a table.
+        7 | 8 => {
+            let from = a_bit(mut r)
+            let step = [1u64,1,2,7,16][r.below(5)]
+            let on = pick(mut r,["0","1","1"])
+            for i in 0..[10u64,200,4200][r.below(3)] { out.push("SETBIT ${k} ${from+i*step} ${on}") }
+        }
+        9 | 10 => { out.push("GETBIT ${k} ${a_bit(mut r)}"); out.push("BITCOUNT ${k}") }
+        11 | 12 => out.push("BITCOUNT ${k} ${a_place(mut r)} ${a_place(mut r)}${pick(mut r,[""," BIT"," BYTE"])}"),
+        13 | 14 => { let more = pick(mut r,[""," ${a_place(mut r)}"," ${a_place(mut r)} ${a_place(mut r)}"," ${a_place(mut r)} ${a_place(mut r)} BIT"]); out.push("BITPOS ${k} ${r.below(2)}${more}") }
+        15 | 16 => { let all: str = ""; for _ in 0..1+r.below(3) { std.text.push(mut all,a_bit_field(mut r)) }; out.push("BITFIELD ${k}${all}") }
+        17 | 18 | 19 => {
+            let how = pick(mut r,["AND","OR","XOR","NOT","DIFF","DIFF1","ANDOR","ONE"])
+            // NOT of one with a bit far away takes 50 MB, and time.
+            if how == "NOT" { out.push("BITOP NOT ${k} ${pick(mut r,["t","u"])}"); return }
+            let all: str = ""
+            for _ in 0..2+r.below(3) { std.text.push(mut all," ${pick(mut r,["a","b","c","t","u","m","none"])}") }
+            out.push("BITOP ${how} ${k}${all}")
+        }
+        20 | 21 => out.push("BITRANGEINTARRAY ${k} ${a_place(mut r)} ${a_place(mut r)}${pick(mut r,[""," BIT"," BYTE"])}${pick(mut r,[""," ZEROS"])} LIMIT ${[0u64,1,5,300][r.below(4)]}"),
+        22 => out.push("COPY ${k} ${pick(mut r,BIT_KEYS)} REPLACE"),
+        _ => for one in ["GET","STRLEN","TYPE","TTL"] { out.push("${one} ${k}") },
+    }
+}
+
+test "compressed bitmaps match Redis over random commands" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2+seed%2,|mut p: Pair| -> () {
+            let r = std.rand.seeded(seed)
+            for round in 0..60 {
+                let all: std.Vec<str> = std.Vec.new()
+                for _ in 0..12 { bit_lines(mut r,mut all) }
+                for k in BIT_KEYS { for one in ["TYPE ${k}","BITCOUNT ${k}","BITRANGEINTARRAY ${k} 0 -1 LIMIT 500","BITRANGEINTARRAY ${k} 0 -1 ZEROS LIMIT 100"] { all.push(one.clone()) } }
+                compare(mut p,"bitmaps ${seed}, round ${round}",all)?
+            }
+        })?
+    }
+}
+
+const BIT_EDGES: [str; 80] = ["CONFIG SET bitmap-default-roaring yes","SETBIT n 100000 1","SETBIT n 100000 1","SETBIT n 100000 0","OBJECT ENCODING n","TYPE n","SET c a EX 1000","SETBIT c 1 1","TYPE c","TTL c",
+    "GET c","APPEND c x","INCR c","GETRANGE c 0 1","SETRANGE c 0 1","PFADD c 1","SETNX c 1","MGET c n","STRLEN c","GETDEL c","GETEX c","LCS c n","SET c x IFEQ y","SET c x GET","DELEX c IFEQ x","GETSET c x","MSETNX c 1 z 2","SORT c","SMEMBERS c",
+    "BITFIELD new GET u8 0","EXISTS new","BITFIELD new SET u8 100 0","BITCOUNT new","BITPOS new 0","BITPOS new 1","SET e '\\xff'","BITFIELD e OVERFLOW FAIL INCRBY u8 0 1","TYPE e","LPUSH l x","SETBIT l 1 1","BITFIELD l SET u8 0 1","BITOP OR x c l","BITOP OR l c n","TYPE l",
+    "SETBIT far 4294967296 1","SETBIT far 4294967295 1","BITCOUNT far","BITPOS far 1 100","BITPOS far 0","BITFIELD far SET u63 4294967290 0","BITCOUNT far","BITOP NOT back far","BITCOUNT back","BITPOS back 0","BITRANGEINTARRAY back 0 -1 ZEROS LIMIT 5","BITCOUNT back -1 -1",
+    "RESTORE long 0 '!\\x81\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x08\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x11\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'","TYPE long","BITCOUNT long","BITPOS long 0 5","BITOP NOT x long","BITOP OR x long c",
+    "BITCONVERT c","BITROAROP OR a c","COMMAND INFO bitconvert","COMMAND INFO bitroarop","EVAL 'return redis.pcall(\"bitconvert\",KEYS[1])' 1 c","EVAL 'return redis.pcall(\"bitroarop\",\"or\",KEYS[1],KEYS[1])' 1 c",
+    "SETBIT z0 0 0","BITRANGEINTARRAY z0 0 -1 ZEROS","BITOP ONE z1 z0 n c","BITOP DIFF z1 none c","BITOP DIFF1 z1 none c","BITOP AND z1 none none","TYPE z1","CONFIG SET bitmap-default-roaring no","SETBIT c 9 1","TYPE c","BITOP OR z2 e none","TYPE z2"]
+
+test "commands on compressed bitmaps, and other commands on them, answer as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for protocol in 2..4 { both(protocol,|mut p: Pair| -> () { compare(mut p,"edges of bitmaps",BIT_EDGES)? })? }
+    }
+}
+
+test "compressed bitmaps tell the events of Redis, in its order" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let l = bcache.client.connect(p.ports.0)?
+            let m = bcache.client.connect(p.ports.1)?
+            compare(mut p,"letters",["CONFIG SET notify-keyspace-events Eocnb","CONFIG SET bitmap-default-roaring yes"])?
+            for one in ["PSUBSCRIBE *"] { let _ = bcache.client.ask(mut l,one)?; let _ = bcache.client.ask(mut m,one)? }
+            compare(mut p,"events",["SETBIT n 9 1","SETBIT n 9 1","SETBIT n 9 0","SET c a","SETBIT c 0 0","SET d b","SETBIT d 0 1","SET e '\\xff'","BITFIELD e OVERFLOW FAIL INCRBY u8 0 1","BITFIELD f SET u8 0 0","BITOP OR o c d","BITOP NOT c c",
+                "BITOP AND o none none","SET t abc","BITOP XOR t t d","CONFIG SET bitmap-default-roaring no","BITOP OR new c c","BITOP OR text l0 e","SETBIT plain 5 1"])?
+            std.sys.Clock.sleep(std.time.millis(200))
+            let _ = bcache.client.ask(mut p.ours,"PUBLISH end end")?
+            let _ = bcache.client.ask(mut p.theirs,"PUBLISH end end")?
+            let ours: str = ""
+            let theirs: str = ""
+            while !std.text.contains(ours,"end\r\n$$3\r\nend") { std.text.push(mut ours,bcache.client.show(bcache.client.read(mut l)?.view_of())) }
+            while !std.text.contains(theirs,"end\r\n$$3\r\nend") { std.text.push(mut theirs,bcache.client.show(bcache.client.read(mut m)?.view_of())) }
+            bcache.client.same("events",ours,theirs)
+            assert std.text.contains(ours,"type_changed") && std.text.contains(ours,"setbit")
+            bcache.client.close(l)
+            bcache.client.close(m)
+        })?
+    }
+}
+
+// The kind, the bits and whether there is a date, for each key.
+fn bit_state(port: u64) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    let all: str = ""
+    for k in ["a","b","c","t","u","m","d","n1","n2"] {
+        for one in ["TYPE ${k}","BITCOUNT ${k}","BITRANGEINTARRAY ${k} 0 -1 LIMIT 3000","BITRANGEINTARRAY ${k} 0 -1 ZEROS LIMIT 50"] { std.text.push(mut all,bcache.client.ask(mut c,one)?) }
+    }
+    std.text.push(mut all,if bcache.client.ask(mut c,"TTL d")? == ":-1\r\n" { "no date" } else { "dated" })
+    bcache.client.close(c)
+    all
+}
+fn bit_work(port: u64, seed: u64) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    let r = std.rand.seeded(seed)
+    for one in ["CONFIG SET bitmap-default-roaring yes","SET d a EX 5000","SETBIT d 77 1"] { let _ = bcache.client.ask(mut c,one)? }
+    for _ in 0..150 {
+        let all: std.Vec<str> = std.Vec.new()
+        bit_lines(mut r,mut all)
+        for one in all { bcache.client.send(c,bcache.client.frame(one))? }
+        for _ in all { let _ = bcache.client.read(mut c)? }
+    }
+    for one in ["CONFIG SET bitmap-default-roaring yes","SET t abc","BITOP NOT n1 t","EVAL 'redis.call(\"setbit\",\"n2\",9,1) return redis.call(\"bitop\",\"not\",\"n2\",\"n2\")' 0","MULTI","SETBIT n1 70000 1","BITOP XOR n1 n1 a","EXEC"] { let _ = bcache.client.ask(mut c,one)? }
+    bcache.client.close(c)
+}
+
+test "compressed bitmaps reach followers, the log, its rewrite and a snapshot as they are" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let lead = bcache.replication.server("BC_SAVE=${dir}/log")?
+        defer bcache.client.stop(move lead)
+        bcache.client.ready(lead.port)?
+        bit_work(lead.port,seed)?
+        let near = bcache.replication.server("BC_REPLICAOF='127.0.0.1 ${lead.port}'")?
+        defer bcache.client.stop(move near)
+        let far = bcache.client.launch(bcache.replication.REDIS)?
+        defer bcache.client.stop(move far)
+        for s in [near.port,far.port] { bcache.client.ready(s)? }
+        let n = bcache.client.connect(near.port)?
+        let f = bcache.client.connect(far.port)?
+        let _ = bcache.client.ask(mut f,"REPLICAOF 127.0.0.1 ${lead.port}")?
+        bcache.replication.up(mut n)?
+        bcache.replication.up(mut f)?
+        // One part came as a snapshot, this one comes write by write.
+        bit_work(lead.port,seed+1)?
+        let c = bcache.client.connect(lead.port)?
+        assert bcache.client.ask(mut c,"WAIT 2 5000")? == ":2\r\n"
+        let all = bit_state(lead.port)?
+        assert std.text.contains(all,"+bitmap") && std.text.contains(all,"dated") && !std.text.contains(all,"no date")
+        bcache.client.same("bcache follows",bit_state(near.port)?,all)
+        bcache.client.same("Redis follows",bit_state(far.port)?,all)
+        bcache.save.crash(lead)
+        let again = bcache.replication.server("BC_SAVE=${dir}/log")?
+        defer bcache.client.stop(move again)
+        bcache.client.ready(again.port)?
+        bcache.client.same("the log",bit_state(again.port)?,all)
+        let a = bcache.client.connect(again.port)?
+        bcache.save.rewrite(mut a)?
+        bcache.save.crash(again)
+        let last = bcache.replication.server("BC_SAVE=${dir}/log")?
+        defer bcache.client.stop(move last)
+        bcache.client.ready(last.port)?
+        bcache.client.same("the log after a rewrite",bit_state(last.port)?,all)
+        // Redis leads, and bcache takes its snapshot and its writes.
+        let _ = bcache.client.ask(mut f,"REPLICAOF NO ONE")?
+        let _ = bcache.client.ask(mut n,"REPLICAOF 127.0.0.1 ${far.port}")?
+        bcache.replication.up(mut n)?
+        bit_work(far.port,seed+2)?
+        assert bcache.client.ask(mut f,"WAIT 1 5000")? == ":1\r\n"
+        bcache.client.same("Redis leads",bit_state(near.port)?,bit_state(far.port)?)
+    }
+}
+
+test "PFADD on a damaged value keeps what it raised and does not tell those who watch it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                let other = bcache.client.connect(port)?
+                defer bcache.client.close(other)
+                // It covers the first half of the registers only.
+                bcache.client.expect(mut c, [
+                    ("SET k 'HYLL\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x5f\\xff'", "+OK\r\n"), ("WATCH k", "+OK\r\n"),
+                ])?
+                bcache.client.expect(mut other, [("PFADD k d f a", "-INVALIDOBJ")])?
+                bcache.client.expect(mut c, [("MULTI", "+OK\r\n"), ("PING", "+QUEUED\r\n"), ("EXEC", "*1\r\n+PONG\r\n")])?
+            }
+            compare(mut p, "registers of a damaged value", ["GET k", "STRLEN k", "PFADD k d", "PFADD k f", "PFADD k a", "GET k"])?
+            p.compared += 2
+        })?
+    }
+}

@@ -1,0 +1,704 @@
+namespace bcache;
+
+// The messages between the servers of a cluster, byte for byte those of Redis 8. cluster.blood has the rules.
+//
+// Each message starts with the same 2,256 bytes: who speaks, its epochs, the slots of its shard, its address, and how it is.
+// Numbers have the high byte first. Whatever comes over this port may be damaged or made up, so a message is looked at as
+// a whole before any of it counts, and one that is wrong anywhere changes nothing.
+
+priv const TOP: u64 = 2256
+priv const RUMOR: u64 = 104 // bytes about one other server, after the head
+priv const IP_ROOM: u64 = 46
+priv const SOME: u64 = 16777216 // bytes in a message from someone who is not known
+priv const EPOCH_MOST: u64 = 18446744069414584320 // no epoch or offset of another server is higher, so that adding to one is safe
+priv const OLDER: u64 = 500 // ms by which the clocks of two servers may differ
+
+// The kinds of message.
+@derive(Copy, Eq)
+enum Kind { Ping, Pong, Meet, Fail, Publish, AskVote, Vote, Update, Handover, Modules, PublishShard }
+/// The kind that has a number on the wire, or None for a number that no kind has.
+fn Kind.from_number(n: u64) -> Option<Kind> {
+    match n {
+        0 => .Some(.Ping), 1 => .Some(.Pong), 2 => .Some(.Meet), 3 => .Some(.Fail), 4 => .Some(.Publish),
+        5 => .Some(.AskVote), 6 => .Some(.Vote), 7 => .Some(.Update), 8 => .Some(.Handover), 9 => .Some(.Modules),
+        10 => .Some(.PublishShard), _ => .None,
+    }
+}
+fn Kind.number(k: Kind) -> u64 {
+    match k {
+        .Ping => 0, .Pong => 1, .Meet => 2, .Fail => 3, .Publish => 4, .AskVote => 5,
+        .Vote => 6, .Update => 7, .Handover => 8, .Modules => 9, .PublishShard => 10,
+    }
+}
+// The count of kinds, and their names in the order of their numbers.
+priv const M_KINDS: u64 = 11
+priv const MESSAGE_NAMES: [str; 11] = ["ping","pong","meet","fail","publish","auth-req","auth-ack","update","mfstart","module","publishshard"]
+
+// Where the head has each thing. The size of the whole message is at 4.
+priv const AT_VERSION: u64 = 8
+priv const AT_PORT: u64 = 10
+priv const AT_KIND: u64 = 12
+priv const AT_COUNT: u64 = 14 // how many rumors
+priv const AT_EPOCH: u64 = 16
+priv const AT_ITS: u64 = 24 // the epoch of the sender's shard
+priv const AT_OFFSET: u64 = 32
+priv const AT_NAME: u64 = 40
+priv const AT_SLOTS: u64 = 80
+priv const AT_LEADER: u64 = 2128
+priv const AT_IP: u64 = 2168
+priv const AT_EXTRAS: u64 = 2214 // how many things follow the rumors
+priv const AT_TLS: u64 = 2246
+priv const AT_BUS: u64 = 2248
+priv const AT_FLAGS: u64 = 2250
+priv const AT_HOW: u64 = 2253
+
+// What the head of a well formed message says about it and its sender. The ports are as the message has them.
+priv struct Head {
+    priv kind: Kind, priv port: u64, priv tls: u64, priv bus: u64, priv epoch: u64, priv its: u64, priv offset: u64,
+    priv name: str, priv flags: u64, priv how: u64,
+}
+priv fn read_head(v: [u8], kind: Kind) -> Head {
+    Head {
+        kind, port: std.bytes.load_u16_be(v, AT_PORT).to_u64(), tls: std.bytes.load_u16_be(v, AT_TLS).to_u64(),
+        bus: std.bytes.load_u16_be(v, AT_BUS).to_u64(), epoch: std.bytes.load_u64_be(v, AT_EPOCH),
+        its: std.bytes.load_u64_be(v, AT_ITS), offset: std.bytes.load_u64_be(v, AT_OFFSET), name: id_in(v, AT_NAME),
+        flags: std.bytes.load_u16_be(v, AT_FLAGS).to_u64(), how: v[AT_HOW].to_u64(),
+    }
+}
+// The connection a message came over. ours: this server made it. peer: the address of the other end, near: of this one.
+priv struct Caller { priv call: bcache.net.Call, priv ours: bool, priv peer: str, priv near: str }
+// Which server sent a message. at: whose connection it is, when this server made it. who: the sender, when it is known. mine: it is this server.
+@derive(Copy)
+priv struct Teller { priv at: u64, priv who: u64, priv mine: bool }
+
+// What a server is, as bits.
+priv const F_LEADER: u64 = 1
+priv const F_FOLLOWER: u64 = 2
+priv const F_DOUBT: u64 = 4
+priv const F_FAILED: u64 = 8
+priv const F_MYSELF: u64 = 16
+priv const F_GREETING: u64 = 32
+priv const F_LOST: u64 = 64
+priv const F_MEET: u64 = 128
+priv const F_HAD: u64 = 256
+priv const F_STAYS: u64 = 512
+priv const F_TALKS: u64 = 1024
+// And how the message is meant: clients of the sender wait, the vote is wanted although the leader works, more follows the rumors.
+priv const W_PAUSED: u64 = 1
+priv const W_FORCED: u64 = 2
+priv const W_MORE: u64 = 4
+
+// What can follow the rumors.
+priv const X_HOST: u64 = 0
+priv const X_HUMAN: u64 = 1
+priv const X_FORGOTTEN: u64 = 2
+priv const X_SHARD: u64 = 3
+priv const X_SECRET: u64 = 4
+
+// ---- writing
+
+priv fn fixed(mut b: std.bytes.Bytes, v: str, room: u64) {
+    let n=if v.len() > room { room } else { v.len() }
+    b.push_str_range(v,0,n)
+    for _ in n..room { b.push_byte(0) }
+}
+priv fn put_no(mut b: std.bytes.Bytes, n: u64) { for _ in 0..n { b.push_byte(0) } }
+priv fn short(n: u64) -> u16 { if n > 65535 { 0 } else { n.to_u16() } }
+priv fn flags_of(s: State, i: u64) -> u64 {
+    let x=s.c.nodes[i]
+    (if x.intro != .Known { F_GREETING } else if x.slave { F_FOLLOWER } else { F_LEADER })+(match x.health { .Failed(_) => F_FAILED, .Doubted => F_DOUBT, .Fine => 0 })+(if i == 0 { F_MYSELF } else { 0 })
+        +(if x.lost { F_LOST } else { 0 })+(if x.intro == .Meeting { F_MEET } else { 0 })+(if x.had { F_HAD } else { 0 })+(if x.stays || (i == 0 && s.c.stays) { F_STAYS } else { 0 })+(if x.talks { F_TALKS } else { 0 })
+}
+// The address this server gives for itself, and its ports. Without an address the others take the one it calls from.
+priv fn own_address(s: State) -> (str,u64,u64,u64) { (s.c.told_ip.clone(),s.c.nodes[0].addr.port,s.c.nodes[0].addr.tls,s.c.nodes[0].addr.bus) }
+// The two ports of clients as messages have them: first the one of the kind that the bus is of, encrypted or not. The same way back.
+priv fn ports_in_order(s: State, port: u64, tls: u64) -> (u64,u64) { if says_yes(s,"tls-cluster") { (tls,port) } else { (port,tls) } }
+// How much of the stream this server has, with what the commands of this round will add.
+priv fn own_offset(s: State) -> u64 { s.r.offset+if leading(s) && s.r.feeding { s.fx.out.len() } else { 0 } }
+// The start of a message. `close_letter` completes it.
+priv fn letter(s: State, kind: Kind, forced: bool) -> std.bytes.Bytes {
+    let h=boss_of(s,0)
+    if h == NONE { h=0 }
+    let (ip,plain,sealed,bus)=own_address(s)
+    let (port,tls)=ports_in_order(s,plain,sealed)
+    let b=std.bytes.Bytes.with_capacity(TOP+1024)
+    b.push_str("RCmb"); b.push_u32_be(0); b.push_u16_be(1); b.push_u16_be(short(port)); b.push_u16_be(kind.number().to_u16()); b.push_u16_be(0)
+    b.push_u64_be(s.c.epoch); b.push_u64_be(s.c.nodes[h].epoch); b.push_u64_be(own_offset(s))
+    fixed(mut b,s.c.nodes[0].id,40)
+    if s.c.nodes[h].count > 0 { b.push_bytes(s.c.nodes[h].slots.view_of()) } else { put_no(mut b,MAP) }
+    fixed(mut b,if leading(s) { "" } else { s.c.nodes[0].leader },40)
+    fixed(mut b,ip,IP_ROOM)
+    b.push_u16_be(0); put_no(mut b,30)
+    b.push_u16_be(short(tls)); b.push_u16_be(short(bus)); b.push_u16_be(short(flags_of(s,0)&~F_TALKS))
+    b.push_byte(if s.c.up { 0 } else { 1 })
+    b.push_byte((W_MORE+(if leading(s) && s.c.hand != 0 { W_PAUSED } else { 0 })+(if forced { W_FORCED } else { 0 })).to_u8()); b.push_byte(0); b.push_byte(0)
+    b
+}
+priv fn close_letter(mut b: std.bytes.Bytes) { let n=b.len(); b.put_u32_be(4,n.to_u32()) }
+priv fn rumor(mut b: std.bytes.Bytes, s: State, i: u64) {
+    let x=s.c.nodes[i]
+    fixed(mut b,x.id,40)
+    b.push_u32_be((at_wall(s.k,x.pinged)/1000).to_u32()); b.push_u32_be((at_wall(s.k,x.ponged)/1000).to_u32())
+    fixed(mut b,x.addr.ip,IP_ROOM)
+    let (port,tls)=ports_in_order(s,x.addr.port,x.addr.tls)
+    b.push_u16_be(short(port)); b.push_u16_be(short(x.addr.bus)); b.push_u16_be(short(flags_of(s,i))); b.push_u16_be(short(tls)); b.push_u16_be(0)
+}
+priv fn extra(mut b: std.bytes.Bytes, kind: u64, size: u64) { b.push_u32_be((8+(size+7)/8*8).to_u32()); b.push_u16_be(kind.to_u16()); b.push_u16_be(0) }
+priv fn extra_text(mut b: std.bytes.Bytes, kind: u64, v: str) { let n=v.len()+1; extra(mut b,kind,n); fixed(mut b,v,(n+7)/8*8) }
+// A question or an answer, with what this server knows of a few others. to: whom it is for, by place, or NONE.
+priv fn tidings(mut s: State, kind: Kind, to: u64, now: u64) -> std.bytes.Bytes {
+    let b=letter(s,kind,false)
+    let n=s.c.nodes.len()
+    let want=if n/10 < 3 { 3 } else { n/10 }
+    if n < 3 { want=0 } else if want > n-2 { want=n-2 }
+    let told=std.Vec.new<u64>()
+    for _ in 0..3*want {
+        if told.len() >= want { break }
+        let i=dice(mut s.k,n)
+        let x=s.c.nodes[i]
+        if i == 0 || i == to || x.health == .Doubted || x.intro != .Known || x.lost || (x.call.id == 0 && x.count == 0) { continue }
+        if told.contains(i) { continue }
+        told.push(i)
+    }
+    // Those that do not answer are always named, so that word of a failure spreads fast.
+    for i in 1..n { let x=s.c.nodes[i]; if x.health == .Doubted && x.intro == .Known && !x.lost { told.push(i) } }
+    for i in told { rumor(mut b,s,i) }
+    b.put_u16_be(AT_COUNT,short(told.len()))
+    if to != NONE && s.c.nodes[to].talks {
+        let more: u64 = 2
+        if s.c.nodes[0].host != "" { extra_text(mut b,X_HOST,s.c.nodes[0].host); more += 1 }
+        if s.c.nodes[0].human != "" { extra_text(mut b,X_HUMAN,s.c.nodes[0].human); more += 1 }
+        // Counted in whole seconds of the clock, so that it ends at the same time however often it is passed on.
+        let wall=s.k.wall/1000
+        for x in s.c.banned { if now < x.at && more < 60000 { extra(mut b,X_FORGOTTEN,48); fixed(mut b,x.id,40); b.push_u64_be((wall+x.at-now)/1000-wall/1000); more += 1 } }
+        extra(mut b,X_SHARD,40); fixed(mut b,s.c.nodes[0].shard,40)
+        extra(mut b,X_SECRET,40); fixed(mut b,s.c.secret,40)
+        b.put_u16_be(AT_EXTRAS,short(more))
+    }
+    close_letter(mut b)
+    b
+}
+priv fn mail_to(mut s: State, to: bcache.net.Call, move b: std.bytes.Bytes) {
+    if to.id == 0 { return }
+    let v=std.Vec.new<bcache.net.Call>()
+    v.push(to)
+    mail_all(mut s,move v,move b)
+}
+priv fn mail_all(mut s: State, move to: std.Vec<bcache.net.Call>, move b: std.bytes.Bytes) {
+    if to.len() == 0 { return }
+    let kind=std.bytes.load_u16_be(b.view_of(),AT_KIND).to_u64()
+    s.c.said_out[kind] += to.len()
+    s.c.mail.push(Letter { to: move to, what: move b })
+}
+// Everyone that this server has a connection to.
+priv fn everyone(s: State) -> std.Vec<bcache.net.Call> {
+    let v=std.Vec.new<bcache.net.Call>()
+    for i in 1..s.c.nodes.len() { if s.c.nodes[i].call.id != 0 && s.c.nodes[i].intro == .Known { v.push(s.c.nodes[i].call) } }
+    v
+}
+priv fn cut_call(mut s: State, c: bcache.net.Call) { if c.id != 0 { s.c.cuts.push(c) } }
+priv fn say_failed(mut s: State, id: str) { let b=letter(s,.Fail,false); fixed(mut b,id,40); close_letter(mut b); let v=everyone(s); mail_all(mut s,move v,move b) }
+priv fn say_plain(mut s: State, move to: std.Vec<bcache.net.Call>, kind: Kind, forced: bool) { let b=letter(s,kind,forced); close_letter(mut b); mail_all(mut s,move to,move b) }
+// Tells a server that a slot it claims belongs to another by now.
+priv fn say_update(mut s: State, to: bcache.net.Call, about: u64) {
+    let b=letter(s,.Update,false)
+    b.push_u64_be(s.c.nodes[about].epoch)
+    fixed(mut b,s.c.nodes[about].id,40)
+    if s.c.nodes[about].count > 0 { b.push_bytes(s.c.nodes[about].slots.view_of()) } else { put_no(mut b,MAP) }
+    close_letter(mut b)
+    mail_to(mut s,to,move b)
+}
+priv fn published(s: State, shard: bool, channel: [u8], value: [u8]) -> std.bytes.Bytes {
+    let b=letter(s,if shard { Kind.PublishShard } else { Kind.Publish },false)
+    b.push_u32_be(channel.len().to_u32()); b.push_u32_be(value.len().to_u32()); b.push_bytes(channel); b.push_bytes(value)
+    close_letter(mut b)
+    b
+}
+// Sends what waits, and closes what is to be closed.
+priv fn post_mail(mut s: State, mut net: bcache.net.Net) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    while s.c.mail.len() > 0 {
+        for x in std.mem.replace(mut s.c.mail,std.Vec.new<Letter>()) { for c in x.to { let _ = bcache.net.post(mut net,c.place,c.id,x.what.view_of()) } }
+    }
+    close_calls(mut s,mut net)
+    true
+}
+priv fn close_calls(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac } {
+    for c in std.mem.replace(mut s.c.cuts,std.Vec.new<bcache.net.Call>()) { bcache.net.dismiss(mut net,c.place,c.id); lost_call(mut s,c.id) }
+}
+priv fn lost_call(mut s: State, id: u64) {
+    task_lost(mut s,id)
+    for i in 1..s.c.nodes.len() {
+        if s.c.nodes[i].call.id == id { s.c.nodes[i].call=no_call() }
+        if s.c.nodes[i].back.id == id { s.c.nodes[i].back=no_call() }
+    }
+}
+
+// ---- reading
+
+// A text that ends with a zero, or fills its room.
+priv fn text_in(v: [u8], from: u64, room: u64) -> Option<str> {
+    let end=from
+    while end < from+room && v[end] != 0 { end += 1 }
+    try { .Some(v[from..end].to_str()?.clone()) } catch { std.Malformed => .None }
+}
+priv fn id_in(v: [u8], from: u64) -> str { let t=v[from..from+40].to_str() ?? ""; if is_id(t) { t.clone() } else { "" } }
+// An address that can stand in the file, or None.
+priv fn address_in(v: [u8], from: u64) -> Option<str> {
+    let .Some(t) = text_in(v,from,IP_ROOM) else { return .None }
+    if t.len() == IP_ROOM { return .None }
+    for i in 0..t.len() { let c=t.byte(i); if c < 33 || c == 127 || c == 44 || c == 34 || c == 39 || c == 91 || c == 93 { return .None } }
+    .Some(t)
+}
+priv fn is_host(v: str) -> bool {
+    if v.len() > 255 { return false }
+    for i in 0..v.len() { let c=v.byte(i); if !((c >= 48 && c <= 57) || (lower(c) >= 97 && lower(c) <= 122) || c == 45 || c == 46) { return false } }
+    true
+}
+// Whether a name can stand in the file: no mark that means something there.
+priv fn is_plain(v: str) -> bool {
+    for i in 0..v.len() {
+        let c=v.byte(i)
+        if c < 33 || c == 127 || (c < 128 && std.text.contains("!#$$%&()*+:;<>?@[]^{|}~,=\"'\\",v[i..i+1].clone())) { return false }
+    }
+    true
+}
+// Whether what follows the rumors is well formed, to the last byte.
+priv fn whole_extras(v: [u8], from: u64) -> bool {
+    let at=from
+    for _ in 0..std.bytes.load_u16_be(v,AT_EXTRAS).to_u64() {
+        if v.len()-at < 8 { return false }
+        let size=std.bytes.load_u32_be(v,at).to_u64()
+        if size < 8 || size%8 != 0 || v.len()-at < size { return false }
+        let room=size-8
+        match std.bytes.load_u16_be(v,at+4).to_u64() {
+            X_HOST | X_HUMAN => {
+                if room == 0 || v[at+size-1] != 0 { return false }
+                let .Some(t) = text_in(v,at+8,room) else { return false }
+                if std.bytes.load_u16_be(v,at+4).to_u64() == X_HOST { if !is_host(t) { return false } } else if !is_plain(t) { return false }
+            }
+            X_FORGOTTEN => { if room < 48 { return false } }
+            X_SHARD => { if room < 40 || id_in(v,at+8) == "" { return false } }
+            X_SECRET => { if room < 40 { return false } }
+            _ => {}
+        }
+        at += size
+    }
+    at == v.len()
+}
+// Whether a message of a kind is well formed.
+priv fn whole_letter(v: [u8], kind: Kind) -> bool {
+    if std.bytes.load_u16_be(v, AT_VERSION) != 1 || std.bytes.load_u64_be(v, AT_EPOCH) > EPOCH_MOST
+        || std.bytes.load_u64_be(v, AT_ITS) > EPOCH_MOST || std.bytes.load_u64_be(v, AT_OFFSET) > EPOCH_MOST { return false }
+    match kind {
+        .Ping | .Pong | .Meet => whole_hello(v),
+        .Fail => v.len() == TOP+40,
+        .Publish | .PublishShard => v.len() >= TOP+8 && v.len() == TOP+8+std.bytes.load_u32_be(v, TOP).to_u64()+std.bytes.load_u32_be(v, TOP+4).to_u64(),
+        .Update => v.len() == TOP+48+MAP && std.bytes.load_u64_be(v, TOP) <= EPOCH_MOST,
+        .Modules => v.len() >= TOP+13 && v.len() == TOP+13+std.bytes.load_u32_be(v, TOP+8).to_u64(),
+        .AskVote | .Vote | .Handover => v.len() == TOP,
+    }
+}
+// A question or an answer: the head, the rumors, and maybe more after them.
+priv fn whole_hello(v: [u8]) -> bool {
+    let from = TOP+RUMOR*std.bytes.load_u16_be(v, AT_COUNT).to_u64()
+    if v.len() < from || address_in(v, AT_IP) is .None { return false }
+    if v[AT_HOW].to_u64()&W_MORE != 0 { whole_extras(v, from) } else { v.len() == from }
+}
+// What came over the bus. False when the file cannot be written.
+priv fn hear_bus(mut s: State, mut net: bcache.net.Net, now: u64) -> bool needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    let from=bcache.net.Call { place: bcache.net.place(net), id: bcache.net.id(net) }
+    let ours=bcache.net.from_call(net)
+    let known=false
+    for i in 1..s.c.nodes.len() { if s.c.nodes[i].call.id == from.id || s.c.nodes[i].back.id == from.id { known=true } }
+    let peer=bcache.net.address_of(net,from.place)
+    let pos: u64 = 0
+    let need: u64 = 8
+    loop {
+        let all=bcache.net.input(net)
+        if all.len()-pos < 8 { break }
+        let size=std.bytes.load_u32_be(all,pos+4).to_u64()
+        // A first publication can precede the greeting. Check its fixed header before buffering the body.
+        let large=false
+        if size > SOME && !known && all[pos..pos+4] == b"RCmb" {
+            if all.len()-pos < TOP+8 { need=TOP+8; break }
+            large=large_publication(s,all[pos..pos+TOP+8],size)
+        }
+        if all[pos..pos+4] != b"RCmb" || size < TOP || (size > SOME && !known && !large) { bcache.net.dismiss(mut net,from.place,from.id); lost_call(mut s,from.id); return keep_config(mut s) && post_mail(mut s,mut net) }
+        if all.len()-pos < size { need=size; break }
+        let d=std.bytes.Bytes.with_capacity(size)
+        d.push_bytes(all[pos..pos+size])
+        pos += size
+        let number=std.bytes.load_u16_be(d.view_of(),AT_KIND).to_u64()
+        if Kind.from_number(number) is .Some(kind) {
+            s.c.said_in[number] += 1
+            if whole_letter(d.view_of(),kind) && number.to_i64() != s.dbg.drops {
+                let near=if s.c.told_ip != "" { "" } else if kind is .Meet || (kind is .Ping && s.c.nodes[0].addr.ip == "") { bcache.net.near_end(net,from.place) } else { "" }
+                let caller=Caller { call: from, ours, peer: peer.clone(), near }
+                take_letter(d.view_of(),read_head(d.view_of(),kind),caller,mut s,now)
+            }
+        }
+        let gone=false
+        for c in s.c.cuts { if c.id == from.id { gone=true } }
+        if gone { return keep_config(mut s) && post_mail(mut s,mut net) }
+    }
+    // Connections of servers that are not known make room for others.
+    if !ours && !known { for i in 1..s.c.nodes.len() { if s.c.nodes[i].back.id == from.id { bcache.net.introduce(mut net,from.place,from.id) } } }
+    bcache.net.eaten(mut net,pos,need)
+    keep_config(mut s) && post_mail(mut s,mut net)
+}
+// Whether what starts with this head is a publication of a server that is known, too long for strangers.
+priv fn large_publication(s: State, head: [u8], size: u64) -> bool {
+    if !(Kind.from_number(std.bytes.load_u16_be(head, AT_KIND).to_u64()) is .Some(.Publish) | .Some(.PublishShard)) { return false }
+    let i = node_at(s, id_in(head, AT_NAME))
+    i != NONE && i != 0 && s.c.nodes[i].intro == .Known && std.bytes.load_u16_be(head, AT_VERSION) == 1
+        && size == TOP+8+std.bytes.load_u32_be(head, TOP).to_u64()+std.bytes.load_u32_be(head, TOP+4).to_u64()
+}
+// One message that is well formed.
+priv fn take_letter(v: [u8], head: Head, caller: Caller, mut s: State, now: u64) needs { Lua, Outside } {
+    let at=NONE
+    let who=NONE
+    for i in 1..s.c.nodes.len() { if s.c.nodes[i].call.id == caller.call.id { at=i; who=i } else if s.c.nodes[i].back.id == caller.call.id { who=i } }
+    // A connection of ours whose server was forgotten meanwhile.
+    if caller.ours && at == NONE { cut_call(mut s,caller.call); return }
+    if who == NONE || s.c.nodes[who].intro != .Known { who=node_at(s,head.name) }
+    let mine=who == 0
+    if mine { who=NONE }
+    if who != NONE { hear_from(head,caller,who,mut s,now) }
+    if head.kind is .Ping | .Pong | .Meet { take_hello(v,head,caller,Teller { at, who, mine },mut s,now); return }
+    if who == NONE { return }
+    match head.kind {
+        .Fail => take_failure(v,mut s,now),
+        .Publish => { let cut=cut_of_publication(v); let _ = pub_publish(v[TOP+8..cut],v[cut..v.len()],mut s,NONE) }
+        .PublishShard => { let cut=cut_of_publication(v); let _ = pub_spublish(v[TOP+8..cut],v[cut..v.len()],mut s,NONE) }
+        .AskVote => answer_vote_request(v,head,who,mut s,now),
+        .Vote => count_vote(head,who,mut s),
+        .Handover => take_handover(who,caller.call,mut s,now),
+        .Update => take_update(v,mut s,now),
+        .Ping | .Pong | .Meet | .Modules => {} // there are no modules
+    }
+}
+// What every message tells about a sender that is known, whatever its kind.
+priv fn hear_from(head: Head, caller: Caller, who: u64, mut s: State, now: u64) {
+    if head.how&W_MORE != 0 { s.c.nodes[who].talks=true }
+    s.c.nodes[who].heard=now
+    if !caller.ours && s.c.nodes[who].back.id != caller.call.id { cut_call(mut s,s.c.nodes[who].back); s.c.nodes[who].back=caller.call }
+    if s.c.nodes[who].intro != .Known { return }
+    if head.epoch > s.c.epoch { s.c.epoch=head.epoch; s.c.unsaved=true }
+    if head.its > s.c.nodes[who].epoch { s.c.nodes[who].epoch=head.its; s.c.unsaved=true }
+    s.c.nodes[who].offset=head.offset
+    if s.c.hand != 0 && s.c.goal == 0 && head.how&W_PAUSED != 0 && follows_node(s,0,who) { s.c.goal=s.c.nodes[who].offset+1; s.c.next=0 }
+}
+priv fn take_failure(v: [u8], mut s: State, now: u64) {
+    let j=node_at(s,id_in(v,TOP))
+    if j != NONE && j != 0 && !(s.c.nodes[j].health is .Failed(_)) { fail_node(mut s,j,now) }
+}
+// Where the channel of a publication ends and its message starts.
+priv fn cut_of_publication(v: [u8]) -> u64 { TOP+8+std.bytes.load_u32_be(v,TOP).to_u64() }
+priv fn answer_vote_request(v: [u8], head: Head, who: u64, mut s: State, now: u64) {
+    if !grant(v,mut s,who,head.epoch,head.its,head.how&W_FORCED != 0,now) { return }
+    let to=std.Vec.new<bcache.net.Call>()
+    if s.c.nodes[who].call.id != 0 { to.push(s.c.nodes[who].call) }
+    say_plain(mut s,move to,.Vote,false)
+}
+// Each server counts once.
+priv fn count_vote(head: Head, who: u64, mut s: State) {
+    let id=s.c.nodes[who].id.clone()
+    if votes(s,who) && head.epoch >= s.c.bid && s.c.sent && !s.c.voters.contains(id) { s.c.voters.push(id); s.c.next=0 }
+}
+// The leader that this server follows hands over to it.
+priv fn take_handover(who: u64, from: bcache.net.Call, mut s: State, now: u64) needs { Lua, Outside } {
+    if !follows_node(s,who,0) { return }
+    let _ = cancel_task(mut s,"manual failover")
+    calm(mut s)
+    s.c.hand=now+HANDOVER
+    s.c.heir=s.c.nodes[who].id.clone()
+    freeze_writes(mut s,now+2*HANDOVER)
+    let b=tidings(mut s,.Ping,who,now)
+    mail_to(mut s,from,move b)
+}
+priv fn take_update(v: [u8], mut s: State, now: u64) {
+    let j=node_at(s,id_in(v,TOP+8))
+    let high=std.bytes.load_u64_be(v,TOP)
+    if j == NONE || s.c.nodes[j].epoch >= high { return }
+    if s.c.nodes[j].slave { now_leads(mut s,j) }
+    s.c.nodes[j].epoch=high
+    s.c.unsaved=true
+    claim(mut s,j,high,v[TOP+48..TOP+48+MAP],now)
+}
+// A question or an answer.
+priv fn take_hello(v: [u8], head: Head, caller: Caller, sender: Teller, mut s: State, now: u64) needs { Lua, Outside } {
+    let said=address_in(v,AT_IP) ?? ""
+    let ip=if said == "" { caller.peer.clone() } else { said }
+    let (port,tls)=ports_in_order(s,head.port,head.tls)
+    let address=Address { ip, port, tls, bus: head.bus }
+    if !(head.kind is .Pong) { answer_hello(head.kind,caller,sender,address,mut s,now) }
+    let at=sender.at
+    let who=sender.who
+    if at != NONE && !meet_at(head,caller.call,sender,address,mut s,now) { return }
+    if who != NONE && s.c.nodes[who].intro == .Known {
+        s.c.nodes[who].stays=head.flags&F_STAYS != 0
+        if head.kind is .Ping && settle_at(mut s,who,caller.call,address,now) { s.c.unsaved=true }
+    }
+    if at != NONE && head.kind is .Pong { note_pong(at,mut s,now) }
+    if who != NONE && !take_role(v,mut s,who,head.its) { return }
+    follow_the_head(mut s,now)
+    if who == NONE { return }
+    compare_slots(v,who,head.its,mut s,now)
+    if leading(s) && !s.c.nodes[who].slave && head.its == s.c.nodes[0].epoch { part_epochs(mut s,s.c.nodes[who].id) }
+    let id=s.c.nodes[who].id.clone()
+    take_rumors(v,mut s,id,now)
+    if head.how&W_MORE != 0 { take_extras(v,mut s,id,now) }
+}
+// A question is answered, and a server that asks in is greeted.
+priv fn answer_hello(kind: Kind, caller: Caller, sender: Teller, address: Address, mut s: State, now: u64) {
+    // Others see this server at the address that they called.
+    if caller.near != "" && caller.near != s.c.nodes[0].addr.ip { s.c.nodes[0].addr.ip=caller.near.clone(); s.c.unsaved=true }
+    if kind is .Meet && sender.who == NONE && !sender.mine { let _ = greet(mut s,address,false,now) }
+    if s.c.absent == 0 { let b=tidings(mut s,.Pong,sender.who,now); mail_to(mut s,caller.call,move b) }
+}
+// A message over a connection that this server made: the one at the other end is met, or is not the one that was meant.
+// False when nothing more of the message counts.
+priv fn meet_at(head: Head, from: bcache.net.Call, sender: Teller, address: Address, mut s: State, now: u64) -> bool {
+    let at=sender.at
+    if s.c.nodes[at].intro != .Known {
+        if sender.mine || sender.who != NONE {
+            // It is known already, perhaps from another address, or it is this server itself.
+            if sender.who != NONE { let _ = settle_at(mut s,sender.who,from,address,now) }
+            remove_node(mut s,at)
+            return false
+        }
+        if head.name == "" { return false }
+        s.c.nodes[at].id=head.name.clone()
+        s.c.nodes[at].intro=.Known
+        s.c.nodes[at].slave=head.flags&F_FOLLOWER != 0
+        s.c.unsaved=true
+    } else if s.c.nodes[at].id != head.name {
+        // Whoever answers here now is not the server that is meant.
+        s.c.nodes[at].lost=true
+        s.c.nodes[at].addr=Address { ip: "", port: 0, tls: 0, bus: 0 }
+        cut_call(mut s,from)
+        s.c.unsaved=true
+        return false
+    }
+    true
+}
+priv fn note_pong(at: u64, mut s: State, now: u64) {
+    s.c.nodes[at].ponged=now
+    s.c.nodes[at].pinged=0
+    if s.c.nodes[at].health == .Doubted { s.c.nodes[at].health=.Fine; s.c.unsaved=true }
+    // A leader that comes back keeps its slots only when nobody took them for a while.
+    if s.c.nodes[at].health is .Failed(since) {
+        if !votes(s,at) || now > since+2*s.c.patience { s.c.nodes[at].health=.Fine; s.c.unsaved=true; s.c.moved=true }
+    }
+}
+// Whoever this server follows follows another one by now.
+priv fn follow_the_head(mut s: State, now: u64) needs { Lua, Outside } {
+    let boss=if leading(s) { NONE } else { node_at(s,s.c.nodes[0].leader) }
+    let above=if boss == NONE || !s.c.nodes[boss].slave { NONE } else { node_at(s,s.c.nodes[boss].leader) }
+    if above != NONE && above != 0 && !s.c.nodes[above].slave { follow_node(mut s,above,now) }
+}
+// Takes the slots that a sender claims, and tells it of one that belongs to another with a higher epoch.
+priv fn compare_slots(v: [u8], who: u64, its: u64, mut s: State, now: u64) needs { Lua, Outside } {
+    let shard_head=boss_of(s,who)
+    let theirs=v[AT_SLOTS..AT_SLOTS+MAP]
+    if shard_head == NONE || same_slots(s,shard_head,theirs) { return }
+    if !s.c.nodes[who].slave { claim(mut s,who,its,theirs,now) }
+    for j in 0..SLOTS {
+        if !bit_of(theirs,j) { continue }
+        let o=owner(s,j)
+        if o == NONE || o == who || is_loose(s,j) || s.c.nodes[o].epoch <= its { continue }
+        say_update(mut s,s.c.nodes[who].call,o)
+        break
+    }
+}
+// Two leaders with one epoch: the one with the lower name takes a new one.
+priv fn part_epochs(mut s: State, other: str) {
+    if s.c.epoch >= EPOCH_MOST || !precedes(s.c.nodes[0].id,other) { return }
+    s.c.epoch += 1
+    s.c.nodes[0].epoch=s.c.epoch
+    s.c.unsaved=true
+}
+priv fn precedes(a: str, b: str) -> bool {
+    for i in 0..a.len() { if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) } }
+    false
+}
+priv fn same_slots(s: State, i: u64, v: [u8]) -> bool {
+    if s.c.nodes[i].count > 0 { return s.c.nodes[i].slots.view_of() == v }
+    for j in 0..MAP/8 { if std.bytes.load_u64_le(v,8*j) != 0 { return false } }
+    true
+}
+// Notes a new address of a server that is known. False when it is the old one.
+priv fn settle_at(mut s: State, i: u64, from: bcache.net.Call, to: Address, now: u64) -> bool {
+    if s.c.nodes[i].call.id == from.id || s.c.nodes[i].addr == to { return false }
+    move_node(mut s,i,to)
+    tie(mut s,now)
+    true
+}
+// A server is somewhere else, so the call to the old place ends.
+priv fn move_node(mut s: State, i: u64, to: Address) {
+    cut_call(mut s,s.c.nodes[i].call)
+    s.c.nodes[i].addr=to.clone()
+    s.c.nodes[i].lost=false
+    s.c.unsaved=true
+    s.c.moved=true
+}
+priv fn now_leads(mut s: State, i: u64) {
+    if !s.c.nodes[i].slave { return }
+    if s.c.nodes[i].leader != "" { s.c.nodes[i].had=true }
+    s.c.nodes[i].slave=false
+    s.c.nodes[i].leader=""
+    s.c.unsaved=true
+    s.c.moved=true
+}
+// Whether a server leads or follows, as it says. False: the message is old, and the rest of it does not count.
+priv fn take_role(v: [u8], mut s: State, i: u64, its: u64) -> bool {
+    let none=true
+    for c in v[AT_LEADER..AT_LEADER+40] { if c != 0 { none=false } }
+    if none { now_leads(mut s,i); return true }
+    let j=node_at(s,id_in(v,AT_LEADER))
+    if !s.c.nodes[i].slave {
+        if j != NONE && j != i && s.c.nodes[j].shard == s.c.nodes[i].shard {
+            // The two changed places, and nothing about the new leader came yet.
+            if s.c.nodes[i].epoch > its { return false }
+            give_all(mut s,i,j)
+            if j != 0 { now_leads(mut s,j) }
+            if s.c.nodes[j].epoch < its { s.c.nodes[j].epoch=its }
+        } else { give_all(mut s,i,NONE) }
+        s.c.nodes[i].slave=true
+        s.c.nodes[i].leader=""
+        s.c.nodes[i].had=false
+        s.c.unsaved=true
+        s.c.moved=true
+    }
+    if j != NONE && j != i && s.c.nodes[i].leader != s.c.nodes[j].id {
+        s.c.nodes[i].leader=s.c.nodes[j].id.clone()
+        s.c.nodes[i].shard=s.c.nodes[j].shard.clone()
+        s.c.nodes[j].had=true
+        s.c.unsaved=true
+        s.c.moved=true
+    }
+    true
+}
+// Takes over what a server says about slots, itself or through another. A higher epoch wins.
+priv fn claim(mut s: State, i: u64, epoch: u64, v: [u8], now: u64) {
+    if i == 0 { return }
+    let boss=if leading(s) { 0u64 } else { node_at(s,s.c.nodes[0].leader) }
+    let lost: u64 = 0
+    let claimed: u64 = 0
+    let dirty=std.Vec.new<u64>()
+    let left=std.Vec.new<Range>() // slots that this server had
+    for j in 0..SLOTS {
+        let o=owner(s,j)
+        if !bit_of(v,j) { if o == i { set_bit(mut s.c.loose,j,true) }; continue }
+        claimed += 1
+        if o == i { if s.c.loose.len() > 0 { set_bit(mut s.c.loose,j,false) }; continue }
+        if s.c.coming[j] != NOBODY || (o != NONE && !is_loose(s,j) && s.c.nodes[o].epoch >= epoch) { continue }
+        if o == 0 { let n=left.len(); if n > 0 && left[n-1].to+1 == j { left[n-1].to=j } else { left.push(Range { from: j, to: j }) }; if s.k.cache.chain.counts[j] > 0 { dirty.push(j) } }
+        if o != NONE && o == boss { lost += 1 }
+        if s.c.going[j] != NOBODY { send_off(mut s,j,NONE) }
+        give_slot(mut s,j,i)
+    }
+    let moved=leading(s) && slots_left(mut s,left)
+    if lost > 0 && s.c.nodes[boss].count == 0 && (s.c.roams || claimed == lost) { follow_node(mut s,i,now); return }
+    if !moved { for j in dirty { clear_slot(mut s,j) } }
+}
+// What a server says about others.
+priv fn take_rumors(v: [u8], mut s: State, from: str, now: u64) {
+    let n=std.bytes.load_u16_be(v,AT_COUNT).to_u64()
+    for k in 0..n { if id_in(v,TOP+RUMOR*k) == "" { return } }
+    let i=node_at(s,from)
+    for k in 0..n {
+        let at=TOP+RUMOR*k
+        let .Some(ip) = address_in(v,at+48) else { continue }
+        let (port,tls)=ports_in_order(s,std.bytes.load_u16_be(v,at+94).to_u64(),std.bytes.load_u16_be(v,at+100).to_u64())
+        let (bus,flags)=(std.bytes.load_u16_be(v,at+96).to_u64(),std.bytes.load_u16_be(v,at+98).to_u64())
+        let id=id_in(v,at)
+        let bad=flags&(F_DOUBT|F_FAILED) != 0
+        let j=node_at(s,id)
+        if j == 0 { continue }
+        if j == NONE {
+            if flags&F_LOST != 0 || is_banned(s,id,now) || s.c.nodes.len() >= MOST { continue }
+            let x=new_node(id,Address { ip, port, tls, bus },new_stream_name(mut s.k),now)
+            x.slave=flags&F_FOLLOWER != 0; x.had=flags&F_HAD != 0; x.stays=flags&F_STAYS != 0; x.talks=flags&F_TALKS != 0; x.intro=if flags&F_GREETING != 0 { .Greeting } else { .Known }
+            x.health=if flags&F_FAILED != 0 { .Failed(now) } else if flags&F_DOUBT != 0 { .Doubted } else { .Fine }
+            s.c.nodes.push(move x)
+            s.c.unsaved=true
+            continue
+        }
+        if !s.c.nodes[i].slave { report(mut s,j,from,bad,now); if bad { agree(mut s,j,now) } }
+        if !bad && s.c.nodes[j].pinged == 0 && reported(s,j,now) == 0 {
+            let heard=std.bytes.load_u32_be(v,at+44).to_u64()*1000
+            if heard > s.k.base && heard-s.k.base <= now+OLDER && heard-s.k.base > s.c.nodes[j].ponged { s.c.nodes[j].ponged=heard-s.k.base }
+        }
+        // One that seems dead here lives elsewhere.
+        let there=Address { ip, port, tls, bus }
+        if s.c.nodes[j].health != .Fine && !bad && flags&F_LOST == 0 && s.c.nodes[j].addr != there { move_node(mut s,j,there) }
+    }
+}
+priv fn take_extras(v: [u8], mut s: State, from: str, now: u64) {
+    let at=TOP+RUMOR*std.bytes.load_u16_be(v,AT_COUNT).to_u64()
+    let (host,human,shard)=("","","")
+    for _ in 0..std.bytes.load_u16_be(v,AT_EXTRAS).to_u64() {
+        let size=std.bytes.load_u32_be(v,at).to_u64()
+        match std.bytes.load_u16_be(v,at+4).to_u64() {
+            X_HOST => { host=text_in(v,at+8,size-8) ?? "" }
+            X_HUMAN => { human=text_in(v,at+8,size-8) ?? "" }
+            X_SHARD => { shard=id_in(v,at+8) }
+            X_FORGOTTEN => {
+                let id=id_in(v,at+8)
+                let j=node_at(s,id)
+                if j != NONE && j != 0 && id != from && !follows_node(s,0,j) {
+                    let left=std.bytes.load_u64_be(v,at+48)
+                    ban(mut s,id,now+1000*(if left > 86400 { 86400 } else { left })-(if left > 0 { s.k.wall/1000%1000 } else { 0 }))
+                    remove_node(mut s,j)
+                }
+            }
+            X_SECRET => {
+                let word=v[at+8..at+48].to_str() ?? ""
+                if is_id(word) && precedes(word,s.c.secret) { s.c.secret=word.clone() }
+            }
+            _ => {}
+        }
+        at += size
+    }
+    let i=node_at(s,from)
+    if i == NONE { return }
+    if s.c.nodes[i].host != host { s.c.nodes[i].host=host; s.c.unsaved=true; s.c.moved=true }
+    if s.c.nodes[i].human != human { s.c.nodes[i].human=human; s.c.unsaved=true }
+    let h=boss_of(s,i)
+    if shard == "" && h != NONE { shard=s.c.nodes[h].shard.clone() }
+    if shard == "" || shard == s.c.nodes[i].shard { return }
+    if !s.c.nodes[i].slave {
+        s.c.nodes[i].shard=shard.clone()
+        s.c.unsaved=true
+        for j in 0..s.c.nodes.len() { if follows_node(s,j,i) { s.c.nodes[j].shard=shard.clone() } }
+    } else if h != NONE && s.c.nodes[h].shard == shard { s.c.nodes[i].shard=shard; s.c.unsaved=true }
+}
+priv fn is_banned(s: State, id: str, now: u64) -> bool { for x in s.c.banned { if x.id == id && now < x.at { return true } }; false }
+priv fn ban(mut s: State, id: str, until: u64) {
+    for i in 0..s.c.banned.len() { if s.c.banned[i].id == id { s.c.banned[i].at=until; return } }
+    s.c.banned.push(Report { id: id.clone(), at: until })
+}
+// Starts to get to know a server at an address. asks: this one makes the first step. False when the address makes no sense: only others may give a name for one.
+priv fn greet(mut s: State, to: Address, asks: bool, now: u64) -> bool {
+    if (asks && bcache.net.ip(to.ip) is .None) || to.bus == 0 || to.bus > 65535 { return false }
+    for x in s.c.nodes { if x.intro != .Known && x.addr.ip == to.ip && x.addr.bus == to.bus { return true } }
+    if s.c.nodes.len() >= MOST { return true }
+    let x=new_node(new_stream_name(mut s.k),to.clone(),new_stream_name(mut s.k),now)
+    x.intro=if asks { .Meeting } else { .Greeting }
+    s.c.nodes.push(move x)
+    true
+}
+// Decides whether a follower may replace its leader.
+priv fn grant(v: [u8], mut s: State, i: u64, epoch: u64, its: u64, planned: bool, now: u64) -> bool {
+    if !votes(s,0) || epoch < s.c.epoch || s.c.voted >= s.c.epoch || !s.c.nodes[i].slave { return false }
+    let j=node_at(s,s.c.nodes[i].leader)
+    if j == NONE || (!planned && !(s.c.nodes[j].health is .Failed(_))) { return false }
+    if s.c.nodes[j].voted != 0 && now < s.c.nodes[j].voted+2*s.c.patience { return false }
+    // It must know the slots as they are now.
+    for x in 0..SLOTS { if bit_of(v[AT_SLOTS..AT_SLOTS+MAP],x) { let o=owner(s,x); if o != NONE && !is_loose(s,x) && s.c.nodes[o].epoch > its { return false } } }
+    s.c.voted=s.c.epoch
+    s.c.nodes[j].voted=now
+    s.c.unsaved=true
+    true
+}

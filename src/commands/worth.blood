@@ -1,0 +1,124 @@
+namespace bcache;
+
+// How much a command counts towards rdb_changes_since_last_save, by which the times of `save` go.
+//
+// The two counters of the keyspace grow with every step that a command takes inside bcache, since watching and waiting clients
+// need that. Redis counts what its commands say they did. s.k.skew is how much the first is ahead of the second.
+
+@derive(Copy, Eq)
+priv enum Worth {
+    Same,       // Both counters agree.
+    One,        // One change however much moved.
+    Reply,      // The integer reply counts changes.
+    Replies,    // Count positive replies in the array.
+    Found,      // Count non-null replies.
+    Items,      // Exclude creation or deletion of the containing key.
+    Own,        // Command-specific accounting.
+    Named,      // Fields recorded as changed.
+}
+
+priv const WORTH_SAME: Worth = Worth.Same
+
+priv fn worth_of(name: str) -> Worth {
+    match name {
+        "rename" | "renamenx" | "copy" | "move" | "lmove" | "rpoplpush" | "sinterstore" | "sunionstore" | "sdiffstore" | "zunionstore" | "zinterstore" | "zdiffstore" | "zrangestore" | "setbit" | "getex" | "hpersist" => .One,
+        "lrem" | "hdel" | "srem" | "zremrangebyrank" | "zremrangebyscore" | "zremrangebylex" | "xdel" | "xtrim" | "xack" | "xnack" | "ardel" | "ardelrange" | "vadd" | "vrem" => .Reply,
+        "hexpire" | "hpexpire" | "hexpireat" | "hpexpireat"
+            | "sexpire" | "spexpire" | "sexpireat" | "spexpireat" => .Replies,
+        "hgetdel" => .Found,
+        "hgetex" => .Named,
+        "rpush" | "lpush" | "sadd" | "spop" | "smove" | "hincrby" | "hincrbyfloat" | "zadd" | "zincrby" | "lpop" | "rpop"
+            | "geoadd" | "sort" | "xadd" | "xgroup" => .Items,
+        "geosearchstore" | "georadius" | "georadiusbymember" => .Own,
+        "lmovem" | "ltrim" | "hsetex" | "arset" | "armset" | "arinsert" | "arring" | "zpopmin" | "zpopmax" | "xreadgroup" | "xclaim" | "xautoclaim" | "himport" => .Own,
+        _ => WORTH_SAME,
+    }
+}
+// After a command that changed something. dirty, edits: how much the counters grew. at: where its reply starts.
+priv fn count_worth(x: Spec, name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, out: std.bytes.Bytes, at: u64, dirty: u64, edits: u64) {
+    let v=out.view_of()
+    let real=match x.worth {
+        .One => 1,
+        .Reply => said_count(v,at),
+        .Replies => said_yes(v,at),
+        .Found => said_there(v,at),
+        .Named => s.named.len(),
+        .Items => if edits > 0 { edits } else { dirty },
+        .Same => return,
+        .Own => own_worth(name,d,a,n,v,at,edits),
+    }
+    correct_worth(mut s,dirty+edits,real)
+}
+// Adjust the public change count without altering internal edit tracking.
+priv fn correct_worth(mut s: Keyspace, internal: u64, real: u64) {
+    s.skew=s.skew+internal.to_i64()-real.to_i64()
+}
+priv fn own_worth(name: str, d: [u8], a: std.Vec<u64>, n: u64, v: [u8], at: u64, edits: u64) -> u64 {
+    match name {
+        // One of them stands for the trimming itself.
+        "ltrim" => if edits > 0 { edits-1 } else { 1 },
+        "lmovem" => said_count(v,at),
+        // A changed store with no results deleted its destination.
+        "geosearchstore" | "georadius" | "georadiusbymember" => std.num.max(1,said_count(v,at)),
+        "hsetex" => { for i in 2..n { if eq(arg(d,a,i),"fields") && i+1 < n { return bounded(int(arg(d,a,i+1)) ?? 0) } }; 1 }
+        "arset" | "arring" => n-3,
+        "arinsert" => n-2,
+        "armset" => (n-2)/2,
+        "himport" => 1,
+        // Members come with their scores: side by side, or in pairs.
+        "zpopmin" | "zpopmax" => { let c=said_count(v,at); let inner=next_line(v,at); if inner < v.len() && v[inner] == 42 { c } else { c/2 } }
+        "xclaim" => said_count(v,at),
+        "xautoclaim" => { let list=reply_after(v,next_line(v,at)); said_count(v,list)+said_count(v,reply_after(v,list)) }
+        "xreadgroup" => {
+            // One for each stream that gave new entries. What a consumer already has changes nothing.
+            let old=0u64
+            for i in 1..n { if eq(arg(d,a,i),"streams") { let many=(n-i-1)/2; for j in n-many..n { if !same(arg(d,a,j),">") { old += 1 } }; break } }
+            let c=said_count(v,at)
+            if c > old { c-old } else { 0 }
+        }
+        _ => 1,
+    }
+}
+priv fn bounded(v: i64) -> u64 { if v < 0 { 0 } else { v.to_u64() } }
+// VADD and VREM return a boolean in RESP3 and an integer in RESP2.
+priv fn said_count(v: [u8], at: u64) -> u64 {
+    if at >= v.len() { return 0 }
+    if v[at] == 35 { return if at+1 < v.len() && v[at+1] == 116 { 1 } else { 0 } }
+    let e=ending(v,at)
+    if e <= at { 0 } else { bounded(int(v[at+1..e]) ?? 0) }
+}
+priv fn next_line(v: [u8], at: u64) -> u64 { ending(v,at)+2 }
+// Where the reply after the one that starts there begins.
+priv fn reply_after(v: [u8], at: u64) -> u64 {
+    let left=1u64
+    let p=at
+    while left > 0 && p < v.len() {
+        left -= 1
+        let c=v[p]
+        let n=said_count(v,p)
+        let gone=p+1 < v.len() && v[p+1] == 45
+        p=next_line(v,p)
+        if (c == 36 || c == 61) && !gone { p=p+n+2 } else if c == 42 || c == 126 { left += n } else if c == 37 { left=left+2*n }
+    }
+    p
+}
+/// Field and member expiry return one integer per name. Only 1 and 2
+/// mean a change. This reply is the last thing written by the command.
+priv fn said_yes(v: [u8], at: u64) -> u64 {
+    if at >= v.len() || v[at] != '*' { return 0 }
+    let changes = 0u64
+    let pos = next_line(v, at)
+    while pos + 1 < v.len() {
+        if v[pos + 1] == '1' || v[pos + 1] == '2' { changes += 1 }
+        pos = next_line(v, pos)
+    }
+    changes
+}
+priv fn said_there(v: [u8], at: u64) -> u64 {
+    let c=0u64
+    let p=next_line(v,at)
+    for _ in 0..said_count(v,at) { if p < v.len() && v[p] == 36 && v[p+1] != 45 { c += 1 }; p=reply_after(v,p) }
+    c
+}
+// All changes since the start, as Redis counts them.
+priv fn work_done(s: Keyspace) -> u64 { bounded((s.dirty+s.edits).to_i64()-s.skew) }

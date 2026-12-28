@@ -1,0 +1,280 @@
+namespace bcache;
+
+// HyperLogLog: PFADD, PFCOUNT and PFMERGE. An estimate of how many different members were added, in at most 12 KB.
+// It lives in ordinary text, byte for byte as in Redis: HYLL, the encoding, three empty bytes, the last estimate in eight bytes
+// whose top bit says that it is out of date, and then 16,384 registers of 6 bits. While most registers are 0 they are written as
+// runs: 00nnnnnn for up to 64 zeros, 01nnnnnn and a byte for up to 16,384 zeros, and 1vvvvvnn for up to 4 times the same value.
+
+priv const REGISTERS: u64 = 16384
+priv const LOG_DENSE: u8 = 0
+priv const LOG_SPARSE: u8 = 1
+priv const ESTIMATE_STALE: u8 = 128
+priv const LOG_HEAD: u64 = 16
+priv const DENSE_SIZE: u64 = 12304
+priv const SPARSE_MOST: u64 = 3000
+priv const NO_LOG: str = "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n"
+priv const BAD_LOG: str = "-INVALIDOBJ Corrupted HLL object detected\r\n"
+
+// MurmurHash64A, as Redis uses it.
+@overflow(wrap) priv fn murmur(b: [u8]) -> u64 {
+    let m: u64=0xc6a4a7935bd1e995
+    let h: u64=0xadc83b19^(b.len()*m)
+    let i: u64=0
+    while i+8 <= b.len() {
+        let k=std.bytes.load_u64_le(b,i)*m
+        k=(k^(k>>47))*m
+        h=(h^k)*m
+        i += 8
+    }
+    if i < b.len() {
+        let shift: u64=0
+        while i < b.len() { h=h^(b[i].to_u64()<<shift); shift += 8; i += 1 }
+        h *= m
+    }
+    h=(h^(h>>47))*m
+    h^(h>>47)
+}
+// The register of a member, and how many zeros its hash starts with, plus 1.
+priv fn register_of(member: [u8]) -> (u64,u8) {
+    let h=murmur(member)
+    let left=(h>>14)|(1u64<<50)
+    let zeros: u8=1
+    while left&1 == 0 { left=left>>1; zeros += 1 }
+    (h&(REGISTERS-1),zeros)
+}
+@inline(always)
+priv fn dense_get(v: [u8], i: u64) -> u8 {
+    let at=LOG_HEAD+i*6/8
+    let shift=i*6&7
+    let two=v[at].to_u64()|(if at+1 < v.len() { v[at+1].to_u64()<<8 } else { 0 })
+    (two>>shift&63).to_u8()
+}
+@inline(always)
+priv fn dense_put(mut v: std.Vec<u8>, i: u64, x: u8) {
+    let at=LOG_HEAD+i*6/8
+    let shift=i*6&7
+    let two=v[at].to_u64()|(if at+1 < v.len() { v[at+1].to_u64()<<8 } else { 0 })
+    two=(two&~(63u64<<shift))|(x.to_u64()<<shift)
+    v[at]=(two&255).to_u8()
+    if at+1 < v.len() { v[at+1]=(two>>8).to_u8() }
+}
+// One run: how many registers it covers, their value, and how many bytes it takes.
+@derive(Copy)
+priv struct Run { many: u64, value: u8, bytes: u64 }
+priv fn run_at(v: [u8], at: u64) -> Run {
+    let b=v[at].to_u64()
+    if b >= 128 { return Run { many: (b&3)+1, value: ((b>>2&31)+1).to_u8(), bytes: 1 } }
+    if b < 64 { return Run { many: b+1, value: 0, bytes: 1 } }
+    Run { many: ((b&63)<<8|(if at+1 < v.len() { v[at+1].to_u64() } else { 0 }))+1, value: 0, bytes: 2 }
+}
+priv fn push_run(mut v: std.Vec<u8>, many: u64, value: u8) {
+    if many == 0 { return }
+    if value > 0 { v.push((128|(value.to_u64()-1)<<2|(many-1)).to_u8()) }
+    else if many > 64 { v.push((64|(many-1)>>8).to_u8()); v.push(((many-1)&255).to_u8()) }
+    else { v.push((many-1).to_u8()) }
+}
+priv fn new_log() -> std.Vec<u8> {
+    let v=std.Vec.with_capacity<u8>(LOG_HEAD+2)
+    v.push_bytes(b"HYLL")
+    v.push(1)
+    for _ in 0..11 { v.push(0) }
+    push_run(mut v,REGISTERS,0)
+    v
+}
+// Raises `most` to the registers of v where those are higher. False when v is broken.
+priv fn raise_to(mut most: std.Vec<u8>, v: [u8]) -> bool {
+    if v[4] == LOG_DENSE { for i in 0..REGISTERS { let x=dense_get(v,i); if x > most[i] { most[i]=x } }; return true }
+    let i: u64=0
+    let at=LOG_HEAD
+    while at < v.len() {
+        let r=run_at(v,at)
+        if i+r.many > REGISTERS { return false }
+        if r.value > 0 { for j in i..i+r.many { if r.value > most[j] { most[j]=r.value } } }
+        i += r.many
+        at += r.bytes
+    }
+    i == REGISTERS
+}
+priv fn no_registers() -> std.Vec<u8> { let v=std.Vec.with_capacity<u8>(REGISTERS); for _ in 0..REGISTERS { v.push(0) }; v }
+priv fn make_dense(mut v: std.Vec<u8>) -> bool {
+    if v[4] == LOG_DENSE { return true }
+    let all=no_registers()
+    if !raise_to(mut all,v) { return false }
+    v.truncate(LOG_HEAD)
+    v[4]=LOG_DENSE
+    while v.len() < DENSE_SIZE { v.push(0) }
+    for i in 0..REGISTERS { if all[i] > 0 { dense_put(mut v,i,all[i]) } }
+    true
+}
+priv enum Raised { Yes, No, Broken }
+// Raises one register.
+priv fn raise_one(mut v: std.Vec<u8>, i: u64, x: u8) -> Raised {
+    if v[4] == LOG_DENSE { if dense_get(v,i) >= x { return .No }; dense_put(mut v,i,x); return .Yes }
+    if x > 32 { return if make_dense(mut v) { raise_one(mut v,i,x) } else { .Broken } }
+    let at=LOG_HEAD
+    let first: u64=0
+    let before=NONE
+    loop {
+        if at >= v.len() { return .Broken }
+        let r=run_at(v,at)
+        if i < first+r.many { break }
+        before=at
+        at += r.bytes
+        first += r.many
+    }
+    let r=run_at(v,at)
+    if r.value >= x { return .No }
+    let new=std.Vec.with_capacity<u8>(5)
+    push_run(mut new,i-first,r.value)
+    push_run(mut new,1,x)
+    push_run(mut new,first+r.many-1-i,r.value)
+    let rest=if at+r.bytes < v.len() { owned(v[at+r.bytes..v.len()]) } else { std.Vec.new<u8>() }
+    if new.len() > r.bytes && at+new.len()+rest.len() > SPARSE_MOST { return if make_dense(mut v) { raise_one(mut v,i,x) } else { .Broken } }
+    v.truncate(at)
+    v.push_bytes(new)
+    v.push_bytes(rest)
+    // Neighbours with the same value become one run, looking at five runs from the one before.
+    at=if before == NONE { LOG_HEAD } else { before }
+    for _ in 0..5 {
+        if at >= v.len() { break }
+        let a=run_at(v,at)
+        if a.value > 0 && at+1 < v.len() && v[at+1] >= 128 {
+            let b=run_at(v,at+1)
+            if a.value == b.value && a.many+b.many <= 4 {
+                v[at+1]=(128|(a.value.to_u64()-1)<<2|(a.many+b.many-1)).to_u8()
+                for j in at+1..v.len() { v[j-1]=v[j] }
+                v.truncate(v.len()-1)
+                continue
+            }
+        }
+        at += a.bytes
+    }
+    v[15]=v[15]|ESTIMATE_STALE
+    .Yes
+}
+// The estimate, by Ertl's method, from how many registers have each value.
+priv fn estimate(all: std.Vec<u64>) -> u64 {
+    let m=REGISTERS.to_f64()
+    let z: f64=0.0
+    let x: f64=(m-all[51].to_f64())/m
+    if x != 0.0 && x != 1.0 {
+        let y: f64=1.0
+        z=1.0-x
+        loop { let old=z; x=x.sqrt(); y *= 0.5; z=z-(1.0-x)*(1.0-x)*y; if old == z { break } }
+        z=z/3.0*m
+    }
+    for back in 0u64..50 { z=(z+all[50-back].to_f64())*0.5 }
+    x=all[0].to_f64()/m
+    if x == 1.0 { return 0 }
+    let y: f64=1.0
+    let sum=x
+    loop { x *= x; let old=sum; sum=sum+x*y; y += y; if old == sum { break } }
+    z=z+m*sum
+    let many=(0.721347520444481703680*m*m/z+0.5).floor()
+    if many < 9223372036854775807.0 { many.to_u64() } else { 9223372036854775807 } // only damaged values come to this
+}
+priv fn estimated(v: [u8]) -> Option<u64> {
+    let all=std.Vec.filled<u64>(64, 0)
+    if v[4] == LOG_DENSE { for i in 0..REGISTERS { let x=dense_get(v,i).to_u64(); all[x] += 1 }; return .Some(estimate(all)) }
+    let at=LOG_HEAD
+    let i: u64=0
+    while at < v.len() {
+        let r=run_at(v,at)
+        i += r.many
+        if i > REGISTERS { return .None }
+        all[r.value.to_u64()]=all[r.value.to_u64()]+r.many
+        at += r.bytes
+    }
+    if i != REGISTERS { return .None }
+    .Some(estimate(all))
+}
+// False, with the reply written, for a key that holds anything else.
+priv fn is_log(s: Keyspace, i: u64, mut out: std.bytes.Bytes) -> bool {
+    if untext(s,i,mut out) { return false }
+    let v=value_of(s.cache,i)
+    if v.len() >= LOG_HEAD && v[0..4] == b"HYLL" && (v[4] == LOG_SPARSE || (v[4] == LOG_DENSE && v.len() == DENSE_SIZE)) { return true }
+    out.push_str(NO_LOG)
+    false
+}
+priv fn keep_log(mut s: Keyspace, k: [u8], i: u64, v: std.Vec<u8>, now: u64) {
+    if i == NONE { store_text(mut s,k,v,0,now,.Raw); return }
+    mark_at(mut s,i)
+    swap_log(mut s,i,v)
+}
+/// Replace the registers without counting a change.
+priv fn swap_log(mut s: Keyspace, i: u64, v: std.Vec<u8>) {
+    let before = entry_bytes(s.cache,i)
+    set_form(mut s.cache, i, .Raw)
+    refill(mut s.cache, i, v)
+    reweigh(mut s, before, entry_bytes(s.cache,i))
+}
+priv fn pfadd(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let k=key(d,a,1)
+    let i=live(mut s,k,now)
+    if i != NONE && !is_log(s,i,mut out) { return }
+    let v=if i == NONE { new_log() } else { owned(value_of(s.cache,i)) }
+    let changed=i == NONE
+    let raised=0u64
+    for j in 2..n {
+        let (at,x)=register_of(arg(d,a,j))
+        match raise_one(mut v,at,x) { .Yes => { changed=true; raised += 1 }, .No => {}, .Broken => {
+            // As in Redis, the registers raised until then stay raised, and nobody is told.
+            if raised > 0 { swap_log(mut s,i,v) }
+            out.push_str(BAD_LOG)
+            return
+        } }
+    }
+    if changed { v[15]=v[15]|ESTIMATE_STALE; keep_log(mut s,k,i,v,now) }
+    // Redis counts each register as a change.
+    s.skew=s.skew-raised.to_i64()+(if i != NONE && raised > 0 { 1 } else { 0 })
+    count(mut out,if changed { 1 } else { 0 })
+}
+@derive(Copy, Eq)
+priv enum RegisterForm { Sparse, Dense }
+
+// PFMERGE includes its destination. Both commands read every key from word one.
+priv fn gather_registers(mut most: std.Vec<u8>, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) -> Option<RegisterForm> {
+    let dense=false
+    for j in 1..n {
+        let i=live(mut s,key(d,a,j),now)
+        if i == NONE { continue }
+        if !is_log(s,i,mut out) { return .None }
+        if value_of(s.cache,i)[4] == LOG_DENSE { dense=true }
+        if !raise_to(mut most,value_of(s.cache,i)) { out.push_str(BAD_LOG); return .None }
+    }
+    .Some(if dense { .Dense } else { .Sparse })
+}
+
+priv fn pfcount(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    if n == 2 {
+        let i=live(mut s,key(d,a,1),now)
+        if i == NONE { count(mut out,0); return }
+        if !is_log(s,i,mut out) { return }
+        if value_of(s.cache,i)[15] < ESTIMATE_STALE { count(mut out,std.bytes.load_u64_le(value_of(s.cache,i),8)); return }
+        let .Some(c) = estimated(value_of(s.cache,i)) else { out.push_str(BAD_LOG); return }
+        // The cached estimate is visible to GET, WATCH and clients tracking the key.
+        let b=std.bytes.Bytes.with_capacity(8)
+        for j in 0u64..8 { b.push_byte((c>>(8*j)&255).to_u8()) }
+        patch(mut s.cache,i,8,b)
+        mark(mut s,key(d,a,1))
+        count(mut out,c)
+        return
+    }
+    let most=no_registers()
+    let .Some(_) = gather_registers(mut most,d,a,n,mut s,mut out,now) else { return }
+    let all=std.Vec.filled<u64>(64, 0)
+    for x in most { all[x.to_u64()]=all[x.to_u64()]+1 }
+    count(mut out,estimate(all))
+}
+priv fn pfmerge(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let most=no_registers()
+    let .Some(form) = gather_registers(mut most,d,a,n,mut s,mut out,now) else { return }
+    let k=key(d,a,1)
+    let i=quietly(mut s,k,now)
+    let v=if i == NONE { new_log() } else { owned(value_of(s.cache,i)) }
+    if form == .Dense && !make_dense(mut v) { out.push_str(BAD_LOG); return }
+    for j in 0..REGISTERS { if most[j] > 0 { let _ = raise_one(mut v,j,most[j]) } }
+    v[15]=v[15]|ESTIMATE_STALE
+    keep_log(mut s,k,i,v,now)
+    out.push_str("+OK\r\n")
+}

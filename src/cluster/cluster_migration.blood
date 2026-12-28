@@ -1,0 +1,195 @@
+namespace bcache;
+
+// CLUSTER SYNCSLOTS, which the two servers of a move use, and CLUSTER MIGRATION, which clients use to start, stop and watch one.
+
+// ---- CLUSTER SYNCSLOTS
+
+// What the other server of a move says to the one that has the slots, over a connection that proved itself with the secret.
+priv fn syncslots(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if !s.client.inner { say_fault(mut out,"CLUSTER SYNCSLOTS subcommands are only allowed for internal clients"); s.client.ends=true; return }
+    if !leading(s) { say_fault(mut out,"CLUSTER SYNCSLOTS subcommands are only allowed for master"); s.client.ends=true; return }
+    let what=lowered(arg(d,a,2))
+        let me=bcache.net.Call { place: s.b.place, id: s.client.id }
+        match what {
+            "sync" if n >= 6 => sync_slots(d,a,n,mut s,mut out,me,now),
+            "rdbchannel" if n == 4 => open_side(d,a,mut s,mut out,me),
+            "snapshot-eof" | "stream-eof" if n == 3 => { s.client.ends=true }
+            "ack" if n == 5 => hear_ack(d,a,mut s,now),
+            "fail" if n == 4 => {}
+            "conf" if n >= 5 => hear_conf(d,a,n,mut s,mut out,me),
+            _ => out.push_str(SYNTAX),
+        }
+}
+/// `RDBCHANNEL id`: the side connection of the export that waits for it.
+priv fn open_side(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, me: bcache.net.Call) {
+    if arg(d,a,3).len() != 40 { say_fault(mut out,"Invalid task id"); return }
+    if s.c.tasks.len() == 0 { say_fault(mut out,"No slot migration task in progress"); return }
+    if s.c.tasks[0].takes || s.c.tasks[0].stage != .AwaitSide || s.c.tasks[0].id != text_at(d,a,3) { say_fault(mut out,"Another migration task is already in progress"); return }
+    if breaks(s,OUT_MAIN,.AwaitSide) { let c=s.c.tasks[0].main; snap(mut s,c) }
+    if s.c.tasks[0].main.id == 0 { say_fault(mut out,"Main channel connection is not established"); return }
+    s.c.tasks[0].side=me
+    s.c.tasks[0].stage=.Begin
+    s.c.tasks[0].beside=.Begin
+}
+/// `ACK stage bytes`: how far the new owner is. It gets no reply.
+priv fn hear_ack(d: [u8], a: std.Vec<u64>, mut s: State, now: u64) {
+    let there=text_at(d,a,3)
+    let .Some(v)=int(arg(d,a,4)) else { return }
+    let from_main=s.c.tasks.len() > 0 && !s.c.tasks[0].takes && s.c.tasks[0].main.id == s.client.id
+    let catching=there == TaskStage.CatchUp.name()
+    let almost=there == TaskStage.Almost.name()
+    if !from_main || v < 0 || (!catching && !almost) { return }
+    s.c.tasks[0].heard=now
+    s.c.tasks[0].outbox.there=if almost { .Almost } else { .CatchUp }
+    if v.to_u64() > s.c.tasks[0].got { s.c.tasks[0].got=v.to_u64() }
+}
+/// `CONF name value ...`: what the new owner says of itself before it asks.
+priv fn hear_conf(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, me: bcache.net.Call) {
+    let j=3u64
+    while j < n {
+        if j+1 >= n { wrong_subcommand_count(mut out,"cluster","syncslots"); return }
+        if !conf_word(d,a,j,mut s,mut out,me) { return }
+        j += 2
+    }
+    out.push_str("+OK\r\n")
+}
+/// The pair at `j`. False when it was refused and nothing further is read.
+priv fn conf_word(d: [u8], a: std.Vec<u64>, j: u64, mut s: State, mut out: std.bytes.Bytes, me: bcache.net.Call) -> bool {
+    let v=arg(d,a,j+1)
+    match lowered(arg(d,a,j)) {
+        "node-id" => {
+            if v.len() != 40 { say_fault(mut out,"Invalid node id length ${v.len()}"); return false }
+            let id=text_at(d,a,j+1)
+            if node_at(s,id) == NONE { say_quoted(mut out,"-ERR Node ",v," not found in cluster"); return false }
+            unname(mut s,me.id)
+            s.c.known_as.push((me.id,id))
+        }
+        "slot-info" => { if !is_slot_info(text_at(d,a,j+1)) { say_quoted(mut out,"-ERR Invalid slot info: ",v,""); return false } }
+        "snapshot-info" => { if (int(v[0..v.find_byte(0,v.len(),58)]) ?? -1) < 0 { say_quoted(mut out,"-ERR Invalid snapshot info: ",v,""); return false } }
+        "asm-task" => { say_fault(mut out,"CLUSTER SYNCSLOTS CONF ASM-TASK only allowed on replica"); return false }
+        "capa" => {}
+        // An unknown name is answered, and the pairs after it are still read.
+        _ => say_quoted(mut out,"-ERR Unknown option ",arg(d,a,j),""),
+    }
+    true
+}
+/// An error reply that shows what the client sent.
+priv fn say_quoted(mut out: std.bytes.Bytes, before: str, sent: [u8], after: str) {
+    out.push_str(before)
+    quote(mut out,sent,NONE)
+    out.push_str(after)
+    out.push_str("\r\n")
+}
+/// Three numbers with colons between them, the first of which is a slot.
+priv fn is_slot_info(text: str) -> bool {
+    let parts=std.text.split(text,":")
+    if parts.len() != 3 { return false }
+    for part in parts { if (int(letters(part).view_of()) ?? -1) < 0 { return false } }
+    (std.text.parse_u64(parts[0]) ?? SLOTS) < SLOTS
+}
+priv fn sync_slots(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, me: bcache.net.Call, now: u64) {
+    if n%2 == 1 { wrong_subcommand_count(mut out,"cluster","syncslots"); return }
+    let .Some(v)=spans_in(d,a,n,4,mut out) else { return }
+    let why=""
+    let source=source_of(s,v,false,mut why)
+    if source == NONE { say_fault(mut out,why); return }
+    if source != 0 { say_fault(mut out,"This node is not the owner of the slots"); return }
+    let to=""
+    for (id,name) in s.c.known_as { if id == me.id { to=name.clone() } }
+    if to != "" { let i=node_at(s,to); if i == NONE || s.c.nodes[i].slave { say_fault(mut out,"Destination node ${to} is not a master"); return } }
+    if trims_any(s,v) { say_fault(mut out,"Trim job in progress for the slots"); return }
+    if breaks(s,OUT_MAIN,.Idle) { out.push_str("-NOTREADY Cluster is not ready to migrate slots\r\n"); return }
+    let id=text_at(d,a,3)
+    let (tries,since)=(0u64,0u64)
+    if s.c.tasks.len() > 0 {
+        if s.c.tasks[0].stage != .Failed { say_fault(mut out,"Another ASM task is already in progress"); return }
+        if !s.c.tasks[0].takes && s.c.tasks[0].id == id && s.c.tasks[0].to == to && same_spans(v,s.c.tasks[0].ranges) { tries=s.c.tasks[0].retries+1; since=s.c.tasks[0].created; let _ = s.c.tasks.try_pop() }
+        else { let _ = cancel_task(mut s,"new migration requested") }
+    }
+    let t=new_task(id,move v,s.c.nodes[0].id,to,false,s.k)
+    t.retries=tries
+    if since != 0 { t.created=since }
+    t.started=(s.k.wall/1000).to_i64()
+    t.stage=.AwaitSide
+    t.main=me
+    t.heard=now
+    s.c.tasks.push(move t)
+    tell_task(mut s)
+    out.push_str("+RDBCHANNELSYNCSLOTS\r\n")
+}
+// What a leader says of its moves to a follower. False when it makes no sense.
+priv fn task_told(v: [u8]) -> bool {
+    if v.len() == 0 { return true }
+    let parts=std.text.split(v.to_str() ?? "",":")
+    if parts.len() < 6 || parts[0] == "" || parts[1].len() != 40 || parts[2].len() != 40 || (parts[3] != "import" && parts[3] != "migrate") { return false }
+    for r in std.text.split(parts[5]," ") { let ends=std.text.split(r,"-"); if ends.len() != 2 || (std.text.parse_u64(ends[0]) ?? SLOTS) > (std.text.parse_u64(ends[1]) ?? 0) || (std.text.parse_u64(ends[1]) ?? SLOTS) >= SLOTS { return false } }
+    true
+}
+
+// ---- CLUSTER MIGRATION
+
+priv fn migration(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let what=lowered(arg(d,a,2))
+    if what == "import" { import_slots(d,a,n,mut s,mut out); return }
+    if what != "status" && what != "cancel" { say_fault(mut out,"unknown argument"); return }
+    if n > 5 { wrong_subcommand_count(mut out,"cluster","migration"); return }
+    let all=eq(arg(d,a,3),"all")
+    if !all && !eq(arg(d,a,3),"id") { say_fault(mut out,"unknown argument"); return }
+    if n != (if all { 4 } else { 5 }) { wrong_subcommand_count(mut out,"cluster","migration"); return }
+    let id=if all { "" } else { text_at(d,a,4) }
+    if what == "cancel" { count(mut out,if s.c.tasks.len() > 0 && (all || s.c.tasks[0].id == id) && cancel_task(mut s,"user request") { 1 } else { 0 }); return }
+    let body=std.bytes.Bytes.new()
+    let found=0u64
+    for t in s.c.tasks { if all || t.id == id { show_task(mut body,t,s); found += 1 } }
+    for t in s.c.past { if all || (t.id == id && found == 0) { show_task(mut body,t,s); found += 1 } }
+    array(mut out,found)
+    out.push_bytes(body.view_of())
+}
+priv fn import_slots(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    if n < 5 || n%2 == 0 { wrong_subcommand_count(mut out,"cluster","migration"); return }
+    let .Some(v)=spans_in(d,a,n,3,mut out) else { return }
+    let why=""
+    let source=source_of(s,v,false,mut why)
+    if source == NONE { say_fault(mut out,why); return }
+    if source == 0 { say_fault(mut out,"this node is already the owner of the slot range"); return }
+    if s.c.tasks.len() > 0 {
+        if s.c.tasks[0].stage != .Failed { say_fault(mut out,"another ASM task is already in progress"); return }
+        let _ = cancel_task(mut s,"new import requested")
+    }
+    let id=new_stream_name(mut s.k)
+    let t=new_task(id,move v,s.c.nodes[source].id,s.c.nodes[0].id,true,s.k)
+    s.c.tasks.push(move t)
+    s.c.veiled=true
+    text(mut out,id)
+}
+priv fn show_task(mut out: std.bytes.Bytes, t: Task, s: State) {
+    let proto=s.client.proto
+    let done=if t.takes && t.stage == .Gather { keys_within(s,t.ranges) } else { t.done }
+    pairs(mut out,proto,18)
+    for (name,v) in [("id",t.id.clone()),("slots",show_spans(t.ranges)),("source",t.from.clone()),("dest",if t.to == "" { std.text.repeat("\0",40) } else { t.to.clone() }),("operation",if t.takes { "import" } else { "migrate" }),("state",t.stage.name()),("last_error",t.error.clone())] { text(mut out,name); text(mut out,v) }
+    text(mut out,"retries"); count(mut out,t.retries)
+    text(mut out,"create_time"); count(mut out,t.created)
+    text(mut out,"start_time"); integer(mut out,t.started)
+    text(mut out,"end_time"); integer(mut out,t.ended)
+    text(mut out,"write_pause_ms"); count(mut out,if !t.takes && t.stage == .Completed && t.ended > t.outbox.paused.to_i64() { t.ended.to_u64()-t.outbox.paused } else { 0 })
+    text(mut out,"phase"); text(mut out,if t.late { "incremental" } else { "snapshot" })
+    text(mut out,"snapshot_progress_perc"); score(mut out,proto,if t.late { 100.0 } else if t.total == 0 { 0.0 } else { done.to_f64()/t.total.to_f64()*100.0 })
+    let part=if t.sent == 0 { 0.0 } else { t.got.to_f64()/t.sent.to_f64()*100.0 }
+    text(mut out,"incremental_progress_perc"); score(mut out,proto,if !t.late { 0.0 } else if t.stage == .Completed { 100.0 } else if part > 99.99 { 99.99 } else { part })
+    text(mut out,"snapshot_total_keys"); count(mut out,t.total)
+    text(mut out,"snapshot_processed_keys"); count(mut out,if t.late { t.total } else { done })
+    text(mut out,"incremental_lag_bytes"); count(mut out,if t.stage != .Completed && t.sent > t.got { t.sent-t.got } else { 0 })
+}
+priv fn moves_info(s: State, mut t: std.bytes.Bytes) {
+    let busy=0u64
+    for x in s.c.tasks { if x.takes || x.stage != .Failed { busy += 1 } }
+    let jobs=0u64
+    for x in s.c.trims { if x.told { jobs += 1 } }
+    line_of(mut t,"cluster_slot_migration_active_tasks",busy)
+    line_of(mut t,"cluster_slot_migration_active_trim_running",jobs)
+    line_of(mut t,"cluster_slot_migration_active_trim_current_job_keys",s.c.trim_all)
+    line_of(mut t,"cluster_slot_migration_active_trim_current_job_trimmed",s.c.trim_done)
+    line_of(mut t,"cluster_slot_migration_stats_active_trim_started",s.c.trims_begun)
+    line_of(mut t,"cluster_slot_migration_stats_active_trim_completed",s.c.trims_done)
+    line_of(mut t,"cluster_slot_migration_stats_active_trim_cancelled",s.c.trims_cut)
+}

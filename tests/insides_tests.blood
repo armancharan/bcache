@@ -1,0 +1,165 @@
+// What INFO, MEMORY STATS and LATENCY say of the server's own work, beside a real Redis where both can be brought to the same.
+namespace bcache.insides;
+
+const REDIS: str = "\"$${REDIS_SERVER:-redis-server}\" --port $$BC_PORT --bind 127.0.0.1 --save '' --enable-debug-command yes --dir \"$$(mktemp -d)\""
+const OURS: str = "BC_DEBUG_COMMAND=yes \"$${BCACHE:-./bcache}\""
+fn field(all: str, name: str) -> u64 fails { bcache.client.Lost } {
+    bcache.client.number_in(all, name)?
+}
+fn whole(v: str) -> u64 { let n = 0u64; for i in 0..v.len { let c = v.byte(i); if c < 48 || c > 57 { break }; n=n*10+(c-48).to_u64() }; n }
+fn names(all: str) -> std.Vec<str> {
+    let v = std.Vec.new<str>()
+    for line in std.text.split(all,"\r\n") { let at = std.text.find(line,":") ?? 0; if at > 0 { v.push(line[0..at].clone()) } }
+    v
+}
+fn info(mut c: bcache.client.Client, section: str) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } { bcache.client.ask(mut c,"INFO ${section}")? }
+// The words of a reply that are names, not numbers.
+fn words(said: str) -> str { let s = ""; for l in std.text.split(said,"\r\n") { if l.len() > 1 && l.byte(0) >= 97 { std.text.push(mut s,"${l}\n") } }; s }
+// Time without the processor of commands and of rounds, and checked payloads.
+fn count(mut c: bcache.client.Client, what: str) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let all = info(mut c,"stats debug")?
+    "${what}: ${field(all,"slow_command_off_cpu_events")?} ${field(all,"eventloop_off_cpu_events")?} ${field(all,"dump_payload_sanitizations")?}\n"
+}
+// Waits until no copy of the process is at work.
+fn done(mut c: bcache.client.Client) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let all = ""
+    let finished = false
+    for _ in 0..4000 {
+        all = info(mut c, "persistence")?
+        if field(all, "rdb_bgsave_in_progress")? + field(all, "aof_rewrite_in_progress")? + field(all, "aof_rewrite_scheduled")? == 0 { finished = true; break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert finished
+    assert field(all,"current_cow_size")? == 0 && field(all,"current_cow_peak")? == 0 && field(all,"current_cow_size_age")? == 0
+    all
+}
+
+test "INFO has the fields of Redis and the version it is compatible with, but not those that name a build" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let told = std.Vec.new<std.Vec<str>>()
+        let stats = std.Vec.new<str>()
+        for line in [OURS,REDIS] {
+            let s = bcache.client.launch(line)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            bcache.client.expect(mut c,[("SET a 1","+OK\r\n"),("SELECT 3","+OK\r\n"),("SET b 1","+OK\r\n"),("BLESS SET b NO-EVICT",":1\r\n")])?
+            let server = info(mut c,"server")?
+            assert std.text.contains(server,"\r\nredis_version:8.12.2\r\n")
+            told.push(names(info(mut c,"everything debug")?))
+            stats.push(words(bcache.client.ask(mut c,"MEMORY STATS")?))
+            bcache.client.close(c)
+        }
+        let left = ""
+        for x in told[1] { let there = false; for y in told[0] { if x == y { there=true } }; if !there { std.text.push(mut left,"${x} ") } }
+        bcache.client.same("left out",left,"redis_git_sha1 redis_git_dirty redis_build_id atomicvar_api module ")
+        let more = ""
+        for x in told[0] { let there = false; for y in told[1] { if x == y { there=true } }; if !there { std.text.push(mut more,"${x} ") } }
+        bcache.client.same("more",more,"server_name bcache_version ")
+        bcache.client.same("MEMORY STATS",stats[0],stats[1])
+    }
+}
+test "time without the processor, checked payloads and the longest round are counted as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let told = std.Vec.new<str>()
+        let values = std.Vec.new<std.Vec<u8>>() // both get what Redis wrote
+        for line in [REDIS,OURS] {
+            let s = bcache.client.launch(line)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            let said = ""
+            for x in ["DEBUG SLEEP 0.06","DEBUG SLEEP 0.002","DEBUG SLEEP 0.03"] { let _ = bcache.client.ask(mut c,x)?; std.text.push(mut said,count(mut c,x)?) }
+            let all = info(mut c,"stats debug")?
+            assert field(all,"eventloop_duration_max")? >= 60000 && field(all,"eventloop_duration_max")? < 1000000
+            assert field(all,"eventloop_duration_sum")? >= 92000 && field(all,"eventloop_duration_sum")? < 2000000
+            assert field(all,"eventloop_duration_sum")? >= field(all,"eventloop_duration_cmd_sum")?
+            bcache.client.expect(mut c,[("CONFIG RESETSTAT","+OK\r\n")])?
+            let _ = info(mut c,"stats")?
+            std.text.push(mut said,count(mut c,"reset")?)
+            assert field(info(mut c,"debug")?,"eventloop_duration_max")? < 60000
+            for x in ["CONFIG SET off-cpu-tracking no","DEBUG SLEEP 0.03","CONFIG SET off-cpu-tracking yes","CONFIG SET slowlog-log-slower-than -1","DEBUG SLEEP 0.03","CONFIG SET slowlog-log-slower-than 50000","DEBUG SLEEP 0.03","CONFIG SET slowlog-log-slower-than 0"] { let _ = bcache.client.ask(mut c,x)?; std.text.push(mut said,count(mut c,x)?) }
+            // Whole pipelines in one round.
+            bcache.client.expect(mut c,[("CONFIG RESETSTAT","+OK\r\n")])?
+            bcache.client.send(c,std.bytes.of_str(std.text.repeat("PING\r\n",40)))?
+            bcache.client.skip(mut c,40*7)?
+            std.text.push(mut said,"most ${field(info(mut c,"debug")?,"eventloop_cmd_per_cycle_max")?}\n")
+            // A list, sets of words and of numbers, a hash, a sorted set, a text and a stream.
+            for x in ["RPUSH l 1 2 3","SADD w a b","SADD n 1 2","HSET h a b","ZADD z 1 a","SET t x","XADD x * a b","HSET f a 1 b 2","HEXPIRE f 100 FIELDS 1 a","ACL SETUSER lax on nopass ~* +@all skip-sanitize-payload"] { let _ = bcache.client.ask(mut c,x)? }
+            if values.len() == 0 {
+                for k in KINDS { bcache.client.send(c,bcache.client.frame("DUMP ${k}").view_of())?; let v = bcache.client.read(mut c)?; let b = v.view_of(); values.push(owned_of(b[b.find_byte(0,b.len(),10)+1..b.len()-2])) }
+            }
+            for how in ["no","yes","clients"] {
+                bcache.client.expect(mut c,[("CONFIG SET sanitize-dump-payload ${how}","+OK\r\n")])?
+                for user in ["default","lax"] {
+                    bcache.client.expect(mut c,[("AUTH ${user} x","+OK\r\n")])?
+                    for i in 0..KINDS.len {
+                        let b = std.bytes.Bytes.new()
+                        b.push_str("*5\r\n${bcache.client.bulk("RESTORE")}${bcache.client.bulk("${KINDS[i]}2")}${bcache.client.bulk("0")}$$${values[i].len()}\r\n")
+                        b.push_bytes(values[i].view_of())
+                        b.push_str("\r\n${bcache.client.bulk("REPLACE")}")
+                        bcache.client.send(c,b.view_of())?
+                        bcache.client.same("RESTORE",bcache.client.read(mut c)?.into_str_lossy(),"+OK\r\n")
+                        std.text.push(mut said,count(mut c,"${how} ${user} ${KINDS[i]}")?)
+                    }
+                }
+            }
+            told.push(said)
+            bcache.client.close(c)
+        }
+        bcache.client.same("counts",told[1],told[0])
+    }
+}
+const KINDS: [str; 8] = ["l","w","n","h","z","t","x","f"]
+fn owned_of(v: [u8]) -> std.Vec<u8> { let l = std.Vec.with_capacity<u8>(v.len()); for x in v { l.push(x) }; l }
+
+test "INFO says how much memory a copy of the process no longer shares, for snapshots and for rewrites" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = bcache.client.launch("${bcache.client.in_folder(dir)} BC_DEBUG_COMMAND=yes BC_SNAPSHOT=${dir}/snap BC_SNAPSHOT_TIMES='' $$b")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        let keys = 600000u64
+        bcache.client.expect(mut c,[("DEBUG POPULATE ${keys} k 300","+OK\r\n"),("CONFIG SET appendonly yes","+OK\r\n")])?
+        let _ = done(mut c)?
+        for (what,name) in [("BGSAVE","rdb_last_cow_size"),("BGREWRITEAOF","aof_last_cow_size")] {
+            let _ = bcache.client.ask(mut c,what)?
+            let calm = field(done(mut c)?,name)?
+            let _ = bcache.client.ask(mut c,what)?
+            // Every second page or so changes, while the copy is at work.
+            let b = std.bytes.Bytes.new()
+            for i in 0..keys/60 { b.push_str("SETRANGE k:${i*30} 0 y\r\n") }
+            bcache.client.send(c,b.view_of())?
+            bcache.client.skip(mut c,keys/60*6)?
+            let all = info(mut c,"persistence")?
+            assert field(all,"rdb_bgsave_in_progress")?+field(all,"aof_rewrite_in_progress")? == 1
+            let busy = field(done(mut c)?,name)?
+            assert calm < 32000000
+            assert busy > calm+30000000 && busy < 600000000
+        }
+        bcache.client.close(c)
+    }
+}
+test "LATENCY tells of keys that took long to let go of, and of what else the server does" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for line in [OURS,REDIS] {
+            let s = bcache.client.launch(line)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            bcache.client.expect(mut c,[("CONFIG SET lazyfree-lazy-expire no lazyfree-lazy-eviction no latency-monitor-threshold 1 maxmemory-policy allkeys-lru","+OK\r\n")])?
+            for k in ["a","b"] { let _ = bcache.client.ask(mut c,"EVAL 'local n=string.rep(\"n\",130) for i=1,400000 do redis.call(\"zadd\",KEYS[1],i,n..i) end' 1 ${k}")? }
+            let events = bcache.client.ask(mut c,"LATENCY LATEST")?
+            assert !std.text.contains(events,"-del\r\n")
+            bcache.client.expect(mut c,[("PEXPIRE a 1",":1\r\n")])?
+            let all = ""
+            for _ in 0..600 { all=bcache.client.ask(mut c,"LATENCY LATEST")?; if std.text.contains(all,"expire-del") { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+            assert std.text.contains(all,"$$10\r\nexpire-del\r\n") && std.text.contains(all,"$$12\r\nexpire-cycle\r\n") && !std.text.contains(all,"evict-del")
+            bcache.client.expect(mut c,[("CONFIG SET maxmemory 2mb","+OK\r\n")])?
+            for _ in 0..600 { all=bcache.client.ask(mut c,"LATENCY LATEST")?; if std.text.contains(all,"evict-del") { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+            assert std.text.contains(all,"$$9\r\nevict-del\r\n") && std.text.contains(all,"$$14\r\neviction-cycle\r\n")
+            bcache.client.close(c)
+        }
+    }
+}

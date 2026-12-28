@@ -1,0 +1,1226 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+///
+/// TLS 1.2 (RFC 5246) for peers without 1.3, in its safe part only: ECDHE over X25519 or P-256 with
+/// AES-GCM or ChaCha20-Poly1305 (RFC 5288, 5289, 7905, 8422), extended_master_secret where the peer
+/// has it (RFC 7627), and neither renegotiation nor compression. A server lets clients come back (resume.blood). Nothing here is shared
+/// with the 1.3 state machine but the primitives. The transcript is kept as bytes, because
+/// CertificateVerify names its own hash. Tests: older_tests.blood.
+namespace tls
+
+/// The suites, as the server ranks them.
+@derive(Eq, Show, Copy)
+pub enum OlderSuite { EcdsaAes256, RsaAes256, EcdsaChaCha20, RsaChaCha20, EcdsaAes128, RsaAes128 }
+pub const OLDER_SUITES: [OlderSuite; 6] = [
+    OlderSuite.EcdsaAes256, OlderSuite.RsaAes256, OlderSuite.EcdsaChaCha20, OlderSuite.RsaChaCha20, OlderSuite.EcdsaAes128, OlderSuite.RsaAes128,
+]
+pub fn OlderSuite.code(s: OlderSuite) -> u16 {
+    match s {
+        OlderSuite.EcdsaAes128 => 0xc02b
+        OlderSuite.EcdsaAes256 => 0xc02c
+        OlderSuite.RsaAes128 => 0xc02f
+        OlderSuite.RsaAes256 => 0xc030
+        OlderSuite.RsaChaCha20 => 0xcca8
+        OlderSuite.EcdsaChaCha20 => 0xcca9
+    }
+}
+pub fn OlderSuite.from_code(code: u16) -> Option<OlderSuite> {
+    for s in OLDER_SUITES { if s.code() == code { return .Some(s) } }
+    .None
+}
+/// Whether the server signs with RSA. The others go with every key on a curve, Ed25519 too (RFC 8422 §5.1).
+pub fn OlderSuite.is_rsa(s: OlderSuite) -> bool { s == OlderSuite.RsaAes128 || s == OlderSuite.RsaAes256 || s == OlderSuite.RsaChaCha20 }
+priv fn OlderSuite.aead(s: OlderSuite) -> AeadAlg {
+    match s {
+        OlderSuite.EcdsaAes128 | OlderSuite.RsaAes128 => AeadAlg.Aes128Gcm
+        OlderSuite.EcdsaAes256 | OlderSuite.RsaAes256 => AeadAlg.Aes256Gcm
+        OlderSuite.EcdsaChaCha20 | OlderSuite.RsaChaCha20 => AeadAlg.ChaCha20Poly1305
+    }
+}
+/// The hash of the PRF and of Finished.
+priv fn OlderSuite.hash(s: OlderSuite) -> HashAlg { if s.aead() == AeadAlg.Aes256Gcm { HashAlg.Sha384 } else { HashAlg.Sha256 } }
+
+priv const OLD_VERSION: u16 = 0x0303
+priv const OLD_HELLO_REQUEST: u8 = 0
+priv const OLD_SERVER_KEY_EXCHANGE: u8 = 12
+priv const OLD_SERVER_HELLO_DONE: u8 = 14
+priv const OLD_CLIENT_KEY_EXCHANGE: u8 = 16
+priv const OLD_POINT_FORMATS: u16 = 11
+priv const OLD_EXTENDED_MASTER: u16 = 23
+priv const OLD_RENEGOTIATION: u16 = 0xff01
+priv const OLD_RENEGOTIATION_SUITE: u16 = 0x00ff
+priv const OLD_FALLBACK_SUITE: u16 = 0x5600
+priv const OLD_MAC_LEN: u64 = 12
+
+// ---- secrets
+
+/// PRF (RFC 5246 §5): P_hash over `label` and both parts of the seed.
+priv fn old_prf(hash: HashAlg, secret: [u8], label: str, a: [u8], b: [u8], mut out: [u8]) {
+    let n: u64 = hash.len()
+    let seed = std.bytes.Bytes.new()
+    seed.push_str(label)
+    seed.push_bytes(a)
+    seed.push_bytes(b)
+    let turn: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut turn)
+    hmac_into(hash, secret, seed.view_of(), mut turn[0..n])
+    let at: u64 = 0
+    while at < out.len {
+        let block: [u8; 64] = [0; 64]
+        defer zeroize_bytes(mut block)
+        let m = Hmac.new(hash, secret)
+        m.update(turn[0..n])
+        m.update(seed.view_of())
+        m.finish_into_wipe(mut block[0..n])
+        tls.internal.disarm_hmac(move m)
+        let len: u64 = if out.len - at < n { out.len - at } else { n }
+        for i in 0..len { out[at + i] = block[i] }
+        at += len
+        let next: [u8; 64] = [0; 64]
+        hmac_into(hash, secret, turn[0..n], mut next[0..n])
+        turn = next
+        zeroize_bytes(mut next)
+    }
+}
+
+/// The master secret (RFC 5246 §8.1), or the extended one, which is bound to `seen`, everything up to
+/// and with ClientKeyExchange (RFC 7627 §4).
+priv fn old_master(suite: OlderSuite, shared: Secret32, extended: bool, seen: [u8], client_random: [u8; 32], server_random: [u8; 32], mut master: [u8; 48]) {
+    let hash = suite.hash()
+    if extended {
+        let digest: [u8; 64] = [0; 64]
+        hash_into(hash, seen, mut digest[0..hash.len()])
+        old_prf(hash, shared.bytes, "extended master secret", digest[0..hash.len()], "", mut master)
+    } else {
+        old_prf(hash, shared.bytes, "master secret", client_random, server_random, mut master)
+    }
+}
+
+/// The keys (RFC 5246 §6.3): of the client's direction, or of the server's.
+priv fn old_half(suite: OlderSuite, master: [u8; 48], client_random: [u8; 32], server_random: [u8; 32], of_client: bool) -> OldHalf {
+    let klen: u64 = suite.aead().key_len()
+    let ivlen: u64 = if suite.aead() == AeadAlg.ChaCha20Poly1305 { 12 } else { 4 }
+    let block: [u8; 88] = [0; 88]
+    defer zeroize_bytes(mut block)
+    old_prf(suite.hash(), master, "key expansion", server_random, client_random, mut block[0..2 * (klen + ivlen)])
+    let key_at: u64 = if of_client { 0 } else { klen }
+    let iv_at: u64 = 2 * klen + if of_client { 0 } else { ivlen }
+    let iv: [u8; 12] = [0; 12]
+    for i in 0..ivlen { iv[i] = block[iv_at + i] }
+    let h = OldHalf { key: AeadKey.new(suite.aead(), block[key_at..key_at + klen]), iv, seq: 0 }
+    zeroize_bytes(mut iv)
+    h
+}
+
+/// Finished (RFC 5246 §7.4.9) over everything before it, with its header.
+priv fn old_finished(suite: OlderSuite, master: [u8; 48], of_client: bool, seen: [u8]) -> [u8; 16] {
+    let hash = suite.hash()
+    let digest: [u8; 64] = [0; 64]
+    hash_into(hash, seen, mut digest[0..hash.len()])
+    let msg: [u8; 16] = [0; 16]
+    msg[0] = HS_FINISHED
+    msg[3] = OLD_MAC_LEN.to_u8()
+    old_prf(hash, master, if of_client { "client finished" } else { "server finished" }, digest[0..hash.len()], "", mut msg[4..16])
+    msg
+}
+
+// ---- records
+
+/// One direction (RFC 5246 §6.2.3.3). With GCM `iv` begins with the four fixed bytes and each record brings the
+/// other eight, here its number (RFC 5288 §3); with ChaCha20 it is mixed with the number (RFC 7905 §2).
+priv struct OldHalf { priv key: AeadKey, priv iv: [u8; 12], priv seq: u64 }
+
+priv fn OldHalf.brings(h: OldHalf) -> u64 { if h.key.alg() == AeadAlg.ChaCha20Poly1305 { 0 } else { 8 } }
+priv fn OldHalf.about(h: OldHalf, kind: u8, len: u64) -> [u8; 13] {
+    let aad: [u8; 13] = [0; 13]
+    std.bytes.store_u64_be_slice(mut aad, 0, h.seq)
+    aad[8] = kind
+    aad[9] = 3
+    aad[10] = 3
+    aad[11] = (len >> 8).to_u8()
+    aad[12] = (len & 0xff).to_u8()
+    aad
+}
+priv fn OldHalf.nonce(h: OldHalf, brought: [u8]) -> [u8; 12] {
+    let n: [u8; 12] = h.iv
+    if brought.len == 8 {
+        for i in 0..8u64 { n[4 + i] = brought[i] }
+    } else {
+        std.bytes.store_u64_be_slice(mut n, 4, std.bytes.load_u64_be(h.iv, 4) ^ h.seq)
+    }
+    n
+}
+/// Appends one record. The number never comes round again: the addition traps first.
+priv fn OldHalf.seal(mut h: OldHalf, kind: RecordKind, content: [u8], mut out: std.bytes.Bytes) requires content.len <= RECORD_MAX_PLAIN {
+    let brings: u64 = h.brings()
+    out.reserve(RECORD_HEADER_LEN + brings + content.len + AEAD_TAG_LEN)
+    out.push_byte(kind.code())
+    push_be16(mut out, OLD_VERSION)
+    push_be16(mut out, (brings + content.len + AEAD_TAG_LEN).to_u16())
+    let own: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut own, 0, h.seq)
+    out.push_bytes(own[0..brings])
+    let nonce: [u8; 12] = h.nonce(own[0..brings])
+    h.key.seal(nonce, h.about(kind.code(), content.len), content, mut out)
+    h.seq = h.seq + 1
+}
+/// Opens exactly one record, as `record_frame` measured it, and appends its content to `plain`. When it fails,
+/// `plain` is as it was.
+priv fn OldHalf.open(mut h: OldHalf, record: [u8], mut plain: std.bytes.Bytes) -> RecordKind fails { RuleBroken } {
+    let kind: RecordKind = RecordKind.from_code(record[0]) ?? fail RuleBroken { rule: Rule.BadRecord }
+    if be16(record, 1) != OLD_VERSION { fail RuleBroken { rule: Rule.BadRecord } }
+    if h.seq == std.u64.MAX { fail RuleBroken { rule: Rule.SeqOverflow } }
+    let brings: u64 = h.brings()
+    let body: [u8] = record[RECORD_HEADER_LEN..record.len]
+    if body.len < brings + AEAD_TAG_LEN { fail RuleBroken { rule: Rule.BadRecordMac } }
+    let len: u64 = body.len - brings - AEAD_TAG_LEN
+    if len > RECORD_MAX_PLAIN { fail RuleBroken { rule: Rule.RecordOverflow } }
+    let nonce: [u8; 12] = h.nonce(body[0..brings])
+    try {
+        h.key.open(nonce, h.about(kind.code(), len), body[brings..body.len], mut plain)?
+    } catch { BadTag { .. } => fail RuleBroken { rule: Rule.BadRecordMac } }
+    h.seq = h.seq + 1
+    if len == 0 && !(kind is RecordKind.ApplicationData) { fail RuleBroken { rule: Rule.BadRecord } }
+    kind
+}
+priv fn OldHalf.wipe(move h: OldHalf) {
+    let OldHalf { key, iv, .. } = h
+    key.wipe()
+    zeroize_bytes(mut iv)
+}
+
+// ---- an established connection
+
+/// As `Session`, for TLS 1.2.
+pub struct OlderSession { priv guard: SessionGuard, priv read: OldHalf, priv write: OldHalf, priv peer_closed: bool, priv dead: bool, priv idle: u8, priv role: ConnectionRole, priv past: Option<Past> = .None }
+/// As `Session.take_past`.
+pub fn OlderSession.take_past(mut s: OlderSession) -> Option<Past> { std.mem.replace<Option<Past>>(mut s.past, Option.None) }
+
+/// The most `OlderSession.seal` appends for `n` bytes.
+pub fn older_sealed_len(n: u64) -> u64 { n + (n / RECORD_MAX_PLAIN + 1) * (RECORD_HEADER_LEN + 8 + AEAD_TAG_LEN) }
+
+pub fn OlderSession.seal(mut s: OlderSession, plain: [u8], mut tx: std.bytes.Bytes) -> Result<(), Error> {
+    if s.dead { return .Err(Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected }) }
+    let at: u64 = 0
+    while at < plain.len {
+        let n: u64 = if plain.len - at > RECORD_MAX_PLAIN { RECORD_MAX_PLAIN } else { plain.len - at }
+        s.write.seal(RecordKind.ApplicationData, plain[at..at + n], mut tx)
+        at += n
+        s.idle = 0
+    }
+    .Ok(())
+}
+
+priv fn old_session_record(mut s: OlderSession, rx: [u8], mut plain: std.bytes.Bytes) -> (u64, Opened) fails { RuleBroken, Error } {
+    let Frame.Whole { len, .. } = record_frame(rx)? else { return (0, Opened.NeedMore) }
+    let total: u64 = RECORD_HEADER_LEN + len
+    if rx[0] == RecordKind.ChangeCipherSpec.code() { fail RuleBroken { rule: Rule.BadChangeCipherSpec } }
+    let mark: u64 = plain.len()
+    match s.read.open(rx[0..total], mut plain)? {
+        RecordKind.ApplicationData => {
+            if plain.len() == mark { hs_idle(mut s.idle)? } else { s.idle = 0 }
+            (total, Opened.Data)
+        }
+        RecordKind.Alert => {
+            let n: u64 = plain.len() - mark
+            let (level, code): (u8, u8) = if n == 2 { (plain.byte(mark), plain.byte(mark + 1)) } else { (0, 0) }
+            plain.truncate_zeroize(mark)
+            if n != 2 { fail RuleBroken { rule: Rule.Decode } }
+            hs_alert_level(level)?
+            if code == Alert.CloseNotify.code() { s.peer_closed = true; return (total, Opened.PeerClosed) }
+            // no_renegotiation answers what is never asked here, and user_canceled comes before close_notify.
+            if level == HS_ALERT_WARNING && (code == ALERT_USER_CANCELED || code == 100) { hs_idle(mut s.idle)?; return (total, Opened.Handled) }
+            fail Error.Alert { code, at: Phase.Connected }
+        }
+        RecordKind.Handshake => {
+            let n: u64 = plain.len() - mark
+            let asks: bool = n == 4 && plain.view_of()[mark..plain.len()].eq([OLD_HELLO_REQUEST, 0, 0, 0])
+            plain.truncate_zeroize(mark)
+            // A client may ignore the wish of a server to begin again (RFC 5246 §7.4.1.1). Whoever does begin is refused.
+            if !(s.role is ConnectionRole.Client && asks) { fail RuleBroken { rule: Rule.Renegotiation } }
+            hs_idle(mut s.idle)?
+            (total, Opened.Handled)
+        }
+        RecordKind.ChangeCipherSpec => fail RuleBroken { rule: Rule.BadChangeCipherSpec }
+    }
+}
+
+/// As `Session.open_from`.
+pub fn OlderSession.open_from(mut s: OlderSession, rx: [u8], mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> (u64, Opened) fails { Error } {
+    if s.dead { fail Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected } }
+    if s.peer_closed { return (0, Opened.PeerClosed) }
+    let error: Error = try { return old_session_record(mut s, rx, mut plain)? } catch {
+        RuleBroken { rule } => Error.Protocol { rule, at: Phase.Connected }
+        err => err
+    }
+    if error.alert() is .Some(alert) { s.write.seal(RecordKind.Alert, [HS_ALERT_FATAL, alert.code()], mut tx) }
+    s.dead = true
+    fail error
+}
+
+/// A handshake message on an established line. Only tests send one: here nobody begins again.
+priv fn old_say(mut s: OlderSession, msg: [u8], mut tx: std.bytes.Bytes) { s.write.seal(RecordKind.Handshake, msg, mut tx) }
+
+/// Says that nothing follows. Nothing can be sent after that.
+pub fn OlderSession.close_notify_in_place(mut s: OlderSession, mut tx: std.bytes.Bytes) {
+    if !s.dead { s.write.seal(RecordKind.Alert, [HS_ALERT_WARNING, Alert.CloseNotify.code()], mut tx) }
+    s.dead = true
+}
+pub fn OlderSession.abort(move s: OlderSession) {
+    let OlderSession { guard, read, write, .. } = s
+    hs_close_guard(move guard)
+    read.wipe()
+    write.wipe()
+}
+
+// ---- signatures
+
+/// What a code of signature_algorithms means in TLS 1.2 for `key`, if this package takes it: ECDSA names the hash
+/// only, not the curve (RFC 8422 §5.1.1), and RSA may sign the older way.
+priv fn old_sig_alg(code: u16, key: PublicKey) -> Option<SigAlg> {
+    let plain_rsa: bool = key is PublicKey.Rsa { form: RsaForm.Rsae, .. }
+    let curve: bool = key is PublicKey.P256 || key is PublicKey.P384
+    match code {
+        0x0401 => if plain_rsa { .Some(SigAlg.RsaPkcs1 { hash: HashAlg.Sha256 }) } else { .None }
+        0x0501 => if plain_rsa { .Some(SigAlg.RsaPkcs1 { hash: HashAlg.Sha384 }) } else { .None }
+        0x0601 => if plain_rsa { .Some(SigAlg.RsaPkcs1 { hash: HashAlg.Sha512 }) } else { .None }
+        0x0403 => if curve { .Some(SigAlg.Ecdsa { hash: HashAlg.Sha256 }) } else { .None }
+        0x0503 => if curve { .Some(SigAlg.Ecdsa { hash: HashAlg.Sha384 }) } else { .None }
+        _ => {
+            let .Some(scheme) = SigScheme.from_code(code) else { return .None }
+            if scheme.takes(key) { .Some(scheme.alg()) } else { .None }
+        }
+    }
+}
+/// The first of `offered` that a key of this kind signs with here.
+priv fn old_pick_code(kind: ServerKeyKind, src: [u8], offered: HsReader) -> Option<u16> fails { RuleBroken } {
+    let list: HsReader = offered
+    while list.at < list.end {
+        let code: u16 = hs_u16(mut list, src)?
+        let fits: bool = match kind {
+            ServerKeyKind.Ed25519 => code == 0x0807
+            ServerKeyKind.P256 => code == 0x0403
+            ServerKeyKind.P384 => code == 0x0503
+            ServerKeyKind.Rsa => code == 0x0804 || code == 0x0805 || code == 0x0806 || code == 0x0401 || code == 0x0501 || code == 0x0601
+        }
+        if fits { return .Some(code) }
+    }
+    .None
+}
+/// RSASSA-PKCS1-v1_5 (RFC 8017 §8.2.1), with the blinding and the check afterwards of `rsa_crt_sign`.
+priv fn old_rsa_sign(secret: [u8], hash: HashAlg, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+    if !rsa_secret_wellformed(secret) { fail BadSignature {} }
+    let k: u64 = rsa_secret_k(secret)
+    let info: [u8; 19] = rsa_digest_info(hash)
+    let digest: [u8; 64] = [0; 64]
+    hash_into(hash, msg, mut digest[0..hash.len()])
+    let em = std.bytes.Bytes.with_capacity(k)
+    em.push_byte(0)
+    em.push_byte(1)
+    for _ in 0..k - 3 - info.len - hash.len() { em.push_byte(0xff) }
+    em.push_byte(0)
+    em.push_bytes(info)
+    em.push_bytes(digest[0..hash.len()])
+    rsa_crt_sign(secret, em.view_of(), seed)?
+}
+/// Appends the code, the length and the signature (RFC 5246 §4.7).
+priv fn old_push_signed(kind: ServerKeyKind, secret: [u8], code: u16, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
+    push_be16(mut out, code)
+    let sig: u64 = hs_open_len(mut out, 2)
+    if code == 0x0401 || code == 0x0501 || code == 0x0601 {
+        if !(kind is ServerKeyKind.Rsa) { fail BadSignature {} }
+        let hash: HashAlg = if code == 0x0401 { HashAlg.Sha256 } else if code == 0x0501 { HashAlg.Sha384 } else { HashAlg.Sha512 }
+        out.push_bytes(old_rsa_sign(secret, hash, msg, seed)?.view_of())
+    } else {
+        let scheme: SigScheme = SigScheme.from_code(code) ?? fail BadSignature {}
+        sign_scheme_raw_into(kind, secret, scheme, msg, seed, mut out)?
+    }
+    hs_close_len(mut out, sig, 2)
+}
+/// Checks the code, the length and the signature at `r`, which end it.
+priv fn old_check_signed(src: [u8], mut r: HsReader, key: PublicKey, key_src: [u8], msg: [u8]) fails { RuleBroken } {
+    let code: u16 = hs_u16(mut r, src)?
+    let sig: HsReader = hs_vec(mut r, src, 2)?
+    hs_done(r)?
+    let alg: SigAlg = old_sig_alg(code, key) ?? fail RuleBroken { rule: Rule.BadSignatureScheme }
+    try { verify_signature(alg, key, key_src, msg, src[sig.at..sig.end])? } catch { BadSignature { .. } => fail RuleBroken { rule: Rule.BadCertificateVerify } }
+}
+
+// ---- messages of both sides
+
+/// Certificate (RFC 5246 §7.4.2): a list without the extensions of 1.3.
+priv fn old_push_chain(chain: Vec<Vec<u8>>, mut out: std.bytes.Bytes) {
+    out.push_byte(HS_CERTIFICATE)
+    let body: u64 = hs_open_len(mut out, 3)
+    let list: u64 = hs_open_len(mut out, 3)
+    for cert in chain {
+        let entry: u64 = hs_open_len(mut out, 3)
+        out.push_bytes(cert.view_of())
+        hs_close_len(mut out, entry, 3)
+    }
+    hs_close_len(mut out, list, 3)
+    hs_close_len(mut out, body, 3)
+}
+priv fn old_read_chain(msg: [u8]) -> Vec<std.bytes.Span> fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let list: HsReader = hs_vec(mut r, msg, 3)?
+    hs_done(r)?
+    let certs: Vec<std.bytes.Span> = []
+    while list.at < list.end {
+        if certs.len() >= HS_MAX_CERTS { fail RuleBroken { rule: Rule.ChainTooLarge } }
+        let cert: HsReader = hs_vec(mut list, msg, 3)?
+        if hs_left(cert) == 0 { fail RuleBroken { rule: Rule.Decode } }
+        certs.push(std.bytes.Span { off: cert.at.to_u32(), len: hs_left(cert).to_u32() })
+    }
+    certs
+}
+/// What the first alert after a failure says. TLS 1.2 has no alert for a missing certificate or extension.
+priv fn old_alert(error: Error) -> Option<Alert> {
+    if error.alert() is .Some(a) {
+        .Some(if a == Alert.CertificateRequired || a == Alert.MissingExtension { Alert.HandshakeFailure } else { a })
+    } else { .None }
+}
+/// Finds an extension in a list that `old_extensions` read. None when it is not there.
+priv fn old_extension(src: [u8], exts: HsReader, code: u16) -> Option<HsReader> fails { RuleBroken } {
+    let list: HsReader = exts
+    while list.at < list.end {
+        let ty: u16 = hs_u16(mut list, src)?
+        let body: HsReader = hs_vec(mut list, src, 2)?
+        if ty == code { return .Some(body) }
+    }
+    .None
+}
+/// Reads the extensions that end a hello, of which no type may come twice. A hello may have none at all.
+priv fn old_extensions(src: [u8], mut r: HsReader) -> HsReader fails { RuleBroken } {
+    if hs_left(r) == 0 { return r }
+    let exts: HsReader = hs_vec(mut r, src, 2)?
+    hs_done(r)?
+    let small: [u16; 32] = [0u16; 32]
+    let count: u64 = 0
+    let big: Vec<u8> = Vec.new<u8>()
+    let list: HsReader = exts
+    while list.at < list.end {
+        let ty: u16 = hs_u16(mut list, src)?
+        let _ = hs_vec(mut list, src, 2)?
+        hs_seen_record(mut small, mut count, mut big, ty)?
+    }
+    exts
+}
+/// Nothing but uncompressed points is written here, and whoever names formats must name that one (RFC 8422 §5.1.2).
+priv fn old_formats(src: [u8], exts: HsReader) fails { RuleBroken } {
+    let .Some(body) = old_extension(src, exts, OLD_POINT_FORMATS)? else { return }
+    let b: HsReader = body
+    let list: HsReader = hs_vec(mut b, src, 1)?
+    hs_done(b)?
+    for i in list.at..list.end { if src[i] == 0 { return } }
+    fail RuleBroken { rule: Rule.IllegalParameter }
+}
+priv fn old_empty(src: [u8], exts: HsReader, code: u16) -> bool fails { RuleBroken } {
+    let .Some(body) = old_extension(src, exts, code)? else { return false }
+    hs_done(body)?
+    true
+}
+/// renegotiation_info of a first handshake is empty (RFC 5746 §3.4).
+priv fn old_renegotiation(src: [u8], exts: HsReader) -> bool fails { RuleBroken } {
+    let .Some(body) = old_extension(src, exts, OLD_RENEGOTIATION)? else { return false }
+    if hs_left(body) != 1 || src[body.at] != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    true
+}
+/// Takes a record while nothing is protected: its handshake content goes to `inbox`. None: a change_cipher_spec.
+priv fn old_plain_record(kind: RecordKind, content: [u8], mut inbox: std.bytes.Bytes, at: Phase) -> bool fails { RuleBroken, Error } {
+    match kind {
+        RecordKind.Handshake => { inbox.push_bytes(content); true }
+        RecordKind.Alert => {
+            if inbox.len() != 0 { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            fail Error.Alert { code: hs_alert_code(content)?, at }
+        }
+        RecordKind.ApplicationData => fail RuleBroken { rule: Rule.UnexpectedMessage }
+        RecordKind.ChangeCipherSpec => false
+    }
+}
+/// The shared secret of an exchange, from the peer's share.
+priv fn old_shared(seed: [u8; 32], group: Group, role: ConnectionRole, share: [u8]) -> Secret32 fails { RuleBroken } {
+    let private: [u8; 32] = [0; 32]
+    hs_private_into(seed, group, role, mut private)
+    let shared = Secret32.from_array([0u8; 32])
+    try { hs_shared_into(mut private, group, share, mut shared)? } catch { err => { shared.wipe(); fail err } }
+    shared
+}
+
+// ---- which version it will be
+
+priv enum OldPeek { Partial, Other, Whole }
+/// The most records that a hello may be cut into. Every read looks at all of them again.
+priv const OLD_PIECES: u64 = 2048
+/// Copies the hello at the front of `rx` and leaves `rx` as it is. Other: something else is there.
+priv fn old_peek(rx: [u8], ty: u8, mut hello: std.bytes.Bytes) -> OldPeek fails { RuleBroken } {
+    let at: u64 = 0
+    for _ in 0..OLD_PIECES {
+        let Frame.Whole { kind, len } = record_frame(rx[at..rx.len])? else { return OldPeek.Partial }
+        if !(kind is RecordKind.Handshake) { return OldPeek.Other }
+        hello.push_bytes(rx[at + RECORD_HEADER_LEN..at + RECORD_HEADER_LEN + len])
+        at += RECORD_HEADER_LEN + len
+        if hello.byte(0) != ty { return OldPeek.Other }
+        if handshake_ready(hello.view_of())? is .Some(total) { hello.truncate(total); return OldPeek.Whole }
+    }
+    OldPeek.Other
+}
+
+/// What the bytes that came so far say about a connection to a server that also speaks TLS 1.2: true when it is
+/// to be `OlderServer`, false for `ServerHandshake`, None when not all of ClientHello is there. Whatever cannot be read
+/// goes to a state machine, which refuses it: to the one for 1.3 when `newest`, that is, when 1.3 is spoken.
+pub fn older_wanted(rx: [u8], newest: bool) -> Option<bool> {
+    try {
+        let hello = std.bytes.Bytes.new()
+        match old_peek(rx, HS_CLIENT_HELLO, mut hello)? {
+            OldPeek.Partial => { return .None }
+            OldPeek.Other => { return .Some(!newest) }
+            OldPeek.Whole => ()
+        }
+        let src: [u8] = hello.view_of()
+        let r: HsReader = hs_body(src)
+        let _ = hs_take(mut r, 34)?
+        let _ = hs_vec(mut r, src, 1)?
+        let _ = hs_vec(mut r, src, 2)?
+        let _ = hs_vec(mut r, src, 1)?
+        let exts: HsReader = old_extensions(src, mut r)?
+        if !newest { return .Some(true) }
+        let .Some(body) = old_extension(src, exts, hs_ext_code(HsExt.SupportedVersions))? else { return .Some(true) }
+        let list: HsReader = hs_read_codes(src, body, 1)?
+        while list.at < list.end { if hs_u16(mut list, src)? == HS_TLS13 { return .Some(false) } }
+        .Some(true)
+    } catch { RuleBroken { .. } => .Some(!newest) }
+}
+
+// ---- the server
+
+/// What a server takes of TLS 1.2. The identities, the groups and the anchors are those of its `TlsServer`.
+pub struct OlderRules {
+    /// In the server's order. Empty means `OLDER_SUITES`.
+    pub suites: Vec<OlderSuite> = []
+    /// The client's order counts, and `suites` only restricts.
+    pub client_order: bool = false
+    /// The server also speaks 1.3, and tells a client that offered less so that it can see when somebody
+    /// in between talked it down (RFC 8446 §4.1.3).
+    pub newest: bool = true
+}
+
+@derive(Eq, Copy)
+priv enum OldWait { Hello, Certificate, KeyExchange, CertificateVerify, ChangeCipher, Finished }
+priv fn OldWait.phase(w: OldWait) -> Phase {
+    match w {
+        OldWait.Hello => Phase.ClientHello
+        OldWait.Certificate => Phase.Certificate
+        OldWait.KeyExchange | OldWait.CertificateVerify => Phase.CertificateVerify
+        OldWait.ChangeCipher | OldWait.Finished => Phase.Finished
+    }
+}
+
+/// What both sides know of a handshake.
+priv struct OldTalk {
+    priv suite: OlderSuite
+    priv group: Group
+    priv client_random: [u8; 32]
+    priv server_random: [u8; 32]
+    priv extended: bool
+    priv master: [u8; 48]
+    /// Every handshake message so far.
+    priv seen: std.bytes.Bytes
+    /// Handshake content that is not yet a whole message.
+    priv inbox: std.bytes.Bytes
+    priv seed: [u8; 32]
+    priv leaf: Option<(Vec<u8>, PublicKey)>
+}
+priv fn old_talk(seed: [u8; 32]) -> OldTalk {
+    OldTalk { suite: OlderSuite.RsaAes128, group: Group.X25519, client_random: [0; 32], server_random: [0; 32], extended: false, master: [0; 48], seen: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), seed, leaf: .None }
+}
+priv fn old_wipe_talk(mut t: OldTalk) { zeroize_bytes(mut t.master); zeroize_bytes(mut t.seed) }
+priv fn OldTalk.half(t: OldTalk, of_client: bool) -> OldHalf { old_half(t.suite, t.master, t.client_random, t.server_random, of_client) }
+/// What the server signs of its key exchange (RFC 8422 §5.4).
+priv fn OldTalk.signed(t: OldTalk, params: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(t.client_random)
+    b.push_bytes(t.server_random)
+    b.push_bytes(params)
+    b
+}
+
+/// A server's side of a handshake in TLS 1.2. `step` and `abort` as for `ServerHandshake`.
+pub struct OlderServer {
+    priv cfg: std.sync.Shared<SharedServerConfig>
+    priv rules: OlderRules
+    priv auth: ClientAuth
+    priv now: std.time.Timestamp
+    priv wait: OldWait
+    priv talk: OldTalk
+    priv client: Option<ClientPeer>
+    priv resuming: Resuming = Resuming {}
+    priv plan: Option<PastPlan> = .None
+    /// The client has a use for a ticket, and gets it before this side's Finished.
+    priv ticket: bool = false
+    /// The client came back: this side's Finished went out first.
+    priv back: bool = false
+}
+pub enum OlderServerProgress {
+    NeedMore { hs: OlderServer }
+    Established { session: OlderSession, client: Option<ClientPeer> }
+}
+
+/// Starts waiting for the ClientHello that `older_wanted` read. The caller supplies 32 fresh cryptographic random bytes.
+pub fn TlsServer.older(s: TlsServer, rules: OlderRules, seed: [u8; 32], auth: ClientAuth, now: std.time.Timestamp) -> OlderServer {
+    OlderServer { cfg: std.sync.Shared.share<SharedServerConfig>(s.cfg), rules: OlderRules { suites: rules.suites.clone(), client_order: rules.client_order, newest: rules.newest }, auth, now, wait: OldWait.Hello, talk: old_talk(seed), client: .None }
+}
+/// `older` for a server whose clients may come back, as `TlsServer.handshake_resuming`.
+pub fn TlsServer.older_resuming(s: TlsServer, rules: OlderRules, seed: [u8; 32], auth: ClientAuth, now: std.time.Timestamp, move past: Option<Past>, lasting: u64) -> OlderServer {
+    let hs = s.older(rules, seed, auth, now)
+    hs.resuming = Resuming { past, lasting }
+    hs
+}
+pub fn OlderServer.abort(move hs: OlderServer) {
+    resuming_wipe(mut hs.resuming)
+    plan_wipe(mut hs.plan)
+    let OlderServer { cfg, talk, .. } = hs
+    old_wipe_talk(mut talk)
+    srv_release_config(move cfg)
+}
+
+/// What a ClientHello asks for that this server has.
+@derive(Copy)
+priv struct OldChoice { priv suite: OlderSuite, priv group: Group, priv code: u16, priv extended: bool, priv renegotiation: bool, priv formats: bool }
+
+priv fn old_choose(cfg: SharedServerConfig, rules: OlderRules, msg: [u8]) -> OldChoice fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let version: u16 = hs_u16(mut r, msg)?
+    let _random: u64 = hs_take(mut r, 32)?
+    let id: HsReader = hs_vec(mut r, msg, 1)?
+    if hs_left(id) > 32 { fail RuleBroken { rule: Rule.Decode } }
+    let suites: HsReader = hs_vec(mut r, msg, 2)?
+    if hs_left(suites) == 0 || hs_left(suites) % 2 != 0 { fail RuleBroken { rule: Rule.Decode } }
+    let methods: HsReader = hs_vec(mut r, msg, 1)?
+    if hs_left(methods) == 0 { fail RuleBroken { rule: Rule.Decode } }
+    let exts: HsReader = old_extensions(msg, mut r)?
+    // Whoever has the list of versions means that and nothing else (RFC 8446 §4.2.1).
+    let has: bool = version >= OLD_VERSION && version < 0x0400
+    if old_extension(msg, exts, hs_ext_code(HsExt.SupportedVersions))? is .Some(body) {
+        has = false
+        let list: HsReader = hs_read_codes(msg, body, 1)?
+        while list.at < list.end { if hs_u16(mut list, msg)? == OLD_VERSION { has = true } }
+    }
+    if !has { fail RuleBroken { rule: Rule.VersionDowngrade } }
+    let plain: bool = false
+    for i in methods.at..methods.end { if msg[i] == 0 { plain = true } }
+    if !plain { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let renegotiation: bool = old_renegotiation(msg, exts)?
+    let identity: u64 = cfg.fallback ?? 0
+    let kind: ServerKeyKind = cfg.identities[identity].key.kind
+    let ranked: Vec<OlderSuite> = if rules.suites.len() == 0 { std.slice.to_vec(OLDER_SUITES) } else { rules.suites.clone() }
+    let offered: Vec<OlderSuite> = []
+    while suites.at < suites.end {
+        let code: u16 = hs_u16(mut suites, msg)?
+        if code == OLD_RENEGOTIATION_SUITE { renegotiation = true }
+        // A client that tries again with less than it has must not be talked down (RFC 7507 §3).
+        if code == OLD_FALLBACK_SUITE && rules.newest { fail RuleBroken { rule: Rule.VersionDowngrade } }
+        if OlderSuite.from_code(code) is .Some(s) && s.is_rsa() == (kind is ServerKeyKind.Rsa) && ranked.contains(s) { offered.push(s) }
+    }
+    if offered.len() == 0 { fail RuleBroken { rule: Rule.NoCommonSuite } }
+    let suite: OlderSuite = offered[0]
+    if !rules.client_order { for s in ranked { if offered.contains(s) { suite = s; break } } }
+    let sigs: HsReader = old_extension(msg, exts, hs_ext_code(HsExt.SignatureAlgorithms))? ?? fail RuleBroken { rule: Rule.NoCommonSignature }
+    let code: u16 = old_pick_code(kind, msg, hs_read_codes(msg, sigs, 2)?)? ?? fail RuleBroken { rule: Rule.NoCommonSignature }
+    let named: Vec<u16> = []
+    if old_extension(msg, exts, hs_ext_code(HsExt.SupportedGroups))? is .Some(body) {
+        let list: HsReader = hs_read_codes(msg, body, 2)?
+        while list.at < list.end { named.push(hs_u16(mut list, msg)?) }
+    } else { named.push(Group.Secp256r1.code()) }
+    let group: Option<Group> = .None
+    for g in if cfg.groups.len() == 0 { std.slice.to_vec(GROUPS) } else { cfg.groups.clone() } { if group is .None && g != Group.Secp384r1 && named.contains(g.code()) { group = .Some(g) } }
+    old_formats(msg, exts)?
+    OldChoice {
+        suite, group: group ?? fail RuleBroken { rule: Rule.NoCommonGroup }, code, extended: old_empty(msg, exts, OLD_EXTENDED_MASTER)?, renegotiation,
+        formats: old_extension(msg, exts, OLD_POINT_FORMATS)? is .Some(_),
+    }
+}
+
+/// ServerHello to ServerHelloDone (RFC 5246 §7.3), in the clear.
+priv fn old_server_flight(mut hs: OlderServer, msg: [u8], mut tx: std.bytes.Bytes) fails { RuleBroken } {
+    let rules: OlderRules = OlderRules { suites: hs.rules.suites.clone(), client_order: hs.rules.client_order, newest: hs.rules.newest }
+    let chosen: Result<OldChoice, RuleBroken> = std.sync.Shared.with<SharedServerConfig, Result<OldChoice, RuleBroken>>(hs.cfg, |cfg: SharedServerConfig| -> Result<OldChoice, RuleBroken> {
+        try { Result<OldChoice, RuleBroken>.Ok { value: old_choose(cfg, rules, msg)? } } catch { err => Result<OldChoice, RuleBroken>.Err { error: err } }
+    })
+    let c: OldChoice = match chosen { .Ok(v) => v, .Err(e) => fail e }
+    hs.talk.suite = c.suite
+    hs.talk.group = c.group
+    hs.talk.extended = c.extended
+    hs.talk.client_random = array32(msg[6..38])
+    hs.talk.server_random = srv_random(hs.talk.seed)
+    if hs.rules.newest {
+        for i in 0..7u64 { hs.talk.server_random[24 + i] = HS_DOWNGRADE[i] }
+        hs.talk.server_random[31] = 1
+    }
+    let named: OldNamed = old_named(msg)?
+    let past = old_pick_past(hs, msg, c, named)?
+    // A session without extended_master_secret could be moved to another connection (RFC 7627 §6.1), so there is none.
+    let keeps: bool = past is .None && hs.resuming.lasting > 0 && c.extended
+    let id: [u8; 32] = seed_bytes(hs.talk.seed, "session id")
+    if keeps {
+        hs.plan = .Some(PastPlan { id, master: std.bytes.Bytes.new(), auth: hs.auth, shown: .None, born: hs.now.ns, lasting: hs.resuming.lasting })
+        hs.ticket = named.tickets
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_SERVER_HELLO)
+    let hello: u64 = hs_open_len(mut out, 3)
+    push_be16(mut out, OLD_VERSION)
+    out.push_bytes(hs.talk.server_random)
+    let session: u64 = hs_open_len(mut out, 1)
+    if past is .Some(_) { out.push_bytes(msg[named.id.at..named.id.end]) } else if keeps && !named.tickets { out.push_bytes(id) }
+    hs_close_len(mut out, session, 1)
+    push_be16(mut out, c.suite.code())
+    out.push_byte(0)
+    let exts: u64 = hs_open_len(mut out, 2)
+    if c.renegotiation { push_be16(mut out, OLD_RENEGOTIATION); push_be16(mut out, 1); out.push_byte(0) }
+    if c.extended { push_be16(mut out, OLD_EXTENDED_MASTER); push_be16(mut out, 0) }
+    if c.formats { push_be16(mut out, OLD_POINT_FORMATS); push_be16(mut out, 2); out.push_byte(1); out.push_byte(0) }
+    if hs.ticket { push_be16(mut out, OLD_TICKET); push_be16(mut out, 0) }
+    // Without any the length goes too, as RFC 5246 §7.4.1.4 has it.
+    if out.len() == exts { out.truncate(exts - 2) } else { hs_close_len(mut out, exts, 2) }
+    hs_close_len(mut out, hello, 3)
+    if past is .Some(peer) {
+        // The short handshake (RFC 5246 §7.3): new keys of the old secret, and this side's Finished comes first.
+        push_plain_record(RecordKind.Handshake, OLD_VERSION, out.view_of(), mut tx)
+        hs.talk.seen.push_bytes(msg)
+        hs.talk.seen.push_bytes(out.view_of())
+        if hs.resuming.past is .Some(p) { let _ = std.slice.copy_bytes(mut hs.talk.master, p.secret.view_of()) }
+        let write = hs.talk.half(false)
+        old_send_finished(hs.talk, mut write, false, mut tx)
+        write.wipe()
+        hs.talk.seen.push_bytes(old_finished(hs.talk.suite, hs.talk.master, false, hs.talk.seen.view_of()))
+        hs.client = peer
+        hs.back = true
+        hs.wait = OldWait.ChangeCipher
+        return
+    }
+    let private: [u8; 32] = [0; 32]
+    hs_private_into(hs.talk.seed, c.group, ConnectionRole.Server, mut private)
+    let share: [u8; 65] = [0; 65]
+    let share_len: u64 = hs_share_into(private, c.group, mut share)
+    zeroize_bytes(mut private)
+    let params = std.bytes.Bytes.new()
+    params.push_byte(3) // named_curve
+    push_be16(mut params, c.group.code())
+    params.push_byte(share_len.to_u8())
+    params.push_bytes(share[0..share_len])
+    let signed: std.bytes.Bytes = hs.talk.signed(params.view_of())
+    let asks: bool = hs.auth != ClientAuth.None
+    let seed: [u8; 32] = seed_bytes(hs.talk.seed, "older sign")
+    let ok: bool = std.sync.Shared.with<SharedServerConfig, bool>(hs.cfg, |cfg: SharedServerConfig| -> bool {
+        let i: u64 = cfg.fallback ?? 0
+        old_push_chain(cfg.identities[i].chain, mut out)
+        out.push_byte(OLD_SERVER_KEY_EXCHANGE)
+        let body: u64 = hs_open_len(mut out, 3)
+        out.push_bytes(params.view_of())
+        let done: bool = try { old_push_signed(cfg.identities[i].key.kind, cfg.identities[i].key.secret.view_of(), c.code, signed.view_of(), seed, mut out)?; true } catch { BadSignature { .. } => false }
+        if done { hs_close_len(mut out, body, 3) }
+        done
+    })
+    zeroize_bytes(mut seed)
+    if !ok { fail RuleBroken { rule: Rule.InternalError } }
+    if asks {
+        out.push_byte(HS_CERTIFICATE_REQUEST)
+        let body: u64 = hs_open_len(mut out, 3)
+        out.push_bytes([2u8, 1, 64]) // rsa_sign and ecdsa_sign
+        let schemes: u64 = hs_open_len(mut out, 2)
+        for s in SIG_SCHEMES { push_be16(mut out, s.code()) }
+        for code in SIG_CERT_ONLY { push_be16(mut out, code) }
+        hs_close_len(mut out, schemes, 2)
+        push_be16(mut out, 0) // any authority
+        hs_close_len(mut out, body, 3)
+    }
+    out.push_bytes([OLD_SERVER_HELLO_DONE, 0, 0, 0])
+    push_plain_record(RecordKind.Handshake, OLD_VERSION, out.view_of(), mut tx)
+    hs.talk.seen.push_bytes(msg)
+    hs.talk.seen.push_bytes(out.view_of())
+    hs.wait = if asks { OldWait.Certificate } else { OldWait.KeyExchange }
+}
+
+/// The client's certificate, judged as in 1.3. None at all is refused when the server insists.
+priv fn old_client_certificate(mut hs: OlderServer, msg: [u8]) fails { RuleBroken, CertRejected } {
+    let certs: Vec<std.bytes.Span> = old_read_chain(msg)?
+    if certs.len() == 0 {
+        if hs.auth != ClientAuth.Optional { fail RuleBroken { rule: Rule.CertificateRequired } }
+        return
+    }
+    let now: std.time.Timestamp = hs.now
+    let judged: Result<Verified, CertRejected> = std.sync.Shared.with<SharedServerConfig, Result<Verified, CertRejected>>(hs.cfg, |cfg: SharedServerConfig| -> Result<Verified, CertRejected> {
+        try {
+            let .Some(roots) = cfg.client_roots else { fail CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
+            Result<Verified, CertRejected>.Ok { value: verify_peer_chain(roots, msg, certs, Purpose.Client, now)? }
+        } catch { err => Result<Verified, CertRejected>.Err { error: err } }
+    })
+    let verified: Verified = match judged { .Ok(v) => v, .Err(error) => fail error }
+    let der: [u8] = span_bytes(msg, certs[0])
+    plan_shown(mut hs.plan, msg, certs)
+    hs.talk.leaf = .Some(hs_copy_leaf_key(der, verified.leaf.key)?)
+    hs.client = .Some(ClientPeer { common_name: cert_common_name(verified.leaf, der), leaf: std.slice.to_vec(der), not_after: verified.leaf.not_after })
+}
+
+priv fn old_server_message(mut hs: OlderServer, msg: [u8], mut tx: std.bytes.Bytes) fails { RuleBroken, CertRejected } {
+    match hs.wait {
+        OldWait.Hello => { old_server_flight(mut hs, msg, mut tx)?; return }
+        OldWait.Certificate => { old_client_certificate(mut hs, msg)?; hs.wait = OldWait.KeyExchange }
+        OldWait.KeyExchange => {
+            let r: HsReader = hs_body(msg)
+            let point: HsReader = hs_vec(mut r, msg, 1)?
+            hs_done(r)?
+            let shared = old_shared(hs.talk.seed, hs.talk.group, ConnectionRole.Server, msg[point.at..point.end])?
+            hs.talk.seen.push_bytes(msg)
+            old_master(hs.talk.suite, shared, hs.talk.extended, hs.talk.seen.view_of(), hs.talk.client_random, hs.talk.server_random, mut hs.talk.master)
+            shared.wipe()
+            hs.wait = if hs.talk.leaf is .Some(_) { OldWait.CertificateVerify } else { OldWait.ChangeCipher }
+            return
+        }
+        OldWait.CertificateVerify => {
+            // A certificate counts for nothing until its key signed this very exchange.
+            let .Some((src, key)) = std.mem.replace<Option<(Vec<u8>, PublicKey)>>(mut hs.talk.leaf, Option.None) else { fail RuleBroken { rule: Rule.InternalError } }
+            let r: HsReader = hs_body(msg)
+            old_check_signed(msg, mut r, key, src.view_of(), hs.talk.seen.view_of())?
+            hs.wait = OldWait.ChangeCipher
+        }
+        _ => fail RuleBroken { rule: Rule.UnexpectedMessage }
+    }
+    hs.talk.seen.push_bytes(msg)
+}
+priv fn old_server_wants(w: OldWait) -> Option<u8> {
+    match w {
+        OldWait.Hello => .Some(HS_CLIENT_HELLO)
+        OldWait.Certificate => .Some(HS_CERTIFICATE)
+        OldWait.KeyExchange => .Some(OLD_CLIENT_KEY_EXCHANGE)
+        OldWait.CertificateVerify => .Some(HS_CERTIFICATE_VERIFY)
+        _ => .None
+    }
+}
+
+/// Opens the one record that is the peer's Finished and compares it (RFC 5246 §7.4.9).
+priv fn old_peer_finished(mut t: OldTalk, mut read: OldHalf, of_client: bool, record: [u8]) fails { RuleBroken, Error } {
+    let plain = std.bytes.Bytes.new()
+    match read.open(record, mut plain)? {
+        RecordKind.Handshake => ()
+        RecordKind.Alert => fail Error.Alert { code: hs_alert_code(plain.view_of())?, at: Phase.Finished }
+        _ => fail RuleBroken { rule: Rule.UnexpectedMessage }
+    }
+    if plain.byte(0) != HS_FINISHED { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+    let want: [u8; 16] = old_finished(t.suite, t.master, of_client, t.seen.view_of())
+    if plain.len() != 16 { fail RuleBroken { rule: Rule.Decode } }
+    if !std.crypto.ct_eq(want, plain.view_of()) { fail RuleBroken { rule: Rule.BadFinished } }
+    t.seen.push_bytes(want)
+}
+
+/// Takes the records in `rx` as far as they go. True when the handshake is done but for this side's answer.
+priv fn old_server_records(mut hs: OlderServer, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut keys: Vec<OldHalf>) -> bool fails { RuleBroken, CertRejected, Error } {
+    let at: u64 = 0
+    defer { if at > 0u64 { rx.consume(at) } }
+    loop {
+        let rest: [u8] = rx.view_of()[at..rx.len()]
+        let Frame.Whole { kind, len } = record_frame(rest)? else { return false }
+        let total: u64 = RECORD_HEADER_LEN + len
+        if hs.wait != OldWait.Hello && be16(rest, 1) != OLD_VERSION { fail RuleBroken { rule: Rule.BadRecord } }
+        if hs.wait == OldWait.Finished {
+            let half = hs.talk.half(true)
+            keys.push_linear(move half)
+            old_peer_finished(mut hs.talk, mut keys[0], true, rest[0..total])?
+            at += total
+            return true
+        }
+        let content: [u8] = rest[RECORD_HEADER_LEN..total]
+        if !old_plain_record(kind, content, mut hs.talk.inbox, hs.wait.phase())? {
+            // The keys change only when the master secret is there and the client proved its certificate. Sooner, it is an attack (CVE-2014-0224).
+            if hs.wait != OldWait.ChangeCipher || hs.talk.inbox.len() != 0 || len != 1 || content[0] != 1 { fail RuleBroken { rule: Rule.BadChangeCipherSpec } }
+            hs.wait = OldWait.Finished
+        }
+        at += total
+        while hs.talk.inbox.len() > 0 {
+            let .Some(wanted) = old_server_wants(hs.wait) else { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            if hs.talk.inbox.byte(0) != wanted { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            let .Some(size) = handshake_ready(hs.talk.inbox.view_of())? else { break }
+            // Nothing can follow a hello before it is answered.
+            if hs.wait == OldWait.Hello && size != hs.talk.inbox.len() { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            let inbox = std.mem.replace<std.bytes.Bytes>(mut hs.talk.inbox, std.bytes.Bytes.new())
+            old_server_message(mut hs, inbox.view_of()[0..size], mut tx)?
+            inbox.consume(size)
+            hs.talk.inbox = move inbox
+        }
+    }
+}
+
+/// Goes on as far as `rx` allows. After every call, also a failed one, send what is in `tx`.
+pub fn OlderServer.step(move hs: OlderServer, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> OlderServerProgress fails { Error } {
+    let keys: Vec<OldHalf> = Vec.new_linear<OldHalf>()
+    let done: Result<bool, Error> = try { Result<bool, Error>.Ok { value: old_server_records(mut hs, mut rx, mut tx, mut keys)? } } catch {
+        RuleBroken { rule } => Result<bool, Error>.Err { error: Error.Protocol { rule, at: hs.wait.phase() } }
+        CertRejected { fault, depth } => Result<bool, Error>.Err { error: Error.Cert { fault, depth } }
+        err => Result<bool, Error>.Err { error: err }
+    }
+    match done {
+        .Ok(finished) => {
+            if !finished { keys.drain_with(|move k: OldHalf| { k.wipe() }); return OlderServerProgress.NeedMore { hs } }
+        }
+        .Err(error) => {
+            keys.drain_with(|move k: OldHalf| { k.wipe() })
+            if old_alert(error) is .Some(alert) { push_plain_record(RecordKind.Alert, OLD_VERSION, [HS_ALERT_FATAL, alert.code()], mut tx) }
+            hs.abort()
+            fail error
+        }
+    }
+    let write = hs.talk.half(false)
+    let past: Option<Past> = .None
+    if hs.plan is .Some(plan) {
+        let left: u64 = past_left(plan.born, plan.lasting, hs.now)
+        if hs.ticket {
+            let msg = std.bytes.Bytes.new()
+            old_push_ticket(plan.id, left, mut msg)
+            push_plain_record(RecordKind.Handshake, OLD_VERSION, msg.view_of(), mut tx)
+            hs.talk.seen.push_bytes(msg.view_of())
+        }
+        let secret = std.bytes.Bytes.with_capacity(48)
+        secret.push_bytes(hs.talk.master)
+        past = .Some(Past { id: plan.id, kind: PastKind.Older { suite: hs.talk.suite }, secret, auth: plan.auth, shown: if plan.shown is .Some(s) { .Some(shown_copy(s)) } else { .None }, born: plan.born, lasting: plan.lasting })
+    }
+    if hs.back { write.seq = 1 } else { old_send_finished(hs.talk, mut write, false, mut tx) }
+    let session = old_established(hs.talk, move keys, move write)
+    session.past = past
+    let client: Option<ClientPeer> = std.mem.replace<Option<ClientPeer>>(mut hs.client, Option.None)
+    hs.abort()
+    OlderServerProgress.Established { session, client }
+}
+
+/// This side's change_cipher_spec and Finished.
+priv fn old_send_finished(t: OldTalk, mut write: OldHalf, of_client: bool, mut tx: std.bytes.Bytes) {
+    push_dummy_ccs(mut tx)
+    write.seal(RecordKind.Handshake, old_finished(t.suite, t.master, of_client, t.seen.view_of()), mut tx)
+}
+priv fn old_established(t: OldTalk, move keys: Vec<OldHalf>, move write: OldHalf) -> OlderSession {
+    let read: OldHalf = try { keys.pop_linear()? } catch { NotFound {} => t.half(true) }
+    keys.drain_with(|move k: OldHalf| { k.wipe() })
+    OlderSession { guard: SessionGuard { live: 1 }, read, write, peer_closed: false, dead: false, idle: 0, role: ConnectionRole.Server }
+}
+
+// ---- the client
+
+@derive(Eq, Copy)
+priv enum OldAwait { Hello, Certificate, KeyExchange, RequestOrDone, Done, ChangeCipher, Finished }
+priv fn OldAwait.phase(w: OldAwait) -> Phase {
+    match w {
+        OldAwait.Hello => Phase.ServerHello
+        OldAwait.Certificate => Phase.Certificate
+        OldAwait.KeyExchange | OldAwait.RequestOrDone | OldAwait.Done => Phase.CertificateVerify
+        OldAwait.ChangeCipher | OldAwait.Finished => Phase.Finished
+    }
+}
+priv fn OldAwait.takes(w: OldAwait, ty: u8) -> bool {
+    match w {
+        OldAwait.Hello => ty == HS_SERVER_HELLO
+        OldAwait.Certificate => ty == HS_CERTIFICATE
+        OldAwait.KeyExchange => ty == OLD_SERVER_KEY_EXCHANGE
+        OldAwait.RequestOrDone => ty == HS_CERTIFICATE_REQUEST || ty == OLD_SERVER_HELLO_DONE
+        OldAwait.Done => ty == OLD_SERVER_HELLO_DONE
+        OldAwait.ChangeCipher | OldAwait.Finished => false
+    }
+}
+
+/// A client's side of a handshake in TLS 1.2, whose ClientHello is out. It comes from `TlsHandshake.step_any`.
+pub struct OlderClient {
+    priv cfg: ClientConfig
+    priv own: Option<HsOwn>
+    priv now: std.time.Timestamp
+    priv wait: OldAwait
+    priv talk: OldTalk
+    /// legacy_session_id as it was sent, or nothing.
+    priv id: Vec<u8>
+    /// The server's part of the key exchange.
+    priv share: Vec<u8>
+    /// The server asked for a certificate, and `code` is what `own` signs with when it fits.
+    priv asked: bool
+    priv code: Option<u16>
+    priv read: Vec<OldHalf>
+    priv write: Vec<OldHalf>
+}
+pub enum OlderClientProgress {
+    NeedMore { hs: OlderClient }
+    /// The server's certificate path verified, and its key signed the exchange.
+    Established { session: OlderSession }
+}
+/// `Progress`, or a server that chose TLS 1.2: go on with `OlderClient.step` on the same `rx`.
+pub enum AnyProgress {
+    NeedMore { hs: TlsHandshake }
+    Established { session: Session, peer: PeerInfo }
+    Older { hs: OlderClient }
+}
+
+/// What a ClientHello says to servers without 1.3.
+priv fn old_push_extensions(mut out: std.bytes.Bytes) {
+    push_be16(mut out, OLD_EXTENDED_MASTER)
+    push_be16(mut out, 0)
+    push_be16(mut out, OLD_RENEGOTIATION)
+    push_be16(mut out, 1)
+    out.push_byte(0)
+    push_be16(mut out, OLD_POINT_FORMATS)
+    push_be16(mut out, 2)
+    out.push_byte(1)
+    out.push_byte(0)
+}
+priv fn old_client(move sent: HelloSent) -> OlderClient {
+    let HelloSent { plan, transcript, .. } = sent
+    let HelloPlan { cfg, seed, now, own } = plan
+    let talk: OldTalk = old_talk(seed)
+    talk.client_random = array32(transcript.view_of()[6..38])
+    let id: Vec<u8> = std.slice.to_vec(transcript.view_of()[39..39 + transcript.byte(38).to_u64()])
+    talk.seen.push_bytes(transcript.view_of())
+    zeroize_bytes(mut seed)
+    OlderClient { cfg, own, now, wait: OldAwait.Hello, talk, id, share: Vec.new<u8>(), asked: false, code: .None, read: Vec.new_linear<OldHalf>(), write: Vec.new_linear<OldHalf>() }
+}
+pub fn OlderClient.abort(move hs: OlderClient) {
+    let OlderClient { own, talk, read, write, .. } = hs
+    hs_wipe_own(mut own)
+    old_wipe_talk(mut talk)
+    read.drain_with(|move k: OldHalf| { k.wipe() })
+    write.drain_with(|move k: OldHalf| { k.wipe() })
+}
+
+/// Whether the ServerHello in `rx` is one of TLS 1.2, which has no supported_versions (RFC 8446 §4.1.3). None: not all of it came.
+priv fn old_chosen(rx: [u8]) -> Option<bool> {
+    try {
+        let hello = std.bytes.Bytes.new()
+        match old_peek(rx, HS_SERVER_HELLO, mut hello)? {
+            OldPeek.Partial => { return .None }
+            OldPeek.Other => { return .Some(false) }
+            OldPeek.Whole => ()
+        }
+        let src: [u8] = hello.view_of()
+        let r: HsReader = hs_body(src)
+        let random: u64 = hs_take(mut r, 34)? + 2
+        let _ = hs_vec(mut r, src, 1)?
+        let _ = hs_take(mut r, 3)?
+        let exts: HsReader = old_extensions(src, mut r)?
+        // The sentinel says that the server has 1.3 too, and so that somebody changed the offer: the other machine refuses it.
+        .Some(old_extension(src, exts, hs_ext_code(HsExt.SupportedVersions))? is .None && !hs_downgraded(src, random))
+    } catch { RuleBroken { .. } => .Some(false) }
+}
+
+/// `TlsHandshake.step` for a client whose `ClientConfig.older` offers TLS 1.2 too.
+pub fn TlsHandshake.step_any(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> AnyProgress fails { Error } {
+    let TlsHandshake { state } = hs
+    let on: HandshakeState = match move state {
+        HandshakeState.Start { plan } => HandshakeState.WaitServerHello { sent: hs_start(move plan, mut tx)? }
+        other => other
+    }
+    let next: HandshakeState = match move on {
+        HandshakeState.WaitServerHello { sent } => {
+            if !sent.plan.cfg.newest { return AnyProgress.Older { hs: old_client(move sent) } }
+            if sent.plan.cfg.older.len() > 0 && sent.retry is .None && sent.inbox.len() == 0 {
+                match old_chosen(rx.view_of()) {
+                    .None => { return AnyProgress.NeedMore { hs: TlsHandshake { state: HandshakeState.WaitServerHello { sent } } } }
+                    .Some(older) => { if older { return AnyProgress.Older { hs: old_client(move sent) } } }
+                }
+            }
+            HandshakeState.WaitServerHello { sent }
+        }
+        other => other
+    }
+    match hs_step(TlsHandshake { state: move next }, mut rx, mut tx)? {
+        Progress.NeedMore { hs: more } => AnyProgress.NeedMore { hs: move more }
+        Progress.Established { session, peer } => AnyProgress.Established { session: move session, peer }
+    }
+}
+
+priv fn old_client_hello_back(mut hs: OlderClient, msg: [u8]) fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    if hs_u16(mut r, msg)? != OLD_VERSION { fail RuleBroken { rule: Rule.VersionDowngrade } }
+    let random: u64 = hs_take(mut r, 32)?
+    let id: HsReader = hs_vec(mut r, msg, 1)?
+    if hs_left(id) > 32 { fail RuleBroken { rule: Rule.Decode } }
+    let code: u16 = hs_u16(mut r, msg)?
+    let compression: u8 = hs_u8(mut r, msg)?
+    let exts: HsReader = old_extensions(msg, mut r)?
+    // The id was made up, so no server can have a session of that name.
+    if hs.id.len() > 0 && msg[id.at..id.end].eq(hs.id.view_of()) { fail RuleBroken { rule: Rule.IllegalParameter } }
+    // A server with 1.3 marks what it sends to a client without; one that marks 1.1 or less must not be here at all.
+    if hs_downgraded(msg, random) && (hs.cfg.newest || msg[random + 31] == 0) { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let suite: OlderSuite = OlderSuite.from_code(code) ?? fail RuleBroken { rule: Rule.IllegalParameter }
+    if !hs.cfg.older.contains(suite) || compression != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let list: HsReader = exts
+    while list.at < list.end {
+        let ty: u16 = hs_u16(mut list, msg)?
+        let body: HsReader = hs_vec(mut list, msg, 2)?
+        let named: bool = ty == hs_ext_code(HsExt.ServerName) && hs.cfg.server_name is ServerName.Dns
+        if named { hs_done(body)? }
+        if !named && ty != OLD_EXTENDED_MASTER && ty != OLD_POINT_FORMATS && ty != OLD_RENEGOTIATION { fail RuleBroken { rule: Rule.UnsupportedExtension } }
+    }
+    // A server that does not know the attack on renegotiation cannot be told from one under it (RFC 5746 §4.1).
+    if !old_renegotiation(msg, exts)? { fail RuleBroken { rule: Rule.MissingExtension } }
+    old_formats(msg, exts)?
+    hs.talk.extended = old_empty(msg, exts, OLD_EXTENDED_MASTER)?
+    hs.talk.suite = suite
+    hs.talk.server_random = array32(msg[random..random + 32])
+}
+
+/// The server's certificate, judged as in 1.3 (`hs_verify_certificate`).
+priv fn old_server_certificate(mut hs: OlderClient, msg: [u8]) fails { RuleBroken, CertRejected } {
+    let certs: Vec<std.bytes.Span> = old_read_chain(msg)?
+    if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
+    let der: [u8] = span_bytes(msg, certs[0])
+    let listed: bool = hs.cfg.names.len() > 0
+    let verified: Verified = if listed || !hs.cfg.check_name {
+        verify_peer_chain(hs.cfg.roots, msg, certs, Purpose.Server, hs.now)?
+    } else {
+        verify_server_chain(hs.cfg.roots, msg, certs, hs.cfg.server_name, hs.now)?
+    }
+    if listed && !cert_has_name(verified.leaf, der, hs.cfg.names) { fail CertRejected { fault: CertError.NameMismatch, depth: 0 } }
+    if hs.talk.suite.is_rsa() != (verified.leaf.key is PublicKey.Rsa) { fail RuleBroken { rule: Rule.IllegalParameter } }
+    hs.talk.leaf = .Some(hs_copy_leaf_key(der, verified.leaf.key)?)
+}
+
+/// ServerKeyExchange (RFC 8422 §5.4): the server's share, signed with the key of its certificate.
+priv fn old_server_share(mut hs: OlderClient, msg: [u8]) -> Vec<u8> fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let from: u64 = r.at
+    if hs_u8(mut r, msg)? != 3 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let group: Group = Group.from_code(hs_u16(mut r, msg)?) ?? fail RuleBroken { rule: Rule.IllegalParameter }
+    if !hs_groups(hs.cfg).contains(group) || group == Group.Secp384r1 { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let point: HsReader = hs_vec(mut r, msg, 1)?
+    let .Some((src, key)) = std.mem.replace<Option<(Vec<u8>, PublicKey)>>(mut hs.talk.leaf, Option.None) else { fail RuleBroken { rule: Rule.InternalError } }
+    let signed: std.bytes.Bytes = hs.talk.signed(msg[from..r.at])
+    old_check_signed(msg, mut r, key, src.view_of(), signed.view_of())?
+    hs.talk.group = group
+    std.slice.to_vec(msg[point.at..point.end])
+}
+
+/// CertificateRequest (RFC 5246 §7.4.4). Without a certificate that the server can check, none is shown.
+priv fn old_server_asks(mut hs: OlderClient, msg: [u8]) fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let kinds: HsReader = hs_vec(mut r, msg, 1)?
+    let codes: HsReader = hs_vec(mut r, msg, 2)?
+    let _authorities: HsReader = hs_vec(mut r, msg, 2)?
+    hs_done(r)?
+    if hs_left(codes) == 0 || hs_left(codes) % 2 != 0 { fail RuleBroken { rule: Rule.Decode } }
+    hs.asked = true
+    if hs.own is .Some(o) {
+        let want: u8 = if o.kind is ServerKeyKind.Rsa { 1 } else { 64 }
+        let known: bool = false
+        for i in kinds.at..kinds.end { if msg[i] == want { known = true } }
+        if known { hs.code = old_pick_code(o.kind, msg, codes)? }
+    }
+}
+
+/// Everything from the client's certificate to its Finished.
+priv fn old_client_flight(mut hs: OlderClient, mut tx: std.bytes.Bytes) fails { RuleBroken } {
+    let out = std.bytes.Bytes.new()
+    if hs.asked {
+        let none: Vec<Vec<u8>> = []
+        let chain: Vec<Vec<u8>> = if hs.own is .Some(o) && hs.code is .Some(_) { o.chain.clone() } else { none }
+        old_push_chain(chain, mut out)
+    }
+    let private: [u8; 32] = [0; 32]
+    hs_private_into(hs.talk.seed, hs.talk.group, ConnectionRole.Client, mut private)
+    let own: [u8; 65] = [0; 65]
+    let own_len: u64 = hs_share_into(private, hs.talk.group, mut own)
+    zeroize_bytes(mut private)
+    let shared = old_shared(hs.talk.seed, hs.talk.group, ConnectionRole.Client, hs.share.view_of())?
+    out.push_byte(OLD_CLIENT_KEY_EXCHANGE)
+    let body: u64 = hs_open_len(mut out, 3)
+    out.push_byte(own_len.to_u8())
+    out.push_bytes(own[0..own_len])
+    hs_close_len(mut out, body, 3)
+    hs.talk.seen.push_bytes(out.view_of())
+    old_master(hs.talk.suite, shared, hs.talk.extended, hs.talk.seen.view_of(), hs.talk.client_random, hs.talk.server_random, mut hs.talk.master)
+    shared.wipe()
+    if hs.asked && hs.code is .Some(code) && hs.own is .Some(o) {
+        let mark: u64 = out.len()
+        let seed: [u8; 32] = seed_bytes(hs.talk.seed, "older sign")
+        out.push_byte(HS_CERTIFICATE_VERIFY)
+        let len: u64 = hs_open_len(mut out, 3)
+        let ok: bool = try { old_push_signed(o.kind, o.secret.view_of(), code, hs.talk.seen.view_of(), seed, mut out)?; true } catch { BadSignature { .. } => false }
+        zeroize_bytes(mut seed)
+        if !ok { fail RuleBroken { rule: Rule.InternalError } }
+        hs_close_len(mut out, len, 3)
+        hs.talk.seen.push_bytes(out.view_of()[mark..out.len()])
+    }
+    push_plain_record(RecordKind.Handshake, OLD_VERSION, out.view_of(), mut tx)
+    let write = hs.talk.half(true)
+    old_send_finished(hs.talk, mut write, true, mut tx)
+    hs.talk.seen.push_bytes(old_finished(hs.talk.suite, hs.talk.master, true, hs.talk.seen.view_of()))
+    hs.write.push_linear(move write)
+}
+
+priv fn old_client_message(mut hs: OlderClient, msg: [u8]) fails { RuleBroken, CertRejected } {
+    match hs.wait {
+        OldAwait.Hello => { old_client_hello_back(mut hs, msg)?; hs.wait = OldAwait.Certificate }
+        OldAwait.Certificate => { old_server_certificate(mut hs, msg)?; hs.wait = OldAwait.KeyExchange }
+        OldAwait.KeyExchange => { hs.share = old_server_share(mut hs, msg)?; hs.wait = OldAwait.RequestOrDone }
+        _ => {
+            if msg[0] == HS_CERTIFICATE_REQUEST { old_server_asks(mut hs, msg)?; hs.wait = OldAwait.Done } else { hs_done(hs_body(msg))?; hs.wait = OldAwait.ChangeCipher }
+        }
+    }
+    hs.talk.seen.push_bytes(msg)
+}
+
+/// As `old_server_records`, for the client.
+priv fn old_client_records(mut hs: OlderClient, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { RuleBroken, CertRejected, Error } {
+    let at: u64 = 0
+    defer { if at > 0u64 { rx.consume(at) } }
+    loop {
+        let rest: [u8] = rx.view_of()[at..rx.len()]
+        let Frame.Whole { kind, len } = record_frame(rest)? else { return false }
+        let total: u64 = RECORD_HEADER_LEN + len
+        if hs.wait != OldAwait.Hello && be16(rest, 1) != OLD_VERSION { fail RuleBroken { rule: Rule.BadRecord } }
+        if hs.wait == OldAwait.Finished {
+            old_peer_finished(mut hs.talk, mut hs.read[0], false, rest[0..total])?
+            at += total
+            return true
+        }
+        let content: [u8] = rest[RECORD_HEADER_LEN..total]
+        if !old_plain_record(kind, content, mut hs.talk.inbox, hs.wait.phase())? {
+            if hs.wait != OldAwait.ChangeCipher || hs.talk.inbox.len() != 0 || len != 1 || content[0] != 1 { fail RuleBroken { rule: Rule.BadChangeCipherSpec } }
+            let half = hs.talk.half(false)
+            hs.read.push_linear(move half)
+            hs.wait = OldAwait.Finished
+        }
+        at += total
+        while hs.talk.inbox.len() > 0 {
+            if !hs.wait.takes(hs.talk.inbox.byte(0)) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+            let .Some(size) = handshake_ready(hs.talk.inbox.view_of())? else { break }
+            let inbox = std.mem.replace<std.bytes.Bytes>(mut hs.talk.inbox, std.bytes.Bytes.new())
+            old_client_message(mut hs, inbox.view_of()[0..size])?
+            inbox.consume(size)
+            hs.talk.inbox = move inbox
+            if hs.wait == OldAwait.ChangeCipher {
+                // The server waits now: nothing of its own can follow.
+                if hs.talk.inbox.len() != 0 { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                old_client_flight(mut hs, mut tx)?
+            }
+        }
+    }
+}
+
+/// Goes on as far as `rx` allows. After every call, also a failed one, send what is in `tx`.
+pub fn OlderClient.step(move hs: OlderClient, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> OlderClientProgress fails { Error } {
+    let done: Result<bool, Error> = try { Result<bool, Error>.Ok { value: old_client_records(mut hs, mut rx, mut tx)? } } catch {
+        RuleBroken { rule } => Result<bool, Error>.Err { error: Error.Protocol { rule, at: hs.wait.phase() } }
+        CertRejected { fault, depth } => Result<bool, Error>.Err { error: Error.Cert { fault, depth } }
+        err => Result<bool, Error>.Err { error: err }
+    }
+    match done {
+        .Ok(finished) => { if !finished { return OlderClientProgress.NeedMore { hs } } }
+        .Err(error) => {
+            if old_alert(error) is .Some(alert) {
+                // The keys of this side changed already when its Finished went out.
+                let content: [u8; 2] = [HS_ALERT_FATAL, alert.code()]
+                if hs.write.len_linear() > 0 { hs.write[0].seal(RecordKind.Alert, content, mut tx) } else { push_plain_record(RecordKind.Alert, OLD_VERSION, content, mut tx) }
+            }
+            hs.abort()
+            fail error
+        }
+    }
+    // Only a Finished that was opened with one of them and sealed with the other leads here.
+    let read: OldHalf = try { hs.read.pop_linear()? } catch { NotFound {} => hs.talk.half(false) }
+    let write: OldHalf = try { hs.write.pop_linear()? } catch { NotFound {} => hs.talk.half(true) }
+    hs.abort()
+    OlderClientProgress.Established { session: OlderSession { guard: SessionGuard { live: 1 }, read, write, peer_closed: false, dead: false, idle: 0, role: ConnectionRole.Client } }
+}

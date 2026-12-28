@@ -1,0 +1,141 @@
+namespace bcache;
+
+/// What is worth knowing about the memory, in words.
+priv fn memory_diagnosis(s: State) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let peak = if s.k.used > s.f.peak { s.k.used } else { s.f.peak }
+    let real = std.perf.rss_bytes() ?? 0
+    if s.k.used < 5242880 {
+        b.push_str("The data takes less than 5 MB, too little to judge how memory is used.\n")
+        return b
+    }
+    if peak / 3 > s.k.used / 2 { b.push_str("The data once took more than one and a half times as much memory as now. The process may keep what it no longer needs until it restarts.\n") }
+    if real / 7 > s.k.used / 5 { b.push_str("The process takes more than 1.4 times the memory that the data needs. Memory freed by deleted keys, and buffers for clients, followers and the log, are the usual reasons.\n") }
+    if s.k.limit != NONE && s.k.used > s.k.limit - s.k.limit / 10 { b.push_str("The data takes more than 90% of maxmemory.\n") }
+    if s.l.known.len() > 1000 { b.push_str("More than 1,000 scripts are loaded. Scripts that differ only in the values they name should take those as arguments.\n") }
+    if b.len() == 0 { b.push_str("Nothing about the memory stands out.\n") }
+    b
+}
+
+/// Count the memory occupied by blessings and their data.
+priv fn blessed_cost(t: Table) -> u64 {
+    let n = 0u64
+    for x in t.rows { n = n + BLESSING_COST + spot_bytes(x.spot) }
+    n
+}
+
+/// MEMORY STATS, without what this server does not measure. LIMITS names that.
+priv fn memory_stats(s: State, mut out: std.bytes.Bytes) needs { Lua, Outside } {
+    let used = s.k.used
+    let peak = if used > s.f.peak { used } else { s.f.peak }
+    let real = std.perf.rss_bytes() ?? 0
+    let scripts = (if s.l.lua < 0 { 0u64 } else { Lua.memory(s.l.lua) }) + (if s.l.library < 0 { 0 } else { Lua.memory(s.l.library) })
+    let texts = script_texts(s)
+    let keys = all_rows(s.k)
+    let aside = overhead(s.k)
+    let held = std.Vec.new<u64>()
+    let places = 0u64
+    let moving = 0u64
+    for i in 0..shelves(s.k) {
+        if rows_in(s.k, i) > 0 { held.push(i) }
+        let t = if i == s.k.db { s.k.cache } else { s.k.others[i].cache }
+        places += finding_places(t)
+        if old_places(t) > 0 { moving += 1 }
+    }
+    let p = s.client.proto
+    let counts = [("peak.allocated", peak), ("total.allocated", used), ("startup.allocated", 0u64), ("replication.backlog", s.r.ring.cap()), ("replica.fullsync.buffer", 0), ("clients.slaves", s.f.flow.follower_load), ("clients.normal", s.f.flow.client_load),
+        ("clients.normal.shared", 0), ("clients.normal.unshared", 0), ("cluster.links", s.f.flow.inner_load), ("aof.buffer", s.save.held.len() + s.fx.out.len()), ("lua.caches", script_names(s)), ("functions.caches", texts), ("script.VMs", scripts), ("hash.templates", 0)]
+    let more = [("overhead.db.hashtable.lut", places), ("overhead.db.hashtable.rehashing", rehashing(s.k)), ("overhead.total", aside), ("db.dict.rehashing.count", moving), ("keys.count", keys), ("keys.bytes-per-key", if keys == 0 { 0 } else { (used - aside) / keys }), ("dataset.bytes", used - aside)]
+    pairs(mut out, p, 36 + held.len())
+    for (name, v) in counts {
+        text(mut out, name)
+        count(mut out, v)
+    }
+    for i in held {
+        let names = if i == s.k.db { s.k.blessed } else { s.k.others[i].blessed }
+        let bytes = blessed_cost(names)
+        text(mut out, "db.${i}")
+        pairs(mut out, p, 3)
+        // A key and its date share one row.
+        text(mut out, "overhead.hashtable.main")
+        count(mut out, rows_in(s.k, i) * OVER)
+        text(mut out, "overhead.hashtable.expires")
+        count(mut out, 0)
+        text(mut out, "overhead.hashtable.blessed")
+        count(mut out, bytes)
+    }
+    for (name, v) in more {
+        text(mut out, name)
+        count(mut out, v)
+    }
+    text(mut out, "dataset.percentage")
+    score(mut out, p, if used == 0 { 0.0 } else { (used - aside).to_f64() * 100.0 / used.to_f64() })
+    text(mut out, "peak.percentage")
+    score(mut out, p, if peak == 0 { 0.0 } else { used.to_f64() * 100.0 / peak.to_f64() })
+    // See memory_info.
+    for (name, v) in [("allocator.allocated", used), ("allocator.active", real), ("allocator.resident", real), ("allocator.muzzy", 0u64)] {
+        text(mut out, name)
+        count(mut out, v)
+    }
+    for name in ["allocator-fragmentation", "allocator-rss", "rss-overhead"] {
+        text(mut out, "${name}.ratio")
+        score(mut out, p, 1.0)
+        text(mut out, "${name}.bytes")
+        count(mut out, 0)
+    }
+    text(mut out, "fragmentation")
+    score(mut out, p, if used == 0 { 0.0 } else { real.to_f64() / used.to_f64() })
+    text(mut out, "fragmentation.bytes")
+    integer(mut out, real.to_i64() - used.to_i64())
+}
+
+/// Answer a MEMORY request.
+priv fn memory(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua, Outside } {
+    if handler_arity(s, "memory", d, a, n, "", mut out) { return }
+    match lowered(arg(d, a, 1)) {
+        "help" => {
+            say_help(mut out, called(d, a), [" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", "DOCTOR", "    Return memory problems reports.",
+                "MALLOC-STATS", "    Return internal statistics report from the memory allocator.", "PURGE", "    Attempt to purge dirty pages for reclamation by the allocator.",
+                "STATS", "    Return information about the memory usage of the server.", "USAGE <key> [SAMPLES <count>]", "    Return memory in bytes used by <key> and its value. Nested values are",
+                "    sampled up to <count> times (default: 5, 0 means sample all).", "HELP", "    Print this help."])
+            return
+        }
+        "doctor" => {
+            verbatim(mut out, s.client.proto, memory_diagnosis(s))
+            return
+        }
+        // The system's allocator has nothing to say, and gives memory back by itself. Redis answers the same with this allocator.
+        "malloc-stats" => {
+            text(mut out, "Stats not supported for the current allocator")
+            return
+        }
+        "purge" => {
+            out.push_str("+OK\r\n")
+            return
+        }
+        "stats" => {
+            memory_stats(s, mut out)
+            return
+        }
+        _ => {}
+    }
+    // SAMPLES is accepted, but the count here is exact and needs none.
+    let j: u64 = 3
+    while j < n {
+        if !eq(arg(d, a, j), "samples") || j + 1 >= n {
+            out.push_str(SYNTAX)
+            return
+        }
+        let .Some(v) = int(arg(d, a, j + 1)) else {
+            out.push_str(NOT_INT)
+            return
+        }
+        if v < 0 {
+            out.push_str(SYNTAX)
+            return
+        }
+        j += 2
+    }
+    let i = still(mut s.k, key(d, a, 2), now)
+    if i == NONE { nil(mut out, s.client.proto) } else { count(mut out, weight(s.k, i)) }
+}

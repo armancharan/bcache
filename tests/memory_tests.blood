@@ -1,0 +1,745 @@
+// How memory is counted and limited, and what is evicted.
+namespace bcache.memory;
+
+
+// Sends one command many times over, with # replaced by its number, and counts replies that start with "+" or ":".
+fn many(mut c: bcache.client.Client, from: u64, to: u64, command: str) -> u64 needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let good = 0u64
+    let at = from
+    while at < to {
+        let end = if to-at > 100 { at+100 } else { to }
+        let sets = std.bytes.Bytes.new()
+        for i in at..end { sets.push_bytes(bcache.client.frame(std.text.replace(command,"#","${i}")).view_of()) }
+        bcache.client.send(c,sets)?
+        for _ in at..end { let r = bcache.client.read(mut c)?; if r.byte(0) == 43 || r.byte(0) == 58 { good += 1 } }
+        at = end
+    }
+    good
+}
+
+test "every way of removing a key gives its memory back" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            assert bcache.client.used_memory(mut c)? == 0
+            bcache.client.expect(mut c,[
+                ("SET a 1234567890","+OK\r\n"),
+                ("SET b 1","+OK\r\n"),
+                ("APPEND b 12345678901234567890",":21\r\n"),
+                ("SETRANGE c 700 x",":701\r\n"),
+                ("SET d 1","+OK\r\n"),
+                ("RENAME a longer","+OK\r\n"),
+                ("RENAME d b","+OK\r\n"),
+                ("SET e v PX 5","+OK\r\n"),
+                ("SET f v PX 5","+OK\r\n"),
+                ("SET g v","+OK\r\n"),
+            ])?
+            assert bcache.client.used_memory(mut c)? > 800
+            std.sys.Clock.sleep(std.time.millis(20))
+            bcache.client.expect(mut c,[
+                ("GET e","$$-1\r\n"),
+                ("DEL longer b c",":3\r\n"),
+                ("GETDEL g","$$1\r\nv\r\n"),
+            ])?
+            assert bcache.client.used_memory(mut c)? == 0
+            assert many(mut c,0,1000,"SET n# value")? == 1000
+            assert bcache.client.used_memory(mut c)? > 50000
+            bcache.client.expect(mut c,[("FLUSHALL","+OK\r\n")])?
+            assert bcache.client.used_memory(mut c)? == 0
+        })?
+    }
+}
+
+test "a full memory refuses writes that grow it, and allows the rest" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=600kb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            let kept = many(mut c,0,16000,"SET n# 1")?
+            assert kept > 8000 && kept < 16000
+            assert bcache.client.used_memory(mut c)? < 614400+1000
+            bcache.client.expect(mut c,[
+                ("SET n0 2","-OOM"),
+                ("APPEND n0 2","-OOM"),
+                ("GET n0","$$1\r\n1\r\n"),
+                ("EXPIRE n0 100",":1\r\n"),
+                ("DBSIZE",":${kept}\r\n"),
+                ("DEL n0 n1",":2\r\n"),
+                ("SET n0 2","+OK\r\n"),
+            ])?
+        })?
+    }
+}
+
+test "least recently used keys go first when eviction is on" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=600kb BC_EVICTION=allkeys-lru",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+
+            assert many(mut c,0,8000,"SET n# 1")? == 8000
+            std.sys.Clock.sleep(std.time.millis(50))
+            // The first two thousand are used again, so the other six thousand are older.
+            assert many(mut c,0,2000,"TOUCH n#")? == 2000
+            std.sys.Clock.sleep(std.time.millis(50))
+            // Room for these comes from the older keys.
+            assert many(mut c,8000,14000,"SET n# 1")? == 6000
+            assert bcache.client.used_memory(mut c)? < 614400+1000
+            let recent = 0u64
+            for i in 0..1000 { if bcache.client.ask(mut c,"EXISTS n${i}")? == ":1\r\n" { recent += 1 } }
+            let older = 0u64
+            for i in 2000..3000 { if bcache.client.ask(mut c,"EXISTS n${i}")? == ":1\r\n" { older += 1 } }
+            assert recent > older+150
+        })?
+    }
+}
+
+// How many of these keys are there.
+fn there(mut c: bcache.client.Client, name: str, from: u64, to: u64) -> u64 needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let n = 0u64
+    for i in from..to { if bcache.client.ask(mut c,"EXISTS ${name}${i}")? == ":1\r\n" { n += 1 } }
+    n
+}
+test "often used keys stay when eviction counts uses, even when others were used later" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=600kb BC_EVICTION=allkeys-lfu",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert many(mut c,0,8000,"SET n# 1")? == 8000
+            for _ in 0..40 { assert many(mut c,0,1000,"TOUCH n#")? == 1000 }
+            std.sys.Clock.sleep(std.time.millis(50))
+            assert many(mut c,1000,8000,"TOUCH n#")? == 7000
+            assert many(mut c,8000,14000,"SET n# 1")? == 6000
+            assert bcache.client.used_memory(mut c)? < 614400+1000
+            let often = there(mut c,"n",0,1000)?
+            let once = there(mut c,"n",1000,8000)?
+            let never = there(mut c,"n",8000,14000)?
+            assert often > 950
+            // Those that were never used again go before those used once more.
+            assert once*6000 > never*7000
+            assert once+never < 12000
+        })?
+    }
+}
+test "only keys with a date go under a volatile policy, and writes are refused once none is left" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for policy in ["volatile-lru","volatile-ttl","volatile-lfu","volatile-lrm","volatile-random"] {
+            bcache.client.served_with("BC_MEMORY=500kb BC_EVICTION=${policy}",|port: u64| -> () {
+                let c = bcache.client.connect(port)?
+                assert many(mut c,0,4000,"SET keep# 1")? == 4000
+                assert many(mut c,0,2000,"SET soon# 1 EX 1000")? == 2000
+                std.sys.Clock.sleep(std.time.millis(50))
+                assert many(mut c,0,2000,"SET late# 1 EX 90000")? == 2000
+                // Under volatile-lru the later ones are also the ones used last.
+                assert many(mut c,0,3000,"SET more# 1")? == 3000
+                let soon = there(mut c,"soon",0,2000)?
+                let late = there(mut c,"late",0,2000)?
+                if policy == "volatile-random" || policy == "volatile-lfu" { assert late < soon+300 && soon < late+300 } else { assert late > soon+300 }
+                assert there(mut c,"keep",0,4000)? == 4000
+                // Goes on until the last of them, though they are few among many by then.
+                let i = 3000u64
+                while i < 20000 && bcache.client.ask(mut c,"SET more${i} 1")? == "+OK\r\n" { i += 1 }
+                assert there(mut c,"soon",0,2000)?+there(mut c,"late",0,2000)? == 0
+                assert there(mut c,"keep",0,4000)? == 4000
+                assert there(mut c,"more",0,i)? == i
+                bcache.client.expect(mut c,[("SET x 1","-OOM"),("DEL keep0 keep1 keep2 keep3",":4\r\n"),("SET dated 1 EX 100","+OK\r\n")])?
+                // A key that gets a date can go again.
+                for _ in 0..4 { let _ = bcache.client.ask(mut c,"SET x${i} 1")?; i += 1 }
+                bcache.client.expect(mut c,[("EXISTS dated",":0\r\n"),("SET x 1","-OOM")])?
+            })?
+        }
+    }
+}
+test "keys that were not changed for a while go first under allkeys-lrm, however often they are read" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=600kb BC_EVICTION=allkeys-lrm",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert many(mut c,0,8000,"SET n# 1")? == 8000
+            std.sys.Clock.sleep(std.time.millis(50))
+            assert many(mut c,2000,4000,"INCR n#")? == 2000
+            std.sys.Clock.sleep(std.time.millis(50))
+            // Read last of all, which counts for nothing here.
+            assert many(mut c,0,2000,"TOUCH n#")? == 2000
+            std.sys.Clock.sleep(std.time.millis(50))
+            assert many(mut c,8000,14000,"SET n# 1")? == 6000
+            let read = there(mut c,"n",0,2000)?
+            let changed = there(mut c,"n",2000,4000)?
+            assert changed > read+300
+        })?
+    }
+}
+test "any key goes under allkeys-random" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=600kb BC_EVICTION=allkeys-random",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert many(mut c,0,8000,"SET n# 1")? == 8000
+            std.sys.Clock.sleep(std.time.millis(50))
+            assert many(mut c,0,2000,"TOUCH n#")? == 2000
+            assert many(mut c,8000,14000,"SET n# 1")? == 6000
+            assert bcache.client.used_memory(mut c)? < 614400+1000
+            let recent = there(mut c,"n",0,2000)?
+            let older = there(mut c,"n",2000,4000)?
+            assert recent < older+200 && older < recent+200 && recent > 400
+        })?
+    }
+}
+// Which commands count as a change of which of their keys.
+const LRM_LINES: [str; 39] = ["GET s","EXISTS s","TOUCH s","SET s 2","APPEND s x","SETRANGE s 0 y","EXPIRE s 1000","PERSIST s","GETEX s","GETEX s EX 100","HSET h a 2","HGET h a","HDEL h zz","HDEL h b","LPUSH l 1","LRANGE l 0 -1","LPOP l","LMOVE l m LEFT RIGHT",
+    "SADD z 1","SADD e 1","SADD e zz","SUNIONSTORE m2 e","SMOVE e m2 zz","ZADD y 5 a","ZADD y 5 a","ZRANGESTORE m3 y 0 -1","ZINCRBY y 1 a","XADD x 9-9 a b","XREAD STREAMS x 0","XACK x g 1-1","XREADGROUP GROUP g c STREAMS x >","COPY s c1","RENAME c1 c2","GETSET s 5","SORT l STORE m4","BITOP NOT b1 s","PFADD p x","SETBIT s 1 1","BLPOP l 0"]
+test "a change counts for the same keys as in Redis under allkeys-lrm" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let two = std.Vec.new<bcache.client.Client>()
+            let (ours,theirs) = p.ports
+            for port in [ours,theirs] { let c = bcache.client.connect(port)?; bcache.client.expect(mut c,[("CONFIG SET maxmemory-policy allkeys-lrm","+OK\r\n")])?; two.push(c) }
+            for line in LRM_LINES {
+                let told = std.Vec.new<str>()
+                for side in 0u64..2 {
+                    let c = two[side]
+                    for one in ["FLUSHALL","SET s text","HSET h a 1 b 2","RPUSH l 3 1 2 4","RPUSH m 1","SADD e 1 zz 3","ZADD y 5 a 6 b","XADD x 1-1 a b","XGROUP CREATE x g 0","XREADGROUP GROUP g c STREAMS x >","XADD x 2-1 a b","PFADD p x"] { let _ = bcache.client.ask(mut c,one)? }
+                    // As if all of it had not changed for 100 seconds.
+                    for k in ["s","h","l","m","e","y","x","p"] {
+                        bcache.client.send(c,bcache.client.frame("DUMP ${k}"))?
+                        let whole = bcache.snapshot.inside(bcache.client.read(mut c)?.view_of())
+                        bcache.client.send(c,bcache.client.words([bcache.client.text("RESTORE"),bcache.client.text(k.clone()),bcache.client.text("0"),move whole,bcache.client.text("REPLACE"),bcache.client.text("IDLETIME"),bcache.client.text("100")]))?
+                        let _ = bcache.client.read(mut c)?
+                    }
+                    let _ = bcache.client.ask(mut c,line)?
+                    let said = ""
+                    for k in ["s","h","l","m","e","y","x","p"] {
+                        let r = bcache.client.ask(mut c,"OBJECT IDLETIME ${k}")?
+                        let old = std.text.starts_with(r,":10") || std.text.starts_with(r,":99")
+                        std.text.push(mut said," ${k} ${if old { "old" } else if std.text.starts_with(r,"$$") { "gone" } else { "new" }}")
+                    }
+                    told.push(move said)
+                }
+                p.compared += 1
+                if told[0] != told[1] { p.differ.push("${line}: bcache${told[0]}, redis${told[1]}") }
+            }
+            let all = ""
+            for d in p.differ { std.text.push(mut all,"${d}\n") }
+            bcache.client.same("differences",all,"")
+            for c in two { bcache.client.close(c) }
+        })?
+    }
+}
+test "OBJECT tells how long ago or how often a key was used, as Redis does" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2+seed%2,|mut p: bcache.compat.Pair| -> () {
+            bcache.compat.compare(mut p,"",["SET k v","SET j v","OBJECT IDLETIME k","OBJECT IDLETIME none","OBJECT IDLETIME","OBJECT IDLETIME k x","OBJECT FREQ k","OBJECT FREQ none"])?
+            std.sys.Clock.sleep(std.time.millis(1500))
+            // Redis counts in whole seconds of its own clock, so its answer can be one more. Asking is not a use.
+            bcache.client.expect(mut p.ours,[("GET j","$$1"),("OBJECT IDLETIME k",":1\r\n"),("OBJECT ENCODING k","$$6"),("MEMORY USAGE k",":"),("OBJECT IDLETIME k",":1\r\n"),("OBJECT IDLETIME j",":0\r\n"),("GET k","$$1"),("OBJECT IDLETIME k",":0\r\n")])?
+            bcache.compat.compare(mut p,"counting",["CONFIG SET maxmemory-policy allkeys-lfu","SET i v","CONFIG SET maxmemory-policy noeviction","GET i","OBJECT IDLETIME i","FLUSHALL","CONFIG SET maxmemory-policy allkeys-lfu","SET k v","OBJECT FREQ k","OBJECT FREQ k","OBJECT IDLETIME k","GET k","OBJECT FREQ k","CONFIG SET maxmemory-policy volatile-ttl","OBJECT FREQ k","CONFIG SET maxmemory-policy allkeys-lfu"])?
+            let (ours,theirs) = p.ports
+            let found: std.Vec<u64> = std.Vec.new()
+            for port in [ours,theirs] {
+                let c = bcache.client.connect(port)?
+                let _ = bcache.client.ask(mut c,"SET n 1")?
+                for _ in 0..3000 { let _ = bcache.client.ask(mut c,"GET n")? }
+                let r = bcache.client.ask(mut c,"OBJECT FREQ n")?
+                found.push(std.text.parse_u64(std.text.trim_view(r[1..r.len()])) ?? 0)
+                bcache.client.close(c)
+            }
+            // Both count at random, on the same scale: about 30 after three thousand uses, and one time in a few thousand beyond 41.
+            assert found[0] > 14 && found[0] < 55
+            assert found[1] > 14 && found[1] < 55
+        })?
+    }
+}
+
+test "settings that make no sense are refused" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let start = "${bcache.client.BCACHE} 2>&1 >/dev/null; echo \"exit $$?\""
+        let a = bcache.client.run("BC_MEMORY=lots ${start}")
+        assert a == "BC_MEMORY must be a size such as 512mb or 2gb, or 0 for no limit\nexit 1\n"
+        let b = bcache.client.run("BC_EVICTION=random ${start}")
+        assert b == "BC_EVICTION must be one of volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction\nexit 1\n"
+    }
+}
+
+test "a hash gives its memory back as fields go, and when it goes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[
+                ("HSET h a 1 b 2",":2\r\n"),
+                ("HINCRBY h a 1000000000000",":1000000000001\r\n"),
+                ("HSET h b 12345678901234567890123456789012345678901234567890",":0\r\n"),
+                ("HDEL h a b",":2\r\n"),
+                ("EXISTS h",":0\r\n"),
+            ])?
+            assert bcache.client.used_memory(mut c)? == 0
+            assert many(mut c,0,2000,"HSET h f# value")? == 2000
+            let full = bcache.client.used_memory(mut c)?
+            assert full > 60000
+            assert many(mut c,0,1990,"HDEL h f#")? == 1990
+            assert bcache.client.used_memory(mut c)? < full/50
+            bcache.client.expect(mut c,[
+                ("HLEN h",":10\r\n"),
+                ("HGET h f1995","$$5\r\nvalue\r\n"),
+                ("RENAME h k","+OK\r\n"),
+                ("PEXPIRE k 5",":1\r\n"),
+            ])?
+            std.sys.Clock.sleep(std.time.millis(20))
+            bcache.client.expect(mut c,[("HLEN k",":0\r\n")])?
+            assert bcache.client.used_memory(mut c)? == 0
+            assert many(mut c,0,100,"HSET h f# value")? == 100
+            bcache.client.expect(mut c,[("SET h text","+OK\r\n"),("DEL h",":1\r\n")])?
+            assert bcache.client.used_memory(mut c)? == 0
+        })?
+    }
+}
+
+test "sets give their memory back as members go, move, and combine" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert many(mut c,0,2000,"SADD s m#")? == 2000
+            let full = bcache.client.used_memory(mut c)?
+            assert full > 50000
+            bcache.client.expect(mut c,[
+                ("SUNIONSTORE t s",":2000\r\n"),
+                ("SINTERSTORE t s nope",":0\r\n"),
+            ])?
+            assert bcache.client.used_memory(mut c)? == full
+            assert many(mut c,0,1000,"SMOVE s t m#")? == 1000
+            bcache.client.expect(mut c,[("SDIFFSTORE s s t",":1000\r\n"),("DEL t",":1\r\n")])?
+            assert many(mut c,1000,1990,"SREM s m#")? == 990
+            assert bcache.client.used_memory(mut c)? < full/50
+            let _ = bcache.client.ask(mut c,"SPOP s 100")?
+            assert bcache.client.used_memory(mut c)? == 0
+        })?
+    }
+}
+
+test "lists give their memory back as items come, go, and move" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert many(mut c,0,1000,"RPUSH l item#")? == 1000
+            assert many(mut c,0,1000,"LPUSH l front#")? == 1000
+            let full = bcache.client.used_memory(mut c)?
+            bcache.client.expect(mut c,[
+                ("LSET l 5 a-much-longer-item-than-the-one-before-it","+OK\r\n"),("LSET l 5 b","+OK\r\n"),
+                ("LINSERT l BEFORE b c",":2001\r\n"),("LREM l 0 c",":1\r\n"),("LMOVE l t LEFT RIGHT","$$8\r\nfront999\r\n"),
+                ("LMOVE t t LEFT RIGHT","$$8\r\nfront999\r\n"),("LTRIM l 0 99","+OK\r\n"),("LLEN l",":100\r\n"),
+            ])?
+            assert bcache.client.used_memory(mut c)? < full/4
+            bcache.client.expect(mut c,[("LTRIM l 5 1","+OK\r\n"),("EXISTS l",":0\r\n"),("RPOP t","$$8\r\nfront999\r\n"),("EXISTS t",":0\r\n")])?
+            assert bcache.client.used_memory(mut c)? == 0
+            assert many(mut c,0,500,"RPUSH l item#")? == 500
+            bcache.client.expect(mut c,[("SET l text","+OK\r\n"),("DEL l",":1\r\n")])?
+            assert bcache.client.used_memory(mut c)? == 0
+        })?
+    }
+}
+test "sorted sets give their memory back as members come, move, and go" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert many(mut c,0,3000,"ZADD z # member#")? == 3000
+            let full = bcache.client.used_memory(mut c)?
+            bcache.client.expect(mut c,[
+                ("ZADD z 9000 member1",":0\r\n"),("ZREM z member2 none",":1\r\n"),("ZREMRANGEBYRANK z 0 1999",":2000\r\n"),
+                ("ZREMRANGEBYSCORE z 2100 8999",":900\r\n"),("ZCARD z",":99\r\n"),
+            ])?
+            assert bcache.client.used_memory(mut c)? < full/4
+            bcache.client.expect(mut c,[("ZPOPMIN z 98","*196\r\n"),("ZPOPMAX z","*2\r\n$$7\r\nmember1\r\n$$4\r\n9000\r\n"),("EXISTS z",":0\r\n")])?
+            assert bcache.client.used_memory(mut c)? == 0
+            assert many(mut c,0,600,"ZADD z 1 member#")? == 600
+            bcache.client.expect(mut c,[("RENAME z y","+OK\r\n"),("SET y text","+OK\r\n"),("DEL y",":1\r\n")])?
+            assert bcache.client.used_memory(mut c)? == 0
+        })?
+    }
+}
+
+test "transactions stay within 1 GB, and an ended connection gives its queue back" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let other = bcache.client.connect(port)?
+            let big = std.text.repeat("x",16000000)
+            bcache.client.expect(mut c,[("SET big ${big}","+OK\r\n")])?
+            let before = bcache.client.used_memory(mut c)?
+
+            bcache.client.expect(mut other,[("WATCH a b c","+OK\r\n"),("MULTI","+OK\r\n")])?
+            let set = bcache.client.frame("SET k ${big}")
+            let refused_at = 0u64
+            for i in 0u64..70 {
+                bcache.client.send(other,set)?
+                let got = bcache.client.read(mut other)?
+                if refused_at == 0 && std.text.starts_with(got.to_str()?,"-ERR transaction exceeds 1 GB") { refused_at = i }
+            }
+            assert refused_at > 60 && refused_at < 70
+            assert std.text.starts_with(bcache.client.ask(mut other,"EXEC")?,"-EXECABORT")
+            assert bcache.client.used_memory(mut c)? == before
+
+            bcache.client.expect(mut other,[("WATCH a b c","+OK\r\n"),("MULTI","+OK\r\n"),("SET k ${big}","+QUEUED\r\n")])?
+            assert bcache.client.used_memory(mut c)? > before+16000000
+            bcache.client.close(other)
+            std.sys.Clock.sleep(std.time.millis(100))
+            for _ in 0..5 { let _ = bcache.client.ask(mut c,"PING")? }
+            assert bcache.client.used_memory(mut c)? == before
+
+            bcache.client.expect(mut c,[("MULTI","+OK\r\n")])?
+            for _ in 0..70 { let _ = bcache.client.ask(mut c,"GET big")? }
+            let _ = bcache.client.ask(mut c,"SET late 1")?
+            bcache.client.send(c,bcache.client.frame("EXEC"))?
+            // 67 values fit: "*71", then 16,000,013 bytes for each.
+            bcache.client.skip(mut c,5+67*16000013)?
+            for wanted in ["-ERR reply exceeds 1 GB\r\n","-ERR reply exceeds 1 GB\r\n","-ERR reply exceeds 1 GB\r\n","+OK\r\n"] {
+                let got = bcache.client.read(mut c)?
+                assert got.to_str()? == wanted
+            }
+            bcache.client.expect(mut c,[("GET late","$1\r\n1\r\n"),("DEL late",":1\r\n")])?
+            assert bcache.client.used_memory(mut c)? == before
+            bcache.client.close(c)
+        })?
+    }
+}
+
+// Small collections take more than their members' bytes. The ranges are within a quarter of the footprint
+// measured on macOS: 141 bytes for a set of ten short members, 127 for a sorted set, 1,149 for a hash of ten
+// 100-byte values, and 1,148 for a list of them.
+test "small collections count for what they really take" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let value = std.text.repeat("v",100)
+            let fields = std.bytes.Bytes.new()
+            let items = std.bytes.Bytes.new()
+            for i in 0..10 { fields.push_str(" f${i} ${value}"); items.push_str(" ${value}") }
+            assert many(mut c,0,1000,"SADD k# m0 m1 m2 m3 m4 m5 m6 m7 m8 m9")? == 1000
+            let sets = bcache.client.used_memory(mut c)?
+            assert sets > 106000 && sets < 176000
+            bcache.client.expect(mut c,[("FLUSHALL","+OK\r\n")])?
+            assert many(mut c,0,1000,"ZADD k# 0 m0 1 m1 2 m2 3 m3 4 m4 5 m5 6 m6 7 m7 8 m8 9 m9")? == 1000
+            let sorted = bcache.client.used_memory(mut c)?
+            assert sorted > 95000 && sorted < 159000
+            bcache.client.expect(mut c,[("FLUSHALL","+OK\r\n")])?
+            assert many(mut c,0,1000,"HSET k#${fields.to_str()?}")? == 1000
+            let hashes = bcache.client.used_memory(mut c)?
+            assert hashes > 862000 && hashes < 1436000
+            bcache.client.expect(mut c,[("FLUSHALL","+OK\r\n")])?
+            assert many(mut c,0,1000,"RPUSH k#${items.to_str()?}")? == 1000
+            let lists = bcache.client.used_memory(mut c)?
+            assert lists > 861000 && lists < 1435000
+            bcache.client.expect(mut c,[("FLUSHALL","+OK\r\n")])?
+            // About 2,350 bytes each when measured from outside.
+            let _ = many(mut c,0,1000,"XADD k# 1-1 f v")?
+            assert many(mut c,0,1000,"XGROUP CREATE k# g 0")? == 1000
+            assert many(mut c,0,1000,"XGROUP CREATE k# h 0")? == 1000
+            let _ = many(mut c,0,1000,"XREADGROUP GROUP g c STREAMS k# >")?
+            let streams = bcache.client.used_memory(mut c)?
+            assert streams > 2300000 && streams < 3300000
+            bcache.client.expect(mut c,[("FLUSHALL","+OK\r\n")])?
+            assert bcache.client.used_memory(mut c)? == 0
+        })?
+    }
+}
+
+test "a transaction runs whole when memory runs out partway" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=600kb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert bcache.client.ask(mut c,"MULTI")? == "+OK\r\n"
+            assert many(mut c,0,100,"SETRANGE k# 60000 x")? == 100
+            assert !std.text.contains(bcache.client.ask(mut c,"EXEC")?,"OOM")
+            assert bcache.client.ask(mut c,"DBSIZE")? == ":100\r\n"
+            // Outside the transaction the limit holds again.
+            assert std.text.contains(bcache.client.ask(mut c,"SET more 1")?,"-OOM")
+        })?
+    }
+}
+
+test "writes run after a transaction's replies pass 1 GB" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=64mb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let _ = bcache.client.ask(mut c,"SETRANGE big 15999999 x")?
+            let _ = bcache.client.ask(mut c,"MULTI")?
+            let _ = many(mut c,0,70,"GET big")?
+            for command in ["SET after 1","GET big","INCR after","GETSET big small","CLIENT SETNAME late","HELLO 3"] {
+                assert bcache.client.ask(mut c,command)? == "+QUEUED\r\n"
+            }
+            bcache.client.send(c,bcache.client.frame("EXEC"))?
+            bcache.client.skip(mut c,5+67*16000013)?
+            let huge = "-ERR reply exceeds 1 GB\r\n"
+            for wanted in [huge.clone(),huge.clone(),huge.clone(),"+OK\r\n",huge.clone(),":2\r\n",huge,"+OK\r\n"] {
+                let got = bcache.client.read(mut c)?
+                assert got.to_str()? == wanted
+            }
+            // HELLO still changes the connection, whether or not its own answer fits.
+            let _ = bcache.client.read(mut c)?
+            assert bcache.client.ask(mut c,"HGETALL none")? == "%0\r\n"
+            assert bcache.client.ask(mut c,"CLIENT GETNAME")? == "$4\r\nlate\r\n"
+            assert bcache.client.ask(mut c,"GET after")? == "$1\r\n2\r\n"
+            // The value that could not be shown is still there.
+            assert bcache.client.ask(mut c,"STRLEN big")? == ":16000000\r\n"
+        })?
+    }
+}
+
+test "past 1 GB of replies a transaction removes only the values it can show" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=64mb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let long = std.text.repeat("v",300)
+            let _ = bcache.client.ask(mut c,"SETRANGE big 15999999 x")?
+            for x in ["s","g","t"] { let _ = bcache.client.ask(mut c,"SET ${x} ${long}")? }
+            for x in ["l1","l2","l3","l4","l5"] { let _ = bcache.client.ask(mut c,"RPUSH ${x} ${long}")? }
+            for x in ["z1","z2","z3","z4","z5"] { let _ = bcache.client.ask(mut c,"ZADD ${x} 1 ${long}")? }
+            let _ = bcache.client.ask(mut c,"SADD m ${long}")?
+            let _ = bcache.client.ask(mut c,"RPUSH short a b")?
+            let _ = bcache.client.ask(mut c,"SET tiny v")?
+            let _ = bcache.client.ask(mut c,"MULTI")?
+            let _ = many(mut c,0,68,"GET big")?
+            let kept = ["GETDEL s","GETSET g x","SET t x GET","LPOP l1","RPOP l2 1","BLPOP l3 0","LMPOP 1 l4 LEFT","BLMPOP 0 1 l5 RIGHT",
+                "ZPOPMIN z1","ZPOPMAX z2 1","BZPOPMIN z3 0","ZMPOP 1 z4 MIN","BZMPOP 0 1 z5 MAX","SPOP m","SPOP m 1"]
+            for x in kept { assert bcache.client.ask(mut c,x)? == "+QUEUED\r\n" }
+            for x in ["LPOP short","GETDEL tiny"] { assert bcache.client.ask(mut c,x)? == "+QUEUED\r\n" }
+            bcache.client.send(c,bcache.client.frame("EXEC"))?
+            bcache.client.skip(mut c,5+67*16000013)?
+            bcache.client.same("GET big",bcache.client.read(mut c)?.to_str()?,"-ERR reply exceeds 1 GB\r\n")
+            for x in kept { bcache.client.same(x,bcache.client.read(mut c)?.to_str()?,"-ERR reply exceeds 1 GB\r\n") }
+            assert bcache.client.read(mut c)?.to_str()? == "$1\r\na\r\n"
+            assert bcache.client.read(mut c)?.to_str()? == "$1\r\nv\r\n"
+            for x in ["s","g","t"] { assert bcache.client.ask(mut c,"STRLEN ${x}")? == ":300\r\n" }
+            assert bcache.client.ask(mut c,"EXISTS l1 l2 l3 l4 l5 z1 z2 z3 z4 z5 m")? == ":11\r\n"
+            assert bcache.client.ask(mut c,"EXISTS tiny")? == ":0\r\n"
+            // Outside such a transaction they have all the room again.
+            assert bcache.client.ask(mut c,"GETDEL s")? == bcache.client.bulk(long)
+        })?
+    }
+}
+
+test "queues of departed clients all go before anything is refused" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=4mb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            // Clients that stay are in the list too, so finding the departed ones takes looking at all of them.
+            let staying: std.Vec<bcache.client.Client> = std.Vec.new()
+            for _ in 0..60 { let d = bcache.client.connect(port)?; let _ = bcache.client.ask(mut d,"WATCH w")?; staying.push(d) }
+            let leaving: std.Vec<bcache.client.Client> = std.Vec.new()
+            let text = std.text.repeat("v",50000)
+            for _ in 0..5 {
+                let d = bcache.client.connect(port)?
+                let _ = bcache.client.ask(mut d,"MULTI")?
+                for _ in 0..12 { let _ = bcache.client.ask(mut d,"SET q ${text}")? }
+                leaving.push(d)
+            }
+            let filled = 0u64
+            while bcache.client.ask(mut c,"SET f${filled} ${std.text.repeat("v",200)}")? == "+OK\r\n" { filled += 1 }
+            assert filled > 500
+            for d in leaving { bcache.client.close(d) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            let value = std.text.repeat("v",20000)
+            for i in 0..60 { assert bcache.client.ask(mut c,"SET g${i} ${value}")? == "+OK\r\n" }
+            for d in staying { bcache.client.close(d) }
+        })?
+    }
+}
+
+test "a renamed key still leaves on time" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            // The rename lands at a different point of the sweep each time.
+            for n in 0..16 {
+                let _ = bcache.client.ask(mut c,"FLUSHALL")?
+                let _ = bcache.client.ask(mut c,"SET victim v PX 200")?
+                let _ = many(mut c,0,100,"SET n# 1")?
+                let _ = bcache.client.ask(mut c,"SET trigger x PX 1")?
+                std.sys.Clock.sleep(std.time.millis(5))
+                // One at a time, because each request moves the sweep on.
+                for _ in 0..n { let _ = bcache.client.ask(mut c,"PING")? }
+                let _ = bcache.client.ask(mut c,"RENAME victim moved")?
+                for _ in 0..20 { let _ = bcache.client.ask(mut c,"PING")? }
+                std.sys.Clock.sleep(std.time.millis(250))
+                for _ in 0..100 { let _ = bcache.client.ask(mut c,"PING")? }
+                assert bcache.client.ask(mut c,"DBSIZE")? == ":100\r\n"
+            }
+        })?
+    }
+}
+
+test "small replies match Redis at the edges" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            assert !std.text.contains(bcache.client.ask(mut c,"INFO keyspace")?,"db0")
+            let _ = bcache.client.ask(mut c,"SET w 1")?
+            assert std.text.contains(bcache.client.ask(mut c,"INFO keyspace")?,"db0:keys=1")
+            // EXEC lets go of watched keys even when it is written wrongly.
+            let _ = bcache.client.ask(mut c,"WATCH w")?
+            let _ = bcache.client.ask(mut c,"EXEC extra")?
+            let _ = bcache.client.ask(mut c,"SET w 2")?
+            let _ = bcache.client.ask(mut c,"MULTI")?
+            let _ = bcache.client.ask(mut c,"GET w")?
+            assert bcache.client.ask(mut c,"EXEC")? == "*1\r\n$1\r\n2\r\n"
+        })?
+    }
+}
+
+test "a client that said goodbye stops counting before its connection closes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=4mb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let text = std.text.repeat("v",20000)
+            for goodbye in ["QUIT","BAD"] {
+                let a = bcache.client.connect(port)?
+                let _ = bcache.client.ask(mut a,"MULTI")?
+                for _ in 0..100 { let _ = bcache.client.ask(mut a,"SET q ${text}")? }
+                let filled = 0u64
+                while bcache.client.ask(mut c,"SET f${filled} ${std.text.repeat("v",200)}")? == "+OK\r\n" { filled += 1 }
+                assert filled > 500
+                if goodbye == "QUIT" { bcache.client.send(a,bcache.client.frame("QUIT"))? } else { bcache.client.send(a,"*1\r\n!bad\r\n")? }
+                std.sys.Clock.sleep(std.time.millis(100))
+                // The other end is still open here.
+                assert bcache.client.ask(mut c,"SET g ${text}")? == "+OK\r\n"
+                bcache.client.close(a)
+                let _ = bcache.client.ask(mut c,"FLUSHALL")?
+            }
+        })?
+    }
+}
+
+test "a client that stopped sending stops counting while its replies wait" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served_with("BC_MEMORY=4mb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let text = std.text.repeat("v",20000)
+            for unread in [120u64,150,180] {
+                let _ = bcache.client.ask(mut c,"SET r ${std.text.repeat("x",7990)}")?
+                let a = bcache.client.connect_small(port)?
+                for _ in 0..unread { bcache.client.send(a,bcache.client.frame("GET r"))? }
+                bcache.client.send(a,bcache.client.frame("MULTI"))?
+                for _ in 0..100 { bcache.client.send(a,bcache.client.frame("SET q ${text}"))? }
+                std.sys.Clock.sleep(std.time.millis(100))
+                let filled = 0u64
+                while bcache.client.ask(mut c,"SET f${filled} ${std.text.repeat("v",200)}")? == "+OK\r\n" { filled += 1 }
+                bcache.client.finish(a)
+                std.sys.Clock.sleep(std.time.millis(100))
+                assert bcache.client.ask(mut c,"SET g ${text}")? == "+OK\r\n"
+                bcache.client.close(a)
+                let _ = bcache.client.ask(mut c,"FLUSHALL")?
+            }
+        })?
+    }
+}
+
+test "a client that leaves mid-transaction takes its queue and its watches with it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let before = bcache.client.used_memory(mut c)?
+            for round in 0..60 {
+                let a = bcache.client.connect(port)?
+                let _ = bcache.client.ask(mut a,"WATCH a b c")?
+                let _ = bcache.client.ask(mut a,"MULTI")?
+                let _ = bcache.client.ask(mut a,"SET q ${std.text.repeat("x",7000)}")?
+                if round%2 == 0 { bcache.client.close(a) } else { bcache.client.reset(a) }
+            }
+            std.sys.Clock.sleep(std.time.millis(100))
+            let after = bcache.client.used_memory(mut c)?
+            assert after <= before+1000
+        })?
+    }
+}
+
+test "RENAME and MOVE initialize a destination's LFU count" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let (ours, theirs)=p.ports
+            for port in [theirs,ours] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                for policy in ["allkeys-lfu","volatile-lfu"] {
+                    for command in ["FLUSHALL","CONFIG SET maxmemory-policy ${policy}","CONFIG SET lfu-log-factor 0","CONFIG SET lfu-decay-time 0",
+                        "SET r renamed EX 120","SET renamed old EX 120","SET m moved EX 120"] {
+                            bcache.client.same(command,bcache.client.ask(mut c,command)?,"+OK\r\n")
+                        }
+                    for (key,value) in [("r","renamed"),("m","moved")] {
+                        bcache.client.same("initial frequency of ${key}",bcache.client.ask(mut c,"OBJECT FREQ ${key}")?,":5\r\n")
+                        for _ in 0..8 {
+                            bcache.client.same("warm ${key}",bcache.client.ask(mut c,"GET ${key}")?,bcache.client.bulk(value))
+                        }
+                        let warm=bcache.client.ask(mut c,"OBJECT FREQ ${key}")?
+                        assert (std.text.parse_u64(std.text.trim_view(warm[1..warm.len])) ?? 0) > 5
+                    }
+                    for (command, expected) in [
+                        ("RENAME r renamed","+OK\r\n"),("OBJECT FREQ renamed",":5\r\n"),("GET renamed","$$7\r\nrenamed\r\n"),("GET r","$$-1\r\n"),
+                        ("MOVE m 1",":1\r\n"),("GET m","$$-1\r\n"),("SELECT 1","+OK\r\n"),
+                        ("OBJECT FREQ m",":5\r\n"),("GET m","$$5\r\nmoved\r\n"),("SELECT 0","+OK\r\n"),
+                    ] { bcache.client.same(command,bcache.client.ask(mut c,command)?,expected) }
+                    p.compared += 1
+                }
+            }
+        })?
+    }
+}
+
+test "ordinary RENAME and MOVE refresh last use under LRU" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let (ours, theirs)=p.ports
+            for port in [theirs,ours] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.same("choose LRU",bcache.client.ask(mut c,"CONFIG SET maxmemory-policy allkeys-lru")?,"+OK\r\n")
+                bcache.client.same("seed aged value",bcache.client.ask(mut c,"SET fixture v")?,"+OK\r\n")
+                for key in ["r","m"] {
+                    bcache.client.send(c,bcache.client.frame("DUMP fixture"))?
+                    let payload=bcache.snapshot.inside(bcache.client.read(mut c)?.view_of())
+                    bcache.client.send(c,bcache.client.words([bcache.client.text("RESTORE"),bcache.client.text(key.clone()),
+                        bcache.client.text("0"),move payload,bcache.client.text("IDLETIME"),bcache.client.text("120")]))?
+                    bcache.client.same("restore old idle time",bcache.client.show(bcache.client.read(mut c)?.view_of()),"+OK\r\n")
+                    let old=bcache.client.ask(mut c,"OBJECT IDLETIME ${key}")?
+                    assert (std.text.parse_u64(std.text.trim_view(old[1..old.len])) ?? 0) >= 100
+                }
+                bcache.client.same("rename LRU key",bcache.client.ask(mut c,"RENAME r renamed")?,"+OK\r\n")
+                let renamed=bcache.client.ask(mut c,"OBJECT IDLETIME renamed")?
+                assert (std.text.parse_u64(std.text.trim_view(renamed[1..renamed.len])) ?? 1000) < 10
+                bcache.client.same("move LRU key",bcache.client.ask(mut c,"MOVE m 1")?,":1\r\n")
+                bcache.client.same("select destination",bcache.client.ask(mut c,"SELECT 1")?,"+OK\r\n")
+                let moved=bcache.client.ask(mut c,"OBJECT IDLETIME m")?
+                assert (std.text.parse_u64(std.text.trim_view(moved[1..moved.len])) ?? 1000) < 10
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "OBJECT ENCODING includes the key in the Apple silicon embedded string limit" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let (ours,theirs)=p.ports
+            let at_limit=std.text.repeat("x",44)
+            let too_long=std.text.repeat("x",45)
+            let paired_key=std.text.repeat("k",70)
+            let boundary=std.text.repeat("k",61)
+            let over=std.text.repeat("k",62)
+            for port in [theirs,ours] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                for policy in ["noeviction","allkeys-lfu"] {
+                    bcache.client.same("set policy",bcache.client.ask(mut c,"CONFIG SET maxmemory-policy ${policy}")?,"+OK\r\n")
+                    // The input bulk limit and optional expiry metadata do not enter the encoding rule.
+                    bcache.client.same("set bulk limit",bcache.client.ask(mut c,"CONFIG SET proto-max-bulk-len 1mb")?,"+OK\r\n")
+                    for (key,value,options,encoding) in [
+                        ("short",at_limit.clone(),"","embstr"),("short",too_long.clone(),"","raw"),
+                        (boundary.clone(),at_limit.clone(),"","embstr"),(boundary.clone(),at_limit.clone()," EX 100","embstr"),
+                        (over.clone(),at_limit.clone(),"","raw"),(paired_key.clone(),at_limit.clone(),"","raw"),
+                        (paired_key.clone(),"42","","int"),
+                    ] {
+                        bcache.client.same("store text",bcache.client.ask(mut c,"SET ${key} ${value}${options}")?,"+OK\r\n")
+                        bcache.client.same("encoding under ${policy} for ${key.len} key bytes and ${value.len} value bytes",
+                            bcache.client.ask(mut c,"OBJECT ENCODING ${key}")?,bcache.client.bulk(encoding))
+                        bcache.client.same("stored text",bcache.client.ask(mut c,"GET ${key}")?,bcache.client.bulk(value))
+                        p.compared += 1
+                    }
+                }
+            }
+        })?
+    }
+}

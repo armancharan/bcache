@@ -1,0 +1,187 @@
+// The names under which the servers of a cluster are shown, beside real Redis servers and together with them.
+namespace bcache.cluster_names;
+
+const REDIS: str = "\"$${REDIS_SERVER:-redis-server}\" --port $$BC_PORT --bind 127.0.0.1 --save '' --appendonly no --cluster-enabled yes --cluster-node-timeout 1000 --cluster-bus-port-protected-mode no --dir \"$$(mktemp -d)\""
+
+// A line of CLUSTER NODES up to its flags, with what differs from run to run named.
+fn shown(reply: str, names: std.Vec<(str,str)>) -> str {
+    let t = reply.clone()
+    for (from,to) in names { t = std.text.replace(t,from,to) }
+    t
+}
+fn nodes(reply: str) -> str {
+    let all = std.Vec.new<str>()
+    for l in std.text.split(std.text.replace(reply,"txt:",""),"\n") { let w = std.text.split(l," "); if w.len() > 7 { all.push("${w[0]} ${w[1]} ${w[2]} ${w[3]}") } }
+    std.Vec.sort(mut all)
+    std.text.join(all,"\n")
+}
+// Two servers that make up a cluster, a client of each, and what to call the things that differ from run to run.
+struct Two { one: u64, two: u64, a: bcache.client.Client, b: bcache.client.Client, names: std.Vec<(str,str)> }
+
+// The first server takes a third of the slots, and the second the rest.
+fn joined(one: u64, two: u64) -> Two needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let a = bcache.client.connect(one)?
+    let b = bcache.client.connect(two)?
+    let names = std.Vec.new<(str,str)>()
+    names.push((bcache.cluster.id(one)?,"ONE"))
+    names.push((bcache.cluster.id(two)?,"TWO"))
+    names.push(("@${one+10000}","@one")); names.push(("@${two+10000}","@two"))
+    names.push(("${one}","one")); names.push(("${two}","two"))
+    bcache.client.expect(mut b,[("CLUSTER ADDSLOTSRANGE 5461 16383","+OK\r\n"),("CLUSTER SET-CONFIG-EPOCH 2","+OK\r\n")])?
+    bcache.client.expect(mut a,[("CLUSTER ADDSLOTSRANGE 0 5460","+OK\r\n"),("CLUSTER SET-CONFIG-EPOCH 1","+OK\r\n"),("CLUSTER MEET 127.0.0.1 ${two}","+OK\r\n")])?
+    for p in [one,two] { bcache.cluster.until(p,"CLUSTER INFO","cluster_known_nodes:2")?; bcache.cluster.up(p)? }
+    Two { one, two, a: move a, b: move b, names: move names }
+}
+// What the first server answers to settings of what it announces, good and bad.
+fn settings_said(mut a: bcache.client.Client) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let said = ""
+    for x in ["CONFIG SET cluster-announce-hostname one.example.com cluster-announce-human-nodename first-one cluster-announce-bus-port 7001","CONFIG SET cluster-announce-hostname 'a b'","CONFIG SET cluster-announce-hostname a_b",
+        "CONFIG SET cluster-announce-hostname '${std.text.repeat("a",256)}'","CONFIG SET cluster-announce-ip '${std.text.repeat("a",46)}'","CONFIG SET cluster-announce-ip a_b","CONFIG SET cluster-announce-human-nodename 'a b'",
+        "CONFIG SET cluster-announce-human-nodename a=b","CONFIG SET cluster-announce-port 65536","CONFIG SET cluster-preferred-endpoint-type name","CONFIG GET cluster-announce-hostname","CONFIG GET cluster-announce-human-nodename"] {
+            std.text.push(mut said,"${std.text.replace(x,std.text.repeat("a",46),"")} -> ${bcache.client.ask(mut a,x)?}")
+        }
+    said
+}
+// What one server shows, for every kind of endpoint under both protocols.
+fn views(mut c: bcache.client.Client, who: str, names: std.Vec<(str,str)>) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let said = ""
+    for kind in ["ip","hostname","unknown-endpoint"] {
+        for proto in ["2","3"] {
+            let all = std.Vec.new<str>()
+            for x in ["CONFIG SET cluster-preferred-endpoint-type ${kind}","HELLO ${proto}","CLUSTER NODES","CLUSTER SLOTS","CLUSTER SHARDS","GET foo","GET bar"] { all.push(bcache.client.ask(mut c,x)?) }
+            std.text.push(mut said,"${who} ${kind} ${proto}: ${all[0]}${nodes(shown(all[2],names))}\n${shown(all[3],names)}${shown(all[5],names)}${shown(all[6],names)}")
+            std.text.push(mut said,endpoints(shown(all[4],names)))
+        }
+    }
+    said
+}
+// The host names and endpoints in a reply to CLUSTER SHARDS, in order.
+// Shards come in another order from run to run, and offsets in another moment.
+fn endpoints(shards: str) -> str {
+    let some = std.Vec.new<str>()
+    let next = false
+    for l in std.text.split(shards,"\r\n") {
+        if next && std.text.starts_with(l,"$$") { continue }
+        if next || l == "hostname" { some.push("${l} "); next = !next } else if l == "endpoint" { next = true }
+    }
+    std.Vec.sort(mut some)
+    std.text.join(some,"")
+}
+// Gives the first server another port and an address that is a name, and then takes the name away.
+fn renamed(mut t: Two) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let said = ""
+    let _ = bcache.client.ask(mut t.a,"HELLO 2")?
+    let _ = bcache.client.ask(mut t.b,"HELLO 2")?
+    bcache.client.expect(mut t.b,[("CONFIG SET cluster-preferred-endpoint-type ip","+OK\r\n")])?
+    bcache.client.expect(mut t.a,[("CONFIG SET cluster-announce-ip localhost cluster-announce-hostname '' cluster-announce-bus-port 0","+OK\r\n")])?
+    // It says the same of itself, at once.
+    bcache.client.expect(mut t.a,[("CONFIG SET cluster-preferred-endpoint-type ip","+OK\r\n")])?
+    std.text.push(mut said,"${nodes(shown(bcache.client.ask(mut t.a,"CLUSTER NODES")?,t.names))}\n${shown(bcache.client.ask(mut t.a,"CLUSTER SLOTS")?,t.names)}")
+    bcache.cluster.until(t.two,"CLUSTER NODES"," localhost:${t.one}@")?
+    std.text.push(mut said,"${nodes(shown(bcache.client.ask(mut t.b,"CLUSTER NODES")?,t.names))}\n${shown(bcache.client.ask(mut t.b,"GET bar")?,t.names)}")
+    std.sys.Clock.sleep(std.time.millis(1500))
+    std.text.push(mut said,"${nodes(shown(bcache.client.ask(mut t.b,"CLUSTER NODES")?,t.names))}\n")
+    bcache.client.expect(mut t.a,[("CONFIG SET cluster-announce-ip ''","+OK\r\n")])?
+    // Without a name it learns its address again from the others.
+    for p in [t.one,t.two] { bcache.cluster.until(p,"CLUSTER NODES"," 127.0.0.1:${t.one}@")? }
+    bcache.client.expect(mut t.a,[("CONFIG SET cluster-announce-port 7000","+OK\r\n")])?
+    bcache.cluster.until(t.two,"GET bar","-MOVED 5061 127.0.0.1:7000")?
+    said
+}
+test "servers are announced and shown under the names that they are given" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let told = std.Vec.new<str>()
+        let ours = "BC_CLUSTER_PROTECTED=no BC_CLUSTER_TIMEOUT=1000 BC_CLUSTER=$$(mktemp -d)/n ${bcache.client.BCACHE}"
+        // Of one kind, and of both.
+        for (first,second) in [(REDIS,ours.clone()),(ours.clone(),REDIS),(ours.clone(),ours.clone()),(REDIS,REDIS)] {
+            let one = bcache.client.launch_on(.Cluster,first)?
+            defer bcache.client.stop(move one)
+            let two = bcache.client.launch_on(.Cluster,second)?
+            defer bcache.client.stop(move two)
+            bcache.client.ready(one.port)?
+            bcache.client.ready(two.port)?
+            let t = joined(one.port,two.port)?
+            let settings = settings_said(mut t.a)?
+            bcache.cluster.until(t.two,"CLUSTER NODES","@7001,one.example.com ")?
+            let first_view = views(mut t.a,"one",t.names)?
+            let second_view = views(mut t.b,"two",t.names)?
+            let later = renamed(mut t)?
+            told.push("${settings}${first_view}${second_view}${later}")
+            let Two { one: _, two: _, a, b, names: _ } = move t
+            bcache.client.close(a)
+            bcache.client.close(b)
+        }
+        for i in 0u64..3 { bcache.client.same("names ${i}",told[i],told[3]) }
+    }
+}
+test "names that servers announced outlast a restart of all of them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.cluster.form(3,|mut g: bcache.cluster.Group| -> () {
+            bcache.client.same("set",bcache.cluster.one(g.all[0].port,"CONFIG SET cluster-announce-hostname zero.example.com cluster-announce-human-nodename zero cluster-announce-ip localhost")?,"+OK\r\n")
+            bcache.cluster.until(g.all[1].port,"CLUSTER NODES"," localhost:${g.all[0].port}@${g.all[0].port+10000},zero.example.com ")?
+            for m in g.all { bcache.cluster.crash(m) }
+            let back = bcache.cluster.begin(g.dir,1)?
+            defer bcache.client.stop(move back)
+            bcache.client.ready(back.port)?
+            bcache.cluster.until(back.port,"CLUSTER NODES"," localhost:${g.all[0].port}@${g.all[0].port+10000},zero.example.com ")?
+        })?
+    }
+}
+test "a leader that lost its last slot follows whoever has it, unless cluster-allow-replica-migration is no" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.cluster.form(3,|mut g: bcache.cluster.Group| -> () {
+            let to = bcache.cluster.id(g.all[2].port)?
+            for (i,from,last,setting,role) in [(0u64,1u64,5460u64,"no","master"),(1,5462,10922,"yes","slave")] {
+                let c = bcache.client.connect(g.all[i].port)?
+                bcache.client.expect(mut c,[("CONFIG SET cluster-allow-replica-migration ${setting}","+OK\r\n"),("CLUSTER DELSLOTSRANGE ${from} ${last}","+OK\r\n"),("CLUSTER SETSLOT ${from-1} NODE ${to}","+OK\r\n")])?
+                assert std.text.contains(bcache.client.ask(mut c,"CLUSTER NODES")?,"myself,${role} ")
+                bcache.client.close(c)
+            }
+            std.sys.Clock.sleep(std.time.millis(1200))
+            assert std.text.contains(bcache.cluster.one(g.all[0].port,"CLUSTER NODES")?,"myself,master ")
+        })?
+    }
+}
+test "a follower goes to a leader that has none left, when enough stay behind" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.cluster.form(6,|mut g: bcache.cluster.Group| -> () {
+            for m in g.all { bcache.client.same("set",bcache.cluster.one(m.port,"CONFIG SET cluster-migration-barrier 2")?,"+OK\r\n") }
+            std.sys.Clock.sleep(std.time.millis(1500))
+            let lead = bcache.cluster.id(g.all[2].port)?
+            bcache.client.same("follow",bcache.cluster.one(g.all[5].port,"CLUSTER REPLICATE ${bcache.cluster.id(g.all[0].port)?}")?,"+OK\r\n")
+            std.sys.Clock.sleep(std.time.millis(8000))
+            assert bcache.cluster.one(g.all[2].port,"CLUSTER REPLICAS ${lead}")? == "*0\r\n"
+            for m in g.all { bcache.client.same("set",bcache.cluster.one(m.port,"CONFIG SET cluster-allow-replica-migration no cluster-migration-barrier 1")?,"+OK\r\n") }
+            std.sys.Clock.sleep(std.time.millis(2500))
+            assert bcache.cluster.one(g.all[2].port,"CLUSTER REPLICAS ${lead}")? == "*0\r\n"
+            for m in g.all { bcache.client.same("set",bcache.cluster.one(m.port,"CONFIG SET cluster-allow-replica-migration yes")?,"+OK\r\n") }
+            bcache.cluster.until(g.all[2].port,"CLUSTER REPLICAS ${lead}","*1\r\n")?
+            // The one with the lower name went, and the other stayed.
+            let (x,y) = (bcache.cluster.id(g.all[3].port)?,bcache.cluster.id(g.all[5].port)?)
+            let low = if x < y { x } else { y }
+            assert std.text.contains(bcache.cluster.one(g.all[2].port,"CLUSTER REPLICAS ${lead}")?,low)
+            let v = std.text.split(bcache.cluster.one(g.all[0].port,"CLUSTER REPLICAS ${bcache.cluster.id(g.all[0].port)?}")?,"\r\n")
+            assert v[0] == "*1"
+        })?
+    }
+}
+test "a connection to a server that takes nothing is closed at cluster-link-sendbuf-limit" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for (limit,most) in [("0",false),("1mb",true)] {
+            bcache.cluster.form(3,|mut g: bcache.cluster.Group| -> () {
+                let c = bcache.client.connect(g.all[0].port)?
+                bcache.client.expect(mut c,[("CONFIG SET cluster-link-sendbuf-limit ${limit}","+OK\r\n")])?
+                assert std.text.contains(bcache.client.ask(mut c,"CLUSTER INFO")?,"total_cluster_links_buffer_limit_exceeded:0\r\n")
+                let _ = bcache.client.Sys.kill(g.all[1].pid,std.os.SIGSTOP)
+                let one = "PUBLISH c ${std.text.repeat("x",1000000)}"
+                for _ in 0..6 { bcache.client.expect(mut c,[(one.clone(),":0\r\n")])? }
+                std.sys.Clock.sleep(std.time.millis(300))
+                let said = bcache.client.ask(mut c,"CLUSTER INFO")?
+                let _ = bcache.client.Sys.kill(g.all[1].pid,std.os.SIGCONT)
+                assert most != std.text.contains(said,"total_cluster_links_buffer_limit_exceeded:0\r\n")
+                bcache.cluster.until(g.all[0].port,"CLUSTER INFO","cluster_state:ok")?
+                bcache.client.close(c)
+            })?
+        }
+    }
+}

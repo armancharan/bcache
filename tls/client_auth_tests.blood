@@ -1,0 +1,353 @@
+/// A client's certificate from request to verdict, the name rules between servers, and reading
+/// records in place. Certificates are made here; tests/tls_tests.blood runs OpenSSL against them.
+namespace tls
+
+priv struct CatLeaf {
+    priv name: str = "alice"
+    priv hosts: Vec<str> = []
+    /// 1: serverAuth, 2: clientAuth, 0: no extKeyUsage.
+    priv usage: u8 = 2
+    /// The bits of netscape-cert-type; 1 leaves the extension out.
+    priv old_uses: u8 = 1
+    priv from: i64 = 1799990000
+    priv to: i64 = 1800010000
+    priv issuer: [u8; 32] = XWT_CA_KEY
+    priv issuer_name: str = XWT_CA_NAME
+}
+
+priv fn cat_leaf(l: CatLeaf) -> Vec<u8> fails { CertWriteError } {
+    let ser_at = xw_serial_start(XWT_LEAF_SERIAL)?
+    let point: [u8; 65] = [0; 65]
+    p256_public_into(XWT_LEAF_KEY, mut point)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let cert_body = xw_open(mut out, DER_SEQUENCE)
+    let tbs_body = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_V3)
+    xw_push_serial(mut out, XWT_LEAF_SERIAL, ser_at)
+    out.push_bytes(XW_SIG_ALG)
+    xw_push_name(mut out, l.issuer_name)
+    xw_push_validity(mut out, CertValidity { not_before: hs_at(l.from), not_after: hs_at(l.to) })
+    xw_push_name(mut out, l.name)
+    xw_push_spki(mut out, point)
+    let wrap = xw_open(mut out, X509_EXTENSIONS)
+    let list = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_KU_EE)
+    if l.usage != 0 {
+        let m = xw_push_ext_header(mut out, [0x55, 0x1d, 0x25], false)
+        let seq = xw_open(mut out, DER_SEQUENCE)
+        xw_push(mut out, DER_OID, [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, l.usage])
+        xw_close(mut out, seq)
+        xw_push_ext_close(mut out, m)
+    }
+    if l.old_uses != 1 {
+        let m = xw_push_ext_header(mut out, [0x60, 0x86, 0x48, 0x01, 0x86, 0xf8, 0x42, 0x01, 0x01], false)
+        xw_push(mut out, DER_BIT_STRING, [4, l.old_uses])
+        xw_push_ext_close(mut out, m)
+    }
+    if l.hosts.len() > 0 {
+        let m = xw_push_ext_header(mut out, [0x55, 0x1d, 0x11], false)
+        let seq = xw_open(mut out, DER_SEQUENCE)
+        for h in l.hosts { xw_push(mut out, X509_NAME_DNS, h) }
+        xw_close(mut out, seq)
+        xw_push_ext_close(mut out, m)
+    }
+    xw_close(mut out, list)
+    xw_close(mut out, wrap)
+    xw_finish_signed(mut out, cert_body, tbs_body, l.issuer)
+    out.into_vec()
+}
+
+priv fn cat_roots() -> TrustStore fails { CertWriteError, CertRejected } {
+    let t = TrustStore.new()
+    let root = xwt_root()?
+    t.insert_der(root.view_of())?
+    t
+}
+
+priv fn cat_server(client_order: bool, move suites: Vec<CipherSuite>) -> TlsServer fails { ServerConfigError, CertWriteError, CertRejected } {
+    let leaf = cat_leaf(CatLeaf { usage: 1, name: "server", hosts: ["one.example.test"] })?
+    let roots = cat_roots()?
+    TlsServer.from_config(ServerConfig {
+        identities: [ServerIdentity { chain: [leaf], key: ServerKey.p256(XWT_LEAF_KEY)? }], suites, client_order, ignore_sni: true,
+        client_roots: .Some(roots),
+    })?
+}
+
+/// What both ends made of one handshake: "ok", or the error, and what the server learned.
+priv struct CatEnd { priv server: str, priv client: str, priv peer: Option<ClientPeer>, priv suite: Option<CipherSuite> }
+
+priv fn cat_run(move listener: TlsServer, auth: ClientAuth, move client: TlsHandshake, chunk: u64) -> CatEnd fails { Error } {
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let server = listener.handshake_with(hex32(SHT_SERVER_SEED), auth, hs_at(1800000000))
+    listener.close()
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let hello: Progress = try { client.step(mut rx_c, mut to_server)? } catch { err => { let _ = server.abort(); fail err } }
+    let waiting: TlsHandshake = match hello {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => { session.abort(); let _ = server.abort(); fail Error.Truncated { at: Phase.ClientHello } }
+    }
+    let after: ServerProgress = try { sht_drive(move server, to_server.view_of(), chunk, mut rx_s, mut to_client)? } catch { err => { let _ = waiting.abort(); fail err } }
+    let half: ServerHandshake = match after {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => { session.abort(); let _ = waiting.abort(); fail Error.Truncated { at: Phase.Finished } }
+    }
+    to_server.clear()
+    let end = CatEnd { server: "", client: "", peer: .None, suite: .None }
+    let made: Progress = try { hs_drive(move waiting, to_client.view_of(), chunk, mut rx_c, mut to_server)? } catch {
+        err => {
+            end.client = std.text.show(err)
+            let _ = half.abort()
+            return end
+        }
+    }
+    let session: Session = match made {
+        Progress.Established { session, .. } => session
+        Progress.NeedMore { hs } => { let _ = hs.abort(); let _ = half.abort(); fail Error.Truncated { at: Phase.Finished } }
+    }
+    to_client.clear()
+    try {
+        match sht_drive(move half, to_server.view_of(), chunk, mut rx_s, mut to_client)? {
+            ServerProgress.Established { session: other, peer } => {
+                end.server = "ok"
+                end.peer = peer.client
+                end.suite = .Some(peer.suite)
+                other.abort()
+            }
+            ServerProgress.NeedMore { hs } => { end.server = "waits"; let _ = hs.abort() }
+        }
+    } catch { err => end.server = std.text.show(err) }
+    // What the server said last, as the client reads it.
+    let plain = std.bytes.Bytes.new()
+    let back = std.bytes.Bytes.new()
+    try {
+        let (used, _) = session.open_from(to_client.view_of(), mut plain, mut back)?
+        end.client = if used == 0 { "ok" } else { "more" }
+    } catch { err => end.client = std.text.show(err) }
+    session.abort()
+    end
+}
+
+priv fn cat_client(move cfg: ClientConfig, move own: Option<ServerIdentity>) -> TlsHandshake {
+    match move own {
+        .Some(id) => {
+            let hs = TlsHandshake.client_as(cfg, id, hex32(SHT_CLIENT_SEED), hs_at(1800000000))
+            id.wipe()
+            hs
+        }
+        .None => TlsHandshake.client(cfg, hex32(SHT_CLIENT_SEED), hs_at(1800000000))
+    }
+}
+
+priv fn cat_cfg() -> ClientConfig fails { CertWriteError, CertRejected } {
+    let roots = cat_roots()?
+    ClientConfig { server_name: ServerName.Ip4 { addr: 0x7f000001 }, roots, check_name: false }
+}
+
+priv fn cat_with(auth: ClientAuth, move chain: Vec<Vec<u8>>, chunk: u64) -> CatEnd fails { Error, ServerConfigError, CertWriteError, CertRejected, BadSignature } {
+    let cfg = cat_cfg()?
+    let own: Option<ServerIdentity> = if chain.len() == 0 { .None } else { .Some(ServerIdentity { chain, key: ServerKey.p256(XWT_LEAF_KEY)? }) }
+    let client = cat_client(move cfg, move own)
+    let server = try { cat_server(false, [])? } catch { err => { let _ = client.abort(); fail err } }
+    cat_run(move server, auth, move client, chunk)?
+}
+
+test "a client certificate is taken in one piece, byte by byte and over several records" {
+    let leaf = cat_leaf(CatLeaf { hosts: ["b.example.test"] })?
+    for chunk in [1u64, 7, 100000] {
+        for auth in [ClientAuth.Required, ClientAuth.Optional] {
+            let end = cat_with(auth, [leaf.clone()], chunk)?
+            assert end.server == "ok"
+            assert end.client == "ok"
+            assert end.peer is .Some(p) && cert_covers(p.leaf.view_of(), [".example.test"]) && p.not_after == 1800010000 && p.common_name is .Some(n) && n == "alice"
+        }
+    }
+    let big = xwt_custom_ca(XwtCaMods { padding: 40000 })?
+    let end = cat_with(ClientAuth.Required, [leaf.clone(), big], 3000)?
+    assert end.server == "ok" && end.client == "ok"
+    let plain = cat_leaf(CatLeaf { usage: 0 })?
+    let other = cat_with(ClientAuth.Required, [plain], 100000)?
+    assert other.server == "ok"
+    assert other.peer is .Some(p) && !cert_covers(p.leaf.view_of(), [".example.test"])
+}
+
+test "a client without a certificate is taken only when one is optional" {
+    let free = cat_with(ClientAuth.Optional, [], 100000)?
+    assert free.server == "ok" && free.client == "ok" && free.peer is .None
+    let none = cat_with(ClientAuth.None, [cat_leaf(CatLeaf {})?], 100000)?
+    assert none.server == "ok" && none.client == "ok" && none.peer is .None
+    let bound = cat_with(ClientAuth.Required, [], 100000)?
+    assert bound.server == std.text.show(Error.Protocol { rule: Rule.CertificateRequired, at: Phase.Certificate })
+    assert bound.client == std.text.show(Error.Alert { code: 116, at: Phase.Connected })
+}
+
+test "bad client certificates are refused, also when one is optional" {
+    let cases: Vec<(Vec<u8>, CertError)> = [
+        (cat_leaf(CatLeaf { usage: 1 })?, CertError.ExtendedKeyUsage),
+        (cat_leaf(CatLeaf { old_uses: 0x40 })?, CertError.ExtendedKeyUsage),
+        (cat_leaf(CatLeaf { usage: 0, old_uses: 0x70 })?, CertError.ExtendedKeyUsage),
+        (cat_leaf(CatLeaf { to: 1799999999 })?, CertError.Expired),
+        (cat_leaf(CatLeaf { from: 1800000001 })?, CertError.NotYetValid),
+        (cat_leaf(CatLeaf { issuer: XWT_LEAF_KEY })?, CertError.BadSignature),
+        (cat_leaf(CatLeaf { issuer_name: "another root" })?, CertError.UnknownIssuer),
+        (xwt_root()?, CertError.CaAsLeaf),
+    ]
+    for (cert, fault) in cases {
+        for auth in [ClientAuth.Required, ClientAuth.Optional] {
+            let end = cat_with(auth, [cert.clone()], 100000)?
+            assert end.server == std.text.show(Error.Cert { fault, depth: 0 })
+            assert end.client == std.text.show(Error.Alert { code: fault.alert().code(), at: Phase.Connected })
+            assert end.peer is .None
+        }
+    }
+}
+
+test "a client must sign with the key of its certificate" {
+    let leaf = cat_leaf(CatLeaf {})?
+    let wrong = cat_client(cat_cfg()?, .Some(ServerIdentity { chain: [leaf.clone()], key: ServerKey.p256(XWT_CA_KEY)? }))
+    let server = try { cat_server(false, [])? } catch { err => { let _ = wrong.abort(); fail err } }
+    let end = cat_run(move server, ClientAuth.Required, move wrong, 100000)?
+    assert end.server == std.text.show(Error.Protocol { rule: Rule.BadCertificateVerify, at: Phase.CertificateVerify })
+    assert end.client == std.text.show(Error.Alert { code: 51, at: Phase.Connected })
+    // The key is of a kind that the certificate does not have.
+    let other = cat_client(cat_cfg()?, .Some(ServerIdentity { chain: [leaf.clone()], key: ServerKey.ed25519(hex32(SHT_KEY)) }))
+    let again = try { cat_server(false, [])? } catch { err => { let _ = other.abort(); fail err } }
+    let kind = cat_run(move again, ClientAuth.Required, move other, 100000)?
+    assert kind.server == std.text.show(Error.Protocol { rule: Rule.BadSignatureScheme, at: Phase.CertificateVerify })
+}
+
+/// Lets a client finish against a server that is made to wait for `wait` instead.
+priv fn cat_skipped(wait: SrvWait) -> str fails { Error, ServerConfigError, CertWriteError, CertRejected } {
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let none = std.bytes.Bytes.new()
+    let listener = cat_server(false, [])?
+    let server = listener.handshake_with(hex32(SHT_SERVER_SEED), ClientAuth.None, hs_at(1800000000))
+    listener.close()
+    let cfg = try { cat_cfg()? } catch { err => { let _ = server.abort(); fail err } }
+    let client = match (try { cat_client(move cfg, .None).step(mut none, mut to_server)? } catch { err => { let _ = server.abort(); fail err } }) {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => { session.abort(); let _ = server.abort(); return "early" }
+    }
+    let half = match (try { server.step(mut to_server, mut to_client)? } catch { err => { let _ = client.abort(); fail err } }) {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => { session.abort(); let _ = client.abort(); return "early" }
+    }
+    let ServerHandshake { state } = half
+    let changed: ServerHandshake = match state {
+        ServerHandshakeState.WaitClientFinished { flight } => { flight.wait = wait; ServerHandshake { state: ServerHandshakeState.WaitClientFinished { flight } } }
+        ServerHandshakeState.WaitClientHello { hello } => ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello } }
+    }
+    match (try { client.step(mut to_client, mut rx)? } catch { err => { let _ = changed.abort(); fail err } }) {
+        Progress.NeedMore { hs } => { let _ = hs.abort(); let _ = changed.abort(); return "waits" }
+        Progress.Established { session, .. } => session.abort()
+    }
+    let out = std.bytes.Bytes.new()
+    try {
+        match changed.step(mut rx, mut out)? {
+            ServerProgress.NeedMore { hs } => { let _ = hs.abort(); "waits" }
+            ServerProgress.Established { session, .. } => { session.abort(); "ok" }
+        }
+    } catch { err => std.text.show(err) }
+}
+
+test "a client cannot skip its certificate or the proof of its key" {
+    assert cat_skipped(SrvWait.Finished)? == "ok"
+    assert cat_skipped(SrvWait.Certificate)? == std.text.show(Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.Certificate })
+    assert cat_skipped(SrvWait.CertificateVerify)? == std.text.show(Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.CertificateVerify })
+}
+
+test "between servers a certificate is judged with a list of names or without one" {
+    for (names, taken) in [("one.example.test", true), (".example.test", true), ("x.test ONE.EXAMPLE.TEST", true), ("two.example.test", false), (".one.example.test", false), ("server", false)] {
+        let cfg = cat_cfg()?
+        for n in std.text.split(names, " ") { cfg.names.push(n.clone()) }
+        let client = cat_client(move cfg, .None)
+        let server = try { cat_server(false, [])? } catch { err => { let _ = client.abort(); fail err } }
+        let end = cat_run(move server, ClientAuth.None, move client, 100000)?
+        assert end.client == if taken { "ok" } else { std.text.show(Error.Cert { fault: CertError.NameMismatch, depth: 0 }) }
+    }
+    // Without `check_name: false` the address counts.
+    let strict = cat_cfg()?
+    strict.check_name = true
+    let client = cat_client(move strict, .None)
+    let server = try { cat_server(false, [])? } catch { err => { let _ = client.abort(); fail err } }
+    let end = cat_run(move server, ClientAuth.None, move client, 100000)?
+    assert end.client == std.text.show(Error.Cert { fault: CertError.NameMismatch, depth: 0 })
+}
+
+test "listed names cover whole labels only" {
+    for (san, name, covers) in [("a.b.test", "a.b.test", true), ("a.b.test", ".b.test", true), ("x.a.b.test", ".b.test", true), ("*.b.test", ".b.test", true), ("*.b.test", "q.b.test", true),
+        ("b.test", ".b.test", false), ("ab.test", ".b.test", false), ("*.b.test", "p.q.b.test", false), ("a.b.test.evil", ".b.test", false), ("*.test", "a.test", false), ("a..b.test", ".b.test", false), ("a.b.test", ".", false), ("a.b.test", "", false)] {
+        let der = cat_leaf(CatLeaf { hosts: [san.clone()] })?
+        let cert = Cert.parse(der.view_of())?
+        assert cert_has_name(cert, der.view_of(), [name.clone()]) == covers
+    }
+    let bare = cat_leaf(CatLeaf { name: "a.b.test" })?
+    assert !cert_has_name(Cert.parse(bare.view_of())?, bare.view_of(), ["a.b.test"])
+}
+
+test "the common name is read whole or not at all" {
+    let der = cat_leaf(CatLeaf { name: "Alice  B" })?
+    assert cert_common_name(Cert.parse(der.view_of())?, der.view_of()) is .Some(n) && n == "Alice  B"
+    let at: u64 = 0
+    for i in 0..der.len() - 8 { if der.view_of()[i..i + 8].eq("Alice  B") { at = i } }
+    // With a zero byte, or as something other than UTF-8, the certificate does not even parse.
+    for b in [0u8, 0xff] {
+        der[at + 5] = b
+        assert try { std.text.show(Cert.parse(der.view_of())?.ca) } catch { err => std.text.show(err) } == std.text.show(CertRejected { fault: CertError.BadEncoding, depth: 0 })
+    }
+}
+
+test "suites follow the server's order, or the client's when told to" {
+    for (client_order, wanted) in [(false, SUITES[2]), (true, SUITES[1])] {
+        let client = cat_client(cat_cfg()?, .None)
+        let server = try { cat_server(client_order, [SUITES[2], SUITES[1]])? } catch { err => { let _ = client.abort(); fail err } }
+        let end = cat_run(move server, ClientAuth.None, move client, 100000)?
+        assert end.suite is .Some(s) && s == wanted
+    }
+}
+
+test "only a certificate that names itself ends a path when roots alone are trusted" {
+    let mid = xwt_custom_ca(XwtCaMods { issuer: "upper root" })?
+    let root = xwt_custom_ca(XwtCaMods { issuer: "upper root", subject: "upper root" })?
+    assert x509_self_issued(Cert.parse_anchor(root.view_of())?, root.view_of())
+    assert !x509_self_issued(Cert.parse_anchor(mid.view_of())?, mid.view_of())
+    let leaf = cat_leaf(CatLeaf {})?
+    // Pinned as itself, a certificate is taken; with roots only it is not.
+    for only in [false, true] {
+        let t = TrustStore.new()
+        t.insert_der(leaf.view_of())?
+        t.insert_der(mid.view_of())?
+        if only { t.roots_only() }
+        let took = try { let _ = verify_peer_chain(t, leaf.view_of(), [std.bytes.Span { off: 0, len: leaf.len().to_u32() }], Purpose.Client, hs_at(1800000000))?; "ok" } catch { err => std.text.show(err) }
+        assert "$only $took" == if only { "true ${std.text.show(CertRejected { fault: CertError.UnknownIssuer, depth: 1 })}" } else { "false ok" }
+    }
+    let t = TrustStore.new()
+    t.insert_der(mid.view_of())?
+    t.roots_only()
+    let more = TrustStore.new()
+    more.insert_der(root.view_of())?
+    t.join(move more)
+    assert t.len() == 1
+    let v = verify_peer_chain(t, leaf.view_of(), [std.bytes.Span { off: 0, len: leaf.len().to_u32() }], Purpose.Client, hs_at(1800000000))?
+    assert v.leaf.not_after == 1800010000
+}
+
+test "a client offers and takes only the suites and groups it is told to" {
+    for (suite, group, taken) in [(SUITES[1], GROUPS[1], true), (SUITES[2], GROUPS[0], false)] {
+        let cfg = cat_cfg()?
+        cfg.suites = [suite]
+        cfg.groups = [group]
+        let client = cat_client(move cfg, .None)
+        let server = try { cat_server(true, [SUITES[0], SUITES[1]])? } catch { err => { let _ = client.abort(); fail err } }
+        if taken {
+            let end = cat_run(move server, ClientAuth.None, move client, 100000)?
+            assert end.client == "ok" && end.suite is .Some(s) && s == suite
+        } else {
+            let said = try { let end = cat_run(move server, ClientAuth.None, move client, 100000)?; end.client } catch { err => std.text.show(err) }
+            assert said == std.text.show(Error.Protocol { rule: Rule.NoCommonSuite, at: Phase.ClientHello })
+        }
+    }
+}

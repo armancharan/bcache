@@ -1,0 +1,115 @@
+namespace bcache;
+
+// A set of whole numbers, up to set-max-intset-entries of them. Its run of bytes holds the numbers alone, from the lowest up, each
+// in as many bytes as the widest has needed. They are found by halving, and a member's place is its position.
+// Any other member, or the date of one, has them written out as text (see pack.blood).
+
+/// Whether a set holds numbers this way.
+@inline(always)
+priv fn is_numeric(s: Keyspace, h: At<Hashes>) -> bool { s.hashes[h.at].layout is .Integers }
+@inline(always)
+priv fn number_width(s: Keyspace, h: At<Hashes>) -> u64 {
+    let n=members(s,h)
+    if n == 0 { 2 } else { s.hashes[h.at].len.to_u64()/n }
+}
+priv fn width_of_number(x: i64) -> u64 {
+    if x >= -32768 && x <= 32767 { 2 } else if x >= -2147483648 && x <= 2147483647 { 4 } else { 8 }
+}
+@inline(always)
+priv fn number_at(d: [u8], width: u64, i: u64) -> i64 {
+    if width == 2 { return std.bytes.load_u16_le(d,i*2).to_i16().to_i64() }
+    if width == 4 { return std.bytes.load_u32_le(d,i*4).to_i32().to_i64() }
+    std.bytes.load_u64_le(d,i*8).to_i64()
+}
+priv fn push_number(mut v: std.Vec<u8>, width: u64, x: i64) {
+    let left=x.to_u64()
+    for _ in 0..width { v.push((left&255).to_u8()); left=left>>8 }
+}
+/// How many of the numbers are lower.
+priv fn numbers_below(d: [u8], width: u64, x: i64) -> u64 {
+    let low=0u64
+    let high=d.len()/width
+    while low < high {
+        let mid=(low+high)/2
+        if number_at(d,width,mid) < x { low=mid+1 } else { high=mid }
+    }
+    low
+}
+/// The place of a member of a numeric set, or NONE.
+priv fn seek_number(s: Keyspace, h: At<Hashes>, name: [u8]) -> u64 {
+    let .Some(x) = int(name) else { return NONE }
+    let d=hash_flat(s,h)
+    let width=number_width(s,h)
+    let i=numbers_below(d,width,x)
+    if i*width < d.len() && number_at(d,width,i) == x { i } else { NONE }
+}
+/// Puts a number at its place. It must be missing.
+priv fn put_number(mut s: Keyspace, h: At<Hashes>, x: i64) {
+    let n=members(s,h)
+    let had=number_width(s,h)
+    let width=std.num.max(had,width_of_number(x))
+    let before=hash_bytes(s,h)
+    let fresh=std.Vec.with_capacity<u8>(if width == had { width } else { (n+1)*width })
+    let at=numbers_below(hash_flat(s,h),had,x)
+    if width == had {
+        push_number(mut fresh,width,x)
+        hash_gap(mut s,h,at*width,at*width,width)
+        write_entry(mut s.hash_pages,s.hashes[h.at].spot,at*width,fresh)
+    } else {
+        for i in 0..n {
+            if i == at { push_number(mut fresh,width,x) }
+            push_number(mut fresh,width,number_at(hash_flat(s,h),had,i))
+        }
+        if at == n { push_number(mut fresh,width,x) }
+        hash_gap(mut s,h,0,n*had,fresh.len())
+        write_entry(mut s.hash_pages,s.hashes[h.at].spot,0,fresh)
+    }
+    s.hashes[h.at].count += 1
+    hash_changed(mut s,h,before)
+}
+
+/// Gives a set another layout than that of numbers, and writes out as text those that it has.
+priv fn spell_out(mut s: Keyspace, h: At<Hashes>, move layout: SetLayout) {
+    let before=hash_bytes(s,h)
+    if members(s,h) > PACK_MOST { unpack(mut s,h) }
+    else {
+        let flat=std.Vec.with_capacity<u8>(members(s,h)*8)
+        for i in 0..members(s,h) {
+            let digits=no_digits()
+            pack(mut flat,member_in(s,h,i,mut digits))
+            pack(mut flat,b"")
+        }
+        let len=s.hashes[h.at].len.to_u64()
+        hash_gap(mut s,h,0,len,flat.len())
+        if flat.len() > 0 { write_entry(mut s.hash_pages,s.hashes[h.at].spot,0,flat) }
+    }
+    s.hashes[h.at].layout=move layout
+    let after=hash_bytes(s,h)
+    reweigh(mut s,before,after)
+}
+
+/// Room for the text of a number.
+priv fn no_digits() -> [u8; 20] { [0u8; 20] }
+priv fn number_text(x: i64, mut digits: [u8; 20]) -> [u8] from { digits } {
+    let left=std.i64.unsigned_abs(x)
+    let at=20u64
+    // Two at a time, which halves the divisions.
+    while left >= 100 {
+        let pair=left%100
+        left /= 100
+        at -= 2
+        digits[at]=(48+pair/10).to_u8()
+        digits[at+1]=(48+pair%10).to_u8()
+    }
+    if left >= 10 { at -= 1; digits[at]=(48+left%10).to_u8(); left /= 10 }
+    at -= 1
+    digits[at]=(48+left).to_u8()
+    if x < 0 { at -= 1; digits[at]=45 }
+    digits[at..20]
+}
+/// The name of a member of any set, or of a hash. That of a number is written to `digits`.
+@inline
+priv fn member_in(s: Keyspace, h: At<Hashes>, i: u64, mut digits: [u8; 20]) -> [u8] from { s, digits } {
+    if is_numeric(s,h) { return number_text(number_at(hash_flat(s,h),number_width(s,h),i),mut digits) }
+    name_in(s,h,i)
+}

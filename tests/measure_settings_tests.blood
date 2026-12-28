@@ -1,0 +1,142 @@
+// What is measured only when a setting asks for it: cluster-slot-stats-enabled, key-memory-histograms and stream-stats, beside a real Redis.
+namespace bcache.measure_settings;
+
+const REDIS: str = "\"$${REDIS_SERVER:-redis-server}\" --port $$BC_PORT --bind 127.0.0.1 --save '' --appendonly no --cluster-enabled yes --cluster-bus-port-protected-mode no --key-memory-histograms yes --dir \"$$(mktemp -d)\""
+// The number after a name in a reply, or the words of it that are not a number.
+fn after(reply: str, name: str) -> u64 fails { bcache.client.Lost } {
+    let at = std.text.find(reply,"\r\n${name}\r\n:") ?? { fail bcache.client.Lost.Garbled }
+    let from = at+name.len+5
+    let end = from
+    while end < reply.len && reply.byte(end) != 13 { end += 1 }
+    std.text.parse_u64(reply[from..end]) ?? { fail bcache.client.Lost.Garbled }
+}
+// A reply with times and sizes in memory left out, since those differ from one run to the next.
+fn plain(reply: str) -> str {
+    let all = ""
+    let skip = false
+    for w in std.text.split(reply,"\r\n") { if skip { all.push("n ") } else { all.push(w); all.push(" ") }; skip = w == "cpu-usec" || w == "memory-bytes" }
+    all
+}
+// The bytes of commands that waited, and of what clients of shard channels got, for a server that is told to count at its start.
+test "CLUSTER SLOT-STATS counts from the start, and what waited or was sent to listeners as well" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let told = std.Vec.new<str>()
+        for line in ["${bcache.client.BCACHE} --port $$BC_PORT --bind 127.0.0.1 --save '' --cluster-enabled yes --cluster-bus-port-protected-mode no --cluster-slot-stats-enabled yes --dir \"$$(mktemp -d)\"","${REDIS} --cluster-slot-stats-enabled yes"] {
+            let s = bcache.client.launch_on(.Cluster,line)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            bcache.client.expect(mut c,[("CLUSTER ADDSLOTSRANGE 0 16383","+OK\r\n")])?
+            bcache.cluster.up(s.port)?
+            let said = ""
+            for x in ["SET a 1","GET a","CLUSTER SLOT-STATS SLOTSRANGE 15495 15495"] { std.text.push(mut said,"${plain(bcache.client.ask(mut c,x)?)}\n") }
+            let waits = bcache.client.connect(s.port)?
+            bcache.client.send(waits,bcache.client.frame("BLPOP {b}l 0"))?
+            bcache.follower_settings.until(mut c,"blocked_clients","1")?
+            let _ = bcache.client.ask(mut c,"RPUSH {b}l something")?
+            let _ = bcache.client.read(mut waits)?
+            std.text.push(mut said,"${plain(bcache.client.ask(mut c,"CLUSTER SLOT-STATS SLOTSRANGE 3300 3300")?)}\n")
+            let hears = bcache.client.connect(s.port)?
+            let _ = bcache.client.ask(mut hears,"SSUBSCRIBE {e}news")?
+            let _ = bcache.client.ask(mut c,"SPUBLISH {e}news hello")?
+            std.text.push(mut said,"${plain(bcache.client.ask(mut c,"CLUSTER SLOT-STATS SLOTSRANGE 15363 15363")?)}\n")
+            told.push(said)
+            for x in [c,waits,hears] { bcache.client.close(x) }
+        }
+        bcache.client.same("slots",told[0],told[1])
+    }
+}
+test "CLUSTER SLOT-STATS shows the time, the bytes and the memory of each slot when it is told to" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let told = std.Vec.new<str>()
+        for line in ["BC_CLUSTER=${dir}/n BC_CLUSTER_PROTECTED=no ${bcache.client.BCACHE}",REDIS.clone()] {
+            let s = bcache.client.launch_on(.Cluster,line)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            bcache.client.expect(mut c,[("CLUSTER ADDSLOTSRANGE 0 16383","+OK\r\n")])?
+            bcache.cluster.up(s.port)?
+            let said = ""
+            for x in ["CONFIG GET cluster-slot-stats-enabled","CLUSTER SLOT-STATS SLOTSRANGE 15495 15495","CLUSTER SLOT-STATS ORDERBY cpu-usec","CLUSTER SLOT-STATS ORDERBY memory-bytes","CLUSTER SLOT-STATS ORDERBY network-bytes-in",
+                "CONFIG SET cluster-slot-stats-enabled 'net'","CLUSTER SLOT-STATS ORDERBY network-bytes-out LIMIT 1","CLUSTER SLOT-STATS ORDERBY cpu-usec",
+                "CONFIG SET cluster-slot-stats-enabled 'cpu x'","CONFIG SET cluster-slot-stats-enabled 'CPU net'","CONFIG GET cluster-slot-stats-enabled","CONFIG SET cluster-slot-stats-enabled 'mem net cpu'","CONFIG GET cluster-slot-stats-enabled","CONFIG SET cluster-slot-stats-enabled yes",
+                "SET a 1","GET a","MSET {a}1 x {a}2 y","MGET {a}1 {a}2 {a}3","INCR b","BLPOP {b}none 0.05","RPUSH {b}l 1 2 3","BLPOP {b}l 0","PING","CLUSTER KEYSLOT a",
+                "SETRANGE c 100000 x","LPUSH a x",
+                "CLUSTER SLOT-STATS SLOTSRANGE 15495 15495","CLUSTER SLOT-STATS SLOTSRANGE 3300 3300","CLUSTER SLOT-STATS SLOTSRANGE 7365 7365","CLUSTER SLOT-STATS ORDERBY network-bytes-out LIMIT 4","CLUSTER SLOT-STATS ORDERBY network-bytes-in LIMIT 2 DESC","CLUSTER SLOT-STATS ORDERBY key-count LIMIT 3","CLUSTER SLOT-STATS ORDERBY memory-bytes LIMIT 1"] {
+                    std.text.push(mut said,"${x} -> ${plain(bcache.client.ask(mut c,x)?)}\n")
+                }
+            // What commands inside a script or a transaction answer, Redis counts more than once as sent.
+            for x in ["SET e 1","MULTI","SET e 5","INCR e","EXEC","EVAL '#!lua flags=allow-cross-slot-keys\nreturn redis.call(\"get\",KEYS[1])' 1 e","EVAL 'redis.call(\"incr\",KEYS[1]) return redis.call(\"get\",KEYS[1])' 1 e","EVAL '#!lua\nredis.call(\"incr\",KEYS[1]) return redis.call(\"get\",KEYS[1])' 1 e"] { let _ = bcache.client.ask(mut c,x)? }
+            std.text.push(mut said,"scripts ${after(bcache.client.ask(mut c,"CLUSTER SLOT-STATS SLOTSRANGE 15363 15363")?,"network-bytes-in")?}\n")
+            // The time of what takes long shows up at its slot, and only there. To Redis, waiting took time as well.
+            bcache.client.expect(mut c,[("CONFIG RESETSTAT","+OK\r\n")])?
+            let _ = bcache.client.ask(mut c,"EVAL '#!lua\nlocal x=0 for i=1,3000000 do x=x+i end return redis.call(\"get\",KEYS[1])' 1 foo")?
+            let one = bcache.client.ask(mut c,"CLUSTER SLOT-STATS ORDERBY cpu-usec LIMIT 1")?
+            bcache.client.same("slowest of ${line}",one[0..18],"*1\r\n*2\r\n:12182\r\n*1")
+            assert after(one,"cpu-usec")? > 2000 && after(one,"cpu-usec")? < 5000000
+            assert after(bcache.client.ask(mut c,"CLUSTER SLOT-STATS SLOTSRANGE 7365 7365")?,"memory-bytes")? >= 100000
+            let more = ["CONFIG RESETSTAT","CLUSTER SLOT-STATS SLOTSRANGE 15495 15495","GET a","CLUSTER DELSLOTS 15495","CLUSTER ADDSLOTS 15495"]
+            for x in more { std.text.push(mut said,"${x} -> ${plain(bcache.client.ask(mut c,x)?)}\n") }
+            std.sys.Clock.sleep(std.time.millis(100))
+            for x in ["CONFIG SET cluster-slot-stats-enabled no","CLUSTER SLOT-STATS SLOTSRANGE 15495 15495"] { std.text.push(mut said,"${x} -> ${plain(bcache.client.ask(mut c,x)?)}\n") }
+            told.push(said)
+            bcache.client.close(c)
+        }
+        bcache.client.same("slots",told[0],told[1])
+    }
+}
+fn histograms(mut c: bcache.client.Client, section: str) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let all = ""
+    for l in std.text.split(bcache.client.ask(mut c,"INFO ${section}")?,"\r\n") { if std.text.starts_with(l,"db") { all.push(l); all.push("\n") } }
+    all
+}
+test "stream-stats counts groups, pending entries and consumers as Redis does" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            bcache.compat.compare(mut p,"off",["INFO streams","CONFIG SET stream-stats yes","INFO streams"])?
+            let r = std.rand.seeded(7)
+            for at in 0..60 {
+                let all = std.Vec.new<str>()
+                all.push(if r.below(8) == 0 { "SELECT ${r.below(3)}" } else { "XADD s${r.below(4)} * a b" })
+                for _ in 0..12 {
+                    let (k,g,c) = ("s${r.below(4)}","g${r.below(5)}","c${r.below(6)}")
+                    all.push(match r.below(9) {
+                        0 | 1 => "XGROUP CREATE ${k} ${g} 0 MKSTREAM", 2 => "XGROUP DESTROY ${k} ${g}", 3 => "XGROUP CREATECONSUMER ${k} ${g} ${c}", 4 => "XGROUP DELCONSUMER ${k} ${g} ${c}",
+                        5 | 6 => "XREADGROUP GROUP ${g} ${c} COUNT ${1+r.below(3)} STREAMS ${k} >", 7 => "DEL s9", _ => "COPY ${k} s9 REPLACE",
+                    })
+                }
+                // What they answer holds their own times.
+                bcache.compat.tell(mut p,all)?
+                let (a,b) = (histograms(mut p.ours,"streams")?,histograms(mut p.theirs,"streams")?)
+                p.compared += 1
+                if a != b { p.differ.push("after ${at}: ${a} in Redis ${b}") }
+            }
+            assert std.text.contains(histograms(mut p.ours,"streams")?,"_stream_distrib_cgroups_pel:")
+            bcache.compat.compare(mut p,"off again",["CONFIG SET stream-stats no","INFO streams"])?
+        })?
+    }
+}
+test "key-memory-histograms adds the memory of collections to INFO keysizes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let names = std.Vec.new<str>()
+        for line in [bcache.client.BCACHE.clone(),std.text.replace(REDIS,"--cluster-enabled yes","")] {
+            let s = bcache.client.launch(line)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            bcache.client.expect(mut c,[("CONFIG SET key-memory-histograms yes","+OK\r\n"),("SET t x","+OK\r\n"),("RPUSH l a",":1\r\n"),("SADD s a",":1\r\n"),("ZADD z 1 a",":1\r\n"),("HSET h f ${std.text.repeat("v",40000)}",":1\r\n"),("SETBIT b 9 1",":0\r\n")])?
+            let _ = bcache.client.ask(mut c,"XADD x * f v")?
+            let shown = histograms(mut c,"keysizes")?
+            let all = ""
+            for l in std.text.split(shown,"\n") { if std.text.contains(l,"_sizes") { let end = std.text.find(l,":") ?? 0; all.push(l[0..end]); all.push(" ") } }
+            // The hash takes from 32 to 64 KB.
+            assert std.text.contains(shown,"db0_distrib_hashes_sizes:32K=1\n")
+            names.push(all)
+            bcache.client.expect(mut c,[("CONFIG SET key-memory-histograms no","+OK\r\n")])?
+            assert !std.text.contains(bcache.client.ask(mut c,"INFO keysizes")?,"hashes_sizes")
+            bcache.client.close(c)
+        }
+        bcache.client.same("names",names[0],names[1])
+    }
+}

@@ -1,0 +1,56 @@
+namespace bcache;
+
+// The members of numeric sets, compared with a plain sorted list through random changes.
+
+fn number_like(mut r: std.rand.Rng, most: u64) -> i64 {
+    let x = r.below(most).to_i64()-(most/2).to_i64()
+    match r.below(40) {
+        0 => [std.i64.MIN,std.i64.MAX,32767,32768,-32768,-32769,2147483647,2147483648,-2147483648,-2147483649][r.below(10)],
+        1 => x*100000,
+        2 => x*10000000000,
+        _ => x,
+    }
+}
+fn check_numbers(s: Keyspace, h: At<Hashes>, all: std.Vec<i64>) {
+    assert is_numeric(s,h) && members(s,h) == all.len()
+    let i = 0u64
+    for x in all {
+        let digits = no_digits()
+        let shown = "${x}"
+        assert owned(member_in(s,h,i,mut digits)) == std.bytes.of_str(shown) && find(s,h,"${x}") == i
+        i = after(s,h,i)
+    }
+}
+test "numeric sets keep every number in order, and any other member writes them out" {
+    provide { std.sys.Random.Live } {
+        for (seed,most) in [(1u64,60u64),(2,900),(3,60000),(4,900),(5,300)] {
+            let r = std.rand.seeded(seed)
+            let s = new_keyspace(std.crypto.SipKey.random()?,NONE,false)
+            let h = At<Hashes> { at: make_any(mut s,"s",SET,1) }
+            let all = std.Vec.new<i64>()
+            let top = if seed == 5 { 90u64 } else { 500 }
+            for step in 0u64..6000 {
+                let x = number_like(mut r,most)
+                let at = 0u64
+                while at < all.len() && all[at] < x { at += 1 }
+                let there = at < all.len() && all[at] == x
+                if all.len() > 1 && (r.below(9) < 3 || all.len() >= top) {
+                    let gone = r.below(all.len())
+                    assert cut(mut s,h,"${all[gone]}")
+                    let _ = all.remove(gone) ?? 0
+                } else {
+                    assert put(mut s,h,"${x}",b"") == !there
+                    if !there { all.insert(at,x) ?? () }
+                }
+                if step%200 == 0 { check_numbers(s,h,all) }
+                for odd in ["","-","-0","07","+1","1 ","9223372036854775808","x"] { assert find(s,h,odd) == NONE }
+            }
+            check_numbers(s,h,all)
+            assert put(mut s,h,"word",b"") && !is_numeric(s,h)
+            assert members(s,h) == all.len()+1 && find(s,h,"word") != NONE
+            for x in all { assert find(s,h,"${x}") != NONE }
+            drop(mut s,"s")
+            assert s.used == 0
+        }
+    }
+}

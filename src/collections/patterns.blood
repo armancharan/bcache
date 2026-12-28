@@ -1,0 +1,570 @@
+namespace bcache;
+
+// Regular expressions for ARGREP: the extended ones of POSIX on bytes, with \w \d \s and their opposites, \b \B \< \>,
+// \xHH, \Q...\E, (?:...), and the flags (?i) and (?n). A match is only found, not located. A pattern becomes a list of steps,
+// and all the ways through it are followed at once, so the time grows with the text times the pattern and no faster.
+
+priv const STEPS: u64 = 20000 // the most steps, once repetitions are written out
+priv const NESTED: u64 = 200 // the most groups inside each other
+priv const REPEATS: u64 = 255
+// The bytes that say how often: * + ? {
+priv const REPEAT_ANY: u8 = 42
+priv const REPEAT_SOME: u8 = 43
+priv const REPEAT_MAYBE: u8 = 63
+priv const REPEAT_COUNT: u8 = 123
+/// Where a step that takes no byte lets a way go on.
+@derive(Copy, Eq)
+priv enum Anchor { Start, End, Edge, NoEdge, WordStart, WordEnd, LineStart, LineEnd }
+
+/// One step of a compiled pattern. `Splits` counts its two ways on from the step itself.
+@derive(Copy)
+priv enum Op {
+    Takes { set: u64 },
+    Splits { first: i64, second: i64 },
+    Holds(Anchor),
+    Ends,
+}
+// sets: 256 bits each. marks, turn: which steps are already on the list. now, next, stack: room for the lists.
+priv struct Pattern { ops: std.Vec<Op>, sets: std.Vec<u64>, marks: std.Vec<u64>, turn: u64, now: std.Vec<u64>, next: std.Vec<u64>, stack: std.Vec<u64> }
+priv struct PatternText { at: u64, folds: bool, lines: bool, groups: u64, back: u64, sets: std.Vec<u64> }
+
+priv fn word_byte(c: u8) -> bool { c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+/// Why a pattern does not compile.
+priv struct BadPattern { priv why: str }
+
+priv fn single(op: Op) -> std.Vec<Op> { let v=std.Vec.new<Op>(); v.push(op); v }
+priv fn joined_steps(mut v: std.Vec<Op>, more: std.Vec<Op>) { for x in more { v.push(x) } }
+
+priv struct ByteSet { bits: std.Vec<u64> }
+priv fn no_bytes() -> ByteSet { let v=std.Vec.with_capacity<u64>(4); for _ in 0u64..4 { v.push(0) }; ByteSet { bits: move v } }
+priv fn has_byte(b: ByteSet, c: u64) -> bool { b.bits[c/64]>>(c%64)&1 == 1 }
+priv fn add_byte(mut b: ByteSet, c: u64) { b.bits[c/64]=b.bits[c/64]|(1<<(c%64)) }
+priv fn add_bytes(mut b: ByteSet, from: u64, to: u64) { for c in from..to+1 { add_byte(mut b,c) } }
+priv fn fold_bytes(mut b: ByteSet) { for c in 65u64..91 { if has_byte(b,c) || has_byte(b,c+32) { add_byte(mut b,c); add_byte(mut b,c+32) } } }
+priv fn keep_set(mut r: PatternText, b: ByteSet, not: bool) -> std.Vec<Op> {
+    let at=r.sets.len()/4
+    for x in b.bits { r.sets.push(if not { ~x } else { x }) }
+    single(.Takes { set: at })
+}
+priv fn literal(mut r: PatternText, c: u8, folds: bool) -> std.Vec<Op> { let b=no_bytes(); add_byte(mut b,c.to_u64()); if folds { fold_bytes(mut b) }; keep_set(mut r,b,false) }
+priv fn add_class(mut b: ByteSet, name: [u8]) -> bool {
+    let known=true
+    let n=std.text.from_utf8_lossy(name)
+    match n {
+        "alnum" => { add_bytes(mut b,48,57); add_bytes(mut b,65,90); add_bytes(mut b,97,122) }
+        "alpha" => { add_bytes(mut b,65,90); add_bytes(mut b,97,122) }
+        "blank" => { add_byte(mut b,32); add_byte(mut b,9) }
+        "cntrl" => { add_bytes(mut b,0,31); add_byte(mut b,127) }
+        "digit" => add_bytes(mut b,48,57),
+        "graph" => add_bytes(mut b,33,126),
+        "lower" => add_bytes(mut b,97,122),
+        "print" => add_bytes(mut b,32,126),
+        "punct" => { add_bytes(mut b,33,47); add_bytes(mut b,58,64); add_bytes(mut b,91,96); add_bytes(mut b,123,126) }
+        "space" => { add_byte(mut b,32); add_bytes(mut b,9,13) }
+        "upper" => add_bytes(mut b,65,90),
+        "xdigit" => { add_bytes(mut b,48,57); add_bytes(mut b,65,70); add_bytes(mut b,97,102) }
+        _ => { known=false }
+    }
+    known
+}
+// [...], from the byte after the bracket on.
+priv fn read_set(p: [u8], mut r: PatternText) -> std.Vec<Op> fails { BadPattern } {
+    let not = r.at < p.len() && p[r.at] == 94
+    if not { r.at += 1 }
+    let start = r.at
+    let b = no_bytes()
+    loop {
+        if r.at >= p.len() { fail BadPattern { why: "Missing ']'" } }
+        let c = p[r.at]
+        let next = if r.at + 1 < p.len() { p[r.at + 1] } else { 0 }
+        if c == 93 && r.at > start {
+            r.at += 1
+            break
+        }
+        if r.at + 2 < p.len() && next == 45 && p[r.at + 2] != 93 {
+            if c > p[r.at + 2] { fail BadPattern { why: "Invalid character range" } }
+            add_bytes(mut b, c.to_u64(), p[r.at + 2].to_u64())
+            r.at += 3
+        } else if c == 91 && (next == 46 || next == 61) {
+            fail BadPattern { why: "Unknown collating element" }
+        } else if c == 91 && next == 58 {
+            let end = r.at + 2
+            while end < p.len() && p[end] != 58 { end += 1 }
+            if end >= p.len() || !add_class(mut b, p[r.at + 2..end]) { fail BadPattern { why: "Unknown character class name" } }
+            r.at = end + 2
+        } else {
+            if c == 45 && r.at > start && r.at + 1 < p.len() && next != 93 { fail BadPattern { why: "Invalid character range" } }
+            add_byte(mut b, c.to_u64())
+            r.at += 1
+        }
+    }
+    if r.folds { fold_bytes(mut b) }
+    keep_set(mut r, b, not)
+}
+// What follows a backslash.
+priv fn read_escape(p: [u8], mut r: PatternText) -> std.Vec<Op> fails { BadPattern } {
+    r.at += 1
+    if r.at >= p.len() { fail BadPattern { why: "Trailing backslash" } }
+    let c = p[r.at]
+    r.at += 1
+    let b = no_bytes()
+    match c {
+        116 => literal(mut r, 9, false),
+        110 => literal(mut r, 10, false),
+        114 => literal(mut r, 13, false),
+        102 => literal(mut r, 12, false),
+        97 => literal(mut r, 7, false),
+        101 => literal(mut r, 27, false),
+        119 | 87 => {
+            let _ = add_class(mut b, b"alnum")
+            add_byte(mut b, 95)
+            keep_set(mut r, b, c == 87)
+        }
+        115 | 83 => {
+            let _ = add_class(mut b, b"space")
+            keep_set(mut r, b, c == 83)
+        }
+        100 | 68 => {
+            let _ = add_class(mut b, b"digit")
+            keep_set(mut r, b, c == 68)
+        }
+        98 => single(.Holds(.Edge)),
+        66 => single(.Holds(.NoEdge)),
+        60 => single(.Holds(.WordStart)),
+        62 => single(.Holds(.WordEnd)),
+        81 => {
+            let v = std.Vec.new<Op>()
+            while r.at < p.len() && !(p[r.at] == 92 && r.at + 1 < p.len() && p[r.at + 1] == 69) {
+                let folds = r.folds
+                let one = literal(mut r, p[r.at], folds)
+                joined_steps(mut v, one)
+                r.at += 1
+            }
+            if r.at < p.len() { r.at += 2 }
+            v
+        }
+        120 => read_hex(p, mut r)?,
+        _ => {
+            if c >= 48 && c <= 57 {
+                let g = (c - 48).to_u64()
+                if r.back == NONE || g > r.back { r.back = g }
+                return std.Vec.new<Op>()
+            }
+            let folds = r.folds
+            literal(mut r, c, folds)
+        }
+    }
+}
+// The byte of \xHH or \x{H...}, from after the x. A number too large for a byte fits none.
+priv fn read_hex(p: [u8], mut r: PatternText) -> std.Vec<Op> fails { BadPattern } {
+    let x = 0u64
+    let long = r.at < p.len() && p[r.at] == 123
+    if long { r.at += 1 }
+    let most: u64 = if long { 8 } else { 2 }
+    let n = 0u64
+    while r.at < p.len() && n < most {
+        let .Some(digit) = std.enc.hex_nibble(p[r.at]) else { break }
+        x = x * 16 + digit.to_u64()
+        r.at += 1
+        n += 1
+    }
+    if long {
+        if r.at >= p.len() || p[r.at] != 125 { fail BadPattern { why: "Missing '}'" } }
+        r.at += 1
+    }
+    if x > 255 { return keep_set(mut r, no_bytes(), false) }
+    let folds = r.folds
+    literal(mut r, x.to_u8(), folds)
+}
+// A group, from its bracket on. (?i) and (?n) without a colon hold until the group around them ends.
+priv fn read_nested(p: [u8], mut r: PatternText, deep: u64) -> std.Vec<Op> fails { BadPattern } {
+    if deep >= NESTED { fail BadPattern { why: "Out of memory" } }
+    r.at += 1
+    let folds = r.folds
+    let lines = r.lines
+    if r.at < p.len() && p[r.at] == 63 {
+        r.at += 1
+        let on = true
+        let inner = false
+        loop {
+            if r.at >= p.len() { fail BadPattern { why: "Invalid regexp" } }
+            let c = p[r.at]
+            r.at += 1
+            if c == 105 {
+                r.folds = on
+            } else if c == 110 {
+                r.lines = on
+            } else if c == 45 {
+                on = false
+            } else if c == 58 {
+                inner = true
+                break
+            } else if c == 41 {
+                break
+            } else if c == 35 {
+                while r.at < p.len() && p[r.at] != 41 { r.at += 1 }
+                if r.at >= p.len() { fail BadPattern { why: "Invalid regexp" } }
+                r.at += 1
+                break
+            } else {
+                fail BadPattern { why: "Invalid regexp" }
+            }
+        }
+        if !inner { return std.Vec.new<Op>() }
+    } else {
+        r.groups += 1
+    }
+    let v = read_choices(p, mut r, deep + 1)?
+    if r.at >= p.len() { fail BadPattern { why: "Missing ')'" } }
+    r.at += 1
+    r.folds = folds
+    r.lines = lines
+    v
+}
+priv fn read_number(p: [u8], mut r: PatternText) -> u64 {
+    let start=r.at
+    let x=0u64
+    while r.at < p.len() && p[r.at] >= 48 && p[r.at] <= 57 { if x < 100000 { x=x*10+(p[r.at]-48).to_u64() }; r.at += 1 }
+    if r.at == start { NONE } else { x }
+}
+// Writes out a repetition. most: NONE for any number.
+priv fn repeated(one: std.Vec<Op>, least: u64, most: u64) -> std.Vec<Op> fails { BadPattern } {
+    let times = if most == NONE { least + 1 } else { most }
+    if (one.len() + 2) * times > STEPS { fail BadPattern { why: "Out of memory" } }
+    let v = std.Vec.new<Op>()
+    let n = one.len().to_i64()
+    for _ in 0..least { joined_steps(mut v, one) }
+    if most == NONE {
+        v.push(.Splits { first: 1, second: n + 2 })
+        joined_steps(mut v, one)
+        v.push(.Splits { first: 0 - n - 1, second: 0 - n - 1 })
+    } else {
+        for _ in least..most {
+            v.push(.Splits { first: 1, second: n + 1 })
+            joined_steps(mut v, one)
+        }
+    }
+    v
+}
+priv fn says_how_often(c: u8) -> bool {
+    c == REPEAT_ANY || c == REPEAT_SOME || c == REPEAT_MAYBE || c == REPEAT_COUNT
+}
+// The fewest and the most times that the operator at hand asks for, the most NONE for any number.
+priv fn read_repetition(p: [u8], mut r: PatternText) -> Option<(u64, u64)> fails { BadPattern } {
+    if r.at >= p.len() || !says_how_often(p[r.at]) { return .None }
+    let how = p[r.at]
+    r.at += 1
+    let least: u64 = if how == REPEAT_SOME { 1 } else { 0 }
+    let most: u64 = if how == REPEAT_MAYBE { 1 } else { NONE }
+    if how == REPEAT_COUNT {
+        let start = r.at
+        least = read_number(p, mut r)
+        most = least
+        if r.at < p.len() && p[r.at] == 44 {
+            if least == NONE { least = 0 }
+            r.at += 1
+            most = read_number(p, mut r)
+        }
+        if most != NONE && least > most { fail BadPattern { why: "Invalid contents of {}" } }
+        if (least != NONE && least > REPEATS) || (most != NONE && most > REPEATS) { fail BadPattern { why: "Maximum repetition in {} larger than 255" } }
+        if r.at >= p.len() { fail BadPattern { why: "Missing '}'" } }
+        if r.at == start || p[r.at] != 125 { fail BadPattern { why: "Invalid contents of {}" } }
+        r.at += 1
+    }
+    // One ? may follow, which changes nothing about what is found.
+    if r.at < p.len() {
+        if p[r.at] == REPEAT_MAYBE {
+            r.at += 1
+        } else if p[r.at] == REPEAT_ANY || p[r.at] == REPEAT_SOME {
+            fail BadPattern { why: "Invalid use of repetition operators" }
+        }
+    }
+    .Some((least, most))
+}
+// One thing to match, and what says how often.
+priv fn read_piece(p: [u8], mut r: PatternText, deep: u64) -> std.Vec<Op> fails { BadPattern } {
+    let c = p[r.at]
+    let folds = r.folds
+    let quoted = c == 92 && r.at + 1 < p.len() && p[r.at + 1] == 81
+    let v = match c {
+        40 => read_nested(p, mut r, deep)?,
+        91 => {
+            r.at += 1
+            read_set(p, mut r)?
+        }
+        92 => read_escape(p, mut r)?,
+        46 => {
+            r.at += 1
+            let b = no_bytes()
+            if r.lines { add_byte(mut b, 10) }
+            keep_set(mut r, b, true)
+        }
+        94 => {
+            r.at += 1
+            single(.Holds(if r.lines { .LineStart } else { .Start }))
+        }
+        36 => {
+            r.at += 1
+            single(.Holds(if r.lines { .LineEnd } else { .End }))
+        }
+        42 | 43 | 63 | 123 => std.Vec.new<Op>(), // nothing, that often
+        _ => {
+            r.at += 1
+            literal(mut r, c, folds)
+        }
+    }
+    while !quoted {
+        let .Some((least, most)) = read_repetition(p, mut r)? else { break }
+        v = repeated(v, least, most)?
+    }
+    v
+}
+priv fn read_choices(p: [u8], mut r: PatternText, deep: u64) -> std.Vec<Op> fails { BadPattern } {
+    let all = std.Vec.new<std.Vec<Op>>()
+    let now = std.Vec.new<Op>()
+    loop {
+        if r.at >= p.len() || (p[r.at] == 41 && deep > 0) { break }
+        if p[r.at] == 124 {
+            r.at += 1
+            all.push(std.mem.replace(mut now, std.Vec.new<Op>()))
+            continue
+        }
+        let one = read_piece(p, mut r, deep)?
+        joined_steps(mut now, one)
+        if now.len() > STEPS { fail BadPattern { why: "Out of memory" } }
+    }
+    // From the last choice back, each goes before all that follow it.
+    while all.try_pop() is .Some(first) {
+        let v = std.Vec.with_capacity<Op>(first.len() + now.len() + 2)
+        v.push(.Splits { first: 1, second: first.len().to_i64() + 2 })
+        joined_steps(mut v, first)
+        v.push(.Splits { first: now.len().to_i64() + 1, second: now.len().to_i64() + 1 })
+        joined_steps(mut v, now)
+        now = move v
+    }
+    now
+}
+/// The pattern, or the reply that says why it is none.
+priv fn read_pattern(p: [u8], folds: bool) -> Pattern fails { Refused } {
+    let r = PatternText { at: 0, folds, lines: false, groups: 0, back: NONE, sets: std.Vec.new<u64>() }
+    let ops = try { read_choices(p, mut r, 0)? } catch {
+        BadPattern { why } => { fail Refused { reply: "-ERR invalid regular expression: ${why}\r\n" } }
+    }
+    if ops.len() > STEPS { fail Refused { reply: "-ERR invalid regular expression: Out of memory\r\n" } }
+    if r.back != NONE {
+        if r.back > r.groups { fail Refused { reply: "-ERR invalid regular expression: Invalid back reference\r\n" } }
+        fail Refused { reply: "-ERR regular expression backreferences are not supported\r\n" }
+    }
+    ops.push(.Ends)
+    let marks = std.Vec.with_capacity<u64>(ops.len())
+    for _ in 0..ops.len() { marks.push(0) }
+    Pattern { ops: move ops, sets: r.sets.clone(), marks: move marks, turn: 0, now: std.Vec.new<u64>(), next: std.Vec.new<u64>(), stack: std.Vec.new<u64>() }
+}
+/// Whether a way goes on at byte `at` of `t`.
+priv fn holds_at(anchor: Anchor, t: [u8], at: u64) -> bool {
+    let before = at > 0 && word_byte(t[at - 1])
+    let after = at < t.len() && word_byte(t[at])
+    match anchor {
+        .Start => at == 0,
+        .End => at == t.len(),
+        .Edge => at == 0 || at == t.len() || before != after, // as in Redis, both ends count as edges
+        .NoEdge => at != 0 && at != t.len() && before == after,
+        .WordStart => !before && after,
+        .WordEnd => before && !after,
+        .LineStart => at == 0 || t[at - 1] == 10,
+        .LineEnd => at == t.len() || t[at] == 10,
+    }
+}
+// Puts a step on the next list, and those it leads to without taking a byte. True when one of them ends the pattern.
+priv fn reach(mut x: Pattern, from: u64, t: [u8], at: u64) -> bool {
+    x.stack.push(from)
+    while x.stack.try_pop() is .Some(i) {
+        if x.marks[i] == x.turn { continue }
+        x.marks[i] = x.turn
+        let op = x.ops[i]
+        match op {
+            .Ends => {
+                x.stack.clear()
+                return true
+            }
+            .Takes { set } => { x.next.push(i) }
+            .Splits { first, second } => {
+                x.stack.push((i.to_i64() + second).to_u64())
+                if first != second { x.stack.push((i.to_i64() + first).to_u64()) }
+            }
+            .Holds(anchor) => { if holds_at(anchor, t, at) { x.stack.push(i + 1) } }
+        }
+    }
+    false
+}
+priv fn found_in(mut x: Pattern, t: [u8]) -> bool {
+    x.next.clear()
+    let at = 0u64
+    x.turn += 1
+    loop {
+        if reach(mut x, 0, t, at) { return true }
+        if at == t.len() { return false }
+        let now = std.mem.replace(mut x.next, std.Vec.new<u64>())
+        x.next = std.mem.replace(mut x.now, std.Vec.new<u64>())
+        x.next.clear()
+        x.turn += 1
+        let c = t[at].to_u64()
+        at += 1
+        let done = false
+        for i in now {
+            if !done && x.ops[i] is .Takes { set } && x.sets[set * 4 + c / 64] >> (c % 64) & 1 == 1 {
+                done = reach(mut x, i + 1, t, at)
+            }
+        }
+        x.now = move now
+        if done { return true }
+    }
+}
+
+// ---- ARGREP
+
+priv const GREP_MOST: u64 = 250
+priv const GREP_LONG: u64 = 2048
+priv fn within_text(t: [u8], p: [u8]) -> bool {
+    if p.len() == 0 { return true }
+    let at=0u64
+    while at+p.len() <= t.len() { if t[at] == p[0] && t[at..at+p.len()] == p { return true }; at += 1 }
+    false
+}
+/// How one predicate of `ARGREP` reads an element.
+@derive(Copy, Eq)
+priv enum GrepKind { Exact, Match, Glob, Regex }
+
+/// One test on the value of an element. `Regex` numbers one of the compiled patterns of the same command.
+priv enum Predicate { Exact(std.Vec<u8>), Match(std.Vec<u8>), Glob(std.Vec<u8>), Regex(u64) }
+
+/// What `ARGREP` asks for beyond the key and the two ends of the range.
+priv struct GrepAsk {
+    priv predicates: std.Vec<Predicate>,
+    priv patterns: std.Vec<Pattern>,
+    priv limit: u64,
+    priv every: bool,
+    priv values: bool,
+    priv folds: bool,
+    /// `EXACT` and `MATCH` under `NOCASE` compare folded words with folded values.
+    priv folds_text: bool,
+}
+
+priv fn GrepAsk.parse(d: [u8], a: std.Vec<u64>, n: u64) -> GrepAsk fails { Refused } {
+    let predicates = std.Vec.new<Predicate>()
+    // Where the regular expressions are: they are compiled at the end, because NOCASE may follow them.
+    let sources = std.Vec.new<u64>()
+    let limit = NONE
+    let every = false
+    let values = false
+    let folds = false
+    let compares_words = false
+    let j = 4u64
+    while j < n {
+        let word = lowered(arg(d, a, j))
+        let kind: Option<GrepKind> = match word { "exact" => .Some(.Exact), "match" => .Some(.Match), "glob" => .Some(.Glob), "re" => .Some(.Regex), _ => .None }
+        if kind is .Some(kind) {
+            if j + 1 >= n { fail Refused { reply: SYNTAX } }
+            if predicates.len() == GREP_MOST { fail Refused { reply: "-ERR too many predicates, maximum is 250\r\n" } }
+            if kind == GrepKind.Regex && arg(d, a, j + 1).len() > GREP_LONG { fail Refused { reply: "-ERR regular expression is too long, maximum is 2048 bytes\r\n" } }
+            let text = arg(d, a, j + 1)
+            let predicate: Predicate = match kind {
+                .Exact => .Exact(owned(text)),
+                .Match => .Match(owned(text)),
+                .Glob => .Glob(owned(text)),
+                .Regex => {
+                    sources.push(j + 1)
+                    .Regex(sources.len() - 1)
+                }
+            }
+            if kind == GrepKind.Exact || kind == GrepKind.Match { compares_words = true }
+            predicates.push(move predicate)
+            j += 2
+            continue
+        }
+        match word {
+            "limit" => {
+                if j + 1 >= n { fail Refused { reply: SYNTAX } }
+                let .Some(x) = int(arg(d, a, j + 1)) else { fail Refused { reply: NOT_INT } }
+                if x <= 0 { fail Refused { reply: "-ERR LIMIT must be positive\r\n" } }
+                limit = x.to_u64()
+                j += 1
+            }
+            "withvalues" => { values = true }
+            "nocase" => { folds = true }
+            "and" => { every = true }
+            "or" => { every = false }
+            _ => { fail Refused { reply: SYNTAX } }
+        }
+        j += 1
+    }
+    if predicates.len() == 0 { fail Refused { reply: SYNTAX } }
+    let patterns = std.Vec.new<Pattern>()
+    for at in sources {
+        let text = arg(d, a, at)
+        if text.len() == 0 { fail Refused { reply: "-ERR regular expression is empty\r\n" } }
+        patterns.push(read_pattern(text, folds)?)
+    }
+    let folds_text = folds && compares_words
+    if folds_text { fold_words(mut predicates) }
+    GrepAsk { predicates: move predicates, patterns: move patterns, limit, every, values, folds, folds_text }
+}
+
+/// Folds the words that are compared with folded values.
+priv fn fold_words(mut predicates: std.Vec<Predicate>) {
+    for i in 0..predicates.len() {
+        match predicates[i] {
+            .Exact(word) => {
+                predicates[i] = .Exact(small(word))
+            }
+            .Match(word) => {
+                predicates[i] = .Match(small(word))
+            }
+            .Glob(_) | .Regex(_) => {}
+        }
+    }
+}
+
+priv fn argrep(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let ends = std.Vec.new<u64>()
+    for j in 2..4 {
+        let w = arg(d, a, j)
+        if w == b"-" {
+            ends.push(0)
+        } else if w == b"+" {
+            ends.push(NONE)
+        } else {
+            let .Some(x) = place_arg(w, mut out) else { return }
+            ends.push(x)
+        }
+    }
+    let ask = try { GrepAsk.parse(d, a, n)? } catch {
+        Refused { reply } => {
+            out.push_str(reply)
+            return
+        }
+    }
+    let .Some(h) = open<Arrays>(mut s.k, key(d, a, 1), now, mut out) else { return }
+    if lacks(h) {
+        array(mut out, 0)
+        return
+    }
+    let last = array_len(s.k.arrays[h.at]) - 1
+    for i in 0u64..2 { if ends[i] == NONE { ends[i] = last } }
+    array_pairs(s.k.arrays[h.at], ends[0], ends[1], ask.limit, ask.values, mut out, s.client.proto, |value| -> bool {
+        let plain = if ask.folds_text { small(value) } else { std.Vec.new<u8>() }
+        let text = if ask.folds_text { plain[0..plain.len()] } else { value }
+        for predicate in ask.predicates {
+            let fits = match predicate {
+                .Exact(word) => text == word,
+                .Match(word) => within_text(text, word),
+                // As in Redis, a * alone does not fit an empty value.
+                .Glob(word) => (value.len() > 0 || word.len() != 1) && matches_glob(word, value, ask.folds),
+                .Regex(at) => found_in(mut ask.patterns[at], value),
+            }
+            if fits != ask.every { return fits }
+        }
+        ask.every
+    })
+}

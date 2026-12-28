@@ -1,0 +1,37 @@
+// Who may come in. These tests share the network code's own namespace, since no client of another machine can take part.
+namespace bcache.net;
+
+fn at(v: str) -> At { ip(v) ?? At.Local }
+
+test "protected mode turns away whoever is on another machine, in the words of Redis" {
+    provide { Mac, std.sys.SystemProcess } {
+        for v in ["10.0.0.1","192.168.1.7","128.0.0.1","1.0.0.127","0.0.0.0","::","::2","fe80::1","2001:db8::1","::ffff:10.0.0.1"] {
+            assert ip(v) is .Some(_)
+            assert unwelcome(true,at(v)) == TURNED_AWAY
+            assert unwelcome(false,at(v)) == ""
+            assert outside(v)
+        }
+        for v in ["127.0.0.1","127.8.9.10","::1"] { assert ip(v) is .Some(_); assert unwelcome(true,at(v)) == ""; assert !outside(v) }
+        assert unwelcome(true,At.Local) == ""
+        for v in ["*","* -::*","127.0.0.1 ::","localhost","-0.0.0.0"] { assert outside(v) }
+        for v in ["","127.0.0.1 ::1","-::1 127.0.0.1"] { assert !outside(v) }
+        // The text as it stands in the program of Redis.
+        let theirs = bcache.client.run("strings -a -n 400 \"$${REDIS_SERVER:-redis-server}\" | grep '^-DENIED Redis is running in protected mode'")
+        assert std.text.trim(theirs) == std.text.trim(TURNED_AWAY)
+    }
+}
+
+test "an address keeps its place on the way through a socket" {
+    for v in ["127.0.0.1","1.2.3.4","255.255.255.254","::1","::","2001:db8:1:2:3:4:5:6","fe80::abcd"] {
+        for port in [1u64,6379,65535] {
+            let (a,_) = socket_at(at(v),port)
+            let (back,p) = read_address(a)
+            assert back == at(v)
+            assert p == port
+            assert shown(back) == v
+        }
+    }
+    assert end_text(at("::1"),7,"") == "[::1]:7"
+    assert end_text(at("127.0.0.1"),7,"") == "127.0.0.1:7"
+    assert end_text(At.Local,0,"/s") == "/s:0"
+}

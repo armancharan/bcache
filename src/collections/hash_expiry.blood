@@ -1,0 +1,345 @@
+namespace bcache;
+
+// The commands that date single fields of a hash: HEXPIRE and its kin, HTTL and its kin, HPERSIST, HGETEX, HSETEX, HGETDEL.
+// Those for members of a set are the same with other words: SEXPIRE and its kin, STTL and its kin, SPERSIST, SADDEX.
+// The log gets what they leave behind, with dates as times of day.
+
+priv const LATEST: i64 = 70368744177663 // the last time of day a field can lapse, in ms
+priv fn for_sets(name: str) -> bool { name.byte(0) == 115 }
+
+/// What carries the dates: the fields of a hash, or the members of a set.
+@derive(Copy, Eq)
+priv enum Dated { Fields, Members }
+
+priv fn dated_of(name: str) -> Dated { if for_sets(name) { .Members } else { .Fields } }
+
+priv fn dated_kind(of: Dated) -> u8 {
+    match of {
+        .Fields => HASH,
+        .Members => SET,
+    }
+}
+
+/// The one of two words or errors that goes with what carries the dates.
+priv fn worded(of: Dated, move fields: str, move members: str) -> str {
+    match of {
+        .Fields => fields,
+        .Members => members,
+    }
+}
+
+priv fn tidy_dated(mut s: Keyspace, of: Dated, key: [u8], h: At<Hashes>) {
+    match of {
+        .Fields => tidy_hash(mut s, key, h),
+        .Members => tidy(mut s, key, h),
+    }
+}
+
+// Reads when a field lapses, as a deadline. 0 means it has already.
+priv fn field_deadline(mut out: std.bytes.Bytes, name: str, d: [u8], unit: i64, absolute: bool, s: Keyspace, now: u64, keep_past: bool) -> Option<u64> {
+    let .Some(t) = int(d) else { out.push_str(NOT_INT); return .None }
+    if t < 0 { out.push_str("-ERR invalid expire time, must be >= 0\r\n"); return .None }
+    if t > LATEST/unit || (!absolute && t*unit > LATEST-(now+s.base).to_i64()) { bad_expire(mut out,name); return .None }
+    let ms=(t*unit).to_u64()
+    // A follower's own hash expiry leaves reached deadlines in place and hides those fields on reads.
+    if !absolute { return .Some(if ms == 0 && !keep_past { 0 } else { now+ms }) }
+    .Some(if ms <= now+s.base && !s.applying && !keep_past { 0 } else if ms <= s.base { 1 } else { ms-s.base })
+}
+// Dates one field, or removes it when its time has passed.
+priv fn set_date(mut s: Keyspace, key: [u8], h: At<Hashes>, name: [u8], date: u64) { if date == 0 { let _ = cut(mut s,h,name) } else { date_field(mut s,key,h,name,date) } }
+
+/// What HEXPIRE and its kin are asked. date: a deadline, 0 for one that has passed.
+priv struct ExpireAsk { first: u64, many: u64, date: u64, flags: ExpiryFlags }
+
+priv fn expire_ask(name: str, of: Dated, d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace, mut out: std.bytes.Bytes, now: u64, keep_past: bool) -> Option<ExpireAsk> {
+    // HEXPIRE and SEXPIRE count in seconds; the p of HPEXPIRE and SPEXPIRE stands for milliseconds.
+    let unit: i64 = if name.byte(1) == 101 { 1000 } else { 1 }
+    let .Some(date) = field_deadline(mut out, name, arg(d, a, 2), unit, std.text.ends_with(name, "at"), s, now, keep_past) else { return .None }
+    let flags = no_expiry_flags()
+    let first: u64 = 0
+    let many: u64 = 0
+    let j: u64 = 3
+    let keyword = worded(of, "fields", "members")
+    while j < n {
+        let w = arg(d, a, j)
+        if eq(w, keyword) {
+            if first != 0 { out.push_str(worded(of, "-ERR FIELDS keyword specified multiple times\r\n", "-ERR MEMBERS keyword specified multiple times\r\n")); return .None }
+            if j + 2 >= n { out.push_str(worded(of, "-ERR FIELDS requires at least numfields and one field argument\r\n", "-ERR MEMBERS requires at least nummembers and one member argument\r\n")); return .None }
+            let v: i64 = int(arg(d, a, j + 1)) ?? 0
+            if v < 1 || v > 2147483647 { out.push_str(worded(of, "-ERR Parameter `numFields` should be greater than 0\r\n", "-ERR Parameter `numMembers` should be greater than 0\r\n")); return .None }
+            first = j + 2
+            many = v.to_u64()
+            if many > n - first { out.push_str("-ERR wrong number of arguments\r\n"); return .None }
+            j = first + many
+            continue
+        }
+        if !expiry_flag(mut flags, w) { out.push_str("-ERR unknown argument: "); quote(mut out, w, NONE); out.push_str("\r\n"); return .None }
+        j += 1
+    }
+    if first == 0 { out.push_str(worded(of, "-ERR missing FIELDS argument\r\n", "-ERR missing MEMBERS argument\r\n")); return .None }
+    if (flags.nx && flags.xx) || (flags.gt && flags.lt) || ((flags.nx || flags.xx) && (flags.gt || flags.lt)) { out.push_str("-ERR Multiple condition flags specified\r\n"); return .None }
+    .Some(ExpireAsk { first, many, date, flags })
+}
+
+priv fn hexpire(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64, keep_past: bool) {
+    let k = key(d, a, 1)
+    let of = dated_of(name)
+    let .Some(h) = open_as(mut s, k, dated_kind(of), now, mut out) else { return }
+    let .Some(ask) = expire_ask(name, of, d, a, n, s, mut out, now, keep_past) else { return }
+    array(mut out, ask.many)
+    s.named.clear()
+    for i in ask.first..ask.first + ask.many {
+        match date_one(mut s, of, k, h, arg(d, a, i), ask, now) {
+            .None => out.push_str(":-2\r\n"),
+            .Some(code) => {
+                if code > 0 { s.named.push(i) }
+                count(mut out, code)
+            }
+        }
+    }
+    if !lacks(h) { tidy_dated(mut s, of, k, h) }
+}
+
+/// Dates one field and gives its code: 0 when the condition holds it back, 1 when it is dated,
+/// and 2 when the time has passed and it is removed. None when the field is not there.
+priv fn date_one(mut s: Keyspace, of: Dated, k: [u8], h: At<Hashes>, f: [u8], ask: ExpireAsk, now: u64) -> Option<u64> {
+    let i = find(s, h, f)
+    if i == NONE { return .None }
+    let j = number_of(s, h, i)
+    let had = date_at(s, h, j)
+    if of == .Members && had != 0 && had < now && !s.applying { return .None }
+    if !accepts_expiry(ask.flags, had, ask.date) { return .Some(0) }
+    if ask.date == 0 {
+        if of == .Fields { s.tallies.fields += 1 }
+        let _ = cut(mut s, h, f)
+        return .Some(2)
+    }
+    date_member(mut s, k, h, f, j, ask.date)
+    .Some(1)
+}
+
+// HTTL, HPTTL, HEXPIRETIME, HPEXPIRETIME, and HPERSIST, and the same for sets.
+priv fn httl(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let of = dated_of(name)
+    let .Some(h) = open_as(mut s, key(d, a, 1), dated_kind(of), now, mut out) else { return }
+    if !counted(of, d, a, n, mut out) { return }
+    array(mut out, n - 4)
+    s.named.clear()
+    for i in 4..n {
+        let f = arg(d, a, i)
+        if find(s, h, f) == NONE { out.push_str(":-2\r\n"); continue }
+        let date = field_date(s, h, f)
+        if date == 0 { out.push_str(":-1\r\n"); continue }
+        // What replays the log or follows a leader does not judge: the one that wrote it did.
+        if date < now && !s.applying { out.push_str(":-2\r\n"); continue }
+        let left = if date > now { date - now } else { 0 }
+        match name {
+            "httl" | "sttl" => count(mut out, (left + 999) / 1000),
+            "hpttl" | "spttl" => count(mut out, left),
+            "hexpiretime" | "sexpiretime" => count(mut out, (date + s.base + 999) / 1000),
+            "hpexpiretime" | "spexpiretime" => count(mut out, date + s.base),
+            _ => {
+                let _ = undate(mut s, h, f)
+                s.named.push(i)
+                count(mut out, 1)
+            }
+        }
+    }
+}
+// FIELDS or MEMBERS and a count that takes in the rest of the words, third and fourth.
+priv fn counted(of: Dated, d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) -> bool {
+    if !eq(arg(d, a, 2), worded(of, "fields", "members")) { out.push_str(worded(of, "-ERR Mandatory argument FIELDS is missing or not at the right position\r\n", "-ERR Mandatory argument MEMBERS is missing or not at the right position\r\n")); return false }
+    let v: i64 = int(arg(d, a, 3)) ?? 0
+    if v < 1 { out.push_str(worded(of, "-ERR Number of fields must be a positive integer\r\n", "-ERR Number of members must be a positive integer\r\n")); return false }
+    if v.to_u64() != n - 4 { out.push_str(worded(of, "-ERR The `numfields` parameter must match the number of arguments\r\n", "-ERR The `nummembers` parameter must match the number of arguments\r\n")); return false }
+    true
+}
+
+// What HGETEX, HSETEX and SADDEX are asked. In SADDEX the conditions are called MNX and MXX. date: a deadline, 0 for one that has passed, NONE without one. clears: PERSIST or KEEPTTL.
+@derive(Copy)
+priv struct FieldAsk { first: u64, many: u64, date: u64, clears: bool, fnx: bool, fxx: bool }
+priv fn field_ask(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace, mut out: std.bytes.Bytes, now: u64) -> Option<FieldAsk> {
+    let of=dated_of(name)
+    let keyword=worded(of,"fields","members")
+    let (if_missing,if_there)=(worded(of,"fnx","mnx"),worded(of,"fxx","mxx"))
+    let setting=name != "hgetex"
+    let q=FieldAsk { first: 0, many: 0, date: NONE, clears: false, fnx: false, fxx: false }
+    let timed=false
+    let j: u64 = 2
+    while j < n {
+        let w=arg(d,a,j)
+        if eq(w,keyword) {
+            if q.first != 0 { out.push_str(worded(of,"-ERR FIELDS keyword specified multiple times\r\n","-ERR MEMBERS keyword specified multiple times\r\n")); return .None }
+            if j+1 >= n { wrong_count(mut out,name); return .None }
+            let v: i64 = int(arg(d,a,j+1)) ?? 0
+            if v < 1 || v > 2147483647 { out.push_str(worded(of,"-ERR invalid number of fields\r\n","-ERR invalid number of members\r\n")); return .None }
+            q.first=j+2
+            q.many=v.to_u64()
+            j=q.first+q.many*(if name == "hsetex" { 2 } else { 1 })
+            if j > n { out.push_str("-ERR wrong number of arguments\r\n"); return .None }
+            continue
+        }
+        let unit=term(w)
+        if unit != 0 || eq(w,if setting { "keepttl" } else { "persist" }) {
+            if timed {
+                out.push_str("-ERR Only one of EX, PX, EXAT, PXAT or "); out.push_str(if setting { "KEEPTTL" } else { "PERSIST" }); out.push_str(" arguments can be specified\r\n")
+                return .None
+            }
+            timed=true
+            if unit == 0 { q.clears=true; j += 1; continue }
+            if j+1 >= n { out.push_str("-ERR missing expire time\r\n"); return .None }
+            // EXAT and PXAT, the words of four letters, give a time of day.
+            let .Some(date) = field_deadline(mut out,name,arg(d,a,j+1),unit,w.len() == 4,s,now,false) else { return .None }
+            q.date=date
+            j += 2
+            continue
+        }
+        if setting && (eq(w,if_missing) || eq(w,if_there)) {
+            if q.fnx || q.fxx { out.push_str(worded(of,"-ERR Only one of FXX or FNX arguments can be specified\r\n","-ERR Only one of MXX or MNX arguments can be specified\r\n")); return .None }
+            // FNX and MNX have an n as their second letter.
+            if lower(w[1]) == 110 { q.fnx=true } else { q.fxx=true }
+            j += 1
+            continue
+        }
+        out.push_str("-ERR unknown argument: "); quote(mut out,w,NONE); out.push_str("\r\n")
+        return .None
+    }
+    if q.first == 0 { out.push_str(worded(of,"-ERR missing FIELDS argument\r\n","-ERR missing MEMBERS argument\r\n")); return .None }
+    .Some(q)
+}
+priv fn hgetex(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k=key(d,a,1)
+    let .Some(h) = open_as(mut s.k,k,HASH,now,mut out) else { return }
+    let .Some(q) = field_ask("hgetex",d,a,n,s.k,mut out,now) else { return }
+    if !fits(d,a,q.first,q.many,s,h,mut out) { return }
+    array(mut out,q.many)
+    // A field named twice is gone the second time when its date has passed.
+    s.k.named.clear()
+    for i in q.first..q.first+q.many {
+        let f=arg(d,a,i)
+        let at=find(s.k,h,f)
+        field(mut out,s,h,at)
+        if at == NONE { continue }
+        if q.clears { if undate(mut s.k,h,f) { s.k.named.push(i) } } else if q.date != NONE { s.k.named.push(i); if q.date == 0 { s.k.tallies.fields += 1 }; set_date(mut s.k,k,h,f,q.date) }
+    }
+    if !lacks(h) { tidy_hash(mut s.k,k,h) }
+}
+// Whether these values fit in a reply. Asked before anything is removed, so that a reply too long changes nothing.
+priv fn fits(d: [u8], a: std.Vec<u64>, first: u64, many: u64, s: State, h: At<Hashes>, mut out: std.bytes.Bytes) -> bool {
+    let bytes: u64 = 0
+    for i in first..first+many { let at=find(s.k,h,arg(d,a,i)); bytes=bytes+16+if at == NONE { 0 } else { value_in(s.k,h,at).len() } }
+    if bytes > s.tx.room { out.push_str(HUGE); return false }
+    true
+}
+priv fn hgetdel(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let k=key(d,a,1)
+    let .Some(h) = open_as(mut s.k,k,HASH,now,mut out) else { return }
+    if !counted(.Fields,d,a,n,mut out) || !fits(d,a,4,n-4,s,h,mut out) { return }
+    array(mut out,n-4)
+    s.k.named.clear()
+    for i in 4..n {
+        let at=find(s.k,h,arg(d,a,i))
+        field(mut out,s,h,at)
+        if at != NONE { let _ = cut(mut s.k,h,arg(d,a,i)); s.k.named.push(i) }
+    }
+    if !lacks(h) { tidy_hash(mut s.k,k,h) }
+}
+priv fn hsetex(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(q) = field_ask("hsetex",d,a,n,s,mut out,now) else { return }
+    let k=key(d,a,1)
+    let .Some(h) = open_as(mut s,k,HASH,now,mut out) else { return }
+    if q.fnx || q.fxx { for i in 0..q.many { if (find(s,h,arg(d,a,q.first+i*2)) == NONE) == q.fxx { count(mut out,0); return } } }
+    if lacks(h) { h=make_as(mut s,k,HASH,now) }
+    s.named.clear()
+    for i in 0..q.many {
+        let f=arg(d,a,q.first+i*2)
+        s.named.push(q.first+i*2)
+        let _ = put_hash(mut s,h,f,arg(d,a,q.first+i*2+1))
+        if q.date != NONE { if q.date == 0 { s.tallies.fields += 1 }; set_date(mut s,k,h,f,q.date) } else if !q.clears { let _ = undate(mut s,h,f) }
+    }
+    tidy_hash(mut s,k,h)
+    count(mut out,1)
+}
+priv fn saddex(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(q) = field_ask("saddex",d,a,n,s,mut out,now) else { return }
+    let k=key(d,a,1)
+    let .Some(h) = open_as(mut s,k,SET,now,mut out) else { return }
+    if q.fnx || q.fxx { for i in q.first..q.first+q.many { if (find(s,h,arg(d,a,i)) == NONE) == q.fxx { count(mut out,0); return } } }
+    let was=s.dirty+s.edits
+    if lacks(h) {
+        // A time that has passed adds nothing.
+        if q.date == 0 { count(mut out,0); return }
+        h=make_as(mut s,k,SET,now)
+    }
+    s.named.clear()
+    let changed: u64 = 0
+    for i in q.first..q.first+q.many {
+        let x=arg(d,a,i)
+        let there=find(s,h,x) != NONE
+        if q.date == 0 { if there { let _ = cut(mut s,h,x); s.named.push(i); changed += 1 }; continue }
+        let noted=s.named.len()
+        if !there { let _ = put(mut s,h,x,d[0..0]); s.named.push(i) }
+        if q.date != NONE { if field_date(s,h,x) != q.date { date_field(mut s,k,h,x,q.date); s.named.push(i) } }
+        else if !q.clears && undate(mut s,h,x) { s.named.push(i) }
+        // Adding a member and setting its date are one change.
+        if s.named.len() != noted { changed += 1 }
+    }
+    tidy(mut s,k,h)
+    correct_worth(mut s,s.dirty+s.edits-was,changed)
+    count(mut out,if changed > 0 { 1 } else { 0 })
+}
+
+// ---- the log
+
+priv fn field_gone(mut out: std.bytes.Bytes, set: bool, key: [u8], name: [u8]) { array(mut out,3); word(mut out,if set { "SREM" } else { "HDEL" }); bulk(mut out,key); bulk(mut out,name) }
+// Fields of a hash, or members of a set, that share a date.
+priv fn field_dated(mut out: std.bytes.Bytes, set: bool, s: Keyspace, key: [u8], h: At<Hashes>, names: [[u8]]) {
+    array(mut out,5+names.len())
+    word(mut out,if set { "SPEXPIREAT" } else { "HPEXPIREAT" }); bulk(mut out,key); bulk(mut out,day_of(s,field_date(s,h,names[0])).view_of()); word(mut out,if set { "MEMBERS" } else { "FIELDS" })
+    let t=std.bytes.Bytes.new(); t.push_u64(names.len()); bulk(mut out,t.view_of())
+    for name in names { bulk(mut out,name) }
+}
+// What the command changed of what it named, as Redis passes it on: in one command, with a deadline as a time of day. What is
+// there no longer goes as removed, one by one.
+priv fn fields_effect(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace, mut out: std.bytes.Bytes) {
+    let k=key(d,a,1)
+    let of=dated_of(name)
+    let set=of == .Members
+    let keyword=worded(of,"fields","members")
+    let r=seek(s.cache,k)
+    let h=if r == NONE { At<Hashes> { at: NONE } } else { slot(s,r) }
+    let gone=std.Vec.new<u64>()
+    let kept=std.Vec.new<u64>()
+    for i in s.named { if r == NONE || find(s,h,arg(d,a,i)) == NONE { gone.push(i) } else { kept.push(i) } }
+    if name == "hgetdel" { array(mut out,n-2); word(mut out,"HDEL"); bulk(mut out,k); for i in 4..n { bulk(mut out,arg(d,a,i)) }; return }
+    for i in gone { field_gone(mut out,set,k,arg(d,a,i)) }
+    if kept.len() == 0 { return }
+    let date=field_date(s,h,arg(d,a,kept[0]))
+    let j: u64 = if std.text.contains(name,"expire") { 3 } else { 2 }
+    if name == "hsetex" || name == "saddex" {
+        array(mut out,n); word(mut out,worded(of,"HSETEX","SADDEX")); bulk(mut out,k)
+        while j < n {
+            let w=arg(d,a,j)
+            if eq(w,keyword) { let end=j+2+size(arg(d,a,j+1))*(if set { 1 } else { 2 }); while j < end { bulk(mut out,arg(d,a,j)); j += 1 }; continue }
+            if term(w) != 0 { word(mut out,"PXAT"); bulk(mut out,day_of(s,date).view_of()); j += 2; continue }
+            bulk(mut out,w)
+            j += 1
+        }
+        return
+    }
+    let before=j
+    let after=n
+    if std.text.contains(name,"expire") {
+        while !eq(arg(d,a,before),keyword) { before += 1 }
+        // The hash command accepts conditions on either side of its field list.
+        if !set { after=before+2+num(arg(d,a,before+1)) }
+    }
+    array(mut out,4+kept.len()+(if date == 0 { 0 } else { 1+before-j+n-after }))
+    word(mut out,match (set,date == 0) { (true,true) => "SPERSIST", (true,false) => "SPEXPIREAT", (false,true) => "HPERSIST", _ => "HPEXPIREAT" })
+    bulk(mut out,k)
+    if date != 0 { bulk(mut out,day_of(s,date).view_of()); for i in j..before { bulk(mut out,arg(d,a,i)) } }
+    word(mut out,worded(of,"FIELDS","MEMBERS"))
+    let t=std.bytes.Bytes.new(); t.push_u64(kept.len()); bulk(mut out,t.view_of())
+    for i in kept { bulk(mut out,arg(d,a,i)) }
+    if date != 0 { for i in after..n { bulk(mut out,arg(d,a,i)) } }
+}

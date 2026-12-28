@@ -1,0 +1,1652 @@
+namespace bcache
+// Copies of the data on other servers.
+//
+// A server that others follow writes what each command did, in the client protocol, into one stream, and
+// counts its bytes. `offset` is that count. A follower that was away for a moment gets the part it missed
+// from `ring`. Any other gets everything: the walk that also rewrites the log goes over all entries, and
+// what commands do to entries it has passed goes to the follower in between. When the walk ends, the
+// follower holds what this server holds at that offset.
+//
+// The words are those of Redis, so a Redis server can follow this one, and tools that ask for a copy get one.
+// They are sent a snapshot in Redis's format, which a copy of the process writes to their connection. What
+// happens meanwhile waits in this process. A bcache follower gets an empty file and then the walk, and is
+// told the stream's name and offset at its end.
+//
+// bcache can follow a Redis server in turn: it takes in the snapshot as it arrives, and then the stream.
+
+// One client that says it is a follower.
+priv struct Peer {
+    priv id: u64,
+    priv place: u64,
+    priv ip: str,
+    priv port: u64,
+    priv native: bool, // a bcache server
+    priv step: Step,
+    priv psync2: bool,
+    priv old: bool, // it sent SYNC and tells nothing of itself
+    priv asks: SnapshotRequest,
+    priv muted: bool, // what is for it waits in this process
+    priv fresh: bool,
+    priv slow: u64,
+    priv first: u64,
+    priv acked: u64, // how much of the stream it has
+    priv synced: Option<u64>, // how much of it is on its disk, when it says so
+    priv heard: u64, // when it last said how far it is
+}
+
+/// What a follower said about the snapshot that it wants.
+@derive(Copy)
+priv struct SnapshotRequest {
+    priv eof: bool, // it finds the end of a file by a mark
+    priv only: bool, // it wants the file and nothing after it
+    priv bare: bool, // it sent rdb-filter-only
+    priv data: bool,
+    priv code: bool, // the libraries
+}
+
+/// How far a follower got.
+@derive(Copy, Eq)
+priv enum Step {
+    Greeting, // it has sent REPLCONF
+    Asked, // it needs everything, and waits for it
+    Filling, // the walk goes on
+    Sending { found: bool }, // a snapshot is on its way; found: it has the file before the copy of the process was seen to end
+    Loading, // it has that, and has not said yet that it is in place
+    Online,
+}
+// How far the connection to the server this one follows got. Reply: waiting for the answer to PSYNC.
+// File: the length of the file comes next. Load: it arrives, from a Redis server. Fill: the walk's commands arrive. Live: up to date.
+@derive(Copy, Eq)
+priv enum Link { Down, Reply, File, Load, Fill, Live }
+
+/// Total is NONE before the bulk header and zero for a walk of unknown size.
+/// Base and input are positions in the upstream byte counter, unaffected by RESETSTAT.
+priv struct CopyProgress { total: u64, base: u64, input: u64, second: u64 }
+
+// stream: the name of the history that `offset` counts. before, until: the name it had until that offset,
+// so followers of a server that was replaced can go on with the one that took over. feeding: the stream is written.
+// twins: each snapshot process and its client. alone: since when nobody follows. asking: a WAIT
+// needs to know how far followers are. waits: how many clients are in WAIT. pinged: the last PING in the stream.
+// host, port: whom this server follows; host is empty when it follows no one. filled: the data is whole.
+// tried: when connecting was last tried. told: when an ACK was last sent. applying: running the stream.
+// cut: the connection must be dropped. said: the last trouble reported.
+// greets: answers to come before PSYNC is sent. foreign: it is a Redis server. rest: bytes of its file still to come. load: how far that is taken in.
+// ack: an ACK is due. wanted: another one is due when all of the stream is on the disk.
+priv struct Replication {
+    priv stream: str, priv before: str, priv until: u64, priv offset: u64, priv feeding: bool,
+    priv ring: std.bytes.Bytes, priv room: u64, priv peers: std.Vec<Peer>, priv twins: std.Vec<(i32, u64)>, priv alone: u64,
+    priv asking: bool, priv waits: u64, priv pinged: u64, priv cuts: std.Vec<Peer>,
+    priv host: str, priv port: u64, priv own: u64, priv link: Link, priv filled: bool, priv tried: u64, priv told: u64, priv heard: u64, priv down: u64, priv lost: u64,
+    priv progress: CopyProgress,
+    priv current_sync_attempts: u64, priv total_sync_attempts: u64,
+    priv link_up_second: u64, priv disconnect_second: u64, priv disconnected_seconds: u64,
+    priv applying: bool, priv cut: bool, priv said: str, priv known: bool, priv ack: bool, priv wanted: bool, priv looked: u64,
+    priv greets: u64, priv foreign: bool, priv from: u64, priv rest: u64, priv load: std.Vec<Taking>,
+    // How many followers got everything, only what they missed, or everything although they asked for less.
+    priv db: u64, // the database that the stream is at
+    priv missing: u64, // a database that the log or the stream uses and this server does not have, or NONE
+    priv fulls: u64, priv parts: u64, priv refused: u64,
+    priv part: bool, // it leads with a part of the data, and that is not said yet
+    priv strict: bool, priv quorum: u64, priv slack: u64, // min-replicas-to-write, and min-replicas-max-lag in seconds
+    // repl-timeout, repl-ping-replica-period and repl-backlog-ttl in ms. rank: replica-priority. told_ip, told_port: how it calls itself.
+    priv silence: u64, priv beat: u64, priv keep: u64, priv rank: u64, priv hidden: bool, priv told_ip: str, priv told_port: u64,
+    // loose: replica-read-only no, see follower_writes.blood. lent: the keys that its own clients dated, with their database, and the first of those dates.
+    // evicts: replica-ignore-maxmemory no. panics: propagation-error-behavior. broken: that says to stop now. refusals: errors in answer to the leader.
+    priv loose: bool, priv lent: std.SecureMap<std.Vec<u8>, u64>, priv lent_at: u64, priv evicts: bool, priv panics: bool, priv broken: bool, priv refusals: u64,
+}
+priv const BEHIND: u64 = 1073741824 // bytes that may wait for one follower
+priv const LEAD: u64 = 1048576 // the walk pauses while this much waits
+priv const READONLY: str = "-READONLY You can't write against a read only replica.\r\n"
+priv const LOADING: str = "-LOADING Redis is loading the dataset in memory\r\n"
+
+/// Begin as a leader with an empty history.
+priv fn new_replication(seed: std.crypto.SipKey) -> Replication {
+    Replication {
+        stream: "", before: "", until: 0, offset: 0, feeding: false, ring: std.bytes.Bytes.new(), room: 1048576, peers: std.Vec.new<Peer>(), twins: std.Vec.new<(i32, u64)>(), alone: 0,
+        asking: false, waits: 0, pinged: 0, cuts: std.Vec.new<Peer>(),
+        host: "", port: 0, own: 0, link: .Down, filled: true, tried: 0, told: 0, heard: 0, down: 0, lost: 0,
+        progress: CopyProgress { total: NONE, base: 0, input: 0, second: 0 },
+        current_sync_attempts: 0, total_sync_attempts: 0,
+        link_up_second: 0, disconnect_second: 0, disconnected_seconds: 0,
+        applying: false, cut: false, said: "", known: false, ack: false, wanted: false, looked: 0, greets: 0, foreign: false, from: 0, rest: 0, load: std.Vec.new<Taking>(), db: 0, missing: NONE, fulls: 0, parts: 0, refused: 0,
+        part: false, strict: false, quorum: 0, slack: 10, silence: 60000, beat: 10000, keep: 3600000, rank: 100, hidden: false, told_ip: "", told_port: 0,
+        loose: false, lent: std.SecureMap.with_key<std.Vec<u8>, u64>(seed), lent_at: NONE, evicts: false, panics: false, broken: false, refusals: 0,
+    }
+}
+
+/// Has this server been assigned a leader?
+priv fn follows(s: State) -> bool { s.r.host.len() > 0 }
+
+/// Whether this server has lost its leader, and must not answer with old data then: replica-serve-stale-data no.
+priv fn cut_off(s: State) -> bool { s.r.strict && follows(s) && s.r.link != .Live }
+
+priv const CUT_OFF: str = "-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.\r\n"
+
+/// How many followers have everything and answered lately enough to count for min-replicas-to-write.
+priv fn close_by(s: State) -> u64 {
+    let c: u64 = 0
+    for p in s.r.peers { if p.step == .Online && since(s.k.wall / 1000, p.heard) <= s.r.slack { c += 1 } }
+    c
+}
+
+/// Whether too few followers are close by for this server to take writes.
+/// Quorum gates new writes. Already accepted writes must survive replay without followers.
+priv fn lonely(s: State) -> bool {
+    s.r.quorum > 0 && s.r.slack > 0 && !follows(s) && !s.k.applying && !s.fx.replaying && close_by(s) < s.r.quorum
+}
+priv const LONELY_WRITE: str = "-NOREPLICAS Not enough good replicas to write.\r\n"
+
+/// Whether the main loop must look after replication between rounds.
+priv fn replicating(s: State) -> bool { s.r.feeding || s.r.peers.len() > 0 || s.r.cuts.len() > 0 || follows(s) || s.r.cut }
+
+/// Collect command effects while logging, leading or copying.
+priv fn retune(mut s: State) {
+    s.fx.on = s.save.on || (s.r.feeding && !follows(s)) || s.copy.busy
+    retell(mut s)
+}
+
+/// Whether anyone must hear of keys that lapse.
+priv fn retell(mut s: State) { s.k.tells = s.fx.on || s.b.lone > 0 }
+
+/// A name no other history has.
+priv fn new_stream_name(mut s: Keyspace) -> str {
+    let b = std.bytes.Bytes.with_capacity(40)
+    for i in 0u64..3 {
+        let t = std.bytes.Bytes.new()
+        t.push_u64(s.rolls + i)
+        t.push_str(" stream ")
+        t.push_u64(s.wall)
+        b.push_hex(std.crypto.SipKey.hash13(s.seed, t.view_of()), 16, std.enc.Case.Lower)
+    }
+    s.rolls += 3
+    b.view_range(0, 40).to_str() ?? ""
+}
+
+// ---- the empty file
+
+/// What Redis reads as a file without keys: its mark, the end, and a checksum of zero, which it takes as none.
+priv fn empty_file() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("REDIS0011")
+    b.push_byte(255)
+    for _ in 0..8 { b.push_byte(0) }
+    b
+}
+
+// ---- commands
+
+/// Locate a follower by its connection ID.
+priv fn peer_at(s: State, id: u64) -> u64 {
+    for i in 0..s.r.peers.len() { if s.r.peers[i].id == id { return i } }
+    NONE
+}
+
+/// Register the current client once, even across multiple REPLCONF requests.
+priv fn meet(mut s: State) -> u64 {
+    let i = peer_at(s, s.client.id)
+    if i != NONE { return i }
+    let p = Peer { id: s.client.id, place: s.b.place, ip: "", port: 0, native: false, step: .Greeting, psync2: false, old: false, asks: SnapshotRequest { eof: false, only: false, bare: false, data: true, code: true }, muted: false, fresh: false, slow: 0, first: 0, acked: 0, synced: .None, heard: s.k.wall / 1000 }
+    s.r.peers.push(move p)
+    s.r.peers.len() - 1
+}
+
+priv enum ReplconfOption { ListeningPort, IpAddress, Capa, RdbOnly, RdbNoCompress, RdbNoChecksum, RdbFilterOnly, Version, Ack, Getack }
+
+priv fn ReplconfOption.from_word(word: [u8]) -> Option<ReplconfOption> {
+    if eq(word, "listening-port") { return .Some(.ListeningPort) }
+    if eq(word, "ip-address") { return .Some(.IpAddress) }
+    if eq(word, "capa") { return .Some(.Capa) }
+    if eq(word, "rdb-only") { return .Some(.RdbOnly) }
+    if eq(word, "rdb-no-compress") { return .Some(.RdbNoCompress) }
+    if eq(word, "rdb-no-checksum") { return .Some(.RdbNoChecksum) }
+    if eq(word, "rdb-filter-only") { return .Some(.RdbFilterOnly) }
+    if eq(word, "version") { return .Some(.Version) }
+    if eq(word, "ack") { return .Some(.Ack) }
+    if eq(word, "getack") { return .Some(.Getack) }
+    .None
+}
+
+/// Read the connection parameters and acknowledgements sent by a follower.
+priv fn replconf(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    if n % 2 == 0 {
+        out.push_str(SYNTAX)
+        return
+    }
+    let j: u64 = 1
+    while j < n {
+        let o = arg(d, a, j)
+        let v = arg(d, a, j + 1)
+        let .Some(option) = ReplconfOption.from_word(o) else {
+            out.push_str("-ERR Unrecognized REPLCONF option: ")
+            quote(mut out, o, 128)
+            out.push_str("\r\n")
+            return
+        }
+        match option {
+            .ListeningPort => {
+                let .Some(p) = int(v) else {
+                    out.push_str(NOT_INT)
+                    return
+                }
+                let i = meet(mut s)
+                s.r.peers[i].port = if p > 0 && p < 65536 { p.to_u64() } else { 0 }
+            }
+            .IpAddress => {
+                if v.len() > 255 || !printable(v) {
+                    say_fault(mut out, "REPLCONF ip-address provided by replica instance is too long: ${v.len()} bytes")
+                    return
+                }
+                let i = meet(mut s)
+                s.r.peers[i].ip = v.to_str() ?? ""
+            }
+            .Capa => {
+                if eq(v, "bcache") {
+                    let i = meet(mut s)
+                    s.r.peers[i].native = true
+                }
+                if eq(v, "eof") {
+                    let i = meet(mut s)
+                    s.r.peers[i].asks.eof = true
+                }
+                if eq(v, "psync2") {
+                    let i = meet(mut s)
+                    s.r.peers[i].psync2 = true
+                }
+            }
+            .RdbOnly | .RdbNoCompress | .RdbNoChecksum => {
+                if !snapshot_option(option, v, mut s, mut out) { return }
+            }
+            .RdbFilterOnly => {
+                if !filter_option(v, mut s, mut out) { return }
+            }
+            .Version => {}
+            .Ack => {
+                repl_ack(mut s, v, false)
+                if j + 3 < n && eq(arg(d, a, j + 2), "fack") { repl_ack(mut s, arg(d, a, j + 3), true) }
+                return
+            }
+            .Getack => { return }
+        }
+        j += 2
+    }
+    out.push_str("+OK\r\n")
+}
+
+/// Validate a binary snapshot flag before accepting it.
+priv fn snapshot_option(option: ReplconfOption, v: [u8], mut s: State, mut out: std.bytes.Bytes) -> bool {
+    let .Some(x) = int(v) else {
+        out.push_str(NOT_INT)
+        return false
+    }
+    if x < 0 || x > 1 {
+        say_fault(mut out, "value is out of range, value must between 0 and 1")
+        return false
+    }
+    // Nothing is compressed anyway, and a checksum does no harm.
+    if option is .RdbOnly {
+        let i = meet(mut s)
+        s.r.peers[i].asks.only = x == 1
+    }
+    true
+}
+
+/// A filtered snapshot holds the libraries or nothing. The request counts as filtered even when the word is refused.
+priv fn filter_option(v: [u8], mut s: State, mut out: std.bytes.Bytes) -> bool {
+    let i = meet(mut s)
+    s.r.peers[i].asks.bare = true
+    if v.len() > 0 && !eq(v, "functions") {
+        out.push_str("-ERR Unsupported rdb-filter-only option: ")
+        quote(mut out, v, 128)
+        out.push_str("\r\n")
+        return false
+    }
+    s.r.peers[i].asks.data = false
+    s.r.peers[i].asks.code = v.len() > 0
+    true
+}
+
+/// Only a regular ACK can move a follower online. FACK reports its durable offset.
+priv fn repl_ack(mut s: State, v: [u8], durable: bool) {
+    let i = peer_at(s, s.client.id)
+    let at = int(v) ?? 0
+    if i == NONE || at < 0 { return }
+    if durable {
+        if s.r.peers[i].step != .Online { return }
+        s.r.peers[i].synced = .Some(at.to_u64())
+    } else {
+        s.r.peers[i].heard = s.k.wall / 1000
+        match s.r.peers[i].step {
+            .Loading => { if !s.r.peers[i].asks.only { s.r.peers[i].step = .Online } }
+            .Sending { .. } => { s.r.peers[i].step = .Sending { found: true } }
+            _ => {}
+        }
+        if s.r.peers[i].step != .Online { return }
+        if at.to_u64() > s.r.peers[i].acked { s.r.peers[i].acked = at.to_u64() }
+    }
+    settle_waits(mut s)
+}
+
+/// Whether the stream still has everything from byte `from` on for a follower that knows it by `stream`.
+priv fn missed(s: State, stream: [u8], from: u64) -> bool {
+    if !s.r.feeding { return false }
+    let known = same(stream, s.r.stream) || (s.r.before.len() > 0 && same(stream, s.r.before) && from <= s.r.until)
+    known && from <= s.r.offset + 1 && from + s.r.ring.len() >= s.r.offset + 1
+}
+
+/// Write the refusal and return true only if this server cannot accept a follower.
+priv fn cannot_feed(s: State, mut out: std.bytes.Bytes) -> bool {
+    if failing_over(s) {
+        out.push_str("-NOMASTERLINK Can't SYNC while failing over\r\n")
+    } else if (follows(s) && s.r.link != .Live) || s.c.absent != 0 {
+        out.push_str("-NOMASTERLINK Can't SYNC while not connected with my master\r\n")
+    } else if out.len() > 0 {
+        // The stream would be queued behind a previous reply.
+        say_fault(mut out, "SYNC and PSYNC are invalid with pending output")
+    } else {
+        return false
+    }
+    true
+}
+
+/// SYNC: as PSYNC, but the client asks for everything and says nothing more. It is what redis-cli sends.
+priv fn sync(mut s: State, mut out: std.bytes.Bytes) {
+    let known = peer_at(s, s.client.id)
+    if known != NONE && s.r.peers[known].step != .Greeting { return }
+    if cannot_feed(s, mut out) { return }
+    if known != NONE && s.r.peers[known].asks.bare && !s.r.peers[known].asks.eof {
+        say_fault(mut out, "Filtered replica requires EOF capability")
+        return
+    }
+    let i = meet(mut s)
+    s.r.peers[i].native = false
+    s.r.peers[i].old = true
+    s.r.peers[i].step = .Asked
+}
+
+/// Resume a known history or arrange a full copy.
+priv fn psync(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    if n > 3 && eq(arg(d, a, 3), "failover") {
+        // The leader asks this server to take over.
+        if !follows(s) {
+            say_fault(mut out, "PSYNC FAILOVER can't be sent to a master.")
+            return
+        }
+        if !same(arg(d, a, 1), s.r.stream) || !s.r.known || !s.r.filled {
+            say_fault(mut out, "PSYNC FAILOVER replid must match my replid.")
+            return
+        }
+        // Other followers are sent away, to ask for the new stream. The one that asks stays.
+        let i = meet(mut s)
+        let (port, native, psync2) = (s.r.peers[i].port, s.r.peers[i].native, s.r.peers[i].psync2)
+        lead(mut s)
+        let id = s.client.id
+        s.r.cuts.retain(|p: Peer| -> bool { p.id != id })
+        let j = meet(mut s)
+        s.r.peers[j].port = port
+        s.r.peers[j].native = native
+        s.r.peers[j].psync2 = psync2
+    }
+    if cannot_feed(s, mut out) { return }
+    let i = meet(mut s)
+    if s.r.peers[i].step != .Greeting { return }
+    s.r.peers[i].heard = s.k.wall / 1000
+    let .Some(from) = int(arg(d, a, 2)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    if from > 0 {
+        if missed(s, arg(d, a, 1), from.to_u64()) {
+            let real = from.to_u64()
+            s.r.peers[i].acked = real - 1
+            s.r.peers[i].step = .Online
+            s.r.alone = 0
+            s.r.parts += 1
+            out.push_str("+CONTINUE")
+            if s.r.peers[i].psync2 {
+                out.push_str(" ")
+                out.push_str(s.r.stream)
+            }
+            out.push_str("\r\n")
+            let skip = real + s.r.ring.len() - (s.r.offset + 1)
+            out.push_bytes(s.r.ring.view_range(skip, s.r.ring.len()))
+            return
+        }
+    }
+    if !eq(arg(d, a, 1), "?") { s.r.refused += 1 }
+    s.r.peers[i].step = .Asked
+}
+
+/// WAIT: how many followers have everything written so far.
+priv fn reached(s: State, target: u64) -> u64 {
+    let c: u64 = 0
+    for p in s.r.peers { if p.step == .Online && p.acked >= target { c += 1 } }
+    c
+}
+
+/// Wait for the requested number of followers to confirm the last write.
+priv fn wait_command(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if follows(s) {
+        say_fault(mut out, "WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated.")
+        return
+    }
+    let .Some(want) = int(arg(d, a, 1)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    let .Some(ms) = wait_of(arg(d, a, 2), now.to_i64(), mut out) else { return }
+    // What this round's commands did is not in the stream yet.
+    let target = s.r.offset + if s.r.feeding { s.fx.out.len() } else { 0 }
+    let have = reached(s, target)
+    if want <= have.to_i64() || !wait_for(mut s, .Replicas { acks: want.to_u64(), target }, false, 1, 0, ms, now) {
+        count(mut out, have)
+        return
+    }
+    s.r.asking = true
+}
+
+/// Release clients whose replication requirements are met.
+priv fn settle_waits(mut s: State) {
+    if s.r.waits == 0 { return }
+    for at in 0..s.b.waits.len() {
+        if s.b.waits[at].id == 0 { continue }
+        match s.b.waits[at].reason {
+            .Aof { acks, target, record, local } => {
+                if on_disks(s, target) < acks || (local && !is_safe(s, record)) { continue }
+                let out = std.bytes.Bytes.new()
+                say_logged(s, mut out, target, record)
+                answer_wait(mut s, at, false, move out)
+            }
+            .Replicas { acks, target } => {
+                let have = reached(s, target)
+                if have < acks { continue }
+                let out = std.bytes.Bytes.new()
+                count(mut out, have)
+                answer_wait(mut s, at, false, move out)
+            }
+            _ => (),
+        }
+    }
+}
+
+/// Change the upstream server or return to leading.
+priv fn replicaof(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if failing_over(s) {
+        say_fault(mut out, "REPLICAOF not allowed while failing over.")
+        return
+    }
+    if eq(arg(d, a, 1), "no") && eq(arg(d, a, 2), "one") {
+        if follows(s) {
+            if !s.r.filled { s.r.part = true }
+            lead(mut s)
+        }
+        out.push_str("+OK\r\n")
+        return
+    }
+    if would_tell(s, mut out) { return }
+    let .Some(p) = int(arg(d, a, 2)) else {
+        say_fault(mut out, "Invalid master port")
+        return
+    }
+    if p < 0 || p > 65535 {
+        say_fault(mut out, "Invalid master port")
+        return
+    }
+    let host = arg(d, a, 1).to_str() ?? ""
+    if host.len() == 0 || host.len() > 253 || !printable(arg(d, a, 1)) {
+        say_fault(mut out, "Invalid master host")
+        return
+    }
+    if follows(s) && p.to_u64() == s.r.port && eq(arg(d, a, 1), std.text.ascii_lower_str(s.r.host)) {
+        out.push_str("+OK Already connected to specified master\r\n")
+        return
+    }
+    follow_server(mut s, host, p.to_u64(), now)
+    out.push_str("+OK\r\n")
+}
+
+/// Drops everyone who follows this server: they connect again and learn what changed.
+priv fn dismiss_peers(mut s: State) {
+    loop { match s.r.peers.try_pop() { .Some(p) => s.r.cuts.push(move p), .None => break } }
+}
+
+/// Connect to a new leader and release clients waiting on the previous history.
+priv fn follow_server(mut s: State, host: str, port: u64, now: u64) {
+    // With a stream of its own this server may be able to go on from where it is, on whoever took over.
+    // What a script that is set aside has written so far is in no stream, so then everything is copied.
+    if !follows(s) { s.r.known = s.r.feeding && !(s.l.busy && s.l.dirty) }
+    // While it hands over, its followers stay until the new stream has a name. Called again any earlier, they would only find
+    // a server that is changing sides.
+    if !handing_over(s) { dismiss_peers(mut s) }
+    if s.r.link == .Live || taking_full_copy(s.r.link) { start_disconnect(mut s) }
+    s.r.current_sync_attempts = 0
+    s.r.total_sync_attempts = 0
+    s.r.host = host.clone()
+    hush(mut s)
+    s.r.port = port
+    s.r.link = .Down
+    s.r.down = now
+    s.r.lost = 0
+    s.r.tried = 0
+    s.r.cut = true
+    s.r.said = ""
+    // Nothing written here can wake them any more, and WAIT has nobody left to hear from. Work of the server that a client waits for
+    // is dropped with it: its reply would otherwise come in answer to the next command of that client.
+    s.k.searches.clear()
+    s.snap.asked.clear()
+    s.c.jobs.clear()
+    let any = false
+    for at in 0..s.b.waits.len() {
+        if s.b.waits[at].id == 0 { continue }
+        any = true
+        let out = std.bytes.Bytes.new()
+        out.push_str("-UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)\r\n")
+        answer_wait(mut s, at, false, move out)
+    }
+    if any && !s.c.on {
+        let name = if s.client.last == 0 { "replicaof" } else { COMMANDS[s.client.last - 1].0 }
+        blame(mut s, std.bytes.of_str(name))
+    }
+    retune(mut s)
+}
+
+/// Stops following: from here on this server's own commands make the history.
+priv fn lead(mut s: State) {
+    dismiss_peers(mut s)
+    finish_disconnect(mut s)
+    s.r.host = ""
+    hush(mut s)
+    s.r.cut = true
+    s.r.link = .Down
+    if s.r.known && s.r.filled {
+        s.r.before = s.r.stream.clone()
+        s.r.until = s.r.offset + 1
+    } else {
+        s.r.before = ""
+        s.r.feeding = false
+        s.r.ring.clear()
+    }
+    s.r.stream = new_stream_name(mut s.k)
+    s.fx.db = NONE // the log and the stream may be at different ones
+    s.r.known = false
+    s.r.filled = true
+    s.r.alone = s.k.wall / 1000
+    retune(mut s)
+}
+
+// ---- telling
+
+/// Elapsed whole seconds, clamped at zero after a backward clock change.
+priv fn since(now: u64, then: u64) -> u64 { if now > then { (now - then) / 1000 } else { 0 } }
+
+/// Whole seconds elapsed in a replication interval, using the clock granularity of INFO.
+priv fn replication_seconds(wall: u64, started: u64) -> u64 {
+    let second = wall / 1000
+    if started != 0 && second > started { second - started } else { 0 }
+}
+
+priv fn start_disconnect(mut s: State) {
+    if s.r.disconnect_second == 0 { s.r.disconnect_second = s.k.wall / 1000000 }
+}
+
+priv fn finish_disconnect(mut s: State) {
+    s.r.disconnected_seconds = s.r.disconnected_seconds + replication_seconds(s.k.wall / 1000, s.r.disconnect_second)
+    s.r.disconnect_second = 0
+}
+
+priv fn taking_full_copy(link: Link) -> bool { link == .Fill || link == .Load || link == .File }
+
+/// Count followers past the initial greeting.
+priv fn online(s: State) -> u64 {
+    let c: u64 = 0
+    for p in s.r.peers { if p.step != .Greeting { c += 1 } }
+    c
+}
+
+/// Translate a transfer phase to the name used in INFO.
+priv fn stage(p: Peer) -> str { match p.step { .Online | .Loading => "online", .Filling | .Sending { .. } => "send_bulk", _ => "wait_bgsave" } }
+
+/// First offset available for a partial resynchronization.
+priv fn first_kept(s: State) -> u64 { if s.r.feeding { s.r.offset + 1 - s.r.ring.len() } else { 0 } }
+
+/// Describe the replication links and the history available to reconnecting followers.
+priv fn replication_info(s: State, mut t: std.bytes.Bytes) {
+    let wall = s.k.wall / 1000
+    t.push_str("role:")
+    t.push_str(if follows(s) { "slave" } else { "master" })
+    t.push_str("\r\n")
+    if follows(s) { upstream_info(s, mut t, wall) }
+    line_of(mut t, "connected_slaves", online(s))
+    if s.r.quorum > 0 && s.r.slack > 0 { line_of(mut t, "min_slaves_good_slaves", close_by(s)) }
+    let i: u64 = 0
+    for p in s.r.peers {
+        if p.step == .Greeting { continue }
+        t.push_str("slave")
+        t.push_u64(i)
+        t.push_str(":ip=")
+        t.push_str(p.ip)
+        t.push_str(",port=")
+        t.push_u64(p.port)
+        t.push_str(",state=")
+        t.push_str(stage(p))
+        t.push_str(",offset=")
+        t.push_u64(p.acked)
+        t.push_str(",lag=")
+        t.push_u64(if p.step == .Online { since(wall, p.heard) } else { 0 })
+        // Replication connections are owned by the main event loop (Redis I/O thread 0).
+        t.push_str(",io-thread=0\r\n")
+        i += 1
+    }
+    t.push_str("master_failover_state:")
+    t.push_str(handing_name(s))
+    t.push_str("\r\nmaster_replid:")
+    t.push_str(s.r.stream)
+    t.push_str("\r\nmaster_replid2:")
+    t.push_str(if s.r.before.len() > 0 { s.r.before } else { "0000000000000000000000000000000000000000" })
+    t.push_str("\r\n")
+    line_of(mut t, "master_repl_offset", reported_offset(s))
+    t.push_str("second_repl_offset:")
+    if s.r.before.len() > 0 { t.push_u64(s.r.until) } else { t.push_str("-1") }
+    t.push_str("\r\n")
+    line_of(mut t, "repl_backlog_active", if s.r.feeding { 1 } else { 0 })
+    line_of(mut t, "repl_backlog_size", s.r.room)
+    line_of(mut t, "repl_backlog_first_byte_offset", first_kept(s))
+    line_of(mut t, "repl_backlog_histlen", s.r.ring.len())
+}
+
+/// Redis reports -1 until it knows the framing. A stream without a length
+/// reports zero total and a negative balance equal to the bytes received.
+priv fn copy_info(p: CopyProgress, mut t: std.bytes.Bytes, wall: u64) {
+    let total = if p.total == NONE { -1i64 } else { p.total.to_i64() }
+    let read = if p.total == NONE { 0u64 } else { p.input - p.base }
+    t.push_str("master_sync_total_bytes:")
+    t.push_i64(total)
+    t.push_str("\r\n")
+    line_of(mut t, "master_sync_read_bytes", read)
+    t.push_str("master_sync_left_bytes:")
+    t.push_i64(total - read.to_i64())
+    t.push_str("\r\nmaster_sync_perc:")
+    let percent = if total == 0 { 0.0 } else { read.to_f64() / total.to_f64() * 100.0 }
+    let shown: str = ""
+    std.text.push_f64_ties_even(mut shown, percent, 2)
+    t.push_str(shown)
+    t.push_str("\r\n")
+    line_of(mut t, "master_sync_last_io_seconds_ago", replication_seconds(wall, p.second))
+}
+
+/// Report the leader and the last offset applied here.
+priv fn upstream_info(s: State, mut t: std.bytes.Bytes, wall: u64) {
+    t.push_str("master_host:")
+    t.push_str(s.r.host)
+    t.push_str("\r\n")
+    line_of(mut t, "master_port", s.r.port)
+    t.push_str("master_link_status:")
+    t.push_str(if s.r.link == .Live { "up" } else { "down" })
+    t.push_str("\r\n")
+    t.push_str("master_last_io_seconds_ago:")
+    if s.r.link == .Live { t.push_u64(since(wall, s.r.heard)) } else { t.push_str("-1") }
+    t.push_str("\r\n")
+    line_of(mut t, "master_sync_in_progress", if taking_full_copy(s.r.link) { 1 } else { 0 })
+    line_of(mut t, "slave_read_repl_offset", s.r.offset)
+    line_of(mut t, "slave_repl_offset", s.r.offset)
+    // These counters describe the staging buffer for a separate RDB channel.
+    // bcache receives the snapshot and the subsequent stream on one connection.
+    line_of(mut t, "replica_full_sync_buffer_size", 0)
+    line_of(mut t, "replica_full_sync_buffer_peak", 0)
+    line_of(mut t, "master_current_sync_attempts", s.r.current_sync_attempts)
+    line_of(mut t, "master_total_sync_attempts", s.r.total_sync_attempts)
+    if taking_full_copy(s.r.link) { copy_info(s.r.progress, mut t, wall) }
+    if s.r.link == .Live {
+        line_of(mut t, "master_link_up_since_seconds", replication_seconds(wall, s.r.link_up_second))
+        line_of(mut t, "master_client_io_thread", 0)
+    } else if s.r.lost == 0 {
+        t.push_str("master_link_down_since_seconds:-1\r\n")
+    } else {
+        line_of(mut t, "master_link_down_since_seconds", since(wall - s.k.base, s.r.lost))
+    }
+    line_of(mut t, "total_disconnect_time_sec", s.r.disconnected_seconds + replication_seconds(wall, s.r.disconnect_second))
+    line_of(mut t, "slave_priority", s.r.rank)
+    line_of(mut t, "slave_read_only", if s.r.loose { 0 } else { 1 })
+    line_of(mut t, "replica_announced", if s.r.hidden { 0 } else { 1 })
+}
+
+/// Report this server’s role and the offsets of its active links.
+priv fn role(s: State, mut out: std.bytes.Bytes) {
+    if follows(s) {
+        array(mut out, 5)
+        text(mut out, "slave")
+        text(mut out, s.r.host)
+        count(mut out, s.r.port)
+        text(mut out, match s.r.link { .Live => "connected", .Down => "connect", .Reply => "connecting", _ => "sync" })
+        if s.r.link == .Live { count(mut out, s.r.offset) } else { integer(mut out, -1) }
+        return
+    }
+    array(mut out, 3)
+    text(mut out, "master")
+    count(mut out, reported_offset(s))
+    let c: u64 = 0
+    for p in s.r.peers { if p.step == .Online { c += 1 } }
+    array(mut out, c)
+    for p in s.r.peers {
+        if p.step != .Online { continue }
+        array(mut out, 3)
+        text(mut out, p.ip)
+        text(mut out, "${p.port}")
+        text(mut out, "${p.acked}")
+    }
+}
+
+// ---- the stream
+
+/// Whether these effects are more than one command. They are well formed.
+/// Whether effects that belong together are marked so: for followers, and in append-only files, which have no records.
+priv fn marks_groups(s: State) -> bool { (s.r.feeding && !follows(s)) || (s.save.plain && s.save.on) }
+
+/// Skip one complete frame produced by our effect writer. This is
+/// internal data. Incoming replication data uses framed instead.
+priv fn after_effect(d: [u8]) -> u64 {
+    let e = d.find_byte(0, d.len(), 13)
+    let n = num(d[1..e])
+    let pos = e + 2
+    for _ in 0..n {
+        let f = d.find_byte(pos, d.len(), 13)
+        pos = f + 4 + num(d[pos + 1..f])
+    }
+    pos
+}
+
+/// Is there another frame after the first command?
+priv fn several(d: [u8]) -> bool {
+    d.len() > 0 && after_effect(d) < d.len()
+}
+
+priv const SELECT_FRAME: str = "*2\r\n$$6\r\nSELECT\r\n"
+
+/// Without a backlog Redis advances its offset once per propagated
+/// command. SELECT is framing added by the log writer.
+priv fn logged_commands(d: [u8]) -> u64 {
+    let at = 0u64
+    let commands = 0u64
+    while at < d.len() {
+        let rest = d[at..d.len()]
+        if !rest.starts_with(std.bytes.of_str(SELECT_FRAME)) { commands += 1 }
+        at += after_effect(rest)
+    }
+    commands
+}
+
+/// INFO or ROLE can follow a write in the same pipeline.
+priv fn reported_offset(s: State) -> u64 {
+    if !s.aof.yes || s.r.feeding || follows(s) || s.save.told >= s.fx.out.len() { return s.r.offset }
+    s.r.offset + logged_commands(s.fx.out.view_range(s.save.told, s.fx.out.len()))
+}
+
+/// Compare a prefix after the caller has checked the length.
+priv fn same_start(d: [u8], v: [u8]) -> bool {
+    for i in 0..v.len() { if d[i] != v[i] { return false } }
+    true
+}
+
+/// Followers run what stands between these two without letting anyone look in between.
+priv fn together(mut out: std.bytes.Bytes, from: u64) {
+    // The choice of a database before a single command needs no transaction.
+    let after = from
+    let sets = std.bytes.of_str(SELECT_FRAME)
+    if out.len() - from > sets.len() && same_start(out.view_range(from, out.len()), sets) {
+        let d = out.view_range(from, out.len())
+        let f = d.find_byte(sets.len(), d.len(), 13)
+        after = from + f + 4 + num(d[sets.len() + 1..f])
+    }
+    if !several(out.view_range(after, out.len())) { return }
+    let rest = std.bytes.Bytes.with_capacity(out.len() - from)
+    rest.push_bytes(out.view_range(from, out.len()))
+    out.truncate(from)
+    array(mut out, 1)
+    word(mut out, "MULTI")
+    out.push_bytes(rest.view_of())
+    array(mut out, 1)
+    word(mut out, "EXEC")
+}
+
+/// Adds bytes to the stream and sends them to every follower that is up to date.
+priv fn feed(mut s: State, mut net: bcache.net.Net, p: [u8]) needs { std.os.Libc, bcache.net.Mac } {
+    if p.len() == 0 { return }
+    s.r.offset += p.len()
+    s.r.ring.push_bytes(p)
+    if s.r.ring.len() > 2 * s.r.room {
+        let over = s.r.ring.len() - s.r.room
+        s.r.ring.consume(over)
+    }
+    for i in 0..s.r.peers.len() { if takes(s.r.peers[i]) { send_peer(mut s, mut net, i, p) } }
+}
+
+/// Whether the stream is for this one already.
+priv fn takes(p: Peer) -> bool { p.step == .Online || ((p.step is .Sending { .. } || p.step == .Loading) && !p.asks.only) }
+
+/// The limit of followers is never below the backlog, as in Redis: one that goes on from the backlog is sent that much at once.
+priv fn copies_room(s: State) -> Room {
+    let r = s.x.copies
+    if r.hard > 0 && r.hard < s.r.room { r.hard = s.r.room }
+    if r.soft > 0 && r.soft < s.r.room { r.soft = s.r.room }
+    r
+}
+
+priv fn dismiss_peer(mut net: bcache.net.Net, peer: Peer) needs { std.os.Libc, bcache.net.Mac } {
+    bcache.net.dismiss(mut net, peer.place, peer.id)
+}
+
+priv fn full_resync_header(mut h: std.bytes.Bytes, s: State) {
+    h.push_str("+FULLRESYNC ")
+    h.push_str(s.r.stream)
+    h.push_str(" ")
+    h.push_u64(s.r.offset)
+    h.push_str("\r\n")
+}
+
+
+/// Queue data for one follower and enforce its output limit.
+priv fn send_peer(mut s: State, mut net: bcache.net.Net, i: u64, p: [u8]) needs { std.os.Libc, bcache.net.Mac } {
+    let left = bcache.net.post(mut net, s.r.peers[i].place, s.r.peers[i].id, p) ?? 0
+    // A single value can be longer than the limit. So it holds for a follower once what filled it has gone out.
+    let room = copies_room(s)
+    if s.r.peers[i].fresh && s.r.peers[i].step != .Filling && (left == 0 || left <= room.hard) { s.r.peers[i].fresh = false }
+    let (much, slow) = if s.r.peers[i].step == .Filling || s.r.peers[i].fresh { (left > BEHIND, 0u64) } else { too_much(room, left, s.r.peers[i].slow, bcache.net.ms()) }
+    s.r.peers[i].slow = slow
+    if much {
+        tell_log(s, WARNING, "replication: ${s.r.peers[i].ip}:${s.r.peers[i].port} reads too slowly and is dropped\n")
+        s.f.cut += 1
+        dismiss_peer(mut net, s.r.peers[i])
+    }
+}
+
+/// Encode a list of arguments as one RESP command.
+priv fn words(list: [str]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    array(mut b, list.len())
+    for w in list { word(mut b, w) }
+    b
+}
+
+/// Start a new history when the backlog is inactive.
+priv fn begin_feeding(mut s: State) {
+    if s.r.feeding { return }
+    // What was written while nobody followed is not in the stream, so this is a new one.
+    s.r.stream = new_stream_name(mut s.k)
+    s.r.before = ""
+    s.r.feeding = true
+    s.r.ring.clear()
+    retune(mut s)
+}
+
+/// Between two rounds: passes on what the last one did, goes on with a walk, and looks who is still there.
+priv fn share(mut s: State, mut net: bcache.net.Net, now: u64) needs { Disk, std.os.Libc, bcache.net.Mac, Twin } {
+    let wall = s.k.wall / 1000
+    close_cut_peers(mut s, mut net)
+    if welcome_peers(mut s, mut net) && !s.r.feeding { begin_feeding(mut s) }
+    if s.r.feeding && !follows(s) { feed_round(mut s, mut net, now) }
+    s.r.asking = false
+    if !s.l.busy {
+        supply(mut s, mut net)
+        send_files(mut s, mut net, now)
+    }
+    if now < s.r.looked + 1000 && now >= s.r.looked { return }
+    s.r.looked = now
+    drop_silent_peers(mut s, mut net, wall)
+    retire_backlog(mut s, wall)
+}
+
+priv fn close_cut_peers(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac } {
+    loop { match s.r.cuts.try_pop() { .Some(p) => bcache.net.dismiss(mut net, p.place, p.id), .None => break } }
+}
+
+/// Takes over the connections of new followers. True when one of them waits for everything.
+priv fn welcome_peers(mut s: State, mut net: bcache.net.Net) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    let wanted = false
+    for i in 0..s.r.peers.len() {
+        if s.r.peers[i].ip == "" { s.r.peers[i].ip = bcache.net.address_of(net, s.r.peers[i].place) }
+        if s.r.peers[i].step != .Greeting { bcache.net.adopt(mut net, s.r.peers[i].place, s.r.peers[i].id) }
+        if s.r.peers[i].step == .Asked { wanted = true }
+        if s.r.peers[i].step == .Online && s.r.peers[i].muted {
+            s.r.peers[i].muted = false
+            bcache.net.mute(mut net, s.r.peers[i].place, s.r.peers[i].id, false)
+        }
+    }
+    wanted
+}
+
+/// Puts what the last round did into the stream, with the questions and signs of life that are due.
+priv fn feed_round(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    pass_on(mut s)
+    if s.fx.out.len() > 0 {
+        let e = std.bytes.Bytes.new()
+        std.mem.swap(mut e, mut s.fx.out)
+        feed(mut s, mut net, e.view_of())
+        s.r.db = s.fx.db
+        std.mem.swap(mut e, mut s.fx.out)
+    }
+    if s.r.asking { feed(mut s, mut net, words(["REPLCONF", "GETACK", "*"]).view_of()) }
+    // An ordinary client pause still needs heartbeats. Shutdown and frozen handovers retain their stream boundary.
+    if now >= s.r.pinged + s.r.beat && s.z.ends_by.is_none() && !failing_over(s) && s.c.frozen == 0 {
+        s.r.pinged = now
+        if s.r.peers.len() > 0 { feed(mut s, mut net, words(["PING"]).view_of()) }
+    }
+}
+
+priv fn drop_silent_peers(mut s: State, mut net: bcache.net.Net, wall: u64) needs { std.os.Libc, bcache.net.Mac } {
+    for i in 0..s.r.peers.len() {
+        if s.r.peers[i].step == .Greeting { continue }
+        // Redis asks for a sign of life while it waits for its file.
+        if s.r.peers[i].step == .Asked {
+            let _ = bcache.net.post(mut net, s.r.peers[i].place, s.r.peers[i].id, letters("\n").view_of())
+            s.r.peers[i].heard = wall
+            continue
+        }
+        if s.r.peers[i].step is .Sending { .. } { continue }
+        // Those that sent SYNC say nothing while the stream goes to them.
+        if (!s.r.peers[i].old || s.r.peers[i].asks.only) && wall > s.r.peers[i].heard + s.r.silence {
+            tell_log(s, WARNING, "replication: ${s.r.peers[i].ip}:${s.r.peers[i].port} fell silent and is dropped\n")
+            dismiss_peer(mut net, s.r.peers[i])
+        }
+    }
+}
+
+/// Stops the stream once nobody has followed it for long enough.
+priv fn retire_backlog(mut s: State, wall: u64) {
+    if s.r.peers.len() > 0 || follows(s) {
+        s.r.alone = wall
+    } else if s.r.feeding && s.r.keep != NONE && wall > s.r.alone + s.r.keep {
+        s.r.feeding = false
+        s.r.ring = std.bytes.Bytes.new()
+        retune(mut s)
+    }
+}
+
+/// The walk that fills bcache followers. Everyone who asked by the time it starts takes part.
+priv fn supply(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac } {
+    if s.copy.busy && !s.copy.away { return }
+    if !s.copy.busy && !begin_supply(mut s, mut net) { return }
+    let .Some(most) = slowest_filling(s, mut net) else {
+        end_walk(mut s)
+        return
+    }
+    if most < LEAD { copy_some(mut s) }
+    send_piece(mut s, mut net)
+    if unwalked(s) == NONE { finish_supply(mut s, mut net) }
+}
+
+/// Starts a walk for the bcache followers that wait for one. False when there is none to start.
+priv fn begin_supply(mut s: State, mut net: bcache.net.Net) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    let wanted = false
+    for p in s.r.peers { if p.step == .Asked && p.native { wanted = true } }
+    if !wanted || (follows(s) && s.r.link != .Live) { return false }
+    s.copy.busy = true
+    s.copy.away = true
+    start_walk(mut s)
+    put_libraries(mut s.copy.twin, s)
+    for i in 0..s.r.peers.len() {
+        if s.r.peers[i].step != .Asked || !s.r.peers[i].native { continue }
+        s.r.peers[i].step = .Filling
+        s.r.fulls += 1
+        let h = std.bytes.Bytes.new()
+        full_resync_header(mut h, s)
+        let file = empty_file()
+        h.push_str("$$")
+        h.push_u64(file.len())
+        h.push_str("\r\n")
+        h.push_bytes(file.view_of())
+        send_peer(mut s, mut net, i, h.view_of())
+    }
+    retune(mut s)
+    true
+}
+
+/// How much waits for the follower furthest behind among those the walk fills, or `None` when it fills nobody.
+priv fn slowest_filling(s: State, mut net: bcache.net.Net) -> Option<u64> needs { std.os.Libc, bcache.net.Mac } {
+    let most: u64 = 0
+    let filling = false
+    for p in s.r.peers {
+        if p.step != .Filling { continue }
+        if bcache.net.post(mut net, p.place, p.id, letters("").view_of()) is .Some(left) {
+            filling = true
+            if left > most { most = left }
+        }
+    }
+    if filling { .Some(most) } else { .None }
+}
+
+/// Sends what the walk, and the commands behind it, produced to those it fills.
+priv fn send_piece(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac } {
+    let db = if follows(s) { s.r.db } else { s.fx.db }
+    end_aimed(mut s, db)
+    if s.copy.twin.len() > 0 {
+        let e = std.bytes.Bytes.new()
+        std.mem.swap(mut e, mut s.copy.twin)
+        for i in 0..s.r.peers.len() { if s.r.peers[i].step == .Filling { send_peer(mut s, mut net, i, e.view_of()) } }
+    }
+}
+
+/// Tells those the walk filled where the stream is, and puts them on it.
+priv fn finish_supply(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac } {
+    for i in 0..s.r.peers.len() {
+        if s.r.peers[i].step != .Filling { continue }
+        s.r.peers[i].step = .Online
+        s.r.peers[i].fresh = true
+        s.r.peers[i].synced = .None
+        s.r.peers[i].acked = 0
+        send_peer(mut s, mut net, i, words(["REPLCONF", "BCACHE", s.r.stream.clone(), "${s.r.offset}"]).view_of())
+    }
+    end_walk(mut s)
+}
+priv const MOST_TWINS: u64 = 4 // copies of the process that send snapshots at once, so that slow readers do not hold up the rest
+
+/// Reap completed transfers before assigning another process to send a snapshot.
+priv fn reap_files(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac, Twin } {
+    let j = 0u64
+    while j < s.r.twins.len() {
+        let (child, charge) = s.r.twins[j]
+        let i = peer_at(s, charge)
+        let status = Status { v: 0 }
+        if i != NONE && bcache.net.feeding(net, s.r.peers[i].place) {
+            j += 1
+            continue
+        }
+        if i == NONE { let _ = Twin.kill(child, 9) }
+        let pid = Twin.waitpid(child, mut status, if i == NONE { 0 } else { 1 })
+        if pid == 0 {
+            j += 1
+            continue
+        }
+        let _ = s.r.twins.swap_remove(j) ?? (0i32, 0u64)
+        if i == NONE { continue }
+        if pid < 0 || status.v != 0 {
+            tell_log(s, WARNING, "replication: ${s.r.peers[i].ip}:${s.r.peers[i].port} did not get its snapshot and is dropped\n")
+            dismiss_peer(mut net, s.r.peers[i])
+            continue
+        }
+        s.r.peers[i].heard = s.k.wall / 1000
+        // One that looks for a mark must not get more before it has found it, which its first ACK tells.
+        let found = match s.r.peers[i].step { .Sending { found } => found, _ => false }
+        s.r.peers[i].step = if s.r.peers[i].asks.only || (s.r.peers[i].asks.eof && !s.r.peers[i].old && !found) { .Loading } else { .Online }
+    }
+}
+
+/// Sends a snapshot to those who are not bcache servers. A copy of the process for each writes it to the
+/// connection, so nobody waits, and what is sent is one moment: the stream's offset as it is now.
+priv fn send_files(mut s: State, mut net: bcache.net.Net, now: u64) needs { Disk, std.os.Libc, bcache.net.Mac, Twin } {
+    reap_files(mut s, mut net)
+    if s.r.twins.len() >= MOST_TWINS || (follows(s) && s.r.link != .Live) { return }
+    for i in 0..s.r.peers.len() {
+        if s.r.peers[i].step != .Asked || s.r.peers[i].native { continue }
+        let (place, id) = (s.r.peers[i].place, s.r.peers[i].id)
+        if (bcache.net.post(mut net, place, id, letters("").view_of()) ?? 1) > 0 { continue }
+        let mark = new_stream_name(mut s.k)
+        let fd = bcache.net.outlet(mut net, place)
+        if fd < 0 {
+            bcache.net.say("replication: no open files are left\n")
+            bcache.net.dismiss(mut net, place, id)
+            return
+        }
+        let start = std.perf.now_ns()
+        let pid = Twin.fork()
+        if pid == 0 {
+            close_all_but(s, fd, fd)
+            let (asks, old) = (s.r.peers[i].asks, s.r.peers[i].old)
+            Twin.leave(if send_file(mut s, asks, old, fd, mark, now) == 0 { 0 } else { 1 })
+        }
+        spike_since(mut s, "fork", start)
+        bcache.net.fed(mut net, place, fd)
+        if pid < 0 {
+            tell_log(s, WARNING, "replication: the system could not make a copy of the process\n")
+            bcache.net.dismiss(mut net, place, id)
+            return
+        }
+        s.f.twins += 1
+        s.f.twin_took = (std.perf.now_ns() - start) / 1000
+        s.r.twins.push((pid, id))
+        if s.dbg.halts { let _ = Twin.raise(17) } // SIGSTOP
+        s.r.fulls += 1
+        s.r.peers[i].step = .Sending { found: false }
+        s.r.peers[i].acked = if s.r.peers[i].old { 0 } else { s.r.offset }
+        s.r.peers[i].muted = true
+        bcache.net.mute(mut net, place, id, true)
+        // It starts at database 0. One that follows through this server is told in the file where the stream is.
+        if !follows(s) { s.fx.db = NONE }
+        return
+    }
+}
+
+/// In the copy of the process: writes the file to the connection.
+priv fn send_file(mut s: State, asks: SnapshotRequest, old: bool, fd: i32, mark: str, now: u64) -> i32 needs { Disk, std.os.Libc, bcache.net.Mac } {
+    let h = std.bytes.Bytes.new()
+    if !old {
+        full_resync_header(mut h, s)
+    }
+    let w = Sink { fd: -1, socket: true, sent: 0, data: asks.data, code: asks.code, at: if follows(s) { s.r.db } else { NONE }, base: false, steps: false, kept: 0 }
+    if asks.eof {
+        h.push_str("$$EOF:")
+        h.push_str(mark)
+    } else {
+        // The length comes first, so the file is made twice: once to count it.
+        let e = pour_snapshot(mut s, mut w, now)
+        if e != 0 { return e }
+        h.push_str("$$")
+        h.push_u64(w.sent)
+    }
+    h.push_str("\r\n")
+    w.fd = fd
+    let e = drain(mut w, h.view_of())
+    if e == 0 { e = pour_snapshot(mut s, mut w, now) }
+    if e == 0 && asks.eof { e = drain(mut w, std.bytes.of_str(mark)) }
+    e
+}
+
+/// Release the shared copy and stop recording changes for it.
+priv fn end_walk(mut s: State) {
+    s.copy.busy = false
+    s.copy.away = false
+    s.copy.twin = std.bytes.Bytes.new()
+    forget_walk(mut s)
+    retune(mut s)
+}
+
+/// Ends a walk whose rows are about to change. The followers it was filling hold half a copy, so they are let go.
+priv fn drop_filling(mut s: State) {
+    for p in s.r.peers { if p.step == .Filling { s.r.cuts.push(p.clone()) } }
+    s.r.peers.retain(|p: Peer| -> bool { p.step != .Filling })
+    end_walk(mut s)
+}
+
+/// How long the next round may wait while a walk goes on: not at all, unless followers are behind and must first read.
+priv fn pace_of_walk(s: State, mut net: bcache.net.Net) -> i64 needs { std.os.Libc, bcache.net.Mac } {
+    let calm: i64 = -1
+    if s.r.twins.len() > 0 { calm = 10 } else { for p in s.r.peers { if p.step == .Asked && !p.native { calm = 20 } } }
+    // What waited for one whose snapshot is sent goes out at once.
+    for p in s.r.peers { if p.step == .Online && p.muted { return 0 } }
+    if !s.copy.busy || !s.copy.away { return calm }
+    for p in s.r.peers {
+        if p.step == .Filling && (bcache.net.post(mut net, p.place, p.id, letters("").view_of()) ?? 0) >= LEAD { return 100 }
+    }
+    0
+}
+
+// ---- following
+
+/// Where another server that follows this one, or asks it for its data, finds it.
+priv fn own_port(s: State) -> u64 { if says_yes(s, "tls-replication") && knob(s, "tls-port") > 0 { knob(s, "tls-port") } else { s.r.own } }
+
+/// Log an upstream error once until it changes or the connection recovers.
+priv fn complain(mut s: State, what: str) needs { std.os.Libc } {
+    if s.r.said == what { return }
+    s.r.said = what.clone()
+    tell_log(s, WARNING, "replication: ${s.r.host}:${s.r.port}: ${what}\n")
+}
+
+/// A partial record may be buffered by the network until enough arrives to
+/// retry the parser. Count bytes on receipt, including those still buffered.
+priv fn note_copy_input(mut r: Replication, net: bcache.net.Net, wall: u64) {
+    if !taking_full_copy(r.link) { return }
+    let input = bcache.net.flow(net).copied_in
+    if input != r.progress.input {
+        r.progress.input = input
+        r.progress.second = wall / 1000
+    }
+}
+
+/// Keeps the connection to the server this one follows: makes it, says how far this one is, and gives up on silence.
+priv fn keep_following(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.os.Libc, bcache.net.Mac, std.sys.Dns } {
+    if s.r.cut {
+        s.r.cut = false
+        bcache.net.hang_up(mut net)
+        s.r.link = .Down
+    }
+    if !follows(s) { return }
+    if !bcache.net.linked(net) {
+        if s.r.link != .Down {
+            if s.r.link == .Live {
+                s.r.down = now
+                s.r.lost = now
+                s.r.current_sync_attempts = 0
+            } // an attempt that failed does not make it newer
+            if s.r.link == .Live || taking_full_copy(s.r.link) { start_disconnect(mut s) }
+            s.r.link = .Down
+            if s.r.missing == NONE {
+                let why = bcache.net.unsealed(mut net)
+                complain(mut s, if why == "" { "the connection was lost, or could not be made" } else { "the encrypted connection failed: ${why}" })
+            }
+        }
+        if s.r.tried != 0 && now < s.r.tried + (if s.r.missing == NONE { 1000 } else { 30000 }) { return }
+        s.r.missing = NONE
+        s.r.tried = now
+        call(mut s, mut net, now)
+        return
+    }
+    let wall = s.k.wall / 1000
+    note_copy_input(mut s.r, net, wall)
+    if wall > s.r.heard + s.r.silence {
+        complain(mut s, "nothing was heard for too long")
+        bcache.net.hang_up(mut net)
+        return
+    }
+    if s.r.link != .Reply && (s.r.ack || now >= s.r.told + 1000) {
+        s.r.ack = false
+        s.r.told = now
+        let ack = if keeps_log(s) {
+            words(["REPLCONF", "ACK", "${s.r.offset}", "FACK", "${s.save.reach}"])
+        } else {
+            words(["REPLCONF", "ACK", "${s.r.offset}"])
+        }
+        bcache.net.tell_link(mut net, ack.view_of())
+    }
+}
+
+/// An IPv4 address comes before an IPv6 one, since more servers listen there.
+priv fn whereabouts(host: str) -> Option<bcache.net.At> needs { bcache.net.Mac, std.sys.Dns } {
+    if bcache.net.ip_on(host) is .Some(a) { return Option.Some { value: a } }
+    let found = try { std.sys.Dns.resolve(host)? } catch { _ => std.Vec.new<str>() }
+    let other = Option.None
+    for f in found { if bcache.net.ip(f) is .Some(a) {
+        if a is bcache.net.At.Four { .. } { return Option.Some { value: a } }
+        if other is .None { other = Option.Some { value: a } }
+    } }
+    other
+}
+
+/// Dial the leader with the authentication and capability handshake.
+priv fn call(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.os.Libc, bcache.net.Mac, std.sys.Dns } {
+    s.r.current_sync_attempts += 1
+    s.r.total_sync_attempts += 1
+    let .Some(at) = whereabouts(s.r.host) else {
+        complain(mut s, "no address is known for this name")
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    let hello = greeting(s)
+    b.push_bytes(hello.view_of())
+    b.push_bytes(words(["REPLCONF", "listening-port", "${if s.r.told_port > 0 { s.r.told_port } else { own_port(s) }}"]).view_of())
+    if s.r.told_ip != "" { b.push_bytes(words(["REPLCONF", "ip-address", "${s.r.told_ip}"]).view_of()) }
+    b.push_bytes(words(["REPLCONF", "capa", "psync2", "capa", "bcache"]).view_of())
+    // Redis takes PSYNC only once it has answered all else.
+    s.r.greets = (if hello.len() > 0 { 3 } else { 2 }) + (if s.r.told_ip != "" { 1 } else { 0 })
+    if !bcache.net.dial(mut net, at, s.r.port, s.r.host, b.view_of()) {
+        complain(mut s, "cannot connect")
+        return
+    }
+    s.r.link = .Reply
+    s.r.heard = s.k.wall / 1000
+}
+
+/// Send PSYNC after the leader has answered our greeting.
+priv fn ask_for_stream(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac } {
+    // The one that takes over follows this server, and knows its stream by the name it has now.
+    // A server that led for a moment and wrote nothing still has the past of the one it followed before.
+    let past = if s.r.before.len() > 0 && s.r.until == s.r.offset + 1 && !handing_over(s) { s.r.before.clone() } else { s.r.stream.clone() }
+    let request = if !s.r.known {
+        words(["PSYNC", "?", "-1"])
+    } else if handing_over(s) {
+        words(["PSYNC", past, "${s.r.offset + 1}", "FAILOVER"])
+    } else {
+        words(["PSYNC", past, "${s.r.offset + 1}"])
+    }
+    bcache.net.tell_link(mut net, request.view_of())
+}
+
+/// How much of one command in the client protocol is there.
+priv enum Framing {
+    Whole { end: u64 },
+    Short { need: u64 }, // need: how many bytes would be enough to read on, or 0 when that is not known
+    Broken, // no command looks like this
+}
+
+/// Reads one whole command at pos into a, as the places where each word starts and ends.
+priv fn framed(d: [u8], pos: u64, mut a: std.Vec<u64>) -> Framing {
+    a.clear()
+    let at = pos
+    let e = ending(d, at)
+    if e + 1 >= d.len() { return unended(d.len() - at) }
+    if d[at] != 42 || !line_ends(d, e) { return .Broken }
+    let n = num(d[at + 1..e])
+    if n == 0 || n > ANY { return .Broken }
+    at = e + 2
+    for _ in 0..n {
+        if at >= d.len() { return .Short { need: 0 } }
+        let f = ending(d, at)
+        if f + 1 >= d.len() { return unended(d.len() - at) }
+        if d[at] != 36 || !line_ends(d, f) { return .Broken }
+        let len = num(d[at + 1..f])
+        if len > MAX_VALUE { return .Broken }
+        if f + 4 + len > d.len() { return .Short { need: f + 4 + len } }
+        if !line_ends(d, f + 2 + len) { return .Broken }
+        a.push(f + 2)
+        a.push(f + 2 + len)
+        at = f + 4 + len
+    }
+    .Whole { end: at }
+}
+
+/// A line without its end: there may be more to come, unless it is too long already.
+priv fn unended(len: u64) -> Framing { if len > LINE { .Broken } else { .Short { need: 0 } } }
+
+/// Takes in what came from the server this one follows.
+priv fn hear(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    let wall = s.k.wall / 1000
+    s.r.heard = wall
+    note_copy_input(mut s.r, net, wall)
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(bcache.net.input(net))
+    let v = d.view_of()
+    // A script that reads here must not see the data change. When it ends, `read_again` leads back here.
+    if s.l.busy {
+        bcache.net.eaten(mut net, 0, v.len() + 1)
+        return
+    }
+    let pos = if s.r.link == .Reply || s.r.link == .File { replication_header(v, mut s, mut net) } else { 0u64 }
+    if pos == NONE { return }
+    if s.r.link == .Load {
+        pos = receive_snapshot(v, pos, mut s, mut net, now)
+        if pos == NONE { return }
+    }
+    receive_stream(v, pos, mut s, mut net, now)
+}
+
+/// Return the first data byte, or NONE if the handshake stopped or needs more input.
+priv fn replication_header(v: [u8], mut s: State, mut net: bcache.net.Net) -> u64 needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    let pos = 0u64
+    while s.r.link == .Reply || s.r.link == .File {
+        let e = ending(v, pos)
+        if pos < v.len() && v[pos] == 10 {
+            pos += 1
+            continue
+        }
+        if e + 1 >= v.len() {
+            bcache.net.eaten(mut net, pos, 0)
+            return NONE
+        }
+        let line = v[pos..e]
+        if s.r.link == .File { return snapshot_header(v, pos, e, mut s, mut net) }
+        pos = e + 2
+        let words_in = std.text.split(line.to_str() ?? "?", " ")
+        if words_in[0] == "+FULLRESYNC" && words_in.len() == 3 {
+            let from = int(letters(words_in[2]).view_of()) ?? -1
+            if from < 0 {
+                refuse(mut s, mut net, "did not say where its stream is")
+                return NONE
+            }
+            handed_over(mut s)
+            dismiss_peers(mut s)
+            // A disconnect before the bulk header must not pair the new ID with our old offset.
+            s.r.known = false
+            s.r.stream = words_in[1].clone()
+            s.r.from = from.to_u64()
+            s.r.link = .File
+            let input = bcache.net.flow(net).copied_in
+            s.r.progress = CopyProgress { total: NONE, base: input, input, second: s.k.wall / 1000000 }
+        } else if words_in[0] == "+CONTINUE" {
+            handed_over(mut s)
+            if words_in.len() > 1 && words_in[1] != s.r.stream {
+                s.r.before = s.r.stream.clone()
+                s.r.until = s.r.offset + 1
+                s.r.stream = words_in[1].clone()
+                dismiss_peers(mut s)
+            }
+            go_live(mut s)
+        } else if line.len() > 0 && line[0] == 45 && !std.text.contains(line.to_str() ?? "", "ERR AUTH") && !std.text.contains(line.to_str() ?? "", "REPLCONF") {
+            complain(mut s, line.to_str() ?? "an error")
+            if handing_over(s) {
+                tell_log(s, WARNING, "replication: FAILOVER ended, because the follower refused\n")
+                keep_leading(mut s)
+            }
+            bcache.net.hang_up(mut net)
+            return NONE
+        }
+        if s.r.greets > 0 {
+            s.r.greets -= 1
+            if s.r.greets == 0 { ask_for_stream(mut s, mut net) }
+        }
+    }
+    pos
+}
+
+/// An empty bcache snapshot introduces a walk. Other snapshots arrive as RDB records.
+priv fn snapshot_header(v: [u8], pos: u64, e: u64, mut s: State, mut net: bcache.net.Net) -> u64 needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    let line = v[pos..e]
+    let file = empty_file()
+    let end = e + 2 + file.len()
+    let size = if line.len() < 2 || line[0] != 36 { 0 } else { num(line[1..line.len()]) }
+    if size == 0 {
+        refuse(mut s, mut net, "did not send its data in a form that bcache knows")
+        return NONE
+    }
+    // The read containing the header may already contain part of the body.
+    s.r.progress.total = size
+    s.r.progress.base = s.r.progress.input - (v.len() - (e + 2))
+    if size == file.len() {
+        if v.len() < end {
+            bcache.net.eaten(mut net, pos, end - pos)
+            return NONE
+        }
+        if v[e + 2..end] == file.view_of() {
+            s.r.foreign = false
+            // The empty file introduces the walk and is not part of its payload.
+            s.r.progress.total = 0
+            s.r.progress.base += file.len()
+            begin_filling(mut s)
+            return end
+        }
+    }
+    begin_filling(mut s)
+    s.r.foreign = true
+    s.r.link = .Load
+    s.r.rest = size
+    s.r.load.clear()
+    s.r.load.push(new_taking(s))
+    e + 2
+}
+
+/// Resume a snapshot at the next record. NONE means the stream cannot run this turn.
+priv fn receive_snapshot(v: [u8], start: u64, mut s: State, mut net: bcache.net.Net, now: u64) -> u64 needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    let pos = start
+    let g = s.r.load.pop() ?? new_taking(s)
+    let end = if v.len() - pos > s.r.rest { pos + s.r.rest } else { v.len() }
+    g.at = pos
+    let said = take_records(v[0..end], mut g, mut s, now)
+    s.r.rest = s.r.rest - (g.at - pos)
+    pos = g.at
+    let left = end - pos
+    if said == "" && !g.over && left == s.r.rest { said = "it ends too early" }
+    if said == "" && g.over && s.r.rest > 0 { said = "it goes on after its end" }
+    if said != "" {
+        refuse(mut s, mut net, "sent a snapshot that cannot be taken in: ${said}")
+        return NONE
+    }
+    if !g.over {
+        s.r.load.push(move g)
+        // A large value is looked at again once there is twice as much of it.
+        bcache.net.eaten(mut net, pos, if left == 0 { 0 } else if 2 * left < s.r.rest { 2 * left } else { s.r.rest })
+        return NONE
+    }
+    turn_to(mut s.k, 0)
+    s.r.db = g.stream
+    s.r.offset = s.r.from
+    go_live(mut s)
+    pos
+}
+
+/// Forward complete commands and hold a transaction until EXEC arrives.
+priv fn receive_stream(v: [u8], start: u64, mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+    let pos = start
+    let need = 0u64
+    let a = std.Vec.new<u64>()
+    let out = std.bytes.Bytes.new()
+    let at = pos
+    let inside = false
+    s.k.applying = true
+    s.client.id = 0
+    s.client.db = s.r.db
+    s.client.entered = true
+    s.client.proto = 2
+    s.client.subscribed = 0 // the client before may have been a listener, which can run little
+    let fine = true
+    while at < v.len() {
+        let end = match framed(v, at, mut a) {
+            .Whole { end } => end,
+            .Short { need: enough } => {
+                need = enough
+                break
+            }
+            .Broken => {
+                fine = false
+                break
+            }
+        }
+        let name = arg(v, a, 0)
+        at = end
+        if eq(name, "multi") {
+            inside = true
+            continue
+        }
+        if eq(name, "exec") { inside = false }
+        if inside { continue }
+        // What a walk sends is not part of the stream.
+        let part = s.r.link == .Live
+        if !take_in(v[pos..end], mut s, mut out, now) {
+            fine = false
+            break
+        }
+        if part { feed(mut s, mut net, v[pos..end]) }
+        pos = end
+    }
+    s.k.applying = false
+    rouse(mut s, now, NONE)
+    if !fine {
+        complain(mut s, if s.r.missing == NONE { "sent something this server cannot follow. Everything will be copied again" } else { "uses database ${s.r.missing}, and there are only ${s.k.databases} here. Set BC_DATABASES to ${s.r.missing + 1} or more. Trying again every 30 seconds" })
+        s.r.known = false
+        bcache.net.hang_up(mut net)
+        return
+    }
+    bcache.net.eaten(mut net, pos, if need > pos { need - pos } else { 0 })
+}
+
+/// Reject the transfer and close the upstream link.
+priv fn refuse(mut s: State, mut net: bcache.net.Net, why: str) needs { std.os.Libc, bcache.net.Mac } {
+    complain(mut s, why)
+    s.r.known = false
+    s.r.load.clear()
+    turn_to(mut s.k, 0)
+    bcache.net.hang_up(mut net)
+}
+
+/// Discard the previous data and history before installing a full copy.
+priv fn begin_filling(mut s: State) needs { Lua, Outside } {
+    if s.copy.busy && s.copy.away { end_walk(mut s) }
+    s.r.known = false
+    s.r.filled = false
+    s.r.feeding = false
+    s.save.reach = 0 // of another stream
+    s.r.before = ""
+    s.r.ring.clear()
+    s.r.link = .Fill
+    retune(mut s)
+    let had = all_rows(s.k) > 0
+    clear_all(mut s.k)
+    s.r.db = 0
+    if had && s.fx.on { emptied(mut s) }
+    if s.l.libs.len() > 0 { flush_libraries(mut s) }
+    touched_all(mut s, NONE)
+}
+
+/// Mark the copy complete and enable forwarding.
+priv fn go_live(mut s: State) {
+    finish_disconnect(mut s)
+    s.r.link_up_second = s.k.wall / 1000000
+    s.r.link = .Live
+    s.r.known = true
+    s.r.filled = true
+    s.r.feeding = true
+    s.r.said = ""
+    retune(mut s)
+}
+
+/// Runs one command of the stream, or all of a transaction.
+priv fn take_in(d: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool needs { Lua, Outside, std.os.Libc } {
+    let a = std.Vec.new<u64>()
+    let pos: u64 = 0
+    let from = s.fx.out.len()
+    let good = true
+    while pos < d.len() && good {
+        // The caller has seen that all of these are whole.
+        let .Whole { end } = framed(d, pos, mut a) else { break }
+        pos = end
+        let n = a.len() / 2
+        let name = lowered(arg(d, a, 0))
+        match name {
+            "multi" => {
+                s.tx.whole = true
+                pass_on(mut s)
+                from = s.fx.out.len()
+            }
+            "exec" => {
+                s.tx.whole = false
+                if marks_groups(s) && s.fx.out.len() > from { together(mut s.fx.out, from) }
+            }
+            "publish" | "spublish" => {
+                good = n == 3
+                if good {
+                    let channel = arg(d, a, 1)
+                    let message = arg(d, a, 2)
+                    if name == "publish" { let _ = pub_publish(channel, message, mut s, NONE) } else { let _ = pub_spublish(channel, message, mut s, NONE) }
+                }
+            }
+            "ping" => {}
+            "select" if beyond_last(s, d, a, n) => {
+                s.r.missing = num(arg(d, a, 1))
+                good = false
+            }
+            "select" => {
+                let to = num(arg(d, a, 1))
+                good = n == 2 && to < s.k.databases && (to > 0 || same(arg(d, a, 1), "0"))
+                if good {
+                    s.r.db = to
+                    s.client.db = to
+                }
+            }
+            "replconf" => {
+                if n == 4 && eq(arg(d, a, 1), "bcache") && s.r.link == .Fill {
+                    let at = int(arg(d, a, 3)) ?? -1
+                    good = at >= 0
+                    if good {
+                        s.r.stream = arg(d, a, 2).to_str() ?? ""
+                        s.r.offset = at.to_u64()
+                        s.r.ring.clear()
+                        go_live(mut s)
+                    }
+                } else if n == 3 && eq(arg(d, a, 1), "getack") {
+                    s.r.ack = true
+                    s.r.wanted = keeps_log(s)
+                }
+            }
+            "cluster" if n == 5 && eq(arg(d, a, 1), "syncslots") => { good = !eq(arg(d, a, 3), "asm-task") || task_told(arg(d, a, 4)) }
+            _ => { good = replicated_command(name, d, a, n, mut s, mut out, now) }
+        }
+    }
+    s.tx.whole = false
+    good
+}
+
+/// Check the stream form of an ordinary command before applying it to the local data.
+priv fn replicated_command(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool needs { Lua, Outside, std.os.Libc } {
+    out.clear()
+    let .Some(x) = any_command(s.commands, arg(d, a, 0)) else { return false }
+    // Slots being trimmed may have come back to the leader.
+    if s.c.trims.len() > 0 && name != "trimslots" && x.keys {
+        let g = no_aim()
+        aim_at(mut g, name, d, a, n, x.step, s, now)
+        if g.mixed || (g.slot != NONE && trims_slot(s, g.slot)) { finish_trims(mut s) }
+    }
+    // Redis passes PFCOUNT on when the value keeps a new count.
+    // A leader that follows Redis itself passes on what that sends, word for word.
+    let words = s.r.foreign || s.r.link == .Live
+    if !(logged(x, n) || whole_piece(d, a, n) || (words && (x.writes || name == "pfcount"))) { return false }
+    if !words && name == "set" && n != 3 && !eq(arg(d, a, 3), "pxat") { return false }
+    let _ = run(d, a, n, mut s, mut out, now)
+    if out.len() > 0 && out.view_of()[0] != 45 { return true }
+    s.r.link == .Live && puts_up_with(name, out.view_of(), mut s)
+}

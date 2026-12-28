@@ -1,0 +1,756 @@
+namespace bcache;
+
+// A large sorted set. Its members lie in leaves of one size, side by side and in order: the lower score first and, for
+// one score, the earlier name. Groups of leaves keep the order of the leaves, with how many members each has and its
+// last score, so that a rank or a score is found without reading the leaves before it.
+// Slots find a member by its name, as those of a hash do, but name a leaf instead of a row: a member can move within
+// its leaf and nothing needs to follow it.
+
+// 84 leaves make a chunk of PAGE_MOST bytes.
+priv const LEAF_BYTES: u64 = 390
+priv const LEAF_CHUNK: u64 = 84
+// How many members a leaf holds at most, since a name is looked for from its start.
+priv const LEAF_MOST: u64 = 48
+priv const GROUP_MOST: u64 = 128
+// A leaf starts with how many members it has, how many bytes each score takes, where its last member ends and starts,
+// and the score that the others are counted from.
+priv const LEAF_HEAD: u64 = 14
+// A longer name lies on its own, and the leaf holds its number.
+priv const LEAF_NAME_MOST: u64 = 120
+priv const LONG_NAME: u8 = 255
+// How many names move to the new slots with each change, at least, and from how many leaves at most.
+priv const RANK_MIGRATE: u64 = 16
+
+/// top: the score of the leaf's last member.
+@derive(Copy)
+priv struct LeafSpot { top: f64, leaf: u32, count: u32 }
+priv struct LeafGroup { leaves: std.Vec<LeafSpot>, count: u64 }
+/// chunks: the leaves. made: how many there are, with the spare ones. longs: names that lie on their own.
+/// taken: the slots that are not empty. Leaves from `from` up to `to` are still found by the old slots.
+/// held: what all of it takes but for the slots. peak: the most members since it was built.
+priv struct Ranking {
+    seed: std.crypto.SipKey,
+    chunks: std.Vec<std.Vec<u8>>, made: u64, spare: std.Vec<u32>,
+    longs: std.Vec<std.Vec<u8>>, unnamed: std.Vec<u32>,
+    groups: std.Vec<LeafGroup>,
+    slots: Slots, old: Slots, taken: u64, from: u64, to: u64,
+    count: u64, peak: u64, held: u64,
+}
+/// A place in the order. at: where the member starts in its leaf. index: how many come before it there.
+/// Past every member, group is the number of groups.
+@derive(Copy)
+priv struct Rung { group: u64, leaf: u64, at: u64, index: u64 }
+
+priv fn empty_ranking(seed: std.crypto.SipKey, first: u64) -> Ranking {
+    Ranking {
+        seed, chunks: std.Vec.new<std.Vec<u8>>(), made: 0, spare: std.Vec.new<u32>(),
+        longs: std.Vec.new<std.Vec<u8>>(), unnamed: std.Vec.new<u32>(), groups: std.Vec.new<LeafGroup>(),
+        slots: member_slots(first), old: no_slots(), taken: 0, from: 0, to: 0, count: 0, peak: 0, held: 0,
+    }
+}
+priv fn ranking_bytes(z: Ranking) -> u64 { HOLD+z.held+z.slots.bytes+z.old.bytes }
+// What the lists take that say where the rest is.
+priv fn ranking_lists(z: Ranking) -> u64 {
+    block(z.chunks.cap()*24)+block(z.spare.cap()*4)+block(z.longs.cap()*24)+block(z.unnamed.cap()*4)+block(z.groups.cap()*32)
+}
+
+/// What a ranking takes but for its slots, counted from the start. A copy can have other capacities than what it is a copy of.
+priv fn ranking_held(z: Ranking) -> u64 {
+    let n=ranking_lists(z)
+    for chunk in z.chunks { n += block(chunk.cap()) }
+    for name in z.longs { n += block(name.cap()) }
+    for group in z.groups { n += block(group.leaves.cap()*16) }
+    n
+}
+
+// ---- Reading a leaf ----
+
+@inline(always)
+priv fn leaf_view(z: Ranking, leaf: u64) -> [u8] from { z } {
+    let from=leaf%LEAF_CHUNK*LEAF_BYTES
+    z.chunks[leaf/LEAF_CHUNK][from..from+LEAF_BYTES]
+}
+@inline(always)
+priv fn leaf_end(d: [u8]) -> u64 { std.bytes.load_u16_le(d,2).to_u64() }
+@inline(always)
+priv fn leaf_last(d: [u8]) -> u64 { std.bytes.load_u16_le(d,4).to_u64() }
+@inline(always)
+priv fn leaf_base(d: [u8]) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(d,6)) }
+/// A member is a byte of its name's hash, the length of the name, its score, and the name.
+@inline(always)
+priv fn leaf_score(d: [u8], at: u64) -> f64 {
+    let width=d[1]
+    if width == 1 { return leaf_base(d)+d[at+2].to_f64() }
+    if width == 2 { return leaf_base(d)+std.bytes.load_u16_le(d,at+2).to_f64() }
+    if width == 4 { return leaf_base(d)+std.bytes.load_u32_le(d,at+2).to_f64() }
+    std.f64.from_bits(std.bytes.load_u64_le(d,at+2))
+}
+@inline(always)
+priv fn leaf_name(z: Ranking, d: [u8], at: u64) -> [u8] from { z, d } {
+    let k=at+2+d[1].to_u64()
+    let n=d[at+1]
+    if n == LONG_NAME { return z.longs[std.bytes.load_u32_le(d,k).to_u64()] }
+    d[k..k+n.to_u64()]
+}
+@inline(always)
+priv fn leaf_next(d: [u8], at: u64) -> u64 { at+2+d[1].to_u64()+name_room(d[at+1]) }
+// What a name of this length byte takes: the number of a long one has four bytes.
+@inline(always)
+priv fn name_room(n: u8) -> u64 { if n == LONG_NAME { 4 } else { n.to_u64() } }
+/// How many bytes a score takes in a leaf whose scores are counted from `base`: one, two or four when both are whole
+/// numbers and it is not far above, and else all eight. What is read back must be the same to the bit.
+priv fn offset_width(base: f64, x: f64) -> u64 {
+    let more=x-base
+    if !(more >= 0.0 && more <= 4294967295.0) || base.floor() != base || (base+more).to_bits() != x.to_bits() || more.to_u64().to_f64() != more { return 8 }
+    if more <= 255.0 { 1 } else if more <= 65535.0 { 2 } else { 4 }
+}
+
+// A member's place, for those who read it at once: its leaf and where it starts there.
+@inline(always)
+priv fn place_in(leaf: u64, at: u64) -> u64 { (leaf<<16)|at }
+@inline(always)
+priv fn place_name(z: Ranking, i: u64) -> [u8] from { z } { leaf_name(z,leaf_view(z,i>>16),i&65535) }
+@inline(always)
+priv fn place_score(z: Ranking, i: u64) -> f64 { leaf_score(leaf_view(z,i>>16),i&65535) }
+/// Members leaf by leaf, in no order that matters. Callers stop after the last.
+priv fn first_place(z: Ranking) -> u64 { filled_from(z,0) }
+priv fn next_place(z: Ranking, i: u64) -> u64 {
+    let d=leaf_view(z,i>>16)
+    let at=leaf_next(d,i&65535)
+    if at < leaf_end(d) { place_in(i>>16,at) } else { filled_from(z,(i>>16)+1) }
+}
+priv fn filled_from(z: Ranking, leaf: u64) -> u64 {
+    let k=leaf
+    while k < z.made && leaf_view(z,k)[0] == 0 { k += 1 }
+    place_in(k,LEAF_HEAD)
+}
+
+// ---- The order ----
+
+@inline(always)
+priv fn leaf_at(z: Ranking, p: Rung) -> u64 { z.groups[p.group].leaves[p.leaf].leaf.to_u64() }
+@inline(always)
+priv fn stand_place(z: Ranking, p: Rung) -> u64 { place_in(leaf_at(z,p),p.at) }
+
+/// Whether all members of a leaf come before a bound.
+@inline(always)
+priv fn leaf_before(z: Ranking, x: LeafSpot, bound: Bound) -> bool {
+    match by_score(x.top,bound) {
+        .Some(yes) => yes,
+        .None => last_before(z,x,bound),
+    }
+}
+priv fn last_before(z: Ranking, x: LeafSpot, bound: Bound) -> bool {
+    let d=leaf_view(z,x.leaf.to_u64())
+    under(x.top,leaf_name(z,d,leaf_last(d)),bound)
+}
+/// The first place whose member does not come before the bound.
+priv fn seat(z: Ranking, bound: Bound) -> Rung {
+    let low=0u64
+    let high=z.groups.len()
+    while low < high {
+        let mid=(low+high)/2
+        if leaf_before(z,z.groups[mid].leaves[z.groups[mid].leaves.len()-1],bound) { low=mid+1 } else { high=mid }
+    }
+    let group=low
+    if group == z.groups.len() { return Rung { group, leaf: 0, at: 0, index: 0 } }
+    low=0
+    high=z.groups[group].leaves.len()
+    while low < high {
+        let mid=(low+high)/2
+        if leaf_before(z,z.groups[group].leaves[mid],bound) { low=mid+1 } else { high=mid }
+    }
+    let d=leaf_view(z,z.groups[group].leaves[low].leaf.to_u64())
+    let at=LEAF_HEAD
+    let index=0u64
+    // Scores are quickly passed one by one. Names are worth a search.
+    loop {
+        match by_score(leaf_score(d,at),bound) { .Some(yes) => { if !yes { break } }, .None => { return seat_by_name(z,d,group,low,at,index,bound) } }
+        at=leaf_next(d,at)
+        index += 1
+    }
+    Rung { group, leaf: low, at, index }
+}
+/// The same in one leaf, from a place where only the name can tell.
+priv fn seat_by_name(z: Ranking, d: [u8], group: u64, leaf: u64, first: u64, index: u64, bound: Bound) -> Rung {
+    let places=[0u16; 48]
+    let to=d[0].to_u64()-1
+    let at=first
+    let skip=2+d[1].to_u64()
+    for k in index..to+1 { places[k]=at.to_u16(); at=at+skip+name_room(d[at+1]) }
+    let from=index
+    while from < to {
+        let mid=(from+to)/2
+        let at=places[mid].to_u64()
+        if under(leaf_score(d,at),leaf_name(z,d,at),bound) { from=mid+1 } else { to=mid }
+    }
+    Rung { group, leaf, at: places[from].to_u64(), index: from }
+}
+/// How many members come before a place.
+priv fn rank(z: Ranking, p: Rung) -> u64 {
+    let r=p.index
+    if p.group*2 <= z.groups.len() { for g in 0..p.group { r += z.groups[g].count } }
+    else {
+        r += z.count
+        for g in p.group..z.groups.len() { r -= z.groups[g].count }
+    }
+    if p.group == z.groups.len() { return r }
+    let many=z.groups[p.group].leaves.len()
+    if p.leaf*2 <= many { for k in 0..p.leaf { r += z.groups[p.group].leaves[k].count.to_u64() } }
+    else {
+        r += z.groups[p.group].count
+        for k in p.leaf..many { r -= z.groups[p.group].leaves[k].count.to_u64() }
+    }
+    r
+}
+/// The place of rank `r`, found from whichever end is nearer.
+priv fn ranked(z: Ranking, r: u64) -> Rung {
+    let p=leaf_of_rank(z,r)
+    stand_in(z,p.group,p.leaf,p.index)
+}
+/// The same without where the member starts.
+priv fn leaf_of_rank(z: Ranking, r: u64) -> Rung {
+    let group=0u64
+    let left=r
+    if r < z.count/2 { while left >= z.groups[group].count { left -= z.groups[group].count; group += 1 } }
+    else {
+        let after=z.count
+        group=z.groups.len()
+        while after > r { group -= 1; after -= z.groups[group].count }
+        left=r-after
+    }
+    let leaf=0u64
+    let after=z.groups[group].count
+    if left < after/2 { while left >= z.groups[group].leaves[leaf].count.to_u64() { left -= z.groups[group].leaves[leaf].count.to_u64(); leaf += 1 } }
+    else {
+        leaf=z.groups[group].leaves.len()
+        while after > left { leaf -= 1; after -= z.groups[group].leaves[leaf].count.to_u64() }
+        left -= after
+    }
+    Rung { group, leaf, at: 0, index: left }
+}
+priv fn stand_in(z: Ranking, group: u64, leaf: u64, index: u64) -> Rung {
+    let d=leaf_view(z,z.groups[group].leaves[leaf].leaf.to_u64())
+    let at=LEAF_HEAD
+    let skip=2+d[1].to_u64()
+    for _ in 0..index { at=at+skip+name_room(d[at+1]) }
+    Rung { group, leaf, at, index }
+}
+/// Members one after another from a place, in either direction. Callers stop within the set.
+priv fn onward(z: Ranking, p: Rung, back: bool) -> Rung {
+    if back {
+        if p.index > 0 { return stand_in(z,p.group,p.leaf,p.index-1) }
+        if p.leaf == 0 && p.group == 0 { return p }
+        let group=if p.leaf == 0 { p.group-1 } else { p.group }
+        let leaf=if p.leaf == 0 { z.groups[group].leaves.len()-1 } else { p.leaf-1 }
+        return Rung { group, leaf, at: leaf_last(leaf_view(z,z.groups[group].leaves[leaf].leaf.to_u64())), index: z.groups[group].leaves[leaf].count.to_u64()-1 }
+    }
+    if p.index+1 < z.groups[p.group].leaves[p.leaf].count.to_u64() {
+        return Rung { group: p.group, leaf: p.leaf, at: leaf_next(leaf_view(z,leaf_at(z,p)),p.at), index: p.index+1 }
+    }
+    if p.leaf+1 < z.groups[p.group].leaves.len() { return Rung { group: p.group, leaf: p.leaf+1, at: LEAF_HEAD, index: 0 } }
+    Rung { group: p.group+1, leaf: 0, at: LEAF_HEAD, index: 0 }
+}
+/// The places of all members in their order.
+priv fn all_places(z: Ranking) -> std.Vec<u64> {
+    let v=std.Vec.with_capacity<u64>(z.count)
+    for group in z.groups {
+        for x in group.leaves {
+            let leaf=x.leaf.to_u64()
+            let d=leaf_view(z,leaf)
+            let at=LEAF_HEAD
+            while at < leaf_end(d) { v.push(place_in(leaf,at)); at=leaf_next(d,at) }
+        }
+    }
+    v
+}
+
+// ---- Finding a name ----
+
+/// The place of a member, or NONE.
+priv fn seek_place(z: Ranking, name: [u8]) -> u64 { if z.count == 0 { NONE } else { seek_marked_place(z,name,mark_of(z.seed,name)) } }
+priv fn seek_marked_place(z: Ranking, name: [u8], h: u32) -> u64 {
+    let i=place_among(z,z.slots,name,h)
+    if i != NONE || z.old.count == 0 { return i }
+    place_among(z,z.old,name,h)
+}
+@inline
+priv fn place_among(z: Ranking, s: Slots, name: [u8], h: u32) -> u64 {
+    let size=s.count
+    let k=home_of(size,h)
+    let mark=h<<s.bits
+    let most=1u32<<s.bits
+    loop {
+        let x=slot_at(s,k)
+        if x == 0 { return NONE }
+        if (x^mark) < most && x != MOVED_SLOT {
+            let leaf=slot_row(s,x)
+            let at=place_in_leaf(z,leaf_view(z,leaf),name,h)
+            if at != NONE { return place_in(leaf,at) }
+        }
+        k += 1
+        if k == size { k=0 }
+    }
+}
+@inline
+priv fn place_in_leaf(z: Ranking, d: [u8], name: [u8], h: u32) -> u64 {
+    // The hash byte and the length side by side, as a member has them.
+    let mark=((h&255)|((if name.len() > LEAF_NAME_MOST { 255u32 } else { name.len().to_u32() })<<8)).to_u16()
+    let skip=2+d[1].to_u64()
+    let end=leaf_end(d)
+    let at=LEAF_HEAD
+    while at < end {
+        let x=std.bytes.load_u16_le(d,at)
+        if x == mark && leaf_name(z,d,at) == name { return at }
+        at=at+skip+name_room((x>>8).to_u8())
+    }
+    NONE
+}
+// Whether the new slots find the members of a leaf.
+@inline(always)
+priv fn found_anew(z: Ranking, leaf: u64) -> bool { leaf < z.from || leaf >= z.to }
+priv fn put_leaf_slot(mut z: Ranking, h: u32, leaf: u64) {
+    if !found_anew(z,leaf) { let _ = fill_slot(mut z.old,h,leaf) } else if fill_slot(mut z.slots,h,leaf) { z.taken += 1 }
+}
+priv fn drop_leaf_slot(mut z: Ranking, h: u32, leaf: u64) {
+    if !found_anew(z,leaf) { let k=slot_holding(z.old,h,leaf); write_slot(mut z.old,k,MOVED_SLOT); return }
+    let k=slot_holding(z.slots,h,leaf)
+    z.taken -= leave_slot(mut z.slots,k)
+}
+// Follows a member to another leaf.
+priv fn move_leaf_slot(mut z: Ranking, h: u32, from: u64, to: u64) {
+    if from == to { return }
+    if found_anew(z,from) != found_anew(z,to) { drop_leaf_slot(mut z,h,from); put_leaf_slot(mut z,h,to); return }
+    if found_anew(z,from) { let k=slot_holding(z.slots,h,from); let x=slot_value(z.slots,h,to); write_slot(mut z.slots,k,x) }
+    else { let k=slot_holding(z.old,h,from); let x=slot_value(z.old,h,to); write_slot(mut z.old,k,x) }
+}
+// Moves the names of some leaves to the new slots.
+@inline
+priv fn advance_ranking(mut z: Ranking) { if z.old.count != 0 { migrate_leaves(mut z,RANK_MIGRATE) } }
+priv fn migrate_leaves(mut z: Ranking, many: u64) {
+    let names=0u64
+    let leaves=0u64
+    while z.from < z.to && names < many && leaves < many {
+        let i=place_in(z.from,LEAF_HEAD)
+        for _ in 0..leaf_view(z,z.from)[0].to_u64() {
+            let h=mark_of(z.seed,place_name(z,i))
+            if fill_slot(mut z.slots,h,z.from) { z.taken += 1 }
+            i=place_in(z.from,leaf_next(leaf_view(z,z.from),i&65535))
+            names += 1
+        }
+        z.from += 1
+        leaves += 1
+    }
+    if z.from == z.to { z.old=no_slots(); z.from=0; z.to=0 }
+}
+// Makes sure that one more name finds a slot.
+priv fn room_for_name(mut z: Ranking) {
+    if z.taken+1 <= z.slots.count/4*3 { return }
+    if z.old.count != 0 { migrate_leaves(mut z,NONE) }
+    let wide=member_slots(z.count+z.count/8+1)
+    z.old=std.mem.replace(mut z.slots,move wide)
+    z.taken=0
+    z.from=0
+    z.to=z.made
+}
+
+// ---- Changing leaves ----
+
+priv fn leaf_copy(z: Ranking, leaf: u64) -> [u8; 390] {
+    let d=[0u8; 390]
+    let _ = std.slice.copy_bytes(mut d[0..LEAF_BYTES],leaf_view(z,leaf))
+    d
+}
+
+// An empty leaf, whose scores will be counted from `base`.
+priv fn new_leaf(mut z: Ranking, base: f64, width: u64) -> u64 {
+    let leaf=match z.spare.try_pop() { .Some(x) => x.to_u64(), .None => { z.made += 1; z.made-1 } }
+    let c=leaf/LEAF_CHUNK
+    if c == z.chunks.len() { let was=ranking_lists(z); z.chunks.push(std.Vec.new<u8>()); z.held=z.held+ranking_lists(z)-was }
+    let had=z.chunks[c].len()
+    if had <= leaf%LEAF_CHUNK*LEAF_BYTES {
+        // Behind many whole chunks, another costs little. The first ones grow as they fill.
+        let many=if c >= 8 { LEAF_CHUNK } else { std.num.min(LEAF_CHUNK,had/LEAF_BYTES*3/2+2) }
+        let wide=std.Vec.with_capacity<u8>(many*LEAF_BYTES)
+        wide.append_copy(z.chunks[c])
+        wide.resize_u8(many*LEAF_BYTES,0)
+        z.held=z.held+block(wide.cap())-block(z.chunks[c].cap())
+        z.chunks[c]=move wide
+    }
+    head_leaf(mut z,leaf,base,width)
+    leaf
+}
+priv fn head_leaf(mut z: Ranking, leaf: u64, base: f64, width: u64) {
+    let c=leaf/LEAF_CHUNK
+    let o=leaf%LEAF_CHUNK*LEAF_BYTES
+    z.chunks[c][o]=0
+    z.chunks[c][o+1]=width.to_u8()
+    z.chunks[c].put_u16_le(o+2,LEAF_HEAD.to_u16())
+    z.chunks[c].put_u16_le(o+4,LEAF_HEAD.to_u16())
+    z.chunks[c].put_u64_le(o+6,base.to_bits())
+}
+priv fn write_offset(mut z: Ranking, leaf: u64, at: u64, x: f64) {
+    let c=leaf/LEAF_CHUNK
+    let o=leaf%LEAF_CHUNK*LEAF_BYTES
+    let width=z.chunks[c][o+1]
+    if width == 8 { z.chunks[c].put_u64_le(o+at+2,x.to_bits()); return }
+    let more=(x-leaf_base(leaf_view(z,leaf))).to_u64()
+    if width == 1 { z.chunks[c][o+at+2]=more.to_u8() }
+    else if width == 2 { z.chunks[c].put_u16_le(o+at+2,more.to_u16()) }
+    else { z.chunks[c].put_u32_le(o+at+2,more.to_u32()) }
+}
+// Adds the members of `d` from one place up to another behind those of a leaf. They must fit there, scores included.
+priv fn append_run(mut z: Ranking, leaf: u64, d: [u8], from: u64, to: u64) {
+    if from == to { return }
+    let c=leaf/LEAF_CHUNK
+    let o=leaf%LEAF_CHUNK*LEAF_BYTES
+    let had=d[1].to_u64()
+    let width=z.chunks[c][o+1].to_u64()
+    let base=leaf_base(leaf_view(z,leaf))
+    let end=leaf_end(leaf_view(z,leaf))
+    let start=end
+    let same=width == had && (width == 8 || base.to_bits() == leaf_base(d).to_bits())
+    // Scores that stay as they are move with all the rest.
+    if same { let _ = std.slice.copy_bytes(mut z.chunks[c][o+end..o+end+to-from],d[from..to]) }
+    let last=end
+    let many=0u64
+    let at=from
+    while at < to {
+        let next=leaf_next(d,at)
+        last=end
+        if same { end=start+next-from } else {
+            let rest=next-at-2-had
+            z.chunks[c][o+end]=d[at]
+            z.chunks[c][o+end+1]=d[at+1]
+            write_offset(mut z,leaf,end,leaf_score(d,at))
+            let _ = std.slice.copy_bytes(mut z.chunks[c][o+end+2+width..o+end+2+width+rest],d[next-rest..next])
+            end=end+2+width+rest
+        }
+        many += 1
+        at=next
+    }
+    z.chunks[c][o]=(z.chunks[c][o].to_u64()+many).to_u8()
+    z.chunks[c].put_u16_le(o+2,end.to_u16())
+    z.chunks[c].put_u16_le(o+4,last.to_u16())
+}
+// How many bytes the scores of a run take when counted from `base`, which is not above them. `last` starts its last member.
+priv fn run_width(d: [u8], from: u64, last: u64, base: f64) -> u64 {
+    // Whole steps from one base are whole steps from another that is one of them.
+    if d[1] < 8 { return offset_width(base,leaf_score(d,last)) }
+    let width=1u64
+    let at=from
+    while at <= last && width < 8 { width=std.num.max(width,offset_width(base,leaf_score(d,at))); at=leaf_next(d,at) }
+    width
+}
+// Heads a leaf for the run of `d` that is about to be written to it. Its base stays when another would save nothing.
+priv fn head_for_run(mut z: Ranking, leaf: u64, d: [u8], from: u64, last: u64) {
+    let base=leaf_score(d,from)
+    let width=run_width(d,from,last,base)
+    if width >= d[1].to_u64() { head_leaf(mut z,leaf,leaf_base(d),d[1].to_u64()) } else { head_leaf(mut z,leaf,base,width) }
+}
+// Counts the scores of a leaf anew, so that `x` can join them. False when that leaves no room.
+priv fn recount_leaf(mut z: Ranking, leaf: u64, x: f64) -> bool {
+    let old=leaf_copy(z,leaf)
+    let end=leaf_end(old)
+    let base=std.num.min(leaf_score(old,LEAF_HEAD),x)
+    let width=std.num.max(run_width(old,LEAF_HEAD,leaf_last(old),base),offset_width(base,x))
+    if end+old[0].to_u64()*width-old[0].to_u64()*old[1].to_u64() > LEAF_BYTES { return false }
+    head_leaf(mut z,leaf,base,width)
+    append_run(mut z,leaf,old,LEAF_HEAD,end)
+    true
+}
+
+priv fn spot_of_leaf(z: Ranking, leaf: u64) -> LeafSpot {
+    let d=leaf_view(z,leaf)
+    LeafSpot { top: leaf_score(d,leaf_last(d)), leaf: leaf.to_u32(), count: d[0].to_u32() }
+}
+// Gives a leaf its place in the order. A group that is full splits, or starts another when the leaf is the last of all.
+priv fn add_spot(mut z: Ranking, group: u64, k: u64, x: LeafSpot) {
+    if group == z.groups.len() { add_group(mut z,group,std.Vec.new<LeafSpot>()) }
+    let g=group
+    let at=k
+    if z.groups[g].leaves.len() == GROUP_MOST {
+        if g+1 == z.groups.len() && at == GROUP_MOST { add_group(mut z,g+1,std.Vec.new<LeafSpot>()); g += 1; at=0 }
+        else {
+            let upper=z.groups[g].leaves.slice(GROUP_MOST/2,GROUP_MOST)
+            z.groups[g].leaves.truncate(GROUP_MOST/2)
+            let many=0u64
+            for y in upper { many += y.count.to_u64() }
+            z.groups[g].count -= many
+            add_group(mut z,g+1,move upper)
+            if at > GROUP_MOST/2 { g += 1; at -= GROUP_MOST/2 }
+        }
+    }
+    let was=block(z.groups[g].leaves.cap()*16)
+    z.groups[g].leaves.insert_copy(at,x) ?? ()
+    z.groups[g].count += x.count.to_u64()
+    z.held=z.held+block(z.groups[g].leaves.cap()*16)-was
+}
+priv fn add_group(mut z: Ranking, g: u64, move leaves: std.Vec<LeafSpot>) {
+    let was=ranking_lists(z)
+    let count=0u64
+    for x in leaves { count += x.count.to_u64() }
+    let own=block(leaves.cap()*16)
+    z.groups.insert(g,LeafGroup { leaves: move leaves, count }) ?? ()
+    z.held=z.held+own+ranking_lists(z)-was
+}
+// Takes a leaf that has no members left out of the order.
+priv fn drop_spot(mut z: Ranking, group: u64, k: u64) {
+    let was=ranking_lists(z)
+    let x=z.groups[group].leaves.remove_copy(k) ?? LeafSpot { top: 0.0, leaf: 0, count: 0 }
+    z.groups[group].count -= x.count.to_u64()
+    z.spare.push(x.leaf)
+    if z.groups[group].leaves.len() == 0 {
+        z.held -= block(z.groups[group].leaves.cap()*16)
+        let _ = z.groups.try_remove(group)
+    }
+    z.held=z.held+ranking_lists(z)-was
+}
+// Tells the slots that the members of a leaf from one place on came from another leaf.
+priv fn tell_slots(mut z: Ranking, leaf: u64, at: u64, from: u64) {
+    let k=at
+    let to=leaf_end(leaf_view(z,leaf))
+    while k < to {
+        let h=mark_of(z.seed,place_name(z,place_in(leaf,k)))
+        move_leaf_slot(mut z,h,from,leaf)
+        k=leaf_next(leaf_view(z,leaf),k)
+    }
+}
+priv fn split_leaf(mut z: Ranking, group: u64, k: u64) {
+    let leaf=z.groups[group].leaves[k].leaf.to_u64()
+    let old=leaf_copy(z,leaf)
+    let end=leaf_end(old)
+    let mid=LEAF_HEAD
+    let below=mid
+    while mid < (LEAF_HEAD+end)/2 { below=mid; mid=leaf_next(old,mid) }
+    let upper=new_leaf(mut z,0.0,1)
+    head_for_run(mut z,upper,old,mid,leaf_last(old))
+    append_run(mut z,upper,old,mid,end)
+    head_for_run(mut z,leaf,old,LEAF_HEAD,below)
+    append_run(mut z,leaf,old,LEAF_HEAD,mid)
+    let x=spot_of_leaf(z,upper)
+    z.groups[group].leaves[k]=spot_of_leaf(z,leaf)
+    z.groups[group].count -= x.count.to_u64()
+    add_spot(mut z,group,k+1,x)
+    tell_slots(mut z,upper,LEAF_HEAD,leaf)
+}
+// Joins a leaf that has few members left with the next one, when both fit in three quarters of one.
+priv fn join_leaves(mut z: Ranking, group: u64, at: u64) {
+    if z.groups[group].leaves.len() < 2 { return }
+    let k=if at+1 < z.groups[group].leaves.len() { at } else { at-1 }
+    let leaf=z.groups[group].leaves[k].leaf.to_u64()
+    let next=z.groups[group].leaves[k+1].leaf.to_u64()
+    let a=leaf_copy(z,leaf)
+    let b=leaf_copy(z,next)
+    let base=leaf_score(a,LEAF_HEAD)
+    let width=std.num.max(run_width(a,LEAF_HEAD,leaf_last(a),base),run_width(b,LEAF_HEAD,leaf_last(b),base))
+    let many=a[0].to_u64()+b[0].to_u64()
+    let bare=leaf_end(a)+leaf_end(b)-LEAF_HEAD-a[0].to_u64()*a[1].to_u64()-b[0].to_u64()*b[1].to_u64()
+    if many > LEAF_MOST/4*3 || bare+many*width > LEAF_BYTES/4*3 { return }
+    head_leaf(mut z,leaf,base,width)
+    append_run(mut z,leaf,a,LEAF_HEAD,leaf_end(a))
+    let from=leaf_end(leaf_view(z,leaf))
+    append_run(mut z,leaf,b,LEAF_HEAD,leaf_end(b))
+    z.groups[group].leaves[k]=spot_of_leaf(z,leaf)
+    z.groups[group].count += b[0].to_u64()
+    tell_slots(mut z,leaf,from,next)
+    head_leaf(mut z,next,0.0,1)
+    drop_spot(mut z,group,k+1)
+}
+
+// ---- Members ----
+
+// Writes a member into the order at a place that seat gave, and tells which leaf it is in. The slots do not know yet.
+priv fn enter(mut z: Ranking, place: Rung, name: [u8], x: f64, h: u32) -> u64 {
+    let p=place
+    let long=name.len() > LEAF_NAME_MOST
+    loop {
+        let last=p.group == z.groups.len()
+        if last && p.group == 0 { return enter_alone(mut z,0,0,name,x,h) }
+        let group=if last { p.group-1 } else { p.group }
+        let k=if last { z.groups[group].leaves.len()-1 } else { p.leaf }
+        let leaf=z.groups[group].leaves[k].leaf.to_u64()
+        let d=leaf_view(z,leaf)
+        let end=leaf_end(d)
+        let at=if last { end } else { p.at }
+        let width=d[1].to_u64()
+        let fits=width == 8 || offset_width(leaf_base(d),x) <= width
+        if fits && end+2+width+(if long { 4 } else { name.len() }) <= LEAF_BYTES && d[0].to_u64() < LEAF_MOST {
+            write_leaf_member(mut z,leaf,at,name,x,h)
+            z.groups[group].leaves[k].count += 1
+            if at == end { z.groups[group].leaves[k].top=x }
+            z.groups[group].count += 1
+            return leaf
+        }
+        if fits || !recount_leaf(mut z,leaf,x) {
+            // At either end start another leaf, so that members that come in order fill them.
+            if last { return enter_alone(mut z,group,k+1,name,x,h) }
+            if group == 0 && k == 0 && at == LEAF_HEAD { return enter_alone(mut z,0,0,name,x,h) }
+            split_leaf(mut z,group,k)
+        }
+        p=seat(z,.PairBelow(x,name))
+    }
+}
+priv fn enter_alone(mut z: Ranking, group: u64, k: u64, name: [u8], x: f64, h: u32) -> u64 {
+    let leaf=new_leaf(mut z,x,offset_width(x,x))
+    write_leaf_member(mut z,leaf,LEAF_HEAD,name,x,h)
+    let spot=spot_of_leaf(z,leaf)
+    add_spot(mut z,group,k,spot)
+    leaf
+}
+priv fn write_leaf_member(mut z: Ranking, leaf: u64, at: u64, name: [u8], x: f64, h: u32) {
+    let c=leaf/LEAF_CHUNK
+    let o=leaf%LEAF_CHUNK*LEAF_BYTES
+    let width=z.chunks[c][o+1].to_u64()
+    let end=leaf_end(leaf_view(z,leaf))
+    let last=leaf_last(leaf_view(z,leaf))
+    let long=name.len() > LEAF_NAME_MOST
+    let size=2+width+if long { 4 } else { name.len() }
+    if at < end { z.chunks[c].copy_within(o+at+size,o+at,end-at) }
+    z.chunks[c][o+at]=(h&255).to_u8()
+    write_offset(mut z,leaf,at,x)
+    let k=o+at+2+width
+    if long {
+        let id=hold_name(mut z,name)
+        z.chunks[c][o+at+1]=LONG_NAME
+        z.chunks[c].put_u32_le(k,id)
+    } else {
+        z.chunks[c][o+at+1]=name.len().to_u8()
+        let _ = std.slice.copy_bytes(mut z.chunks[c][k..k+name.len()],name)
+    }
+    z.chunks[c][o] += 1
+    z.chunks[c].put_u16_le(o+2,(end+size).to_u16())
+    z.chunks[c].put_u16_le(o+4,(if at == end { at } else { last+size }).to_u16())
+}
+priv fn hold_name(mut z: Ranking, name: [u8]) -> u32 {
+    let was=ranking_lists(z)
+    let own=owned(name)
+    let size=block(own.cap())
+    let id=match z.unnamed.try_pop() {
+        .Some(i) => { z.longs[i.to_u64()]=move own; i }
+        .None => { z.longs.push(move own); (z.longs.len()-1).to_u32() }
+    }
+    z.held=z.held+size+ranking_lists(z)-was
+    id
+}
+// Takes a member out of the order. The slots still know it.
+priv fn leave(mut z: Ranking, p: Rung) {
+    let leaf=leaf_at(z,p)
+    let c=leaf/LEAF_CHUNK
+    let o=leaf%LEAF_CHUNK*LEAF_BYTES
+    let d=leaf_view(z,leaf)
+    let end=leaf_end(d)
+    let last=leaf_last(d)
+    let next=leaf_next(d,p.at)
+    if d[p.at+1] == LONG_NAME {
+        let id=std.bytes.load_u32_le(d,p.at+2+d[1].to_u64())
+        let was=ranking_lists(z)
+        z.held -= block(z.longs[id.to_u64()].cap())
+        z.longs[id.to_u64()]=std.Vec.new<u8>()
+        z.unnamed.push(id)
+        z.held=z.held+ranking_lists(z)-was
+    }
+    if next < end { z.chunks[c].copy_within(o+p.at,o+next,end-next) }
+    z.chunks[c][o] -= 1
+    z.chunks[c].put_u16_le(o+2,(end-(next-p.at)).to_u16())
+    z.groups[p.group].leaves[p.leaf].count -= 1
+    z.groups[p.group].count -= 1
+    if z.chunks[c][o] == 0 { drop_spot(mut z,p.group,p.leaf); return }
+    if p.at == last {
+        let at=stand_in(z,p.group,p.leaf,p.index-1).at
+        z.chunks[c].put_u16_le(o+4,at.to_u16())
+        z.groups[p.group].leaves[p.leaf].top=leaf_score(leaf_view(z,leaf),at)
+    } else { z.chunks[c].put_u16_le(o+4,(last-(next-p.at)).to_u16()) }
+    if end-(next-p.at) < LEAF_BYTES/4 { join_leaves(mut z,p.group,p.leaf) }
+}
+
+/// Gives a member its score. `old` is the one it has, or None when it is new. h: the hash of its name.
+priv fn rank_put(mut z: Ranking, name: [u8], x: f64, old: Option<f64>, h: u32) {
+    advance_ranking(mut z)
+    let .Some(had) = old else {
+        room_for_name(mut z)
+        let p=seat(z,.PairBelow(x,name))
+        join_ranking(mut z,p,name,x,h)
+        return
+    }
+    let p=seat(z,.PairBelow(had,name))
+    let from=leaf_at(z,p)
+    leave(mut z,p)
+    let p=seat(z,.PairBelow(x,name))
+    let leaf=enter(mut z,p,name,x,h)
+    move_leaf_slot(mut z,h,from,leaf)
+}
+/// Adds a new member that comes after all others.
+priv fn rank_append(mut z: Ranking, name: [u8], x: f64) {
+    advance_ranking(mut z)
+    room_for_name(mut z)
+    let h=mark_of(z.seed,name)
+    let p=Rung { group: z.groups.len(), leaf: 0, at: 0, index: 0 }
+    join_ranking(mut z,p,name,x,h)
+}
+priv fn join_ranking(mut z: Ranking, p: Rung, name: [u8], x: f64, h: u32) {
+    let leaf=enter(mut z,p,name,x,h)
+    put_leaf_slot(mut z,h,leaf)
+    z.count += 1
+    if z.count > z.peak { z.peak=z.count }
+}
+/// Removes the member at a place.
+priv fn rank_take(mut z: Ranking, p: Rung) {
+    advance_ranking(mut z)
+    let i=stand_place(z,p)
+    let h=mark_of(z.seed,place_name(z,i))
+    drop_leaf_slot(mut z,h,i>>16)
+    leave(mut z,p)
+    z.count -= 1
+}
+
+// ---- Scanning ----
+
+// A scan goes down the hashes of the names, so that a member whose score changes meanwhile is not passed over. Its cursor
+// is the hash that the next step starts below, whatever the number of slots is by then.
+priv const HASH_END: u64 = 4294967296
+priv const SCAN_SLOTS: u64 = 16
+
+/// The places of all members whose hash is below `from`, down to the hash that `down` gives.
+priv fn hashed_places(z: Ranking, from: u64, down: u64) -> std.Vec<u64> {
+    let met=std.Vec.new<u64>()
+    gather_places(z,z.slots,from,down,mut met)
+    if z.old.count != 0 { gather_places(z,z.old,from,down,mut met) }
+    met
+}
+/// Where a step ends that starts below `from`: at the lowest hash of a slot some way down.
+priv fn hash_below(z: Ranking, from: u64) -> u64 {
+    let size=z.slots.count
+    let k=home_of(size,(from-1).to_u32())
+    if k < SCAN_SLOTS { return 0 }
+    ((k-SCAN_SLOTS+1)*HASH_END+size-1)/size
+}
+priv fn gather_places(z: Ranking, s: Slots, from: u64, down: u64, mut met: std.Vec<u64>) {
+    let size=s.count
+    let k=home_of(size,down.to_u32())
+    let end=home_of(size,(from-1).to_u32())
+    let left=size
+    let known=if s.bits > 24 { (1u32<<(32-s.bits))-1 } else { 255 }
+    // Members can stand behind their own slot, up to the next empty one.
+    while left > 0 {
+        let x=slot_at(s,k)
+        if x == 0 && k >= end { return }
+        if x != 0 && x != MOVED_SLOT {
+            let leaf=slot_row(s,x)
+            let d=leaf_view(z,leaf)
+            let at=LEAF_HEAD
+            while at < leaf_end(d) {
+                if (d[at].to_u32()^(x>>s.bits))&known == 0 {
+                    let h=mark_of(z.seed,leaf_name(z,d,at)).to_u64()
+                    let i=place_in(leaf,at)
+                    if h >= down && h < from && !met.contains(i) { met.push(i) }
+                }
+                at=leaf_next(d,at)
+            }
+        }
+        left -= 1
+        k += 1
+        // Past the last slot come those that found no room before it.
+        if k == size { k=0; end=0 }
+    }
+}

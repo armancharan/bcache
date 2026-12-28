@@ -1,0 +1,344 @@
+// CONFIG: every setting of Redis beside a real Redis, and what the ones that do something do.
+namespace bcache.knobs;
+
+// Where the two are started differently, or each has its own.
+const OWN: [str; 14] = ["port","dir","logfile","maxclients","save","appendonly","bind","cluster-port","locale-collate","active-defrag-cycle-max","maxmemory","aclfile","shutdown-timeout","repl-backlog-size"]
+const VALUES: [str; 49] = ["now","SAVE NOW","save nosave","force default","zz_ZZ","C","{title}","{title} {{x} {port}","x{","0","1","-1","2","5","10","100","4096","65536","1mb","2k","3GB","yes","no","YES","abc","''","99999999999999999999","9223372036854775807","4294967296","2147483647","2147483648","1.5","always","allchannels","resetchannels","relative","swapdb","50 99","101","normal 1mb 0 0","slave 1 2 3 pubsub 4kb 5mb 6","master 0 0 0","normal 1","normal 1 2 -1","0 200 800","0 200","100%","5%","' '"]
+
+fn parts(reply: str) -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    let all = std.text.split(reply,"\r\n")
+    let i: u64 = 1
+    // A text may hold the line ending only in values that no setting here has.
+    while i+1 < all.len() { out.push(all[i+1].clone()); i += 2 }
+    out
+}
+fn own(name: str) -> bool { for x in OWN { if x == name { return true } }; false }
+// bcache takes fewer values, and LIMITS names them.
+fn limited(name: str) -> bool { for x in ["cluster-node-timeout","proto-max-bulk-len","busy-reply-threshold","lua-time-limit","cluster-link-sendbuf-limit","auto-aof-rewrite-min-size"] { if x == name { return true } }; false }
+fn quoted(v: str) -> str { if std.text.starts_with(v,"'") { v.clone() } else { "'${v}'" } }
+
+test "every setting of Redis is there, with the value it has in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let ours = parts(bcache.client.ask(mut p.ours,"CONFIG GET *")?)
+            let theirs = parts(bcache.client.ask(mut p.theirs,"CONFIG GET *")?)
+            let wrong = ""
+            assert theirs.len() > 400
+            for j in 0..theirs.len()/2 {
+                let name = theirs[2*j].clone()
+                let at: u64 = 0
+                while at < ours.len() && ours[at] != name { at += 2 }
+                p.compared += 1
+                if at >= ours.len() { wrong = "${wrong}${name} is missing\n" }
+                else if ours[at+1] != theirs[2*j+1] && !own(name) { wrong = "${wrong}${name}: ${ours[at+1]}, in Redis ${theirs[2*j+1]}\n" }
+            }
+            bcache.client.same("settings",wrong,"")
+        })?
+    }
+}
+
+test "settings take and refuse the values that they do in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let names = parts(bcache.client.ask(mut p.theirs,"CONFIG GET *")?)
+            for j in 0..names.len()/2 {
+                let name = names[2*j].clone()
+                if own(name) || std.text.starts_with(name,"tls-") || limited(name) || name == "requirepass" || name == "masterauth" || name == "masteruser" || name == "activedefrag" || name == "jemalloc-bg-thread" { continue }
+                for v in VALUES {
+                    // Redis takes that many bytes for one percent.
+                    if name == "maxmemory-clients" && v == "99999999999999999999" { continue }
+                    // Redis can begin to measure memory only at its start.
+                    if name == "key-memory-histograms" || (name == "cluster-slot-stats-enabled" && std.text.ascii_lower_str(v) == "yes") { continue }
+                    let set = "CONFIG SET ${name} ${quoted(v)}"
+                    let a = bcache.client.ask(mut p.ours,set)?
+                    // Those that have one way only say so, and their value stays.
+                    if std.text.contains(a,"one way only") {
+                        let kept = parts(bcache.client.ask(mut p.ours,"CONFIG GET ${name}")?)
+                        bcache.client.same(set,kept[1],names[2*j+1])
+                        continue
+                    }
+                    let b = bcache.client.ask(mut p.theirs,set)?
+                    p.compared += 1
+                    // Redis words some refusals by how it reads numbers: that both refuse is what counts.
+                    if a[0..1] != b[0..1] { p.differ.push("${set}: ${a} in Redis ${b}") }
+                    let x = bcache.client.ask(mut p.ours,"CONFIG GET ${name}")?
+                    let y = bcache.client.ask(mut p.theirs,"CONFIG GET ${name}")?
+                    if x != y { p.differ.push("${set}: is ${x} in Redis ${y}") }
+                }
+            }
+            assert p.compared > 3000
+        })?
+    }
+}
+
+test "settings change what the server does as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            bcache.compat.compare(mut p,"percentiles",["CONFIG SET latency-tracking-info-percentiles ''","SET k v"])?
+            // Redis lists the commands in an order of its own.
+            let listed: std.Vec<str> = std.Vec.new()
+            for port in [p.ports.0,p.ports.1] { let l = std.text.split(bcache.cluster.one(port,"INFO latencystats")?,"\r\n"); l.sort(); let one = ""; for w in l { std.text.push(mut one,"${w}|") }; listed.push(one) }
+            assert listed[0] == listed[1]
+            // One at a time: Redis leaves out the answer to a wrong password while an earlier answer waits.
+            for w in ["CONFIG SET acllog-max-len 2","AUTH a x","AUTH b x","AUTH c x"] { bcache.compat.compare(mut p,"log of refusals",[w.clone()])? }
+            let long: std.Vec<u64> = std.Vec.new()
+            for port in [p.ports.0,p.ports.1] { long.push(std.text.split(bcache.cluster.one(port,"ACL LOG")?,"age-seconds").len()-1) }
+            assert long[0] == 2 && long[1] == 2
+            for w in ["CONFIG SET acllog-max-len 0","AUTH d x"] { bcache.compat.compare(mut p,"log of refusals",[w.clone()])? }
+            for port in [p.ports.0,p.ports.1] { bcache.client.same("log",bcache.cluster.one(port,"ACL LOG")?,"*0\r\n") }
+            bcache.compat.compare(mut p,"channels",["CONFIG SET acl-pubsub-default allchannels","ACL SETUSER ann on","ACL LIST","ACL SETUSER ann resetchannels","ACL SETUSER ann reset","ACL LIST","CONFIG SET acl-pubsub-default resetchannels","ACL SETUSER bob","ACL SETUSER ann reset","ACL LIST"])?
+            bcache.compat.compare(mut p,"longest value",["CONFIG SET proto-max-bulk-len 1mb","SETRANGE r 1048570 abcdef","SETRANGE r 1048571 abcdef","SETBIT q 8388607 1","SETBIT q 8388608 1","BITFIELD q SET u8 8388608 1","APPEND r x","GETBIT q 8388608","STRLEN r"])?
+            bcache.compat.compare(mut p,"longest value",["CONFIG SET proto-max-bulk-len 512mb","CONFIG SET maxmemory-policy allkeys-lfu lfu-log-factor 0","SET f 1"])?
+            for _ in 0..300 { bcache.compat.compare(mut p,"uses",["GET f"])? }
+            bcache.compat.compare(mut p,"uses",["OBJECT FREQ f"])?
+            for port in [p.ports.0,p.ports.1] {
+                let _ = bcache.cluster.one(port,"CONFIG SET latency-tracking-info-percentiles '12.5 100'")?
+                let got = bcache.cluster.one(port,"INFO latencystats")?
+                assert std.text.contains(got,"latency_percentiles_usec_set:p12.5=") && std.text.contains(got,",p100=") && !std.text.contains(got,"p99")
+                // A longer length is refused when it is read.
+                let _ = bcache.cluster.one(port,"CONFIG SET proto-max-bulk-len 1mb")?
+                bcache.client.ends(port,b"*2\r\n$3\r\nGET\r\n$1048577\r\n","-ERR Protocol error: invalid bulk length\r\n")?
+            }
+        })?
+    }
+}
+
+test "timeout closes clients that do nothing, but not those that wait or listen" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            p.compared += 1
+            for port in [p.ports.0,p.ports.1] {
+                let _ = bcache.cluster.one(port,"CONFIG SET timeout 1")?
+                let all: std.Vec<bcache.client.Client> = std.Vec.new()
+                for w in ["PING","SUBSCRIBE a","BLPOP none 0","MONITOR","PSUBSCRIBE a"] {
+                    let c = bcache.client.connect(port)?
+                    bcache.client.send(c,bcache.client.frame(w).view_of())?
+                    all.push(c)
+                }
+                std.sys.Clock.sleep(std.time.millis(4500))
+                let left = bcache.cluster.one(port,"CLIENT LIST")?
+                let seen = ""
+                for w in ["cmd=ping","cmd=subscribe","cmd=blpop","cmd=monitor","cmd=psubscribe"] { seen = "${seen}${std.text.contains(left,w)} " }
+                bcache.client.same("${port}",seen,"false true true true true ")
+                let _ = bcache.cluster.one(port,"CONFIG SET timeout 0")?
+                for c in all { bcache.client.close(c) }
+            }
+        })?
+    }
+}
+
+test "clients and followers that do not read are closed at the limit set for them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            bcache.client.expect(mut c,[("SET k ${std.text.repeat("v",400000)}","+OK\r\n"),("CONFIG SET client-output-buffer-limit 'normal 0 100kb 1 replica 1mb 0 0'","+OK\r\n")])?
+            let x = bcache.client.connect_small(port)?
+            bcache.client.send(x,bcache.client.frames(["GET k","GET k"]).view_of())?
+            let y = bcache.client.connect_small(port)?
+            bcache.client.send(y,b"SYNC\r\n")?
+            bcache.client.until(mut c,"INFO replication","state=online")?
+            assert std.text.contains(bcache.client.ask(mut c,"CLIENT LIST")?,"cmd=get")
+            for i in 0..10 { let _ = bcache.client.ask(mut c,"SET n${i} ${std.text.repeat("v",400000)}")? }
+            std.sys.Clock.sleep(std.time.millis(3500))
+            let left = bcache.client.ask(mut c,"CLIENT LIST")?
+            assert !std.text.contains(left,"cmd=get")
+            assert std.text.contains(bcache.client.ask(mut c,"INFO replication")?,"connected_slaves:0\r\n")
+            bcache.client.close(x); bcache.client.close(y); bcache.client.close(c)
+        })?
+    }
+}
+
+test "a follower tells its leader the address and the rank set for it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|leader: u64| -> () {
+            bcache.client.served(|port: u64| -> () {
+                let c = bcache.client.connect(port)?
+                bcache.client.expect(mut c,[("CONFIG SET replica-announce-ip 10.9.8.7 replica-announce-port 4321 replica-priority 7 replica-announced no","+OK\r\n"),("REPLICAOF 127.0.0.1 ${leader}","+OK\r\n")])?
+                bcache.replication.up(mut c)?
+                let own = bcache.client.ask(mut c,"INFO replication")?
+                assert std.text.contains(own,"slave_priority:7\r\n") && std.text.contains(own,"replica_announced:0\r\n")
+                bcache.cluster.until(leader,"INFO replication","slave0:ip=10.9.8.7,port=4321,")?
+                bcache.client.close(c)
+            })?
+        })?
+    }
+}
+
+test "settings say what a cluster does while a part of it is gone" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.cluster.form(3,|mut g: bcache.cluster.Group| -> () {
+            let p = g.all[0].port
+            let c = bcache.client.connect(p)?
+            bcache.client.expect(mut c,[("SET bar 1","+OK\r\n")])?
+            let _ = bcache.client.Sys.kill(g.all[2].pid,std.os.SIGSTOP)
+            bcache.cluster.until(p,"CLUSTER INFO","cluster_state:fail")?
+            bcache.client.expect(mut c,[
+                ("GET bar","-CLUSTERDOWN The cluster is down\r\n"),
+                ("SPUBLISH bar x",":0\r\n"),
+                ("CONFIG SET cluster-allow-pubsubshard-when-down no","+OK\r\n"),
+                ("SPUBLISH bar x","-CLUSTERDOWN The cluster is down\r\n"),
+                ("CONFIG SET cluster-allow-reads-when-down yes","+OK\r\n"),
+                ("GET bar","$$1\r\n1\r\n"),
+                ("SET bar 2","-CLUSTERDOWN The cluster is down and only accepts read commands\r\n"),
+                ("CONFIG SET cluster-allow-reads-when-down no cluster-require-full-coverage no","+OK\r\n")])?
+            bcache.cluster.until(p,"CLUSTER INFO","cluster_state:ok")?
+            bcache.client.expect(mut c,[("SET bar 2","+OK\r\n")])?
+            let _ = bcache.client.Sys.kill(g.all[2].pid,std.os.SIGCONT)
+            bcache.client.close(c)
+        })?
+    }
+}
+
+test "a follower that may not lead does not, and neither does one whose data is too old" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.cluster.form(6,|mut g: bcache.cluster.Group| -> () {
+            let p = g.all[3].port
+            bcache.client.same("set",bcache.cluster.one(p,"CONFIG SET cluster-replica-no-failover yes cluster-replica-validity-factor 1 repl-ping-replica-period 1")?,"+OK\r\n")
+            bcache.cluster.crash(g.all[0])
+            bcache.cluster.until(p,"CLUSTER INFO","cluster_state:fail")?
+            std.sys.Clock.sleep(std.time.millis(3500))
+            assert std.text.contains(bcache.cluster.one(p,"INFO replication")?,"role:slave")
+            bcache.client.same("set",bcache.cluster.one(p,"CONFIG SET cluster-replica-no-failover no")?,"+OK\r\n")
+            std.sys.Clock.sleep(std.time.millis(2500))
+            assert std.text.contains(bcache.cluster.one(p,"INFO replication")?,"role:slave")
+            bcache.client.same("set",bcache.cluster.one(p,"CONFIG SET cluster-replica-validity-factor 0")?,"+OK\r\n")
+            bcache.cluster.until(p,"INFO replication","role:master")?
+        })?
+    }
+}
+
+test "a setting that is refused leaves the others in the same command as they were" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for x in ["CONFIG SET timeout 100 array-sparse-kmin 8 array-sparse-kmax 7","CONFIG GET timeout","CONFIG GET array-sparse-kmin","CONFIG GET array-sparse-kmax","CONFIG SET array-sparse-kmin 2 array-sparse-kmax 4","CONFIG GET array-sparse-kmax",
+                "CONFIG SET client-output-buffer-limit 'normal  0 0 0'","CONFIG SET client-output-buffer-limit ' normal 0 0 0'","CONFIG SET client-output-buffer-limit 'normal 0 0 '","CONFIG GET client-output-buffer-limit",
+                "CONFIG SET latency-tracking-info-percentiles ' 50'","CONFIG SET latency-tracking-info-percentiles '50  99'","CONFIG SET maxmemory 2000000000000000","CONFIG GET maxmemory","CONFIG SET maxmemory 0",
+                "CONFIG SET acl-pubsub-default allchannels","ACL SETUSER u on nopass (+publish)","ACL SETUSER v (+get) reset","ACL LIST"] {
+                    bcache.client.same(x,bcache.client.ask(mut p.ours,x)?,bcache.client.ask(mut p.theirs,x)?)
+                    p.compared += 1
+                }
+        })?
+    }
+}
+
+test "maxclients counts from the moment it is set" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let all: std.Vec<bcache.client.Client> = std.Vec.new()
+            for _ in 0..5 { let c = bcache.client.connect(port)?; bcache.client.expect(mut c,[("PING","+PONG\r\n")])?; all.push(move c) }
+            bcache.client.expect(mut all[0],[("CONFIG SET maxclients 2","+OK\r\n")])?
+            for _ in 0..3 { let got = try { bcache.cluster.one(port,"PING")? } catch { _ => "closed" }; assert !std.text.starts_with(got,"+PONG") }
+            bcache.client.expect(mut all[0],[("CONFIG SET maxclients 100","+OK\r\n")])?
+            assert bcache.cluster.one(port,"PING")? == "+PONG\r\n"
+            for c in all { bcache.client.close(c) }
+        })?
+    }
+}
+
+test "timeout holds while other clients keep the server busy, and for one that sent REPLCONF" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let idle = bcache.client.connect(port)?
+            bcache.client.expect(mut idle,[("REPLCONF capa eof","+OK\r\n")])?
+            bcache.client.expect(mut c,[("CONFIG SET timeout 1","+OK\r\n")])?
+            for _ in 0..350 { bcache.client.expect(mut c,[("PING","+PONG\r\n")])?; std.sys.Clock.sleep(std.time.millis(10)) }
+            let got = try { bcache.client.ask(mut idle,"PING")? } catch { _ => "closed" }
+            assert got == "closed"
+            bcache.client.close(idle); bcache.client.close(c)
+        })?
+    }
+}
+
+test "followers get values that are longer than their limits, and take what the leader took" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|leader: u64| -> () {
+            bcache.client.served(|port: u64| -> () {
+                let l = bcache.client.connect(leader)?
+                let c = bcache.client.connect(port)?
+                bcache.client.expect(mut l,[("CONFIG SET client-output-buffer-limit 'replica 1mb 0 0'","+OK\r\n"),("SETRANGE huge 60000000 x",":60000001\r\n"),("SETRANGE k 999999 x",":1000000\r\n")])?
+                bcache.client.expect(mut c,[("CONFIG SET proto-max-bulk-len 1mb","+OK\r\n"),("REPLICAOF 127.0.0.1 ${leader}","+OK\r\n")])?
+                bcache.replication.up(mut c)?
+                let more = std.text.repeat("y",100000)
+                for i in 1u64..4 { bcache.client.expect(mut l,[("APPEND k ${more}",":${1000000+100000*i}\r\n")])? }
+                bcache.client.expect(mut l,[("SETBIT bits 16000000 1",":0\r\n"),("BITFIELD bits SET u8 24000000 5","*1\r\n:0\r\n")])?
+                bcache.cluster.until(port,"STRLEN bits",":3000001\r\n")?
+                bcache.client.expect(mut c,[("STRLEN k",":1300000\r\n"),("STRLEN huge",":60000001\r\n"),("APPEND k y","-READONLY")])?
+                assert std.text.contains(bcache.client.ask(mut l,"INFO stats")?,"\nsync_full:1\r\n")
+                bcache.client.close(l); bcache.client.close(c)
+            })?
+        })?
+    }
+}
+
+test "servers of a cluster reach one that has as many clients as it may, and a short timeout is no stall" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.cluster.form(3,|mut g: bcache.cluster.Group| -> () {
+            let p = g.all[0].port
+            let c = bcache.client.connect(p)?
+            bcache.client.expect(mut c,[("CONFIG SET maxclients 1","+OK\r\n")])?
+            let s = bcache.cluster.begin(g.dir,9)?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            assert bcache.cluster.one(s.port,"CLUSTER MEET 127.0.0.1 ${p}")? == "+OK\r\n"
+            bcache.cluster.until(s.port,"CLUSTER INFO","cluster_known_nodes:4\r\n")?
+            bcache.cluster.until(s.port,"CLUSTER INFO","cluster_state:ok")?
+            assert std.text.contains(bcache.client.ask(mut c,"CLUSTER INFO")?,"cluster_known_nodes:4\r\n")
+            let got = try { bcache.cluster.one(p,"PING")? } catch { _ => "closed" }
+            assert !std.text.starts_with(got,"+PONG")
+            bcache.client.close(c)
+        })?
+        for x in [100u64,150] {
+            let s = bcache.client.launch_on(.Cluster,"BC_BIND=127.0.0.1 BC_CLUSTER_PROTECTED=no BC_CLUSTER=$$(mktemp -d)/n BC_CLUSTER_TIMEOUT=${x} ${bcache.client.BCACHE}")?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            bcache.client.expect(mut c,[("CLUSTER ADDSLOTSRANGE 0 16383","+OK\r\n")])?
+            bcache.cluster.until(s.port,"CLUSTER INFO","cluster_state:ok")?
+            let down: u64 = 0
+            for _ in 0..20 { if bcache.client.ask(mut c,"SET k v")? != "+OK\r\n" { down += 1 }; std.sys.Clock.sleep(std.time.millis(150)) }
+            // Another program can hold the computer up for that long now and then.
+            assert down < 5
+            bcache.client.close(c)
+        }
+    }
+}
+
+test "CONFIG GET folds ASCII case in setting names" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0,p.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                let canonical=bcache.client.ask(mut c,"CONFIG GET tcp-backlog")?
+                let mixed=bcache.client.ask(mut c,"CONFIG GET tcp-bacKlog")?
+                let header="*2\r\n$$11\r\ntcp-backlog\r\n"
+                assert std.text.starts_with(canonical,header)
+                assert std.text.starts_with(mixed,"*2\r\n$$11\r\ntcp-bacKlog\r\n")
+                assert canonical[header.len()..canonical.len()] == mixed[header.len()..mixed.len()]
+                assert bcache.client.ask(mut c,"CONFIG GET tcp-bac\\xe2\\x84\\xaalog")? == "*0\r\n"
+            }
+            p.compared += 3
+        })?
+    }
+}
+
+test "save schedules accept leading zeros in decimal intervals and counts" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        bcache.debug.two("BC_SNAPSHOT=${dir}/dump.rdb", "", |mut p: bcache.debug.Two| -> () {
+            for port in [p.ports.1,p.ports.0] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [
+                    ("CONFIG SET save '0900 01'", "+OK\r\n"),
+                    ("CONFIG SET client-output-buffer-limit 'normal 0 0 060'", "+OK\r\n"),
+                    ("CONFIG SET save '9x 1'", "-ERR"),
+                    ("CONFIG SET client-output-buffer-limit 'normal 0 0 01x'", "-ERR")
+                ])?
+            }
+            bcache.debug.tell(mut p, ["CONFIG GET save", "CONFIG GET client-output-buffer-limit"])?
+        })?
+    }
+}

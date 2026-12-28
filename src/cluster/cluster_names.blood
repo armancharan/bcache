@@ -1,0 +1,44 @@
+namespace bcache;
+
+// Under which addresses and names the servers of a cluster are shown: cluster-announce-*, cluster-preferred-endpoint-type.
+
+priv fn address_fault(v: str) -> str {
+    if v == "" || bcache.net.ip(v) is .Some(_) { return "" }
+    if v.len() >= 46 { return "Hostnames for cluster-announce-ip must be less than 46 characters" }
+    if is_host(v) { "" } else { HOST_FAULT }
+}
+priv const HOST_FAULT: str = "Hostnames may only contain alphanumeric characters, hyphens or dots"
+priv fn own_names(s: State) -> str { let x=s.c.nodes[0]; "${x.addr.ip} ${x.addr.port} ${x.addr.tls} ${x.addr.bus} ${x.host} ${x.human}" }
+// Takes over the settings that say how this server is to be shown.
+priv fn announce(mut s: State) {
+    if !s.c.on || s.c.nodes.len() == 0 { return }
+    let ip=knob_text(s,row_of("cluster-announce-ip"))
+    let port=knob(s,"cluster-announce-port")
+    let bus=knob(s,"cluster-announce-bus-port")
+    let was=own_names(s)
+    // Without an address the others say how they reach this server.
+    if ip != s.c.told_ip { s.c.nodes[0].addr.ip=ip.clone(); s.c.told_ip=ip }
+    s.c.nodes[0].addr.port=if port > 0 { port } else { s.r.own }
+    let tls=knob(s,"cluster-announce-tls-port")
+    s.c.nodes[0].addr.tls=if tls > 0 { tls } else { knob(s,"tls-port") }
+    s.c.nodes[0].addr.bus=if bus > 0 { bus } else { s.c.door }
+    s.c.nodes[0].host=knob_text(s,row_of("cluster-announce-hostname"))
+    s.c.nodes[0].human=knob_text(s,row_of("cluster-announce-human-nodename"))
+    if own_names(s) == was { return }
+    s.c.unsaved=true
+    s.c.tell=true
+    s.c.moved=true
+}
+// How a client is to call a server.
+priv fn endpoint(s: State, i: u64) -> str {
+    match s.c.points { 0 => s.c.nodes[i].addr.ip.clone(), 1 => if s.c.nodes[i].host == "" { "?" } else { s.c.nodes[i].host.clone() }, _ => "" }
+}
+priv fn show_place(mut out: std.bytes.Bytes, s: State, i: u64) {
+    array(mut out,4)
+    if s.c.points > 1 { nil(mut out,s.client.proto) } else { text(mut out,endpoint(s,i)) }
+    count(mut out,client_port(s,i)); text(mut out,s.c.nodes[i].id)
+    let named=s.c.points != 1 && s.c.nodes[i].host != ""
+    pairs(mut out,s.client.proto,(if s.c.points != 0 { 1 } else { 0 })+(if named { 1 } else { 0 }))
+    if s.c.points != 0 { text(mut out,"ip"); text(mut out,s.c.nodes[i].addr.ip) }
+    if named { text(mut out,"hostname"); text(mut out,s.c.nodes[i].host) }
+}

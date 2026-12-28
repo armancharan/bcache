@@ -1,0 +1,332 @@
+// Small collections are kept packed in one buffer and larger ones in a table. Which one holds a
+// collection must not show, so these cross the bounds in both directions beside a real Redis.
+
+namespace bcache.compat;
+
+// Lengths around the ones where Redis changes its own form (64), where a packed length grows (254), and
+// where a few members fill the packed form (8192 bytes).
+const LENGTHS: [u64; 13] = [0,1,63,64,65,252,253,254,255,256,4000,8180,30000]
+
+fn many_words(from: u64, to: u64, one: |u64| -> str) -> str {
+    let s = ""
+    for i in from..to { std.text.push(mut s," ${one(i)}") }
+    s
+}
+
+fn looked(mut out: std.Vec<str>, looks: [str]) { for one in looks { out.push(one.clone()) } }
+
+const PAIR_LOOKS: [str; 6] = ["HLEN k","HGETALL k","HKEYS k","HGET k m0","HMGET k m126 m127 m128 m129","HSTRLEN k m5"]
+const MEMBER_LOOKS: [str; 4] = ["SCARD k","SMEMBERS k","SISMEMBER k m0","SMISMEMBER k m126 m127 m128 m129"]
+const SCORE_LOOKS: [str; 7] = ["ZCARD k","ZRANGE k 0 -1 WITHSCORES","ZREVRANGE k 0 5","ZSCORE k m0","ZMSCORE k m126 m127 m128 m129","ZRANK k m127","ZCOUNT k 1 (9"]
+
+// Fills to a size at once and one at a time, then removes across the bound and adds again.
+fn crossed(protocol: u64, add: |u64, u64| -> str, remove: str, looks: [str]) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p: Pair| -> () {
+        for n in [1u64,2,126,127,128,129,130,300] {
+            let all: std.Vec<str> = std.Vec.new()
+            all.push("FLUSHALL")
+            all.push("${add(0,n)}")
+            looked(mut all,looks)
+            for i in n..n+3 { all.push(add(i,i+1)); looked(mut all,looks) }
+            all.push("RENAME k j"); all.push("RENAME j k")
+            for i in 0..3 { all.push("${remove} k m${i}"); looked(mut all,looks) }
+            compare(mut p,"${n} members",all)?
+            let left = n
+            while left > 3 {
+                let to = if left > 140 { left-60 } else if left > 125 { left-1 } else { left/2 }
+                let some: std.Vec<str> = std.Vec.new()
+                some.push("${remove} k${many_words(to,left,|i: u64| -> str { "m${i}" })}")
+                looked(mut some,looks)
+                some.push(add(to,to+1)); looked(mut some,looks)
+                some.push("${remove} k m${to}")
+                compare(mut p,"${n} members cut to ${to}",some)?
+                left = to
+            }
+            let last: std.Vec<str> = std.Vec.new()
+            last.push("${remove} k${many_words(0,n+3,|i: u64| -> str { "m${i}" })}")
+            last.push("EXISTS k"); last.push(add(0,2)); looked(mut last,looks)
+            compare(mut p,"${n} members, emptied and begun again",last)?
+        }
+    })?
+}
+
+test "hashes match Redis across 128 fields" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        crossed(2+seed%2,|a: u64, b: u64| -> str { "HSET k${many_words(a,b,|i: u64| -> str { "m${i} v${i*7}" })}" },"HDEL",PAIR_LOOKS)?
+    }
+}
+test "sets match Redis across 128 members" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        crossed(2+seed%2,|a: u64, b: u64| -> str { "SADD k${many_words(a,b,|i: u64| -> str { "m${i}" })}" },"SREM",MEMBER_LOOKS)?
+    }
+}
+test "sorted sets match Redis across 128 members" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        crossed(2+seed%2,|a: u64, b: u64| -> str { "ZADD k${many_words(a,b,|i: u64| -> str { "${i*37%11} m${i}" })}" },"ZREM",SCORE_LOOKS)?
+    }
+}
+
+// Every length as a value, then every other length in its place, with neighbours on both sides.
+test "values and names of any length match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2+seed%2,|mut p: Pair| -> () {
+            for a in LENGTHS {
+                for b in LENGTHS {
+                    let x = if a == 0 { "''" } else { std.text.repeat("x",a) }
+                    let y = if b == 0 { "''" } else { std.text.repeat("y",b) }
+                    // One at a time: together they would outgrow what either server holds unread.
+                    for command in [
+                        "FLUSHALL","HSET k m0 left m1 ${x} m2 right","HGETALL k","HSET k m1 ${y}","HGETALL k","HSTRLEN k m1","HSET k m3 end m1 ${x}","HGETALL k",
+                        "HDEL k m1","HGETALL k","HSET k ${x} 1 ${y} 2","HGETALL k","HINCRBY k ${x} 1000","HGET k ${y}","HDEL k ${x}","HGETALL k",
+                        "SADD s a ${x} b ${y} c","SMEMBERS s","SISMEMBER s ${x}","SREM s ${x}","SMEMBERS s","SADD s ${x}","SMOVE s t ${x}","SMEMBERS s","SMEMBERS t","SUNION s t","SINTER s t","SDIFF s t","SINTERCARD 2 s t",
+                        "ZADD z 1 a 3 ${x} 2 b 3 ${y} 4 c","ZRANGE z 0 -1 WITHSCORES","ZRANK z ${x}","ZINCRBY z 5 ${x}","ZRANGE z 0 -1 WITHSCORES","ZREM z ${y}","ZRANGE z 0 -1 REV WITHSCORES","ZPOPMAX z","ZPOPMIN z","ZCARD z","DBSIZE"
+                    ] { compare(mut p,"length ${a}, then ${b}",[command.clone()])? }
+                }
+            }
+        })?
+    }
+}
+
+fn some(mut r: std.rand.Rng, most: u64) -> str {
+    let s = ""
+    for _ in 0..1+r.below(most) { std.text.push(mut s," m${r.below(250)}") }
+    s
+}
+// Pairs of a member and a number, in either order.
+fn some_pairs(mut r: std.rand.Rng, score_first: bool) -> str {
+    let s = ""
+    for _ in 0..1+r.below(50) {
+        let m = "m${r.below(250)}"
+        let n = if score_first { r.below(30) } else { r.below(100000) }
+        std.text.push(mut s,if score_first { " ${n} ${m}" } else { " ${m} ${n}" })
+    }
+    s
+}
+
+// Few keys and up to 250 members, most of them short, so collections cross the bounds by count and by size.
+fn crossing(mut r: std.rand.Rng) -> str {
+    let k = pick(mut r,["h","s","z"])
+    match r.below(20) {
+        0 | 1 | 2 | 3 => "HSET ${k}${some_pairs(mut r,false)}",
+        4 | 5 => "HSET ${k} m${r.below(250)} ${std.text.repeat("v",1+LENGTHS[r.below(13)])}",
+        6 | 7 | 8 => "SADD ${k}${some(mut r,50)}",
+        9 => "SADD ${k} ${std.text.repeat("w",1+LENGTHS[r.below(13)])}",
+        10 | 11 | 12 => "ZADD ${k}${some_pairs(mut r,true)}",
+        13 => "ZADD ${k} ${r.below(30)} ${std.text.repeat("w",1+LENGTHS[r.below(13)])}",
+        14 | 15 => "${pick(mut r,["HDEL","SREM","ZREM"])} ${k}${some(mut r,120)}",
+        16 => "${pick(mut r,["HGETALL","SMEMBERS","HLEN","SCARD","ZCARD"])} ${k}",
+        17 => pick(mut r,["ZRANGE z 0 -1 WITHSCORES","ZRANGEBYSCORE z 5 (20 LIMIT 3 9","ZREMRANGEBYRANK z 20 90","ZREMRANGEBYSCORE z 3 7","ZPOPMIN z 30","ZPOPMAX z 9"]),
+        18 => pick(mut r,["HINCRBY h m${r.below(250)} 7","HINCRBYFLOAT h m${r.below(250)} 0.5","ZINCRBY z 1.5 m${r.below(250)}","SPOP s 1000","HRANDFIELD h 1000 WITHVALUES"]),
+        _ => pick(mut r,["DEL ${k}","RENAME h h2","RENAME h2 h","EXISTS h2","SUNION s s","SINTERCARD 1 s LIMIT 140","HGETALL h2"]),
+    }
+}
+test "random mixes across the packed bounds match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { typed(2+seed%2,seed,crossing)? }
+}
+
+// A scan that began on a large collection and goes on after it has shrunk still gives what stayed.
+test "a scan goes on across the packed bound" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for (add,scan,cut) in [("HSET k m# 1","HSCAN k","HDEL k m#"),("SADD k m#","SSCAN k","SREM k m#"),("ZADD k 1 m#","ZSCAN k","ZREM k m#")] {
+                for i in 0u64..400 { let _ = bcache.client.ask(mut c,std.text.replace(add,"#","${i}"))? }
+                let first = scan_step(mut c,"${scan} 0 COUNT 100")?
+                assert first.next != "0"
+                for i in 0u64..400 { if i%10 != 0 { let _ = bcache.client.ask(mut c,std.text.replace(cut,"#","${i}"))? } }
+                let (seen,_) = walked(mut c,"${scan} @ COUNT 100",first.next.clone(),1,49,|mut _c: bcache.client.Client, _: str| -> () {})?
+                for one in first.names.view_of() { seen.insert(one.clone(),true) }
+                for i in 0u64..40 { assert seen.contains("m${i*10}") }
+                let _ = bcache.client.ask(mut c,"DEL k")?
+            }
+            bcache.client.close(c)
+        })?
+    }
+}
+
+// Twenty members are still to come when the collection shrinks to 60 and then grows past the packed bound.
+// They score above the others that stay, so an order by score would lift them over the cursor.
+test "a scan misses nothing that stays while a collection shrinks and grows again" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for (add,scan,cut) in [("HSET k m# 1","HSCAN k","HDEL k"),("SADD k m#","SSCAN k","SREM k"),("ZADD k % m#","ZSCAN k","ZREM k"),("ZADD k % m#","ZSCAN k","ZREMRANGEBYSCORE k 1020 1359")] {
+                for i in 0u64..400 { let _ = bcache.client.ask(mut c,std.text.replace(std.text.replace(add,"#","${i}"),"%","${if i < 360 { 1000+i } else { i }}"))? }
+                let shrunk = false
+                let (seen,_) = walked(mut c,"${scan} @ COUNT 10","0",1,100,|mut c: bcache.client.Client, at: str| -> () {
+                    // The cursor of a hash or a set counts the members to come. That of a sorted set goes down the hashes of
+                    // the names from 2^32: below a twentieth of that about 20 are to come.
+                    let near = if std.text.contains(scan,"ZSCAN") { !shrunk && at != "0" && (std.text.parse_u64(at) ?? 0) < 214748364 } else { at == "20" }
+                    if near {
+                        shrunk = true
+                        let names = if std.text.contains(cut,"SCORE") { "" } else { many_words(20,360,|i: u64| -> str { "m${i}" }) }
+                        assert bcache.client.ask(mut c,"${cut} ${names}")? == ":340\r\n"
+                        for i in 1000u64..1100 { let _ = bcache.client.ask(mut c,std.text.replace(std.text.replace(add,"#","${i}"),"%","${4000+i}"))? }
+                    }
+                })?
+                assert shrunk
+                let missed = 0u64
+                for i in 0u64..400 { if (i < 20 || i >= 360) && !seen.contains("m${i}") { missed += 1 } }
+                assert missed == 0
+                let _ = bcache.client.ask(mut c,"DEL k")?
+            }
+            bcache.client.close(c)
+        })?
+    }
+}
+
+// Redis shows -0 for a score only once a sorted set is past its small form. Either way -0 and 0 tie, so names decide.
+fn signed_zeros(protocol: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p: Pair| -> () {
+        let e: std.Vec<str> = std.Vec.new()
+        for n in [126u64,127,128,129,200] {
+            e.push("DEL z")
+            e.push("ZADD z -0 b 0 d")
+            for i in 0u64..n-2 { e.push("ZADD z ${i%3} m${i}") }
+            for c in ["ZADD z -0 a","ZADD z 0 aa","ZADD z -0 c","ZSCORE z a","ZSCORE z b","ZMSCORE z a aa b c d","ZRANGE z 0 -1 WITHSCORES","ZREVRANGE z 0 -1 WITHSCORES",
+                "ZADD z CH 0 a","ZSCORE z a","ZADD z CH -0 aa","ZSCORE z aa","ZADD z CH 5 a","ZADD z CH -0 a","ZSCORE z a","ZADD z GT CH -0 aa","ZADD z LT CH -0 aa",
+                "ZINCRBY z 0 a","ZSCORE z a","ZINCRBY z -0 a","ZINCRBY z -0 e","ZSCORE z e","ZINCRBY z 1 a","ZINCRBY z -1 a","ZSCORE z a",
+                "ZRANK z a WITHSCORE","ZRANK z aa","ZRANK z b","ZRANK z c","ZRANK z e","ZCOUNT z 0 0","ZCOUNT z -0 -0","ZCOUNT z (-0 1","ZCOUNT z -1 (0","ZRANGEBYSCORE z -0 0 WITHSCORES","ZSCAN z 0 MATCH a COUNT 1000",
+                "ZREM z a","ZSCORE z a","ZPOPMIN z 3","ZREMRANGEBYSCORE z 0 -0","ZCARD z"] { e.push(c.clone()) }
+        }
+        // Many at once, new and on top of a few.
+        for n in [128u64,129,300] {
+            for first in ["DEL z","ZADD z -0 m1 1 x"] {
+                e.push("DEL z"); e.push(first.clone())
+                e.push("ZADD z${many_words(0,n,|i: u64| -> str { "${if i%3 == 0 { "-0" } else { "0" }} m${i}" })}")
+                e.push("ZRANGE z 0 -1 WITHSCORES"); e.push("ZSCORE z x")
+            }
+        }
+        compare(mut p,"signed zeros",e)?
+    })?
+}
+test "zeros keep their sign in large sorted sets as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { signed_zeros(2)?; signed_zeros(3)? }
+}
+
+// Sets of every size and both forms, some missing, some twice, combined and stored over one another. Whether a
+// name is looked up or read must not show, nor in which form a set is held.
+test "sets of any sizes combine as in Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2+seed%2,|mut p: Pair| -> () {
+            // Many small sets taken from a large one, which is done by striking names out.
+            let many: std.Vec<str> = std.Vec.new()
+            many.push("SADD large${many_words(0,900,|i: u64| -> str { "m${i}" })}")
+            for k in 0..12u64 { many.push("SADD t${k} m${k*70} m${k*70+1} other") }
+            let twelve = many_words(0,12,|i: u64| -> str { "t${i}" })
+            many.push("SDIFF large${twelve}"); many.push("SDIFFSTORE large large${twelve}"); many.push("SMEMBERS large")
+            compare(mut p,"many small sets",many)?
+            let r = std.rand.seeded(seed)
+            for round in 0..40 {
+                let all: std.Vec<str> = std.Vec.new()
+                all.push("FLUSHALL")
+                for k in 0..6u64 {
+                    let size = pick(mut r,["0","1","3","40","127","128","129","300","900"])
+                    let n = number_of(":${size}\r")
+                    if n == 0 { continue }
+                    let from = r.below(200)
+                    let step = 1+r.below(3)
+                    all.push("SADD s${k}${many_words(0,n,|i: u64| -> str { "m${from+i*step}" })}")
+                    // Going back under the bound, a set may stay a table.
+                    if r.below(4) == 0 && n > 20 { all.push("SREM s${k}${many_words(0,n-10,|i: u64| -> str { "m${from+i*step}" })}") }
+                }
+                for _ in 0..12 {
+                    let names = ""
+                    let count = 1+r.below(if r.below(5) == 0 { 30 } else { 4 })
+                    for _ in 0..count { std.text.push(mut names," s${r.below(7)}") }
+                    all.push("${pick(mut r,["SDIFF","SINTER","SUNION","SDIFF"])}${names}")
+                    all.push("SINTERCARD ${count}${names}${if r.below(2) == 0 { " LIMIT ${r.below(50)}" } else { "" }}")
+                    let to = r.below(7)
+                    all.push("${pick(mut r,["SDIFFSTORE","SINTERSTORE","SUNIONSTORE"])} s${to}${names}")
+                    all.push("SMEMBERS s${to}")
+                }
+                compare(mut p,"round ${round}",all)?
+            }
+        })?
+    }
+}
+
+// A name to add, remove or bound a range by. None is longer than Redis keeps in its small form: past it, where a
+// walk by name begins among different scores is left to chance.
+fn some_name(mut dice: std.rand.Rng) -> str {
+    let i = dice.below(40)
+    if i < 30 { "m${i}" } else if i < 38 { "${i}" } else { std.text.repeat("z", 24 + i) }
+}
+
+fn some_bound(mut dice: std.rand.Rng) -> str {
+    match dice.below(4) {
+        0 => "-",
+        1 => "+",
+        2 => "[${some_name(mut dice)}",
+        _ => "(${some_name(mut dice)}",
+    }
+}
+
+test "ranges by name match Redis whatever the scores and however the set was changed" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dice = std.rand.seeded(seed)
+        both(2 + seed % 2, |mut p: Pair| -> () {
+            for _round in 0..60 {
+                let all: std.Vec<str> = std.Vec.new()
+                all.push("DEL k")
+                for _ in 0..40 {
+                    let name = some_name(mut dice)
+                    let low = some_bound(mut dice)
+                    let high = some_bound(mut dice)
+                    let limit = if dice.below(2) == 0 { "" } else { " LIMIT ${dice.below(4)} ${dice.below(5)}" }
+                    all.push("ZADD k ${dice.below(3)} ${name}")
+                    all.push(match dice.below(8) {
+                        0 => "ZREM k ${some_name(mut dice)}",
+                        1 => "ZPOPMAX k",
+                        2 => "ZPOPMIN k",
+                        3 => "ZREMRANGEBYLEX k ${low} ${high}",
+                        4 => "ZREMRANGEBYRANK k -2 -1",
+                        _ => "ZINCRBY k -1 ${name}",
+                    })
+                    all.push("ZLEXCOUNT k ${low} ${high}")
+                    all.push("ZRANGEBYLEX k ${low} ${high}${limit}")
+                    all.push("ZREVRANGEBYLEX k ${high} ${low}${limit}")
+                }
+                all.push("ZRANGE k 0 -1 WITHSCORES")
+                compare(mut p, "ranges by name", all)?
+            }
+        })?
+    }
+}
+
+fn some_number(mut dice: std.rand.Rng, span: u64) -> str { "${dice.below(span).to_i64() - 30}" }
+
+test "small sets of integers stay in order through every change" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dice = std.rand.seeded(seed)
+        both(2 + seed % 2, |mut p: Pair| -> () {
+            for round in 0..40 {
+                // The larger rounds outgrow the packed form and return to it.
+                let span = if round % 4 == 0 { 600u64 } else { 60 }
+                let all: std.Vec<str> = std.Vec.new()
+                all.push("DEL k j")
+                all.push("SADD k${many_words(0, span / 2, |_i: u64| -> str { some_number(mut dice, span) })}")
+                all.push("SADD j 7 -7 0")
+                for _ in 0..12 {
+                    all.push("SADD k ${some_number(mut dice, span)}")
+                    all.push("SREM k${many_words(0, span / 12, |_i: u64| -> str { some_number(mut dice, span) })}")
+                    all.push("SMOVE k j ${some_number(mut dice, span)}")
+                    for look in ["SMEMBERS k", "SSCAN k 0", "SUNION k j", "SINTER k j", "SDIFF k j", "SORT k BY nosort"] {
+                        all.push(look.clone())
+                    }
+                }
+                // A word ends the numeric order. The numbers before it keep theirs.
+                if round % 4 != 0 {
+                    all.push("SADD k word")
+                    all.push("SMEMBERS k")
+                }
+                for cmd in all {
+                    let ours = bcache.client.ask(mut p.ours, cmd)?
+                    let theirs = bcache.client.ask(mut p.theirs, cmd)?
+                    bcache.client.same(bcache.client.short(cmd), ours, theirs)
+                    p.compared += 1
+                }
+            }
+        })?
+    }
+}

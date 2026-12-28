@@ -1,0 +1,497 @@
+namespace bcache;
+
+// Registrations belong to this engine. A client's messages gather in one buffer and are written once a
+// round. Its generation tells a later client in the same slot apart, so that never gets them.
+priv const PUB_CLIENT: u64 = 512
+priv const PUB_NAME: u64 = 320 // measured: 320 to 400 bytes for each subscription with short names
+priv const PUB_FLUSH: u64 = 1048576 // messages that wait for all clients together before they go out early
+// The kinds of subscription. Shard channels belong to a slot, and count apart from the others.
+priv const PUB_CHANNEL: u64 = 0
+priv const PUB_PATTERN: u64 = 1
+priv const PUB_SHARD: u64 = 2
+priv const PUB_MONITOR: u64 = 3 // MONITOR: one line, under an empty name
+// names: for each kind, each name, with this client's place in the line for it in the lower half and the id of the
+// user who subscribed in the upper.
+priv struct Subscriber {
+    id: u64, place: u64, proto: u64, generation: u64, held: u64, slow: u64, watched: bool, cut: bool,
+    ready: bool, pending: std.bytes.Bytes,
+    leans: u64, // clients that track and are told here
+    names: std.Vec<std.SecureMap<std.Vec<u8>,u64>>,
+}
+@derive(Copy)
+priv struct PubWatch { slot: u64, id: u64, generation: u64 }
+@derive(Copy)
+priv struct PubCut { id: u64, place: u64 }
+// lines: for each kind, who is in line for each name. own: what the running client published to itself.
+// watch: clients over the soft limit, looked at again at `next`. asked: a round was asked for, to deliver.
+priv struct Pubsub {
+    clients: std.Vec<Subscriber>, free: std.Vec<u64>, ids: std.SecureMap<u64,u64>, live: u64, serial: u64,
+    lines: std.Vec<std.SecureMap<std.Vec<u8>,std.Vec<u64>>>,
+    own: std.bytes.Bytes, ready: std.Vec<PubWatch>, cuts: std.Vec<PubCut>, watch: std.Vec<PubWatch>, next: u64, held: u64, asked: bool,
+}
+priv fn empty_subscriber(seed: std.crypto.SipKey) -> Subscriber {
+    let names=std.Vec.new<std.SecureMap<std.Vec<u8>,u64>>()
+    for _ in 0..4 { names.push(std.SecureMap.with_key<std.Vec<u8>,u64>(seed)) }
+    Subscriber { id: 0, place: 0, proto: 2, generation: 0, held: 0, slow: 0, watched: false, cut: false, ready: false, pending: std.bytes.Bytes.new(), leans: 0, names: move names }
+}
+priv fn new_pubsub(seed: std.crypto.SipKey) -> Pubsub {
+    let lines=std.Vec.new<std.SecureMap<std.Vec<u8>,std.Vec<u64>>>()
+    for _ in 0..4 { lines.push(std.SecureMap.with_key<std.Vec<u8>,std.Vec<u64>>(seed)) }
+    Pubsub { clients: std.Vec.new<Subscriber>(), free: std.Vec.new<u64>(), ids: std.SecureMap.with_key<u64,u64>(seed), live: 0, serial: 0,
+        lines: move lines,
+        own: std.bytes.Bytes.new(), ready: std.Vec.new<PubWatch>(), cuts: std.Vec.new<PubCut>(), watch: std.Vec.new<PubWatch>(), next: 0, held: 0, asked: false }
+}
+priv fn pub_slot(s: State, id: u64) -> u64 { if s.p.live == 0 { NONE } else { s.p.ids.get_cloned(id) ?? NONE } }
+priv fn pub_total(s: State, i: u64) -> u64 {
+    s.p.clients[i].names[PUB_CHANNEL].len() + s.p.clients[i].names[PUB_PATTERN].len() + s.p.clients[i].names[PUB_SHARD].len()
+}
+priv fn pub_count(s: State, id: u64) -> u64 {
+    let i=pub_slot(s,id)
+    if i == NONE { 0 } else { pub_total(s,i) }
+}
+// The number an answer gives: shard channels, or the others.
+priv fn pub_shown(s: State, i: u64, kind: u64) -> u64 {
+    if i == NONE {
+        0
+    } else if kind == PUB_SHARD {
+        s.p.clients[i].names[PUB_SHARD].len()
+    } else {
+        s.p.clients[i].names[PUB_CHANNEL].len() + s.p.clients[i].names[PUB_PATTERN].len()
+    }
+}
+priv fn pub_ensure(mut s: State) -> u64 { let (id,place,proto)=(s.client.id,s.b.place,s.client.proto); pub_entry(mut s,id,place,proto) }
+priv fn pub_entry(mut s: State, id: u64, place: u64, proto: u64) -> u64 {
+    let at=pub_slot(s,id)
+    if at != NONE { return at }
+    at=match s.p.free.try_pop() { .Some(i) => i, .None => { s.p.clients.push(empty_subscriber(s.k.seed)); s.p.clients.len()-1 } }
+    s.p.serial += 1
+    let c=empty_subscriber(s.k.seed)
+    c.id=id; c.place=place; c.proto=proto; c.generation=s.p.serial; c.held=PUB_CLIENT
+    s.p.clients[at]=move c
+    let _ = s.p.ids.put(id,at)
+    s.p.live += 1
+    charge_aside(mut s.k,PUB_CLIENT)
+    at
+}
+// Joins the line for a name, and returns the place in it.
+priv fn pub_line_add(mut lines: std.SecureMap<std.Vec<u8>,std.Vec<u64>>, name: [u8], slot: u64) -> u64 {
+    if std.SecureMap.index_of_slice_opt(lines,name) is .Some(i) {
+        lines.with_value_mut(i,|mut v| { v.push(slot) })
+        return lines.values_view()[i].len()-1
+    }
+    let v=std.Vec.new<u64>()
+    v.push(slot)
+    let _ = lines.put(owned(name),move v)
+    0
+}
+// Leaves a line. The last in it takes the place, and is returned, or NONE.
+priv fn pub_line_remove(mut lines: std.SecureMap<std.Vec<u8>,std.Vec<u64>>, name: [u8], at: u64) -> u64 {
+    let .Some(i) = std.SecureMap.index_of_slice_opt(lines,name) else { return NONE }
+    lines.with_value_mut(i,|mut v| { let _ = v.swap_remove(at) ?? 0; () })
+    let left=lines.values_view()[i].len()
+    if left == 0 { let _ = lines.remove(owned(name)) }
+    if at < left { lines.values_view()[i][at] } else { NONE }
+}
+priv fn pub_moved(mut names: std.SecureMap<std.Vec<u8>,u64>, name: [u8], at: u64) {
+    if std.SecureMap.index_of_slice_opt(names,name) is .Some(i) { names.with_value_mut(i,|mut v| { v=(v>>32<<32)|at }) }
+}
+// The place in line, or NONE.
+priv fn pub_at(names: std.SecureMap<std.Vec<u8>,u64>, name: [u8]) -> u64 {
+    if std.SecureMap.index_of_slice_opt(names,name) is .Some(i) { names.values_view()[i]&0xffffffff } else { NONE }
+}
+priv fn pub_add(mut s: State, slot: u64, name: [u8], kind: u64) {
+    if pub_at(s.p.clients[slot].names[kind],name) != NONE { return }
+    let at=pub_line_add(mut s.p.lines[kind],name,slot)
+    let _ = s.p.clients[slot].names[kind].put(owned(name),(s.client.user<<32)|at)
+    let cost=PUB_NAME+2*name.len()
+    s.p.clients[slot].held += cost
+    charge_aside(mut s.k,cost)
+    hear_news(mut s)
+}
+priv fn pub_remove(mut s: State, slot: u64, name: [u8], kind: u64) {
+    let at=pub_at(s.p.clients[slot].names[kind],name)
+    if at == NONE { return }
+    let _ = s.p.clients[slot].names[kind].remove(owned(name))
+    let other=pub_line_remove(mut s.p.lines[kind],name,at)
+    if other != NONE { pub_moved(mut s.p.clients[other].names[kind],name,at) }
+    let cost=PUB_NAME+2*name.len()
+    s.p.clients[slot].held -= cost
+    refund_aside(mut s.k,cost)
+    hear_news(mut s)
+}
+priv fn pub_refund(mut s: State, n: u64) { refund_aside(mut s.k,n); s.p.held -= n }
+priv fn pub_reap(mut s: State, slot: u64) {
+    if pub_total(s,slot) != 0 || s.p.clients[slot].names[PUB_MONITOR].len() != 0 || s.p.clients[slot].leans > 0 { return }
+    let _ = s.p.ids.remove(s.p.clients[slot].id)
+    refund_aside(mut s.k,s.p.clients[slot].held)
+    let unsent=s.p.clients[slot].pending.len()
+    pub_refund(mut s,unsent)
+    s.p.clients[slot]=empty_subscriber(s.k.seed)
+    s.p.free.push(slot)
+    s.p.live -= 1
+}
+priv fn pub_gone(mut s: State, id: u64) {
+    pub_leave(mut s,id)
+    let slot=pub_slot(s,id)
+    // Those who redirected to it find it gone.
+    if slot != NONE { s.p.clients[slot].leans=0; pub_reap(mut s,slot) }
+}
+// Ends all that a client listens to.
+priv fn pub_leave(mut s: State, id: u64) {
+    untrack(mut s,id)
+    let slot=pub_slot(s,id)
+    if slot == NONE { return }
+    for kind in 0..4 {
+        while s.p.clients[slot].names[kind].len() > 0 {
+            let name=s.p.clients[slot].names[kind].keys_view()[s.p.clients[slot].names[kind].len()-1].clone()
+            pub_remove(mut s,slot,name,kind)
+        }
+    }
+    pub_reap(mut s,slot)
+    if s.client.id == id { s.client.subscribed=0 }
+}
+priv fn pub_array(mut out: std.bytes.Bytes, proto: u64, n: u64) {
+    if proto == 3 { out.push_str(">"); out.push_u64(n); out.push_str("\r\n") } else { array(mut out,n) }
+}
+priv fn pub_ack(mut out: std.bytes.Bytes, proto: u64, verb: str, name: [u8], missing: bool, total: u64) {
+    pub_array(mut out,proto,3); text(mut out,verb)
+    if missing { nil(mut out,proto) } else { bulk(mut out,name) }
+    count(mut out,total)
+}
+priv fn pub_kind(name: str) -> u64 {
+    match name { "psubscribe" | "punsubscribe" => PUB_PATTERN, "ssubscribe" | "sunsubscribe" => PUB_SHARD, _ => PUB_CHANNEL }
+}
+priv fn pub_subscribe(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let kind=pub_kind(name)
+    let adding=name == "subscribe" || name == "psubscribe" || name == "ssubscribe"
+    if name == "ssubscribe" && s.tx.whole { out.push_str("-ERR SSUBSCRIBE isn't allowed for a DENY BLOCKING client\r\n"); return }
+    let slot=if adding { pub_ensure(mut s) } else { pub_slot(s,s.client.id) }
+    if n == 1 {
+        let size=if slot == NONE { 0 } else { s.p.clients[slot].names[kind].len() }
+        if size == 0 { pub_ack(mut out,s.client.proto,name,d[0..0],true,pub_shown(s,slot,kind)) }
+        for _ in 0..size {
+            let value=s.p.clients[slot].names[kind].keys_view()[s.p.clients[slot].names[kind].len()-1].clone()
+            pub_remove(mut s,slot,value,kind)
+            pub_ack(mut out,s.client.proto,name,value,false,pub_shown(s,slot,kind))
+        }
+    } else {
+        for j in 1..n {
+            let value=arg(d,a,j)
+            if adding { pub_add(mut s,slot,value,kind) } else if slot != NONE { pub_remove(mut s,slot,value,kind) }
+            pub_ack(mut out,s.client.proto,name,value,false,pub_shown(s,slot,kind))
+        }
+    }
+    s.client.subscribed=pub_count(s,s.client.id)
+    if slot != NONE && s.client.subscribed == 0 { pub_reap(mut s,slot) }
+}
+priv fn pub_cut(mut s: State, slot: u64) {
+    if s.p.clients[slot].cut { return }
+    s.p.clients[slot].cut=true
+    s.f.cut += 1
+    s.p.cuts.push(PubCut { id: s.p.clients[slot].id, place: s.p.clients[slot].place })
+}
+// Queues one message, made for each reply format, for a client. The client that is being served gets what it
+// published itself after the reply.
+priv fn pub_send(mut s: State, slot: u64, mine: u64, two: [u8], three: [u8]) {
+    if s.p.clients[slot].cut { return }
+    let own=s.p.clients[slot].id == mine
+    let n=if s.p.clients[slot].proto == 3 { three.len() } else { two.len() }
+    let had=if own { s.p.own.len() } else { s.p.clients[slot].pending.len() }
+    if s.x.readers.hard > 0 && had+n > s.x.readers.hard { pub_cut(mut s,slot); return }
+    let three_wanted=s.p.clients[slot].proto == 3
+    if own { s.p.own.push_bytes(if three_wanted { three } else { two }) }
+    else {
+        s.p.clients[slot].pending.push_bytes(if three_wanted { three } else { two })
+        if !s.p.clients[slot].ready {
+            s.p.clients[slot].ready=true
+            s.p.ready.push(PubWatch { slot, id: s.p.clients[slot].id, generation: s.p.clients[slot].generation })
+        }
+    }
+    charge_aside(mut s.k,n)
+    s.p.held += n
+}
+priv fn pub_message(proto: u64, name: [u8], channel: [u8], value: [u8], kind: u64) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.with_capacity(name.len()+channel.len()+value.len()+96)
+    pub_array(mut out,proto,if kind == PUB_PATTERN { 4 } else { 3 })
+    text(mut out,if kind == PUB_PATTERN { "pmessage" } else if kind == PUB_SHARD { "smessage" } else { "message" })
+    if kind == PUB_PATTERN { bulk(mut out,name) }
+    bulk(mut out,channel); bulk(mut out,value)
+    out
+}
+// Sends to everyone in line number i of a kind.
+priv fn pub_line(mut s: State, i: u64, mine: u64, channel: [u8], value: [u8], kind: u64) -> u64 {
+    let n=s.p.lines[kind].values_view()[i].len()
+    let name=if kind == PUB_PATTERN { s.p.lines[kind].keys_view()[i].clone() } else { std.Vec.new<u8>() }
+    let long=s.x.readers.hard > 0 && channel.len()+value.len()+name.len() > s.x.readers.hard
+    let two=std.bytes.Bytes.new()
+    let three=std.bytes.Bytes.new()
+    for j in 0..n {
+        let slot=s.p.lines[kind].values_view()[i][j]
+        if long { pub_cut(mut s,slot); continue }
+        if s.p.clients[slot].proto == 3 { if three.len() == 0 { three=pub_message(3,name,channel,value,kind) } }
+        else if two.len() == 0 { two=pub_message(2,name,channel,value,kind) }
+        pub_send(mut s,slot,mine,two.view_of(),three.view_of())
+    }
+    n
+}
+// mine: the client that publishes, or NONE when the message came from another server.
+priv fn pub_publish(channel: [u8], value: [u8], mut s: State, mine: u64) -> u64 {
+    let found=0u64
+    if std.SecureMap.index_of_slice_opt(s.p.lines[PUB_CHANNEL],channel) is .Some(i) { found=pub_line(mut s,i,mine,channel,value,PUB_CHANNEL) }
+    for i in 0..s.p.lines[PUB_PATTERN].len() {
+        if pub_pattern(s.p.lines[PUB_PATTERN].keys_view()[i],channel) { found += pub_line(mut s,i,mine,channel,value,PUB_PATTERN) }
+    }
+    found
+}
+priv fn pub_spublish(channel: [u8], value: [u8], mut s: State, mine: u64) -> u64 {
+    let found=if std.SecureMap.index_of_slice_opt(s.p.lines[PUB_SHARD],channel) is .Some(i) { pub_line(mut s,i,mine,channel,value,PUB_SHARD) } else { 0 }
+    if found > 0 && s.c.loads&LOAD_NET != 0 {
+        let slot=s.c.slot
+        s.c.slot=slot_for(s.k.cache.chain,channel)
+        // *3, $8 and smessage, and the two texts.
+        add_slot_bytes(mut s,0,found*(28+digits_of(channel.len())+channel.len()+digits_of(value.len())+value.len()),0)
+        s.c.slot=slot
+    }
+    found
+}
+// Redis Pub/Sub does not apply SCAN's special-case '*' to an empty channel.
+priv fn pub_pattern(pattern: [u8], channel: [u8]) -> bool {
+    if channel.len() == 0 { pattern.len() == 0 } else { matches(pattern,channel) }
+}
+/// What PUBSUB is asked to show.
+@derive(Copy, Eq)
+priv enum PubOp { Channels, NumSub, NumPat, ShardChannels, ShardNumSub, Help }
+priv fn pub_op(word: [u8]) -> Option<PubOp> {
+    match lowered(word) {
+        "channels" => .Some(.Channels),
+        "numsub" => .Some(.NumSub),
+        "numpat" => .Some(.NumPat),
+        "shardchannels" => .Some(.ShardChannels),
+        "shardnumsub" => .Some(.ShardNumSub),
+        "help" => .Some(.Help),
+        _ => .None,
+    }
+}
+/// Refuse what is wrong with a PUBSUB command before the connection has to log in.
+priv fn pub_bad_args(d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) -> bool {
+    let .Some(op) = pub_op(arg(d, a, 1)) else {
+        unknown_subcommand(mut out, arg(d, a, 1), false, called(d, a))
+        return true
+    }
+    let bad = (op == .NumPat || op == .Help) && n != 2
+    if bad { out.push_str("-ERR wrong number of arguments for 'pubsub|${lowered(arg(d, a, 1))}' command\r\n") }
+    bad
+}
+priv fn pub_help(mut out: std.bytes.Bytes, title: str) {
+    say_help(mut out,title,[" <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+        "CHANNELS [<pattern>]","    Return the currently active channels matching a <pattern> (default: '*').",
+        "NUMPAT","    Return number of subscriptions to patterns.",
+        "NUMSUB [<channel> ...]","    Return the number of subscribers for the specified channels, excluding","    pattern subscriptions(default: no channels).",
+        "SHARDCHANNELS [<pattern>]","    Return the currently active shard level channels matching a <pattern> (default: '*').",
+        "SHARDNUMSUB [<shardchannel> ...]","    Return the number of subscribers for the specified shard level channel(s)",
+        "HELP","    Print this help."])
+}
+// pub_bad_args has already refused unknown words and wrong counts for NUMPAT and HELP.
+priv fn pub_command(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let .Some(op) = pub_op(arg(d, a, 1)) else { return }
+    match op {
+        .Help => pub_help(mut out, called(d, a)),
+        .NumPat => count(mut out, s.p.lines[PUB_PATTERN].len()),
+        .NumSub => count_listeners(PUB_CHANNEL, d, a, n, s, mut out),
+        .ShardNumSub => count_listeners(PUB_SHARD, d, a, n, s, mut out),
+        .Channels => list_published(PUB_CHANNEL, d, a, n, s, mut out),
+        .ShardChannels => list_published(PUB_SHARD, d, a, n, s, mut out),
+    }
+}
+/// NUMSUB and SHARDNUMSUB: each name asked for, with its number of subscribers.
+priv fn count_listeners(kind: u64, d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    array(mut out, (n - 2) * 2)
+    for j in 2..n {
+        let name = arg(d, a, j)
+        bulk(mut out, name)
+        let listeners = if std.SecureMap.index_of_slice_opt(s.p.lines[kind], name) is .Some(i) {
+            s.p.lines[kind].values_view()[i].len()
+        } else {
+            0
+        }
+        count(mut out, listeners)
+    }
+}
+/// CHANNELS and SHARDCHANNELS: the names with subscribers that match the pattern, if one is given.
+priv fn list_published(kind: u64, d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) {
+    if n > 3 {
+        unknown_subcommand(mut out, arg(d, a, 1), true, called(d, a))
+        return
+    }
+    let names = std.Vec.new<u64>()
+    for i in 0..s.p.lines[kind].len() {
+        if n == 2 || pub_pattern(arg(d, a, 2), s.p.lines[kind].keys_view()[i]) { names.push(i) }
+    }
+    array(mut out, names.len())
+    for i in names { bulk(mut out, s.p.lines[kind].keys_view()[i]) }
+}
+priv fn pub_restricted(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: std.bytes.Bytes) -> bool {
+    if s.client.subscribed == 0 || s.client.proto == 3 || s.tx.whole { return false }
+    if name == "subscribe" || name == "unsubscribe" || name == "psubscribe" || name == "punsubscribe" || name == "ssubscribe" || name == "sunsubscribe" || name == "ping" || name == "quit" || name == "reset" { return false }
+    let at=near_rule(s,s.commands.specs[s.client.last-1],d,a,n)
+    let full=if at != NONE { s.who.rules.all[at].0.clone() } else if n > 1 && (name == "client" || name == "pubsub" || name == "command" || name == "config" || name == "cluster" || name == "acl" || name == "backup") { "${name}|${lowered(arg(d,a,1))}" } else { name.clone() }
+    out.push_str("-ERR Can't execute '${full}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n")
+    true
+}
+priv fn pub_touch(mut s: State) {
+    let i=pub_slot(s,s.client.id)
+    if i != NONE { s.p.clients[i].proto=s.client.proto }
+    let at=tracker_at(s,s.client.id)
+    if at != NONE { s.t.on[at].user=s.client.user }
+    for i in 0..s.t.known.len() { if s.t.known[i].0 == s.client.id { let (id,place,_)=s.t.known[i]; s.t.known[i]=(id,place,s.client.proto) } }
+}
+priv fn pub_is_cut(s: State, id: u64) -> bool { for c in s.p.cuts { if c.id == id { return true } }; false }
+// Adds what the client published to itself, after the command's reply. True when messages must go out before
+// its next command.
+priv fn pub_self(mut s: State, mut out: std.bytes.Bytes) -> bool {
+    let n=s.p.own.len()
+    if n > 0 {
+        out.push_bytes(s.p.own.view_of())
+        pub_refund(mut s,n)
+        if s.p.own.cap() > 65536 { s.p.own=std.bytes.Bytes.new() } else { s.p.own.clear() }
+    }
+    s.p.cuts.len() > 0 || s.p.held > PUB_FLUSH
+}
+// What others published to this client before its next commands comes before their replies.
+priv fn pub_before(mut s: State, mut out: std.bytes.Bytes) {
+    let slot=pub_slot(s,s.client.id)
+    if slot == NONE { return }
+    let n=s.p.clients[slot].pending.len()
+    if n == 0 { return }
+    out.push_bytes(s.p.clients[slot].pending.view_of())
+    pub_refund(mut s,n)
+    s.p.clients[slot].pending=std.bytes.Bytes.new()
+}
+// Notes how much a client has left to read, and drops it at the limits.
+priv fn pub_check(mut s: State, mut net: bcache.net.Net, slot: u64, now: u64, pending: Option<u64>) needs { std.os.Libc, bcache.net.Mac } {
+    let id=s.p.clients[slot].id
+    let .Some(left) = pending else { pub_gone(mut s,id); return }
+    let (cut,started)=too_much(s.x.readers,left,s.p.clients[slot].slow,now)
+    s.p.clients[slot].slow=started
+    if cut { bcache.net.dismiss(mut net,s.p.clients[slot].place,id); pub_gone(mut s,id); return }
+    if started != 0 && !s.p.clients[slot].watched {
+        s.p.clients[slot].watched=true
+        s.p.watch.push(PubWatch { slot, id, generation: s.p.clients[slot].generation })
+        if s.p.next == 0 { s.p.next=now+1000 }
+    }
+}
+priv fn pub_current(s: State, w: PubWatch) -> bool { s.p.clients[w.slot].id == w.id && s.p.clients[w.slot].generation == w.generation }
+priv fn pub_deliver(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    flush_casts(mut s)
+    if s.p.cuts.len() > 0 {
+        let cuts=std.Vec.new<PubCut>()
+        std.mem.swap(mut cuts,mut s.p.cuts)
+        for c in cuts { bcache.net.dismiss(mut net,c.place,c.id); pub_gone(mut s,c.id) }
+    }
+    if s.p.ready.len() > 0 {
+        let ready=std.Vec.new<PubWatch>()
+        std.mem.swap(mut ready,mut s.p.ready)
+        for w in ready {
+            if !pub_current(s,w) { continue }
+            s.p.clients[w.slot].ready=false
+            let out=std.bytes.Bytes.new()
+            std.mem.swap(mut out,mut s.p.clients[w.slot].pending)
+            let n=out.len()
+            pub_refund(mut s,n)
+            let left=bcache.net.post(mut net,s.p.clients[w.slot].place,w.id,out.view_of())
+            pub_check(mut s,mut net,w.slot,now,left)
+            // Its last subscription may have ended with these words. See pub_turn_away.
+            if pub_current(s,w) { pub_reap(mut s,w.slot) }
+        }
+    }
+    if s.p.next != 0 && now >= s.p.next {
+        s.p.next=0
+        let watch=std.Vec.new<PubWatch>()
+        std.mem.swap(mut watch,mut s.p.watch)
+        for w in watch {
+            if !pub_current(s,w) { continue }
+            s.p.clients[w.slot].watched=false
+            let left=bcache.net.post(mut net,s.p.clients[w.slot].place,w.id,b"")
+            pub_check(mut s,mut net,w.slot,now,left)
+        }
+    }
+}
+// After one client's commands: messages wait for the end of the round, unless there are many.
+priv fn pub_soon(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    if s.p.live == 0 && s.p.cuts.len() == 0 && s.p.held == 0 { return }
+    let slot=pub_slot(s,s.client.id)
+    if slot != NONE {
+        let left=bcache.net.post(mut net,s.p.clients[slot].place,s.client.id,b"")
+        pub_check(mut s,mut net,slot,now,left)
+    }
+    if s.p.cuts.len() > 0 || s.p.held > PUB_FLUSH { pub_deliver(mut s,mut net,now) }
+    if (s.p.ready.len() > 0 || s.p.held > 0 || s.t.waiting) && !s.p.asked { s.p.asked=true; bcache.net.rounds(mut net,true) }
+}
+priv fn pub_alarm(s: State) -> u64 { s.p.next }
+priv fn pub_reset(mut s: State, mut out: std.bytes.Bytes) {
+    if leads_to(s,s.client.id) { return }
+    if s.k.applying { out.push_str("-ERR can only reset normal client connections\r\n"); return }
+    let at=mine(s)
+    if at != NONE { let _ = finish(mut s,at) }
+    let _ = forget_forms(mut s,s.client.id)
+    let me=s.client.id
+    pub_leave(mut s,me)
+    s.client.subscribed=0; s.client.proto=2; s.client.inner=false; s.k.still=false; s.client.db=0
+    // An active skip still applies to the RESET reply.
+    if s.client.quiet != QUIET_ONCE { s.client.quiet=0 }
+    let open=ajar(s.who)
+    become_user(mut s,DEFAULT_USER,open)
+    rename_client(mut s,b"")
+    s.client.notes.push((bcache.net.Note.Kept,std.Vec.new<u8>()))
+    s.client.notes.push((bcache.net.Note.Still,std.Vec.new<u8>()))
+    s.c.reader=false; s.c.asking=false
+    out.push_str("+RESET\r\n")
+}
+
+// Tells other servers: in a cluster each of them directly, and otherwise the followers, in the replication
+// stream. Neither is saved.
+priv fn pub_record(name: str, channel: [u8], value: [u8], mut s: State) {
+    if s.k.applying || s.fx.replaying { return }
+    if s.c.on {
+        if s.c.nodes.len() < 2 { return }
+        let shard=name != "publish"
+        let to=everyone(s)
+        if shard { to.clear(); for i in 1..s.c.nodes.len() { let x=s.c.nodes[i]; if x.call.id != 0 && x.intro == .Known && x.shard == s.c.nodes[0].shard { to.push(x.call) } } }
+        if to.len() > 0 { let b=published(s,shard,channel,value); mail_all(mut s,move to,move b) }
+        return
+    }
+    if !s.r.feeding || follows(s) { return }
+    array(mut s.fx.out,3); word(mut s.fx.out,name); bulk(mut s.fx.out,channel); bulk(mut s.fx.out,value)
+    s.fx.messages=true
+}
+// Ends the subscriptions to shard channels whose slots this server no longer serves, and says so.
+priv fn pub_turn_away(mut s: State) {
+    let i=s.p.lines[PUB_SHARD].len()
+    while i > 0 {
+        i -= 1
+        let name=s.p.lines[PUB_SHARD].keys_view()[i].clone()
+        let o=owner(s,slot_for(s.k.cache.chain,name))
+        if o == 0 || (o != NONE && follows_node(s,0,o)) { continue }
+        let line=s.p.lines[PUB_SHARD].values_view()[i].clone()
+        for slot in line {
+            pub_remove(mut s,slot,name,PUB_SHARD)
+            let left=pub_shown(s,slot,PUB_SHARD)
+            let two=std.bytes.Bytes.new()
+            let three=std.bytes.Bytes.new()
+            pub_ack(mut two,2,"sunsubscribe",name,false,left)
+            pub_ack(mut three,3,"sunsubscribe",name,false,left)
+            pub_send(mut s,slot,NONE,two.view_of(),three.view_of())
+        }
+    }
+}
+priv fn pub_persisted(d: [u8]) -> Option<std.bytes.Bytes> {
+    let kept=std.bytes.Bytes.new()
+    let args=std.Vec.new<u64>()
+    let pos=0u64
+    while pos < d.len() {
+        let .Whole { end }=framed(d,pos,mut args) else { return .None }
+        if !eq(arg(d,args,0),"publish") && !eq(arg(d,args,0),"spublish") { kept.push_bytes(d[pos..end]) }
+        pos=end
+    }
+    .Some(move kept)
+}

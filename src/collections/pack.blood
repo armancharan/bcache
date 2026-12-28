@@ -1,0 +1,50 @@
+namespace bcache;
+
+// Small collections, packed into one run of bytes on a shared page: each item is its length, then its bytes. A hash or a set holds
+// a name and then a value for each member, in the order they were added, and is searched from the start.
+// A place is where a name begins. Past these bounds a collection moves to a table.
+
+priv const PACK_MOST: u64 = 128
+priv const PACK_BYTES: u64 = 8192
+
+// A length below 254 takes one byte. Any other takes 254 and two more bytes: nothing longer than PACK_BYTES
+// is ever packed.
+priv fn head_size(n: u64) -> u64 { if n < 254 { 1 } else { 3 } }
+@inline
+priv fn body_at(d: [u8], at: u64) -> u64 { if d[at] < 254 { at+1 } else { at+3 } }
+@inline(always)
+priv fn past(d: [u8], at: u64) -> u64 {
+    let n=d[at].to_u64()
+    if n < 254 { at+1+n } else { at+3+d[at+1].to_u64()+d[at+2].to_u64()*256 }
+}
+@inline
+priv fn body(d: [u8], at: u64) -> [u8] from { d } { d[body_at(d,at)..past(d,at)] }
+priv fn pack(mut v: std.Vec<u8>, x: [u8]) {
+    let n=x.len()
+    if n < 254 { v.push(n.to_u8()) } else { v.push(254); v.push((n%256).to_u8()); v.push((n/256).to_u8()) }
+    v.push_bytes(x)
+}
+// The place of a name among packed pairs, or NONE.
+priv fn pack_find(d: [u8], name: [u8]) -> u64 {
+    let at: u64 = 0
+    let head=if name.len() < 254 { name.len().to_u8() } else { 254 }
+    // Names of one length mostly differ in their last byte. An empty name ends in its length.
+    let last=if name.len() == 0 { head } else { name[name.len()-1] }
+    while at < d.len() {
+        let end=past(d,at)
+        if d[at] == head && d[end-1] == last && d[body_at(d,at)..end] == name { return at }
+        at=past(d,end)
+    }
+    NONE
+}
+// Removes the bytes between two places, and gives memory back once less than half is in use.
+priv fn pack_cut(mut v: std.Vec<u8>, from: u64, to: u64) {
+    let left=v.len()-to
+    v.copy_within(from,to,left)
+    v.truncate(from+left)
+    if v.cap() > 2*v.len()+32 {
+        let w=std.Vec.with_capacity<u8>(v.len())
+        w.push_bytes(v[0..v.len()])
+        v=move w
+    }
+}

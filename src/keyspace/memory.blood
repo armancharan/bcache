@@ -1,0 +1,26 @@
+namespace bcache;
+
+// The memory count. `used` is changed here and nowhere else.
+// Every entry counts by `weight`, and every collection keeps a running count of its own bytes. Whoever changes one
+// notes its count before, and hands that to `reweigh` with the count after. The server charges what it holds for
+// clients to the same limit. tests/recount_tests.blood counts everything again after random commands and compares.
+priv fn charge(mut s: Keyspace, n: u64) { s.used += n }
+priv fn refund(mut s: Keyspace, n: u64) { s.used -= n }
+// The same for what is no data: names that stay, waiting commands, subscriptions and the like.
+priv fn charge_aside(mut s: Keyspace, n: u64) { s.aside += n; charge(mut s,n) }
+priv fn refund_aside(mut s: Keyspace, n: u64) { s.aside -= n; refund(mut s,n) }
+// The table of a database that is given up while a larger one takes its place, and all that finds rows by name.
+priv fn old_places(t: Table) -> u64 { if t.oldslots.len() == 0 { 0 } else { block(t.oldslots.cap()*4) } }
+priv fn finding_places(t: Table) -> u64 { block(t.slots.cap()*4)+block(t.marks.cap()*4)+old_places(t) }
+priv fn rehashing(s: Keyspace) -> u64 {
+    let n=old_places(s.cache)
+    for i in 0..s.others.len() { if i != s.db { n=n+old_places(s.others[i].cache) } }
+    n
+}
+// How much of the memory in use is no data: the rows of the keys, and what stands beside them.
+priv fn overhead(s: Keyspace) -> u64 { all_rows(s)*OVER+s.aside }
+priv fn reweigh(mut s: Keyspace, before: u64, after: u64) { s.used=s.used+after-before }
+// Whether the limit is reached, counting the buffers of connections. No key fits in less than SMALLEST, so a lower
+// limit is reached from the start.
+priv fn full(s: Keyspace) -> bool { s.used+s.held >= s.limit || s.limit < SMALLEST }
+priv const SMALLEST: u64 = OVER

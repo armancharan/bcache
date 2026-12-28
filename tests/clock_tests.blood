@@ -1,0 +1,17 @@
+// What the server makes of a clock that was set back. These tests share its namespace, so they set the clock themselves.
+namespace bcache;
+
+test "a refusal keeps an age of zero when the clock is set back" {
+    provide { std.sys.Random.Live } {
+        let s = new_state(std.crypto.SipKey.random()?, NONE, false, move "")
+        s.k.wall = 9000000
+        note_refusal(mut s, .Login, b"AUTH", b"joe")
+        s.k.wall = 4000000
+        let out = std.bytes.Bytes.new()
+        show_log(s, 1, mut out)
+        assert std.text.contains(out.to_str() ?? "", "age-seconds\r\n$$1\r\n0\r\n")
+        // Within a minute the same refusal counts once more, also when the clock says that it lies ahead.
+        note_refusal(mut s, .Login, b"AUTH", b"joe")
+        assert s.who.log.len() == 1 && s.who.log[0].times == 2
+    }
+}

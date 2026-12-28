@@ -1,0 +1,132 @@
+namespace bcache;
+
+// Entries that a consumer gives back (XNACK), and those that XREADGROUP takes over with CLAIM.
+
+// Writes an entry with how long it waited and how often it was handed out.
+priv fn x_tell_aged(mut out: std.bytes.Bytes, t: Stream, p: Spot, age: i64, count: i64) {
+    let e=x_entry(t.blocks[p.block],p.at)
+    array(mut out,4)
+    x_show(mut out,e.id)
+    array(mut out,e.fields*2)
+    x_told(mut out,t.blocks[p.block],e)
+    integer(mut out,age)
+    integer(mut out,count)
+}
+// Takes over what has been pending for `idle` ms, the longest first. Returns when the next entry gets that old, or LONGEST when none is pending.
+priv fn x_claim(mut out: std.bytes.Bytes, mut t: Stream, g: u64, who: u64, time: i64, idle: i64, most: u64, b: Budget, mut taken: std.Vec<Id>) -> i64 {
+    if t.groups[g].pel.len == 0 { return LONGEST }
+    let aside=std.Vec.new<Oldest>()
+    let ripe=LONGEST
+    while x_oldest(mut t,g) is .Some(x) {
+        let ms=if x.time < 0 { 0 } else { x.time/TICKS }
+        // Entries that are gone from the stream stay pending.
+        let .Some(p) = x_find(t,x.id) else { aside.push(x); continue }
+        if time-ms < idle || x_enough(b,taken.len() > 0,out.len()) || (most > 0 && taken.len() == most) {
+            if idle <= LONGEST-ms { ripe=ms+idle }
+            aside.push(x)
+            break
+        }
+        let had=x_note(t.groups[g].pel,x.id)
+        x_tell_aged(mut out,t,p,time-ms,had.count)
+        taken.push(x.id)
+        // Goes back in the queue when all are taken, so that none comes twice.
+        t.groups[g].users[who].active=time
+    }
+    x_return(mut t,g,aside)
+    for id in taken { let had=x_note(t.groups[g].pel,id); x_own(mut t,g,id,Note { time, count: x_more(had.count), who }) }
+    ripe
+}
+// Why a consumer gives entries back, which decides how often they then count as handed out.
+@derive(Copy)
+priv enum Nack { Silent, Fail, Fatal }
+// What XNACK is told after the group. twice: FORCE was said a second time.
+@derive(Copy)
+priv struct NackOrder { mode: Nack, first: u64, many: u64, force: bool, twice: bool, tries: Option<i64> }
+priv fn nack_order(d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) -> Option<NackOrder> {
+    let word=arg(d,a,3)
+    let mode=if eq(word,"silent") { Nack.Silent } else if eq(word,"fatal") { Nack.Fatal } else if eq(word,"fail") { Nack.Fail }
+        else { say_fault(mut out,"mode must be SILENT, FAIL, or FATAL"); return .None }
+    let o=NackOrder { mode, first: 0, many: 0, force: false, twice: false, tries: .None }
+    let i: u64 = 4
+    while i < n {
+        let w=arg(d,a,i)
+        if i+1 < n && eq(w,"ids") {
+            let v: i64 = int(arg(d,a,i+1)) ?? 0
+            if v < 1 || v > 2147483647 { say_fault(mut out,"numids must be a positive integer"); return .None }
+            o.first=i+2
+            o.many=v.to_u64()
+            if o.many > n-o.first { say_fault(mut out,"number of IDs doesn't match numids"); return .None }
+            i=o.first+o.many
+        } else if eq(w,"force") { o.twice=o.force; o.force=true; i += 1 }
+        else if i+1 < n && eq(w,"retrycount") {
+            let .Some(v) = int(arg(d,a,i+1)) else { out.push_str(NOT_INT); return .None }
+            if v < 0 { say_fault(mut out,"Invalid RETRYCOUNT value, must be >= 0"); return .None }
+            o.tries=.Some(v)
+            i += 2
+        } else { out.push_str("-ERR Unrecognized XNACK option '"); quote(mut out,w,MAX_VALUE); out.push_str("'\r\n"); return .None }
+    }
+    if o.first == 0 { say_fault(mut out,"syntax error, expected IDS keyword"); return .None }
+    .Some(o)
+}
+priv fn tries_after(mode: Nack, tries: Option<i64>, had: i64) -> i64 {
+    if tries is .Some(said) { return said }
+    match mode {
+        Nack.Silent => if had > 0 { had-1 } else { had },
+        Nack.Fail => had,
+        Nack.Fatal => LONGEST,
+    }
+}
+// Takes entries from their consumers and leaves them pending with none. gone: also those that are no longer in the stream.
+priv fn give_back(mut t: Stream, g: u64, ids: std.Vec<Id>, o: NackOrder, gone: bool) -> std.Vec<(i64,Id,i64)> {
+    let back=std.Vec.new<(i64,Id,i64)>()
+    for id in ids {
+        let had: i64 = 0
+        if x_has(t.groups[g].pel,id) { had=x_note(t.groups[g].pel,id).count }
+        else if !o.force || (!gone && x_find(t,id) is .None) { continue }
+        let count=tries_after(o.mode,o.tries,had)
+        x_own(mut t,g,id,Note { time: 0, count, who: NONE })
+        back.push((0,id,count))
+    }
+    back
+}
+// XNACK key group SILENT|FAIL|FATAL IDS n id... [RETRYCOUNT count] [FORCE]
+priv fn xnack(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(h) = open<Streams>(mut s.k,key(d,a,1),now,mut out) else { return }
+    let g=if lacks(h) { NONE } else { x_group(s.k.streams[h.at],arg(d,a,2)) }
+    if g == NONE { x_no_group(mut out,key(d,a,1),arg(d,a,2),""); return }
+    let .Some(o) = nack_order(d,a,n,mut out) else { return }
+    let ids=std.Vec.new<Id>()
+    if !x_ids(d,a,o.first,o.first+o.many,mut ids,mut out) { return }
+    // This server's own records also give back entries that are gone since, and say so with FORCE twice, which is one to Redis.
+    // In the records of BC_SAVE it was written once.
+    let gone=if s.k.applying { o.twice } else { s.fx.replaying && (o.twice || !s.save.plain) }
+    let was=s.k.streams[h.at].bytes
+    let back=give_back(mut s.k.streams[h.at],g,ids,o,gone)
+    x_settle(mut s.k,h,was)
+    if back.len() > 0 {
+        x_turn(mut s.k,h)
+        if s.fx.on { x_log_returned(mut s.fx.extra,key(d,a,1),arg(d,a,2),back) }
+    }
+    count(mut out,back.len())
+}
+// The entries given back, in the order in which that happened.
+priv fn x_returned(g: Group) -> std.Vec<(i64,Id,i64)> {
+    let v=std.Vec.with_capacity<(i64,Id,i64)>(g.loose)
+    if g.loose == 0 { return v }
+    for p in g.pel.parts { for i in 0..p.ids.len() { if p.notes[i].who == NONE { v.push((p.notes[i].time,p.ids[i],p.notes[i].count)) } } }
+    v.sort_by(|a: (i64,Id,i64), b: (i64,Id,i64)| -> std.Ordering { if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    v
+}
+// Says so to the log, in runs with the same count.
+priv fn x_log_returned(mut e: std.bytes.Bytes, k: [u8], name: [u8], all: std.Vec<(i64,Id,i64)>) {
+    let i: u64 = 0
+    while i < all.len() {
+        let end=i+1
+        while end < all.len() && end-i < GROUP && all[end].2 == all[i].2 { end += 1 }
+        array(mut e,10+end-i)
+        word(mut e,"XNACK"); bulk(mut e,k); bulk(mut e,name); word(mut e,"FAIL"); word(mut e,"IDS"); x_int(mut e,(end-i).to_i64())
+        for j in i..end { x_show(mut e,all[j].1) }
+        word(mut e,"RETRYCOUNT"); x_int(mut e,all[i].2); word(mut e,"FORCE"); word(mut e,"FORCE")
+        i=end
+    }
+}

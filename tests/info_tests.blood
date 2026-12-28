@@ -1,0 +1,296 @@
+// The numbers of INFO: those that Redis counts the same way are compared with a real one, the others with what is known here.
+namespace bcache.figures_tests;
+
+// A comparison requires the field on both servers.
+fn field(all: str, name: str) -> str fails { bcache.client.Lost } {
+    bcache.client.required(all, name)?
+}
+fn number(all: str, name: str) -> f64 fails { bcache.client.Lost } { std.num.parse_f64(field(all,name)?) ?? { fail bcache.client.Lost.Garbled } }
+const SHARED: [str; 13] = ["total_commands_processed","keyspace_hits","keyspace_misses","total_error_replies","expired_keys","expired_subkeys","evicted_keys","total_connections_received","pubsub_channels","pubsub_patterns","tracking_clients","watching_clients","total_watched_keys"]
+// What must agree: the counters, the errors by word, and of each command its calls, refusals and failures.
+fn agreed(all: str) -> str fails { bcache.client.Lost } {
+    let v = std.Vec.new<str>()
+    for name in SHARED { v.push("${name}:${field(all,name)?}") }
+    for line in std.text.split(all,"\r\n") {
+        if std.text.starts_with(line,"errorstat_") || std.text.contains(line,"_distrib_") { v.push(line.clone()) }
+        if std.text.starts_with(line,"db") && std.text.contains(line,":keys=") { let p = std.text.split(line,","); v.push("${p[0]},${p[1]},${p[3]}") }
+        if std.text.starts_with(line,"cmdstat_") {
+            let some = std.text.split(line,":")[0].clone()
+            for w in std.text.split(line,",") { if std.text.contains(w,"calls=") { let p = std.text.split(w,":"); some = "${some} ${p[p.len()-1]}" } }
+            v.push(some)
+        }
+    }
+    v.sort()
+    std.text.join(v,"\n")
+}
+const SCENES: [str; 26] = [
+    "SET k 1 / GET k / GET none / GET / NOSUCH / INCR l / MGET k none l / PING / PING a b / ECHO x / OBJECT ENCODING none",
+    "HSET h f 1 g 2 / HGET h f / HGET h x / HGET none f / HEXPIRE h 0 FIELDS 1 f / HGETEX h EXAT 1 FIELDS 1 g / HSETEX h EXAT 1 FIELDS 1 n 1",
+    "SADD t a b c / SEXPIRE t 0 MEMBERS 1 a / SINTERSTORE d t t / SUNIONSTORE t t none / SPOP t 9 / SMEMBERS t",
+    "SET k 1 EXAT 1 / SET k 1 / GETEX k EXAT 1 / INCREX n EXAT 1 / SET k 1 / EXPIRE k 0 / SET k 1 / PEXPIREAT k 1",
+    "RPUSH l a b / LRANGE l 0 -1 / SORT l ALPHA STORE m / COPY l m REPLACE / COPY none m / COPY l l / RENAME none a / LMOVE l none LEFT LEFT",
+    "ZADD z 1 a 2 b / ZRANGE z 0 -1 / ZUNIONSTORE d 2 z z / ZRANGESTORE d z 0 -1 / ZUNIONSTORE d 2 l l / ZDIFF 2 none z / GEOADD g 1 1 a / GEOSEARCHSTORE d g FROMMEMBER a BYRADIUS 1 m",
+    "XADD x 1-1 f v / XGROUP CREATE x g 0 / XREADGROUP GROUP g c STREAMS x > / XREADGROUP GROUP g c STREAMS none > / XREAD STREAMS x 0 / XINFO STREAM x / XINFO GROUPS none / XACK x g 1-1",
+    "PFADD p a / PFCOUNT p / PFMERGE q p none / BITOP AND d p none / BITCOUNT p / SETBIT b 1 1 / GETBIT b 1 / DELEX b IFEQ x",
+    "EVAL 'return redis.call(\"get\",KEYS[1])' 1 none / EVAL 'return redis.call(\"incr\",KEYS[1])' 1 l / EVAL 'redis.pcall(\"nosuch\") return 1' 0 / EVAL 'return redis.call(\"get\")' 0 / EVAL 'error(\"x\")' 0 / EVALSHA 0000000000000000000000000000000000000000 0",
+    "MULTI / SET k 1 / GET k / INCR l / GET / EXEC / MULTI / GET k / INCR l / EXEC / EXEC / WATCH k none / MULTI / DISCARD",
+    "WATCH a b / PUBLISH n m / CLIENT TRACKING ON / GET a",
+    "SET a 1 EX 100 / SET b 1 / RENAME a b / SET c 1 EX 100 / RENAME b c / SET d 1 / RENAME d c / DEL c / SET e 1 EX 100 / COPY e f / SET e 1 / HSET f x 1",
+    "WATCH a b / SET a 1",
+    "WATCH a / SELECT 1 / WATCH a b a / SELECT 0 / GET a",
+    "CONFIG FOO / CONFIG GET maxmemory / CONFIG SET foo 1 / CLIENT FOO / OBJECT FOO x / XINFO FOO / SCRIPT FOO / FUNCTION FOO",
+    "SET s 1 / SET s 1 GET / SET s 1 IFEQ 2 / SETNX s 1 / GETSET s 2 / GETDEL s / GETDEL s / APPEND s x / STRLEN s / TYPE s / TTL none / TOUCH s none / UNLINK s none / EXISTS s none",
+    "VADD v VALUES 1 1 e / VCARD v / VSIM v ELE e / VCARD none / ARSET r 0 a / ARGET r 0 / ARGET none 0",
+    "MULTI / GET k / CONFIG RESETSTAT / GET k / EXEC / GET k",
+    "SET a 1 / SELECT 3 / SET a 1 / RPUSH b 1 2 3 / MOVE b 4 / SELECT 0 / SWAPDB 0 3 / SELECT 99 / GET b",
+    "SET s 1 / BRPOPLPUSH l s 1 / BLMOVE l s LEFT LEFT 1 / BRPOPLPUSH s l 1 / BLMPOP 1 1 s LEFT / BZPOPMIN l 1 / BZMPOP 1 1 l MIN / MULTI / BRPOPLPUSH l s 1 / BLPOP none 1 / BLPOP l 1 / EXEC",
+    "BLPOP l 0.01 / RPUSH l a / BLPOP l 1 / BLPOP l x / BZPOPMIN l 1 / BLMOVE none m LEFT LEFT 0.01",
+    "MSET a 1 b 22 c 4444 / SET e '' / RPUSH l 1 2 3 / SADD t 1 / HSET h a 1 b 2 / ZADD z 1 a / XADD x 1-1 f v",
+    "RESTORE a 0 x / DUMP a / DUMP none / LCS a b / LCS l l / BITFIELD a GET u8 0 / BITFIELD a SET u8 0 1 / BITFIELD_RO none GET u8 0 / SETRANGE a 0 ''",
+    "FLUSHALL / SCAN 0 / KEYS * / DBSIZE / RANDOMKEY / SINTERCARD 2 a b / ZINTERCARD 2 a b / LMPOP 1 l LEFT / ZMPOP 1 z MIN",
+    "ACL WHOAMI / ACL FOO / HELLO 9 / AUTH a b / SUBSCRIBE / PUBLISH a / WAIT 0 0 / COMMAND COUNT",
+    "SET k 1 PX 1 / WAIT 1 5 / GET k / HSET h f 1 g 1 / HPEXPIRE h 1 FIELDS 1 f / WAIT 1 5 / HGET h f"]
+test "INFO counts what Redis counts" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let (ours,theirs) = p.ports
+            for scene in SCENES {
+                let seen = std.Vec.new<str>()
+                for port in [ours,theirs] {
+                    let m = bcache.client.connect(port)?
+                    let c = bcache.client.connect(port)?
+                    let _ = bcache.client.ask(mut m,"FLUSHALL")?
+                    let _ = bcache.client.ask(mut m,"RPUSH l x")?
+                    let _ = bcache.client.ask(mut m,"CONFIG RESETSTAT")?
+                    for line in std.text.split(scene," / ") { let _ = bcache.client.ask(mut c,line)? }
+                    seen.push(agreed(bcache.client.ask(mut m,"INFO everything")?)?)
+                    bcache.client.close(m); bcache.client.close(c)
+                }
+                p.compared += 1
+                if seen[0] != seen[1] {
+                    let ours_only = std.Vec.new<str>()
+                    let theirs_only = std.Vec.new<str>()
+                    for l in std.text.split(seen[0],"\n") { if !std.text.contains("\n${seen[1]}\n","\n${l}\n") { ours_only.push(l.clone()) } }
+                    for l in std.text.split(seen[1],"\n") { if !std.text.contains("\n${seen[0]}\n","\n${l}\n") { theirs_only.push(l.clone()) } }
+                    p.differ.push("${scene}\n bcache ${std.text.join(ours_only,"; ")}\n redis  ${std.text.join(theirs_only,"; ")}")
+                    std.os.write_stderr("DIFF ${scene}\n B ${std.text.join(ours_only,"; ")}\n R ${std.text.join(theirs_only,"; ")}\n")
+                }
+            }
+        })?
+    }
+}
+test "rates, times, sizes and ages in INFO are those of the work done" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let m = bcache.client.connect(port)?
+            // A steady stream of 100 commands each 20 ms: 5,000 a second, and never more than was sent.
+            let hundred = std.Vec.new<str>()
+            for _ in 0..100 { hundred.push("GET k") }
+            let data = bcache.client.frames(hundred)
+            let from = std.sys.Clock.now()
+            for _ in 0..60 { bcache.client.send(c,data)?; bcache.client.skip(mut c,100)?; std.sys.Clock.sleep(std.time.millis(20)) }
+            let took = (std.sys.Clock.now()-from)/1000000
+            let all = bcache.client.ask(mut m,"INFO everything")?
+            let rate = number(all,"instantaneous_ops_per_sec")?
+            let real = 6000000.0/took.to_f64()
+            assert "${rate > real*0.7 && rate < real*1.3}: ${rate} of ${real}" == "true: ${rate} of ${real}"
+            assert number(all,"total_commands_processed")? >= 6000.0 && number(all,"total_commands_processed")? <= 6005.0
+            assert number(all,"keyspace_misses")? == 6000.0
+            assert number(all,"total_net_input_bytes")? >= 60.0*data.len().to_f64() && number(all,"total_net_input_bytes")? < 60.0*data.len().to_f64()+200.0
+            assert number(all,"total_net_output_bytes")? >= 30000.0
+            // The middle of the times is no more than the 99 of a hundred, and so on.
+            let times = field(all,"latency_percentiles_usec_get")?
+            let v = std.Vec.new<f64>()
+            for w in std.text.split(times,",") { v.push(std.num.parse_f64(std.text.split(w,"=")[1]) ?? -1.0) }
+            assert v.len() == 3 && v[0] > 0.0 && v[0] <= v[1] && v[1] <= v[2]
+            // Idle, the rate falls to nothing.
+            std.sys.Clock.sleep(std.time.millis(1900))
+            let _ = bcache.client.ask(mut m,"PING")?
+            std.sys.Clock.sleep(std.time.millis(200))
+            assert number(bcache.client.ask(mut m,"INFO stats")?,"instantaneous_ops_per_sec")? < 50.0
+            // Ages: 100 keys that lapse in 100 seconds and 300 that never do.
+            for i in 0u64..400 { let _ = bcache.client.ask(mut m,if i%4 == 0 { "SET a${i} 1 EX 100" } else { "SET a${i} 1" })? }
+            let _ = bcache.client.ask(mut m,"HSET h f 1 g 1")?
+            let _ = bcache.client.ask(mut m,"HEXPIRE h 100 FIELDS 1 f")?
+            let keys = field(bcache.client.ask(mut m,"INFO keyspace")?,"db0")?
+            assert std.text.starts_with(keys,"keys=401,expires=100,avg_ttl=9") && std.text.ends_with(keys,",subexpiry=1")
+            // Plain INFO is short of the parts that cost time.
+            let plain = bcache.client.ask(mut m,"INFO")?
+            assert !std.text.contains(plain,"cmdstat_") && !std.text.contains(plain,"_distrib_") && std.text.contains(plain,"# Keyspace")
+            // What CONFIG RESETSTAT leaves and what it takes.
+            let _ = bcache.client.ask(mut m,"CONFIG RESETSTAT")?
+            let after = bcache.client.ask(mut m,"INFO everything")?
+            assert number(after,"total_commands_processed")? == 1.0 && number(after,"keyspace_misses")? == 0.0 && bcache.client.figure(after,"latency_percentiles_usec_get") is .None
+            assert number(after,"used_memory_peak")? >= number(after,"used_memory")?
+            bcache.client.close(c); bcache.client.close(m)
+        })?
+    }
+}
+// One client waits or is held up while another one asks: "a:" is the first, "b:" the second, "b!" only sends.
+const MEETINGS: [str; 8] = [
+    "b!BLPOP none 0 / a:CLIENT UNBLOCK ID ERROR",
+    "b!BLPOP none 0 / a:CLIENT UNBLOCK ID",
+    "b!BLPOP none 0 / a:REPLICAOF 127.0.0.1 1 / a:REPLICAOF NO ONE",
+    "b!BLPOP none 0 / a:SET none x / a:DEL none / a:RPUSH none y",
+    "b!XREADGROUP GROUP g c BLOCK 0 STREAMS x > / a:DEL x",
+    "a:EVAL 'redis.pcall(\"incr\",\"l\") return 1' 0 / a:EVAL 'return redis.error_reply(\"ERR value is not an integer or out of range\")' 0 / a:EVAL 'return redis.error_reply(\"ERR value is not an integer or out of range\")' 0",
+    "a:CLIENT PAUSE 60 WRITE / b!SET k 1 / a:PING",
+    "b!WAIT 1 30"]
+test "INFO counts errors and waiting clients as Redis does when others are concerned" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let (ours,theirs) = p.ports
+            for scene in MEETINGS {
+                let seen = std.Vec.new<str>()
+                for port in [ours,theirs] {
+                    let a = bcache.client.connect(port)?
+                    let b = bcache.client.connect(port)?
+                    let _ = bcache.client.ask(mut a,"FLUSHALL")?
+                    let _ = bcache.client.ask(mut a,"SET l x")?
+                    let _ = bcache.client.ask(mut a,"XGROUP CREATE x g 0 MKSTREAM")?
+                    let id = bcache.client.ask(mut b,"CLIENT ID")?
+                    let _ = bcache.client.ask(mut a,"CONFIG RESETSTAT")?
+                    let held = ""
+                    for line in std.text.split(scene," / ") {
+                        if std.text.starts_with(line,"b!") { bcache.client.send(b,bcache.client.frame(line[2..line.len()]))?; std.sys.Clock.sleep(std.time.millis(20)); held = "${held} ${field(bcache.client.ask(mut a,"INFO clients")?,"blocked_clients")?}" }
+                        else { let whole = line.clone(); let who = std.text.trim(id); let said = std.text.replace(whole," ID"," ${std.text.replace(who,":","")}"); let _ = bcache.client.ask(mut a,said[2..said.len()])? }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(250))
+                    seen.push("${held}\n${agreed(bcache.client.ask(mut a,"INFO everything")?)?}")
+                    bcache.client.close(a); bcache.client.close(b)
+                }
+                p.compared += 1
+                if seen[0] != seen[1] { p.differ.push("${scene}\n bcache ${seen[0]}\n redis  ${seen[1]}"); std.os.write_stderr("DIFF ${scene}\n B ${seen[0]}\n R ${seen[1]}\n") }
+            }
+            // Input that breaks the protocol, and the order of the sections.
+            bcache.compat.told_alike(mut p,"protocol errors and sections",|port: u64| -> str {
+                let a = bcache.client.connect(port)?
+                let _ = bcache.client.ask(mut a,"CONFIG RESETSTAT")?
+                for bad in ["*1\r\n$$x\r\n","*99999999999\r\n","*1\r\nx\r\n"] {
+                    let b = bcache.client.connect(port)?
+                    bcache.client.send(b,std.bytes.of_str(bad))?
+                    std.sys.Clock.sleep(std.time.millis(20))
+                    bcache.client.close(b)
+                }
+                let all = bcache.client.ask(mut a,"INFO everything")?
+                let some = "${field(all,"errorstat_ERR")?} ${field(all,"total_error_replies")?} ${field(all,"avg_pipeline_length_sum")?}"
+                for line in std.text.split(all,"\r\n") { if std.text.starts_with(line,"# ") { some = "${some} ${line}" } }
+                bcache.client.close(a)
+                some
+            })?
+        })?
+    }
+}
+test "INFO holds after bursts, resets and among many keys" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let big = std.bytes.Bytes.new()
+            big.push_str("*3\r\n$$3\r\nSET\r\n$$1\r\nb\r\n$$8000000\r\n"); for _ in 0..1000000 { big.push_str("xxxxxxxx") }; big.push_str("\r\n*2\r\n$$3\r\nDEL\r\n$$1\r\nb\r\n")
+            bcache.client.send(c,big.view_of())?
+            bcache.client.skip(mut c,9)?
+            assert number(bcache.client.ask(mut c,"INFO memory")?,"used_memory_peak")? > 8000000.0
+            // One date among many keys.
+            let many = std.Vec.new<str>()
+            for i in 0..5000 { many.push("SET k${i} 1") }
+            bcache.client.send(c,bcache.client.frames(many))?
+            bcache.client.skip(mut c,25000)?
+            for line in ["SET d 1 EX 1000","SET e 1 EX 500","EXPIRE e 3000","SET f 1 EX 9","PERSIST f","SET g 1 EX 7","DEL g","RENAME d h"] { let _ = bcache.client.ask(mut c,line)? }
+            let parts = std.text.split(field(bcache.client.ask(mut c,"INFO keyspace")?,"db0")?,",")
+            assert "${parts[0]} ${parts[1]}" == "keys=5003 expires=2"
+            let mean = std.num.parse_f64(std.text.split(parts[2],"=")[1]) ?? -1.0
+            assert mean > 1995000.0 && mean <= 2000001.0
+            // A burst after a rest is no rate.
+            std.sys.Clock.sleep(std.time.millis(1700))
+            let burst = std.Vec.new<str>()
+            for _ in 0..1000 { burst.push("PING") }
+            bcache.client.send(c,bcache.client.frames(burst))?
+            bcache.client.skip(mut c,7000)?
+            assert number(bcache.client.ask(mut c,"INFO stats")?,"instantaneous_ops_per_sec")? < 20000.0
+            // Watched keys, few and many.
+            let few = "WATCH"
+            for i in 0..100 { few = "${few} w${i}" }
+            let _ = bcache.client.ask(mut c,few)?
+            assert number(bcache.client.ask(mut c,"INFO clients")?,"total_watched_keys")? == 100.0
+            let more = "WATCH"
+            for i in 0..5000 { more = "${more} w${i}" }
+            let _ = bcache.client.ask(mut c,more)?
+            assert number(bcache.client.ask(mut c,"INFO clients")?,"total_watched_keys")? == 5000.0
+            assert number(bcache.client.ask(mut c,"INFO clients")?,"watching_clients")? == 1.0
+            bcache.client.close(c)
+        })?
+    }
+}
+// How many clients were heard of lately, compared with Redis.
+test "active_clients counts match Redis and eight INFO metrics are present and nonnegative on bcache" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            p.compared += 1
+            let seen = std.Vec.new<str>()
+            for port in [p.ports.0,p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                let rest = std.Vec.new<bcache.client.Client>()
+                for _ in 0..7 { rest.push(bcache.client.connect(port)?) }
+                let v = std.bytes.Bytes.new()
+                std.sys.Clock.sleep(std.time.millis(800))
+                for i in 0..rest.len() { bcache.client.expect(mut rest[i],[("PING","+PONG\r\n")])? }
+                // One that asks again is still one client, also when that is in a later part of the half second.
+                for _ in 0..3 { bcache.client.expect(mut c,[("PING","+PONG\r\n")])?; std.sys.Clock.sleep(std.time.millis(40)) }
+                v.push_str("now ${field(bcache.client.ask(mut c,"INFO clients")?,"active_clients")?}")
+                std.sys.Clock.sleep(std.time.millis(900))
+                let all = bcache.client.ask(mut c,"INFO everything")?
+                v.push_str(" later ${field(all,"active_clients")?}")
+                for name in ["mem_replica_full_sync_buffer","mem_cluster_links","mem_total_replication_buffers","rdb_saves_consecutive_failures","current_fork_perc","current_save_keys_processed","current_save_keys_total","used_memory_scripts"] { if number(all,name)? < 0.0 { v.push_str(" no ${name}") } }
+                for i in 0..rest.len() { bcache.client.close(rest[i]) }
+                seen.push(v.into_str_lossy())
+            }
+            assert std.text.starts_with(seen[1],"now 8 later 1")
+            assert std.text.contains(seen[0],"now 8 later 1") && !std.text.contains(seen[0]," no ")
+        })?
+    }
+}
+// How far a snapshot is. The copy is held up for a moment, so that there is something to see.
+test "INFO tells how far a snapshot is, and how many failed in a row" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.text.trim_view(bcache.client.run("mktemp -d")).clone()
+        let s = bcache.client.launch("BC_SNAPSHOT=${dir}/a/snap $${BCACHE:-./bcache} 2>/dev/null")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        defer bcache.client.close(c)
+        // There is no such folder yet.
+        for wanted in ["1","2"] {
+            let _ = bcache.client.ask(mut c,"BGSAVE")?
+            let all = ""
+            for _ in 0..200 { all=bcache.client.ask(mut c,"INFO persistence")?; if field(all,"rdb_bgsave_in_progress")? == "0" && field(all,"rdb_saves_consecutive_failures")? == wanted { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+            assert field(all,"rdb_saves_consecutive_failures")? == wanted
+        }
+        let _ = bcache.client.run("mkdir ${dir}/a")
+        bcache.client.expect(mut c,[("SAVE","+OK\r\n")])?
+        bcache.client.expect(mut c,[("EVAL 'for i=1,200000 do redis.call(\"set\",\"k\"..i,string.rep(tostring(i),20)) end' 0","$$-1\r\n")])?
+        let _ = bcache.client.ask(mut c,"BGSAVE")?
+        let last = 0.0
+        let between = false
+        let all = ""
+        let turns = 0u64
+        loop {
+            all=bcache.client.ask(mut c,"INFO persistence")?
+            if field(all,"rdb_bgsave_in_progress")? == "0" { break }
+            turns+=1
+            assert turns < 100000
+            if number(all,"current_save_keys_total")? == 0.0 { continue }
+            let done = number(all,"current_save_keys_processed")?
+            assert number(all,"current_save_keys_total")? == 200000.0 && done >= last && done <= 200000.0
+            let part = number(all,"current_fork_perc")?-done/2000.0
+            assert part < 0.011 && part > -0.011
+            if done > 0.0 && done < 200000.0 { between=true }
+            last=done
+        }
+        assert between
+        assert field(all,"rdb_last_bgsave_status")? == "ok" && field(all,"rdb_saves_consecutive_failures")? == "0"
+        assert field(all,"current_save_keys_processed")? == "0" && field(all,"current_save_keys_total")? == "0"
+        assert bcache.client.run("ls ${dir}/a") == "snap\n"
+    }
+}

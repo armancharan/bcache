@@ -1,0 +1,640 @@
+// Shared by every test file: a running server, and a client that returns each reply exactly as it arrived.
+namespace bcache.client;
+
+pub const REDIS: str = "\"$${REDIS_SERVER:-redis-server}\" --port $$BC_PORT --bind 127.0.0.1 --save '' --appendonly no --dir"
+pub const BCACHE: str = "\"$${BCACHE:-./bcache}\""
+
+/// Resolve the program before entering the test directory.
+pub fn in_folder(dir: str) -> str {
+    "b=${BCACHE}; case $$b in /*) ;; *) b=$$PWD/$$b;; esac; cd ${dir};"
+}
+
+@derive(Copy) @repr(C)
+priv struct One { fd: std.os.PollFd }
+
+@derive(Copy) @repr(C)
+priv struct Linger { on: i32, seconds: i32 }
+
+@derive(Copy) @repr(C)
+priv struct Limit { cur: u64, max: u64 }
+
+// What macOS reports about a process of ours. Times are in ticks, which `Timebase` turns into nanoseconds.
+@derive(Copy) @repr(C)
+priv struct Usage { id0: u64, id1: u64, user: u64, system: u64, idle: u64, interrupts: u64, pageins: u64, wired: u64, resident: u64, footprint: u64, began: u64, ended: u64 }
+@derive(Copy) @repr(C)
+priv struct Timebase { numer: u32, denom: u32 }
+
+pub extern service Sys {
+    fn usage(pid: i32, flavor: i32, mut r: Usage) -> i32 = "proc_pid_rusage";
+    fn timebase(mut t: Timebase) -> i32 = "mach_timebase_info";
+    fn poll(mut fds: One, n: std.ffi.CNfds, wait: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn close(fd: i32) -> i32 = "close";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn signal(sig: i32, handler: u64) -> u64 = "signal";
+    fn linger(fd: i32, level: i32, name: i32, value: Linger, len: u32) -> i32 = "setsockopt";
+    fn getrlimit(what: i32, mut r: Limit) -> i32 fails { std.os.Errno } = "getrlimit";
+    fn setrlimit(what: i32, r: Limit) -> i32 fails { std.os.Errno } = "setrlimit";
+}
+
+pub enum Lost { Closed, Reset, Slow, Garbled, Refused { code: i32 }, NoServer { why: str } }
+
+// The other side ending the connection is `Reset`. Anything else went wrong on this side, so its number is shown.
+fn lost(what: str, code: i32) -> Lost needs { std.os.Libc } {
+    if code == std.os.ECONNRESET || code == std.os.EPIPE { return Lost.Reset }
+    if code != std.os.ECONNREFUSED { std.os.write_stderr("a test client could not ${what}: system error ${code}\n") }
+    Lost.Refused { code: code }
+}
+
+// ---- Servers ----
+
+priv const FILES: u64 = 4096;
+priv const RLIMIT_NOFILE: i32 = if std.os.linux() { 7 } else { 8 };
+priv const SO_LINGER: i32 = if std.os.linux() { 13 } else { 0x80 };
+priv const PORTS: u64 = if std.os.linux() { 12000 } else { 28000 }; // outgoing ports begin at 32768 on Linux, 49152 on macOS
+
+pub linear struct Server { port: u64, held: Claim, pid: i32, shell: std.sys.IoChild }
+/// The sockets that keep a port, and for a cluster node its bus port, away from other tests.
+struct Claim { port: u64, fd: i32, bus: Option<i32> }
+
+/// The ports a server needs: its own, or those of a cluster node, which may also listen on `::1`.
+@derive(Copy)
+pub enum Ports { Client, Cluster, ClusterSix }
+
+pub fn address(port: u64) -> std.os.SockAddrIn {
+    std.os.sockaddr_in(std.os.htons(port.to_u16()),0x0100007f)
+}
+
+// A socket bound to the port, unless the port is taken.
+fn hold(kind: i32, port: u64) -> Option<i32> needs { std.os.Libc, Sys } {
+    let fd = std.os.Libc.socket(std.os.AF_INET,kind,0) ?? -1
+    if fd < 0 { return .None }
+    let ok = try { std.os.Libc.bind(fd,address(port),16)?; true } catch { std.os.Errno { code: _ } => false }
+    if ok { return .Some(fd) }
+    Sys.close(fd)
+    .None
+}
+
+// The UDP socket is the shared reservation. Probe TCP as well, since another
+// program or a connection in TIME_WAIT can already own it.
+priv fn reserve_port(port: u64, six: bool) -> Option<i32> needs { std.os.Libc, Sys } {
+    let .Some(fd)=hold(std.os.SOCK_DGRAM,port) else { return .None }
+    let .Some(tcp)=hold(std.os.SOCK_STREAM,port) else { Sys.close(fd); return .None }
+    Sys.close(tcp)
+    if six {
+        let here: [u8; 16] = [0; 16]
+        here[15]=1
+        let other=std.os.Libc.socket(std.os.AF_INET6,std.os.SOCK_STREAM,0) ?? -1
+        if other < 0 { Sys.close(fd); return .None }
+        let ok=try { std.os.Libc.bind(other,std.os.sockaddr_in6(std.os.htons(port.to_u16()),here,0),28)?; true } catch { std.os.Errno { code: _ } => false }
+        Sys.close(other)
+        if !ok { Sys.close(fd); return .None }
+    }
+    .Some(fd)
+}
+
+fn release(c: Claim) needs { Sys } {
+    Sys.close(c.fd)
+    if c.bus is .Some(bus) { Sys.close(bus); () }
+}
+
+priv fn candidate(port: u64, ports: Ports) -> Option<Claim> needs { std.os.Libc, Sys } {
+    let (cluster,six) = match ports { .Client => (false,false), .Cluster => (true,false), .ClusterSix => (true,true) }
+    let .Some(fd)=reserve_port(port,six) else { return .None }
+    let held=Claim { port, fd, bus: .None }
+    if !cluster { return .Some(held) }
+    let .Some(bus)=reserve_port(port+10000,six) else { release(held); return .None }
+    .Some(Claim { port, fd, bus: .Some(bus) })
+}
+
+// Both ports stay below the system's outgoing range. Try each pair at most once.
+fn claim(ports: Ports) -> Claim needs { std.os.Libc, Sys, std.sys.Clock } fails { Lost } {
+    let count=match ports { .Client => PORTS, .Cluster => PORTS-10000, .ClusterSix => PORTS-10000 }
+    let first=std.sys.Clock.now()/1000%count
+    for i in 0..count {
+        if candidate(20000+(first+i)%count,ports) is .Some(c) { return c }
+    }
+    fail Lost.NoServer { why: "no free test port in the loopback range" }
+}
+
+/// Reserve an extra port until a fixture has finished reconfiguring its listeners.
+pub fn spare_port() -> (u64, i32) needs { std.os.Libc, Sys, std.sys.Clock } fails { Lost } {
+    let Claim { port, fd, bus: _ } = claim(.Client)?
+    (port, fd)
+}
+
+// The tests run side by side in one process, and some hold hundreds of connections.
+fn room_for_files() needs { std.os.Libc, Sys } fails { Lost } {
+    let r = Limit { cur: 0, max: 0 }
+    let known = try { Sys.getrlimit(RLIMIT_NOFILE,mut r)?; true } catch { std.os.Errno { code: _ } => false }
+    if !known || r.cur >= FILES { return }
+    r.cur=FILES
+    try { Sys.setrlimit(RLIMIT_NOFILE,r)?; () } catch { std.os.Errno { code: _ } => {
+        std.os.write_stderr("the tests need an open-file limit of at least ${FILES}: run `ulimit -n ${FILES}` first\n")
+        fail Lost.NoServer { why: "the open-file limit is too low" }
+    } }
+}
+
+// The shell stops the server when its own input closes, so a test that crashes cannot leave one running.
+// It first prints the number of the server's process.
+fn shell_running(line: str, port: u64) -> std.sys.IoChild needs { std.sys.Process } fails { Lost } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd,"-c")
+    std.sys.arg(mut cmd,"export BC_PORT=${port}; ${line} >/dev/null & p=$$!; echo $$p; read x; kill -CONT $$p; kill $$p; wait $$p")
+    try { std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())? } catch { std.sys.IoError => {
+        fail Lost.NoServer { why: "could not start a shell" }
+    } }
+}
+
+// The number on the first line the shell prints, or 0 when it prints none.
+fn first_number(mut shell: std.sys.IoChild) -> u64 {
+    let text = std.bytes.Bytes.new()
+    try { shell.read_stdout_some(mut text)?; () } catch { std.sys.IoError => () }
+    std.text.parse_u64(std.text.trim_view(text.into_str_lossy())) ?? 0
+}
+
+/// Runs a shell line that starts one server with a single port.
+pub fn launch(line: str) -> Server needs { std.os.Libc, Sys, std.sys.Process, std.sys.Clock } fails { Lost } {
+    launch_on(.Client,line)?
+}
+
+pub fn launch_on(ports: Ports, line: str) -> Server needs { std.os.Libc, Sys, std.sys.Process, std.sys.Clock } fails { Lost } {
+    room_for_files()?
+    let held = claim(ports)?
+    let port = held.port
+    let shell = try { shell_running(line,port)? } catch { other => { release(held); fail other } }
+    let pid = first_number(mut shell)
+    let s = Server { port: port, held, pid: pid.to_i32(), shell: move shell }
+    // A signal to process 0 would reach the tests themselves.
+    if pid == 0 { stop(move s); fail Lost.NoServer { why: "the shell gave no process number" } }
+    s
+}
+
+/// Starts a Redis that saves nothing, with any further options.
+pub fn launch_redis(options: str) -> Server needs { std.os.Libc, Sys, std.sys.Process, std.sys.Clock } fails { Lost } {
+    launch("${REDIS} \"$$(mktemp -d)\" ${options}")?
+}
+
+// The memory a running process holds, in bytes, and the processor time it has used, in seconds.
+pub fn spent(pid: i32) -> (u64,f64) needs { Sys } fails { Lost } {
+    let u = Usage { id0: 0, id1: 0, user: 0, system: 0, idle: 0, interrupts: 0, pageins: 0, wired: 0, resident: 0, footprint: 0, began: 0, ended: 0 }
+    let t = Timebase { numer: 0, denom: 0 }
+    if Sys.usage(pid,0,mut u) != 0 || Sys.timebase(mut t) != 0 || t.denom == 0 { fail Lost.NoServer { why: "the system gave no usage" } }
+    (u.resident,(u.user+u.system).to_f64()*t.numer.to_f64()/t.denom.to_f64()/1000000000.0)
+}
+// The memory a running process is charged with, as macOS's Activity Monitor and `footprint` show it.
+pub fn footprint(pid: i32) -> u64 needs { Sys } fails { Lost } {
+    let u = Usage { id0: 0, id1: 0, user: 0, system: 0, idle: 0, interrupts: 0, pageins: 0, wired: 0, resident: 0, footprint: 0, began: 0, ended: 0 }
+    if Sys.usage(pid,0,mut u) != 0 { fail Lost.NoServer { why: "the system gave no usage" } }
+    u.footprint
+}
+pub fn stop(move s: Server) needs { std.sys.Process, Sys } {
+    let Server { port: _, held, pid: _, shell } = move s
+    shell.close_stdin()
+    let _ = shell.wait_within(5000000000) ?? std.Option.None
+    std.sys.IoChild.abort(move shell)
+    release(held)
+}
+
+/// Whether the port takes a connection.
+pub fn listens(port: u64) -> bool needs { std.os.Libc, Sys } {
+    try { close(connect(port)?); true } catch { _ => false }
+}
+
+pub fn ready(port: u64) needs { std.os.Libc, Sys, std.sys.Clock } fails { Lost } {
+    for _ in 0..500 {
+        if listens(port) { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Lost.NoServer { why: "the server did not start listening" }
+}
+
+// Waits until a server that listens has read its files, too.
+pub fn loaded(port: u64) needs { std.os.Libc, Sys, std.sys.Clock } fails { Lost } {
+    ready(port)?
+    for _ in 0..3000 {
+        let c = connect(port)?
+        let said = try { ask(mut c,"PING")? } catch { _ => "" }
+        close(c)
+        if said != "" && !std.text.starts_with(said,"-LOADING") { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail Lost.NoServer { why: "the server did not finish loading" }
+}
+
+// ---- A client ----
+
+pub struct Client { fd: i32, buf: std.bytes.Bytes, at: u64 }
+
+pub fn connect(port: u64) -> Client needs { std.os.Libc, Sys } fails { Lost } { connect_with(port,false)? }
+
+// A client whose own system holds very little for it, so what it does not read stays with the server.
+pub fn connect_small(port: u64) -> Client needs { std.os.Libc, Sys } fails { Lost } { connect_with(port,true)? }
+
+fn connect_with(port: u64, small: bool) -> Client needs { std.os.Libc, Sys } fails { Lost } {
+    Sys.signal(13,1)
+    let fd = try { std.os.Libc.socket(std.os.AF_INET,std.os.SOCK_STREAM,0)? } catch { std.os.Errno { code } => { fail lost("open a connection",code) } }
+    if small { let _ = std.os.Libc.setsockopt(fd,std.os.SOL_SOCKET,std.os.SO_RCVBUF,std.os.SockOpt { value: 4096 },4) ?? -1 }
+    try { std.os.Libc.connect(fd,address(port),16)?; () } catch { std.os.Errno { code } => { Sys.close(fd); fail lost("connect",code) } }
+    Client { fd: fd, buf: std.bytes.Bytes.new(), at: 0 }
+}
+
+// The same, by the IPv6 address of this computer.
+pub fn connect_six(port: u64) -> Client needs { std.os.Libc, Sys } fails { Lost } {
+    Sys.signal(13,1)
+    let here: [u8; 16] = [0; 16]
+    here[15]=1
+    let fd = try { std.os.Libc.socket(std.os.AF_INET6,std.os.SOCK_STREAM,0)? } catch { std.os.Errno { code } => { fail lost("open a connection",code) } }
+    try { std.os.Libc.connect(fd,std.os.sockaddr_in6(std.os.htons(port.to_u16()),here,0),28)?; () } catch { std.os.Errno { code } => { Sys.close(fd); fail lost("connect",code) } }
+    Client { fd: fd, buf: std.bytes.Bytes.new(), at: 0 }
+}
+
+pub fn close(c: Client) needs { Sys } { Sys.close(c.fd); () }
+
+// Closes by breaking the connection off: the server gets a reset in place of an end.
+pub fn reset(c: Client) needs { Sys } { Sys.linger(c.fd,std.os.SOL_SOCKET,SO_LINGER,Linger { on: 1, seconds: 0 },8); Sys.close(c.fd); () }
+
+// Says that nothing more will be sent. Replies can still be read.
+pub fn finish(c: Client) needs { std.os.Libc } { let _ = std.os.Libc.shutdown(c.fd,1) ?? -1 }
+
+// Sends as much as can go without waiting.
+pub fn send_some(c: Client, data: [u8]) needs { std.os.Libc } {
+    let _ = std.os.Libc.fcntl(c.fd,std.os.F_SETFL,std.os.O_NONBLOCK) ?? -1
+    let at = 0u64
+    while at < data.len {
+        let n = std.os.Libc.write(c.fd,data[at..data.len]) ?? -1
+        if n <= 0 { return }
+        at += n.to_u64()
+    }
+}
+
+pub fn send(c: Client, data: [u8]) needs { std.os.Libc } fails { Lost } {
+    let at = 0u64
+    while at < data.len {
+        at += try { std.os.Libc.write(c.fd,data[at..data.len])?.to_u64() } catch { std.os.Errno { code } => { if code == std.os.EINTR { 0 } else { fail lost("send",code) } } }
+    }
+}
+
+// How many ms a reply may take before a test gives up on it. Long, since other tests share the computer.
+const PATIENCE: i32 = 30000
+// Waits for more bytes, for at most `wait` milliseconds.
+pub fn more(mut c: Client, wait: i32) needs { std.os.Libc, Sys } fails { Lost } { take(mut c,wait,65536)? }
+
+// The same, for at most `most` bytes.
+pub fn take(mut c: Client, wait: i32, most: u64) needs { std.os.Libc, Sys } fails { Lost } {
+    let one = One { fd: std.os.PollFd { fd: c.fd, events: std.os.POLLIN, revents: 0 } }
+    let n = try { Sys.poll(mut one,std.ffi.CNfds.from_u64(1),wait)? } catch { std.os.Errno { code: _ } => -1 }
+    if n < 0 { return }
+    if n == 0 { fail Lost.Slow }
+    let old = c.buf.len()
+    c.buf.resize(old+most,0)
+    let got = try { std.os.Libc.read(c.fd,mut c.buf.slice_mut(old,old+most))?.to_u64() } catch { std.os.Errno { code } => { c.buf.truncate(old); fail lost("read",code) } }
+    c.buf.truncate(old+got)
+    if got == 0 { fail Lost.Closed }
+}
+
+// Where the line starting at `from` ends, past its line break.
+fn line(mut c: Client, from: u64) -> u64 needs { std.os.Libc, Sys } fails { Lost } {
+    let i = from
+    while true {
+        while i+1 >= c.buf.len() { more(mut c,PATIENCE)? }
+        if c.buf.byte(i) == 13 && c.buf.byte(i+1) == 10 { return i+2 }
+        i += 1
+    }
+    0
+}
+
+// Where the reply starting at `from` ends.
+fn whole(mut c: Client, from: u64) -> u64 needs { std.os.Libc, Sys } fails { Lost } {
+    let end = line(mut c,from)?
+    let kind = c.buf.byte(from)
+    if kind == '+' || kind == '-' || kind == ':' || kind == '_' || kind == ',' || kind == '(' || kind == '#' { return end }
+    let text = c.buf.to_str_range(from+1,end-2) ?? "?"
+    if text == "-1" { return end }
+    let n = std.text.parse_u64(text) ?? { fail Lost.Garbled }
+    if kind == '$' || kind == '=' {
+        while c.buf.len() < end+n+2 { more(mut c,PATIENCE)? }
+        return end+n+2
+    }
+    // An attribute comes before the reply that it is about.
+    if kind == '|' { for _ in 0..n*2 { end = whole(mut c,end)? }; return whole(mut c,end)? }
+    let items = if kind == '*' || kind == '~' || kind == '>' { n } else if kind == '%' { n*2 } else { fail Lost.Garbled }
+    for _ in 0..items { end = whole(mut c,end)? }
+    end
+}
+
+// The next whole reply, as its raw bytes.
+pub fn read(mut c: Client) -> std.bytes.Bytes needs { std.os.Libc, Sys } fails { Lost } {
+    if c.at > 1000000 { c.buf.consume(c.at); c.at = 0 }
+    let from = c.at
+    let end = whole(mut c,from)?
+    c.at = end
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(c.buf.view_range(from,end))
+    out
+}
+
+// Reads this many bytes and drops them.
+pub fn skip(mut c: Client, count: u64) needs { std.os.Libc, Sys } fails { Lost } {
+    let left = count
+    while left > 0 {
+        if c.at == c.buf.len() { c.buf.clear(); c.at = 0; more(mut c,PATIENCE)? }
+        let n = std.num.min(left,c.buf.len()-c.at)
+        c.at += n
+        left -= n
+    }
+}
+
+// Sets the keys n0, n1, and so on, each to its own number, 256 at a time.
+pub fn fill(mut c: Client, keys: u64) -> bool needs { std.os.Libc, Sys } fails { Lost } {
+    for block in 0..(keys+255)/256 {
+        let words = std.bytes.Bytes.new()
+        words.push_str("MSET")
+        for i in 0..256 { let n = block*256+i; if n >= keys { break }; words.push_str(" n${n} ${n}") }
+        let set = ask(mut c,words.to_str() ?? "")?
+        if set != "+OK\r\n" { return false }
+    }
+    true
+}
+
+// Whether the answer to a PING comes, with at most `wait` milliseconds between arrivals.
+pub fn pong(mut c: Client, wait: i32) -> bool needs { std.os.Libc, Sys } {
+    try {
+        while c.buf.len() < c.at+7 { more(mut c,wait)? }
+        c.at += 7
+        c.buf.view_range(c.at-7,c.at) == b"+PONG\r\n"
+    } catch { _ => false }
+}
+
+pub fn say(c: Client, data: [u8]) needs { std.os.Libc } { try { send(c,data)? } catch { _ => () } }
+
+pub fn ping(mut c: Client, wait: i32) -> bool needs { std.os.Libc, Sys } { say(c,b"PING\r\n"); pong(mut c,wait) }
+
+// Everything the server sends before it closes, for at most `wait` milliseconds between arrivals.
+pub fn rest(mut c: Client, wait: i32) -> std.bytes.Bytes needs { std.os.Libc, Sys } fails { Lost } {
+    let open = true
+    while open { try { more(mut c,wait)? } catch { Lost.Closed => { open = false }, other => { fail other } } }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(c.buf.view_range(c.at,c.buf.len()))
+    c.at = c.buf.len()
+    out
+}
+
+/// A deadline is not evidence of a disconnect.
+pub enum Ending { Closed { said: str }, Reset, Open }
+
+pub fn ending(mut c: Client, wait: i32) -> Ending needs { std.os.Libc, Sys } fails { Lost } {
+    try { .Closed { said: show(rest(mut c, wait)?.view_of()) } } catch {
+        Lost.Reset => .Reset,
+        Lost.Slow => .Open,
+        other => { fail other }
+    }
+}
+
+/// Require the peer to close without a reply. A reset is also a disconnect.
+pub fn quiet_end(mut c: Client, wait: i32) -> bool needs { std.os.Libc, Sys } fails { Lost } {
+    match ending(mut c, wait)? {
+        .Closed { said } => said == "",
+        .Reset => true,
+        .Open => false,
+    }
+}
+
+/// Look up a whole field name. Some counters appear only after their first event.
+pub fn figure(info: str, name: str) -> Option<str> {
+    let prefix = "${name}:"
+    for line in std.text.split(info, "\r\n") {
+        if std.text.starts_with(line, prefix) { return .Some(line[prefix.len()..].clone()) }
+    }
+    .None
+}
+
+/// Comparisons require both servers to supply the field.
+pub fn required(info: str, name: str) -> str fails { Lost } {
+    figure(info, name) ?? { fail Lost.NoServer { why: "missing INFO field ${name}" } }
+}
+
+pub fn told(mut c: Client, name: str) -> str needs { std.os.Libc, Sys } fails { Lost } {
+    required(ask(mut c, "INFO")?, name)?
+}
+
+pub fn number_in(info: str, name: str) -> u64 fails { Lost } {
+    std.text.parse_u64(required(info, name)?) ?? { fail Lost.Garbled }
+}
+
+/// Read counters from all INFO sections, including those omitted by default.
+pub fn counter(mut c: Client, name: str) -> u64 needs { std.os.Libc, Sys } fails { Lost } {
+    number_in(ask(mut c, "INFO everything")?, name)?
+}
+
+pub fn used_memory(mut c: Client) -> u64 needs { std.os.Libc, Sys } fails { Lost } {
+    number_in(ask(mut c, "INFO memory")?, "used_memory")?
+}
+
+/// A successful wait must observe the requested field and value on the same reply.
+pub fn await_field(mut c: Client, command: str, name: str, wanted: str, attempts: u64, delay: i64)
+    needs { std.os.Libc, Sys, std.sys.Clock, std.test.Asserts } fails { Lost } {
+        let got = ""
+        for _ in 0..attempts {
+            got = required(ask(mut c, command)?, name)?
+            if got == wanted { return }
+            std.sys.Clock.sleep(std.time.millis(delay))
+        }
+        same(name, got, wanted)
+    }
+
+/// Asks until the reply contains `wanted`, and fails with the last reply after fifteen seconds.
+pub fn until(mut c: Client, command: str, wanted: str)
+    needs { std.os.Libc, Sys, std.sys.Clock, std.test.Asserts } fails { Lost } {
+        let got = ""
+        for _ in 0..1500 {
+            got = ask(mut c, command)?
+            if std.text.contains(got, wanted) { return }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert "${command}: ${got}" == "${command}: ${wanted}"
+    }
+
+test "INFO distinguishes zero from absent, malformed and similarly named counters" {
+    let reply = "a_count:8\r\ncount:0\r\nbad:text\r\n"
+    assert number_in(reply, "count")? == 0
+    assert figure(reply, "a") is .None
+    for name in ["missing", "bad"] {
+        assert try { let _ = number_in(reply, name)?; false } catch { _ => true }
+    }
+}
+
+test "an idle connection is open until its peer closes" {
+    provide { std.os.Libc, Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64| -> () {
+            let c = connect(port)?
+            defer close(c)
+            expect(mut c, [("PING", "+PONG\r\n")])?
+            assert ending(mut c, 30)? is .Open
+            expect(mut c, [("QUIT", "+OK\r\n")])?
+            assert quiet_end(mut c, 2000)?
+        })?
+    }
+}
+
+// ---- Commands ----
+
+fn hex(b: u8) -> u8 { if b >= 'a' { b-'a'+10 } else { b-'0' } }
+
+// One command as Redis clients send it, from words written as in a shell: SET k 'two words' '' '\xff'.
+pub fn frame(command: str) -> std.bytes.Bytes {
+    let s: [u8] = command
+    let words = 0u64
+    let body = std.bytes.Bytes.new()
+    let word = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len {
+        if s[i] == ' ' { i += 1; continue }
+        word.clear()
+        let quoted = false
+        while i < s.len && (quoted || s[i] != ' ') {
+            if s[i] == '\'' { quoted = !quoted; i += 1 }
+            else if s[i] == '\\' { word.push_bytes([hex(s[i+2])*16+hex(s[i+3])]); i += 4 }
+            else { word.push_bytes(s[i..i+1]); i += 1 }
+        }
+        body.push_str("$$${word.len()}\r\n")
+        body.push_bytes(word)
+        body.push_str("\r\n")
+        words += 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("*${words}\r\n")
+    out.push_bytes(body)
+    out
+}
+
+// Several commands, to be sent together.
+pub fn frames(commands: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for c in commands { out.push_bytes(frame(c).view_of()) }
+    out
+}
+
+// One command from words that may hold any bytes.
+pub fn words(parts: std.Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("*${parts.len()}\r\n")
+    for p in parts { out.push_str("$$${p.len()}\r\n"); out.push_bytes(p.view_of()); out.push_str("\r\n") }
+    out
+}
+// A word for `words`.
+pub fn text(s: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(s); b }
+
+// Bytes as text that can be compared and printed: a byte outside ASCII becomes \xff.
+pub fn show(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.len {
+        if b[i] < 128 { out.push_byte(b[i]) }
+        else { out.push_str("\\x"); out.push_byte(std.text.byte(digits,(b[i]/16).to_u64())); out.push_byte(std.text.byte(digits,(b[i]%16).to_u64())) }
+    }
+    out.into_str_lossy()
+}
+
+pub fn ask(mut c: Client, command: str) -> str needs { std.os.Libc, Sys } fails { Lost } {
+    send(c,frame(command))?
+    let r = read(mut c)?
+    show(r.view_of())
+}
+
+pub fn short(s: str) -> str { if s.len > 200 { "${s[0..200]}..." } else { s.clone() } }
+
+// Fails at the first byte where two texts part, and shows both from there.
+pub fn same(what: str, got: str, wanted: str) needs { std.test.Asserts } {
+    if got == wanted { return }
+    let at = 0u64
+    while at < got.len && at < wanted.len && std.text.byte(got,at) == std.text.byte(wanted,at) { at += 1 }
+    let left = got[at..got.len].clone()
+    let right = wanted[at..wanted.len].clone()
+    assert "${what} -> byte ${at}: ${short(left)}" == "${what} -> byte ${at}: ${short(right)}"
+}
+
+// Each command in turn, with the start of the reply it must get. A reply given in full must match in full.
+pub fn expect(mut c: Client, table: [(str,str)]) needs { std.os.Libc, Sys, std.test.Asserts } fails { Lost } {
+    for (command,wanted) in table {
+        let got = ask(mut c,command)?
+        if !std.text.starts_with(got,wanted) { same(short(command),got,wanted) }
+    }
+}
+
+// Everything a new connection gets back for these bytes, up to the moment the server closes it.
+pub fn talk(port: u64, data: [u8]) -> str needs { std.os.Libc, Sys } fails { Lost } {
+    let c = connect(port)?
+    defer close(c)
+    send(c,data)?
+    let got = rest(mut c,5000)?
+    show(got.view_of())
+}
+
+// The whole answer to these bytes on a new connection, which the server must then close.
+pub fn ends(port: u64, data: [u8], wanted: str) needs { std.os.Libc, Sys, std.test.Asserts } fails { Lost } {
+    let got = try { talk(port,data)? } catch { Lost.Slow => "(still open)", Lost.Reset => "(reset)", other => { fail other } }
+    same(short(show(data)),got,wanted)
+}
+
+// Starts bcache, runs the body with its port, and stops it.
+pub fn served(body: |u64| -> () fails E) needs { std.os.Libc, Sys, std.sys.Process, std.sys.Clock } fails { Lost, E } {
+    served_with("",body)?
+}
+
+// The same, with settings such as "BC_MEMORY=1mb".
+pub fn served_with(settings: str, body: |u64| -> () fails E) needs { std.os.Libc, Sys, std.sys.Process, std.sys.Clock } fails { Lost, E } {
+    served_on(.Client,settings,body)?
+}
+
+/// The same, on ports set aside for a node of a cluster when `ports` says so.
+pub fn served_on(ports: Ports, settings: str, body: |u64| -> () fails E) needs { std.os.Libc, Sys, std.sys.Process, std.sys.Clock } fails { Lost, E } {
+    let s = launch_on(ports,"${settings} ${bcache.client.BCACHE}")?
+    defer stop(move s)
+    if std.text.contains(settings,"BC_SAVE=") || std.text.contains(settings,"BC_SNAPSHOT=") || std.text.contains(settings,"BC_APPENDONLY=") { loaded(s.port)? } else { ready(s.port)? }
+    body(s.port)?
+}
+
+// What a shell command prints.
+pub fn run(line: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd,"-c")
+    std.sys.arg(mut cmd,line)
+    let text = std.bytes.Bytes.new()
+    try { text.push_bytes(std.sys.run_bytes(cmd,100000000)?.stdout) } catch { _ => () }
+    text.into_str_lossy()
+}
+
+// The reply that carries this text.
+pub fn bulk(s: str) -> str { "$$${s.len}\r\n${s}\r\n" }
+
+test "cluster launch reserves both ports until the server stops" {
+    provide { std.os.Libc, Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for kind in ["r","b"] {
+            let s=bcache.cluster.begin_as(kind,bcache.save.folder(),0)?
+            defer stop(move s)
+            ready(s.port)?
+            assert bcache.cluster.one(s.port,"PING")? == "+PONG\r\n"
+            for p in [s.port,s.port+10000] {
+                let second=hold(std.os.SOCK_DGRAM,p)
+                if second is .Some(fd) { Sys.close(fd) }
+                assert second is .None
+            }
+        }
+    }
+}
+
+test "an occupied bus rejects a pair and releases the client port" {
+    provide { std.os.Libc, Sys, std.sys.Clock.Live } {
+        let Claim { port, fd, bus }=claim(.Cluster)?
+        let .Some(bus_fd)=bus else { fail Lost.Closed }
+        Sys.close(fd)
+        assert candidate(port,.Cluster) is .None
+        Sys.close(bus_fd)
+        let .Some(listener)=hold(std.os.SOCK_STREAM,port+10000) else { fail Lost.Closed }
+        assert candidate(port,.Cluster) is .None
+        Sys.close(listener)
+        let .Some(c)=candidate(port,.Cluster) else { fail Lost.Closed }
+        assert c.bus is .Some(_)
+        release(c)
+    }
+}

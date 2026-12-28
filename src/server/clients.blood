@@ -1,0 +1,766 @@
+namespace bcache
+
+// CLIENT inspects and manages connections.
+
+// ---- CLIENT
+
+priv const PINGED: u64 = 99999 // stands for PING, which most often runs without being looked up
+
+/// The connections that CLIENT LIST or KILL names. A filter that is absent lets every connection through.
+priv struct ClientFilter {
+    priv kind: Option<u64>,
+    priv ids: Option<std.Vec<u64>>,
+    priv addr: Option<std.Vec<u8>>,
+    priv laddr: Option<std.Vec<u8>>,
+    priv spare: bool, // the one that asks
+    priv user: Option<u64>,
+    priv age: u64, // only those connected this long, in seconds
+}
+
+priv fn every_client() -> ClientFilter {
+    ClientFilter { kind: .None, ids: .None, addr: .None, laddr: .None, spare: false, user: .None, age: 0 }
+}
+
+/// What a command leaves to the event loop, because only the loop can see the connections, the files or the processes.
+/// view: protocol and database, for INFO or LIST inside EXEC.
+priv enum Asked {
+    Info { view: Option<(u64,u64)> },
+    List { view: Option<(u64,u64)>, filter: ClientFilter },
+    Kill { filter: ClientFilter, short: bool }, // short: the form that names one address
+    Load,
+    Keep,
+    Links,
+    Rewrite,
+    Update { note: bcache.net.Note, value: std.Vec<u8> },
+    Track { words: std.Vec<std.Vec<u8>> },
+    Learn { words: std.Vec<std.Vec<u8>> },
+    Backup { word: std.Vec<u8>, whole: bool },
+    Files { words: std.Vec<std.Vec<u8>>, whole: bool, credentials: std.Vec<(str, std.Vec<u8>)> },
+    Sealed { words: std.Vec<std.Vec<u8>>, files_follow: bool, credentials: std.Vec<(str, std.Vec<u8>)> },
+    Chore { what: Chore },
+}
+
+/// One thing asked. The loop writes the answer into the replies at `at`; without it, no reply waits.
+priv struct Query {
+    priv what: Asked,
+    priv at: Option<u64>,
+    priv mute: bool,
+    priv part: u64, // of how many commands the transaction has in which it was asked
+}
+
+priv fn new_query(move what: Asked, at: Option<u64>) -> Query {
+    Query { what, at, mute: false, part: 0 }
+}
+
+priv const PLAIN: u64 = 0
+priv const LEADER: u64 = 1
+priv const FOLLOWER: u64 = 2
+priv const LISTENER: u64 = 3
+
+/// Read the type filter used by CLIENT LIST and CLIENT KILL.
+priv fn sort_of_client(d: [u8], mut out: std.bytes.Bytes) -> Option<u64> {
+    if eq(d, "normal") { return .Some(PLAIN) }
+    if eq(d, "master") { return .Some(LEADER) }
+    if eq(d, "replica") || eq(d, "slave") { return .Some(FOLLOWER) }
+    if eq(d, "pubsub") { return .Some(LISTENER) }
+    out.push_str("-ERR Unknown client type '")
+    quote(mut out, d, NONE)
+    out.push_str("'\r\n")
+    .None
+}
+
+@derive(Eq, Copy)
+priv enum ClientWord { Help, SetName, GetName, Id, Unblock, SetInfo, NoEvict, NoTouch, Reply, Pause, Unpause, Caching, GetRedir, TrackingInfo, Tracking, Info, List, Kill }
+
+/// The subcommands of CLIENT. RULES says how many words each of them takes.
+priv const CLIENT_WORDS: [(str, ClientWord); 18] = [
+    ("help", .Help), ("setname", .SetName), ("getname", .GetName), ("id", .Id), ("unblock", .Unblock), ("setinfo", .SetInfo),
+    ("no-evict", .NoEvict), ("no-touch", .NoTouch), ("reply", .Reply), ("pause", .Pause), ("unpause", .Unpause),
+    ("caching", .Caching), ("getredir", .GetRedir), ("trackinginfo", .TrackingInfo), ("tracking", .Tracking), ("info", .Info),
+    ("list", .List), ("kill", .Kill),
+]
+
+priv fn client_word(d: [u8]) -> Option<ClientWord> {
+    for (name, word) in CLIENT_WORDS {
+        if eq(d, name) { return .Some(word) }
+    }
+    .None
+}
+
+/// Handle a CLIENT request, queuing work that needs the connection table.
+priv fn client(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let found = client_word(arg(d, a, 1))
+    if handler_arity(s, "client", d, a, n, "", mut out) {
+        if found.is_none() { unsaid(mut s) }
+        return
+    }
+    let .Some(word) = found else {
+        unknown_subcommand(mut out, arg(d, a, 1), false, called(d, a))
+        unsaid(mut s)
+        return
+    }
+    // RULES leaves PAUSE and UNBLOCK open-ended, and both refuse a fifth word with a text of their own.
+    if (word == .Pause || word == .Unblock) && n > 4 {
+        unknown_subcommand(mut out, arg(d, a, 1), true, called(d, a))
+        return
+    }
+    match word {
+        .Help => say_help(mut out, called(d, a), CLIENT_HELP),
+        .SetName => {
+            if !printable(arg(d, a, 2)) {
+                out.push_str(BAD_NAME)
+                return
+            }
+            rename_client(mut s, arg(d, a, 2))
+            out.push_str("+OK\r\n")
+        }
+        .GetName => { if s.client.name.len() == 0 { nil(mut out, s.client.proto) } else { bulk(mut out, s.client.name) } }
+        .Id => count(mut out, s.client.id),
+        .Unblock => unblock_client(d, a, n, mut s, mut out),
+        .SetInfo => client_library(d, a, mut s, mut out),
+        .NoEvict => client_flag(false, arg(d, a, 2), mut s, mut out),
+        .NoTouch => client_flag(true, arg(d, a, 2), mut s, mut out),
+        .Reply => client_reply(arg(d, a, 2), mut s, mut out),
+        .Pause => pause_clients(d, a, n, mut s, mut out, now),
+        .Unpause => {
+            s.z.pause = .None
+            hush(mut s)
+            out.push_str("+OK\r\n")
+        }
+        .Caching => caching(arg(d, a, 2), mut s, mut out),
+        .GetRedir => {
+            let at = tracker_at(s, s.client.id)
+            if at == NONE { out.push_str(":-1\r\n") } else { count(mut out, s.t.on[at].to) }
+        }
+        .TrackingInfo => tracking_info(s, mut out),
+        .Tracking => client_tracking(d, a, n, mut s, mut out),
+        .Info => {
+            let q = new_query(.Info { view: exec_view(s) }, .Some(out.len()))
+            s.asks.push(move q)
+        }
+        .List => list_clients(d, a, n, mut s, mut out),
+        .Kill => kill_clients(d, a, n, mut s, mut out),
+    }
+}
+
+/// CLIENT REPLY ON, OFF or SKIP. Only ON is answered.
+priv fn client_reply(mode: [u8], mut s: State, mut out: std.bytes.Bytes) {
+    if eq(mode, "on") {
+        s.client.quiet = 0
+        out.push_str("+OK\r\n")
+    } else if eq(mode, "off") {
+        s.client.quiet = QUIET
+    } else if eq(mode, "skip") {
+        if s.client.quiet != QUIET { s.client.quiet = QUIET_NEXT }
+    } else {
+        out.push_str(SYNTAX)
+    }
+}
+
+/// The protocol and database that INFO or LIST show for their own client inside EXEC: the reply may wait for the
+/// connection table beyond a later SELECT or HELLO.
+priv fn exec_view(s: State) -> Option<(u64,u64)> {
+    if s.tx.whole { .Some((s.client.proto, s.client.db)) } else { .None }
+}
+
+/// Once EXEC has deferred a query, keep later changes in the same order.
+/// Store each new value once, even if many subsequent commands inspect it.
+priv fn client_note(mut s: State, note: bcache.net.Note, value: [u8]) {
+    if s.tx.whole && s.asks.len() > 0 {
+        s.asks.push(new_query(.Update { note, value: owned(value) }, .None))
+    } else {
+        s.client.notes.push((note, owned(value)))
+    }
+}
+
+/// Validate the reason and client ID before releasing a blocked command.
+priv fn unblock_client(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let failed = n == 4 && eq(arg(d, a, 3), "error")
+    if n == 4 && !failed && !eq(arg(d, a, 3), "timeout") {
+        out.push_str("-ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR\r\n")
+        return
+    }
+    let .Some(id) = int(arg(d, a, 2)) else {
+        out.push_str(NOT_INT)
+        return
+    }
+    count(mut out, if unblock(mut s, id, failed) { 1 } else { 0 })
+}
+
+/// Record a printable library name or version on the connection.
+priv fn client_library(d: [u8], a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes) {
+    let field = arg(d, a, 2)
+    if !eq(field, "lib-name") && !eq(field, "lib-ver") {
+        out.push_str("-ERR Unrecognized option '")
+        quote(mut out, field, NONE)
+        out.push_str("'\r\n")
+    } else if printable(arg(d, a, 3)) {
+        client_note(mut s, if eq(field, "lib-name") { .Library } else { .Version }, arg(d, a, 3))
+        out.push_str("+OK\r\n")
+    } else {
+        out.push_str("-ERR ")
+        quote(mut out, field, NONE)
+        out.push_str(" cannot contain spaces, newlines or special characters.\r\n")
+    }
+}
+
+/// Transactions resolve redirects immediately. Otherwise the event loop checks the destination.
+priv fn client_tracking(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let w = track_words(d, a, n)
+    if s.tx.whole || !redirects(d, a, n) {
+        let known = s.t.known.clone()
+        track(w, known, mut s, mut out)
+        return
+    }
+    // Whether the other client is there, only the event loop knows.
+    s.asks.push(new_query(.Track { words: move w }, .Some(out.len())))
+}
+
+/// Record the flag on the connection. NO-TOUCH also affects the rest of this batch.
+priv fn client_flag(no_touch: bool, value: [u8], mut s: State, mut out: std.bytes.Bytes) {
+    let on = eq(value, "on")
+    if !on && !eq(value, "off") {
+        out.push_str(SYNTAX)
+        return
+    }
+    let note = if no_touch {
+        s.k.still = on
+        bcache.net.Note.Still
+    } else {
+        bcache.net.Note.Kept
+    }
+    client_note(mut s, note, if on { "1" } else { "" })
+    out.push_str("+OK\r\n")
+}
+
+/// Check the requested type or IDs before asking the event loop for the matching connections.
+priv fn list_clients(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let filter = every_client()
+    if n == 4 && eq(arg(d, a, 2), "type") {
+        let .Some(kind) = sort_of_client(arg(d, a, 3), mut out) else { return }
+        filter.kind = .Some(kind)
+    }
+    else if n > 3 && eq(arg(d, a, 2), "id") {
+        let ids = std.Vec.new<u64>()
+        for i in 3..n {
+            let .Some(id) = int(arg(d, a, i)) else {
+                out.push_str("-ERR Invalid client ID\r\n")
+                return
+            }
+            if id > 0 { ids.push(id.to_u64()) }
+        }
+        filter.ids = .Some(move ids)
+    }
+    else if n != 2 {
+        out.push_str(SYNTAX)
+        return
+    }
+    s.asks.push(new_query(.List { view: exec_view(s), filter: move filter }, .Some(out.len())))
+}
+// CLIENT REPLY: what happens to replies. None from now on; none to the next command; none to this one.
+priv const QUIET: u64 = 1
+priv const QUIET_NEXT: u64 = 2
+priv const QUIET_ONCE: u64 = 3
+
+/// After a command: drops its reply when its client wants none, but for what is no reply. mark: where that starts.
+priv fn silence(mut s: State, mut out: std.bytes.Bytes, mark: u64) {
+    let q = s.client.quiet
+    if q == QUIET_NEXT {
+        s.client.quiet = QUIET_ONCE
+        return
+    }
+    if out.len() > mark {
+        // Subscription acknowledgements are arrays or pushes. Errors and +QUEUED are ordinary replies.
+        let first = out.view_of()[mark]
+        let name = if s.client.last == 0 || s.client.last == PINGED { "" } else { command_name(s.commands.specs[s.client.last - 1]) }
+        if (first != '*' && first != '>') || !std.text.ends_with(name, "subscribe") { out.truncate(mark) }
+    }
+    // EXEC may have queued work after its array header. Suppress only the reply.
+    for ask in mut s.asks {
+        ask.mute = true
+        if ask.at.is_some() { ask.at = .Some(mark) }
+    }
+    // While its command waits, the connection remembers it.
+    if q == QUIET_ONCE && s.b.parked == 0 { s.client.quiet = 0 }
+}
+priv const CLIENT_HELP: [str; 58] = [
+    " <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "CACHING (YES|NO)",
+    "    Enable/disable tracking of the keys for next command in OPTIN/OPTOUT modes.",
+    "GETREDIR",
+    "    Return the client ID we are redirecting to when tracking is enabled.",
+    "GETNAME",
+    "    Return the name of the current connection.",
+    "ID",
+    "    Return the ID of the current connection.",
+    "INFO",
+    "    Return information about the current client connection.",
+    "KILL <ip:port>",
+    "    Kill connection made from <ip:port>.",
+    "KILL <option> <value> [<option> <value> [...]]",
+    "    Kill connections. Options are:",
+    "    * ADDR (<ip:port>|<unixsocket>:0)",
+    "      Kill connections made from the specified address",
+    "    * LADDR (<ip:port>|<unixsocket>:0)",
+    "      Kill connections made to specified local address",
+    "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+    "      Kill connections by type.",
+    "    * USER <username>",
+    "      Kill connections authenticated by <username>.",
+    "    * SKIPME (YES|NO)",
+    "      Skip killing current connection (default: yes).",
+    "    * ID <client-id>",
+    "      Kill connections by client id.",
+    "    * MAXAGE <maxage>",
+    "      Kill connections older than the specified age.",
+    "LIST [options ...]",
+    "    Return information about client connections. Options:",
+    "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+    "      Return clients of specified type.",
+    "UNPAUSE",
+    "    Stop the current client pause, resuming traffic.",
+    "PAUSE <timeout> [WRITE|ALL]",
+    "    Suspend all, or just write, clients for <timeout> milliseconds.",
+    "REPLY (ON|OFF|SKIP)",
+    "    Control the replies sent to the current connection.",
+    "SETNAME <name>",
+    "    Assign the name <name> to the current connection.",
+    "SETINFO <option> <value>",
+    "    Set client meta attr. Options are:",
+    "    * LIB-NAME: the client lib name.",
+    "    * LIB-VER: the client lib version.",
+    "UNBLOCK <clientid> [TIMEOUT|ERROR]",
+    "    Unblock the specified blocked client.",
+    "TRACKING (ON|OFF) [REDIRECT <id>] [BCAST] [PREFIX <prefix> [...]]",
+    "         [OPTIN] [OPTOUT] [NOLOOP]",
+    "    Control server assisted client side caching.",
+    "TRACKINGINFO",
+    "    Report tracking status for the current connection.",
+    "NO-EVICT (ON|OFF)",
+    "    Protect current client connection from eviction.",
+    "NO-TOUCH (ON|OFF)",
+    "    Will not touch LRU/LFU stats when this mode is on.",
+    "HELP",
+    "    Print this help.",
+]
+
+/// Collect filters for the connections to close.
+priv fn kill_clients(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    let filter = every_client()
+    if n == 3 {
+        filter.addr = .Some(owned(arg(d, a, 2)))
+        s.asks.push(new_query(.Kill { filter: move filter, short: true }, .Some(out.len())))
+        return
+    }
+    filter.spare = true
+    let i: u64 = 2
+    while i < n {
+        let o = arg(d, a, i)
+        if i + 1 >= n {
+            out.push_str(SYNTAX)
+            return
+        }
+        let v = arg(d, a, i + 1)
+        if eq(o, "id") {
+            let id: i64 = int(v) ?? 0
+            if id < 1 {
+                out.push_str("-ERR client-id should be greater than 0\r\n")
+                return
+            }
+            let ids = std.Vec.new<u64>()
+            ids.push(id.to_u64())
+            filter.ids = .Some(move ids)
+        } else if eq(o, "maxage") {
+            let .Some(t) = int(v) else {
+                out.push_str("-ERR maxage is not an integer or out of range\r\n")
+                return
+            }
+            if t < 1 {
+                out.push_str("-ERR maxage should be greater than 0\r\n")
+                return
+            }
+            filter.age = t.to_u64()
+        }
+        else if eq(o, "type") {
+            let .Some(kind) = sort_of_client(v, mut out) else { return }
+            filter.kind = .Some(kind)
+        }
+        else if eq(o, "addr") { filter.addr = .Some(owned(v)) }
+        else if eq(o, "laddr") { filter.laddr = .Some(owned(v)) }
+        else if eq(o, "user") {
+            let at = user_named(s.who, v)
+            if at == NONE {
+                out.push_str("-ERR No such user '")
+                quote(mut out, v, NONE)
+                out.push_str("'\r\n")
+                return
+            }
+            filter.user = .Some(s.who.users[at].id)
+        }
+        else if eq(o, "skipme") { if eq(v, "yes") { filter.spare = true } else if eq(v, "no") { filter.spare = false } else {
+            out.push_str(SYNTAX)
+            return
+        } }
+        else {
+            out.push_str(SYNTAX)
+            return
+        }
+        i += 2
+    }
+    s.asks.push(new_query(.Kill { filter: move filter, short: false }, .Some(out.len())))
+}
+
+/// The kind of a client, or NONE for connections between servers of a cluster.
+priv fn kind_of_client(s: State, c: bcache.net.Seen) -> u64 {
+    if c.link { return LEADER }
+    if leads_to(s, c.id) { return FOLLOWER }
+    if c.inner { return NONE }
+    if pub_count(s, c.id) > 0 { LISTENER } else { PLAIN }
+}
+
+/// Look up the username attached to a connection.
+priv fn who_is(s: State, id: u64) -> str {
+    let at = user_at(s.who, if id == 0 { DEFAULT_USER } else { id })
+    if at == NONE { "(unpriv)" } else { std.text.from_utf8_lossy(s.who.users[at].name.view_of()) }
+}
+
+/// The letters of the `flags` field. `turn` and `tracks` are places in the sessions and in the trackers, or NONE.
+priv fn client_flags(s: State, c: bcache.net.Seen, turn: u64, tracks: u64, in_exec: bool, dirty: bool) -> str {
+    let kind = kind_of_client(s, c)
+    let at = pub_slot(s, c.id)
+    let flags = ""
+    if kind == FOLLOWER { flags.push("S") }
+    if kind == LEADER { flags.push("M") }
+    if at != NONE && s.p.clients[at].names[PUB_MONITOR].len() > 0 { flags.push("O") }
+    if kind == LISTENER { flags.push("P") }
+    if (turn != NONE && s.tx.sessions[turn].queueing) || in_exec { flags.push("x") }
+    if c.parked != 0 || c.withheld { flags.push("b") }
+    if tracks != NONE {
+        flags.push("t")
+        if s.t.on[tracks].broken { flags.push("R") }
+        if s.t.on[tracks].following == .Prefixes { flags.push("B") }
+    }
+    if dirty { flags.push("d") }
+    if c.closing { flags.push("c") }
+    if c.local { flags.push("U") }
+    if c.reader { flags.push("r") }
+    if c.kept { flags.push("e") }
+    if c.still { flags.push("T") }
+    if flags == "" { flags.push("N") }
+    flags
+}
+
+/// The `multi` field: how many commands the transaction holds, or -1 outside one. `part` counts them inside EXEC.
+priv fn multi_text(s: State, turn: u64, part: u64) -> str {
+    if part > 0 { return "${part}" }
+    if turn != NONE && s.tx.sessions[turn].queueing { "${s.tx.sessions[turn].counts.len()}" } else { "-1" }
+}
+
+/// One field of a line, written where it belongs: a text made of all of them would grow, and then be copied.
+priv fn text_field(mut out: std.bytes.Bytes, label: str, value: str) { out.push_str(label); out.push_str(value) }
+priv fn count_field(mut out: std.bytes.Bytes, label: str, value: u64) { out.push_str(label); out.push_u64(value) }
+
+/// Format a connection for CLIENT INFO or CLIENT LIST. asker: given when the connection is the one that asks, with
+/// the name of its command and how far into its transaction it has come.
+priv fn client_line(s: State, c: bcache.net.Seen, asker: Option<(str, u64)>, mut out: std.bytes.Bytes, now: u64) {
+    let at = pub_slot(s, c.id)
+    let subs = [0u64, 0, 0]
+    if at != NONE { for i in 0..3 { subs[i] = s.p.clients[at].names[i].len() } }
+    let turn = NONE
+    for i in 0..s.tx.sessions.len() { if s.tx.sessions[i].id == c.id { turn = i } }
+    let tracks = tracker_at(s, c.id)
+    let inside: u64 = if asker is .Some(own) { own.1 } else { 0 }
+    let dirty = turn != NONE && moved_on(s, turn)
+    let flags = client_flags(s, c, turn, tracks, inside > 0, dirty)
+    let multi = multi_text(s, turn, inside)
+    let kept: u64 = if turn == NONE { 0 } else { s.tx.sessions[turn].words.len() }
+    let watch = if turn == NONE || dirty { 0 } else { s.tx.sessions[turn].watches.len() }
+    let name = if c.last == 0 { "NULL" } else if c.last == PINGED { "ping" } else { command_name(s.commands.specs[c.last - 1]) }
+    if asker is .Some(own) { name = own.0.clone() }
+    if inside > 0 { name = "exec" }
+    let redir = if tracks == NONE { "-1" } else { "${s.t.on[tracks].to}" }
+    count_field(mut out, "id=", c.id)
+    text_field(mut out, " addr=", c.addr)
+    text_field(mut out, " laddr=", c.laddr)
+    count_field(mut out, " fd=", c.fd.to_u64())
+    text_field(mut out, " name=", std.text.from_utf8_lossy(c.name.view_of()))
+    count_field(mut out, " age=", (now - c.born) / 1000)
+    count_field(mut out, " idle=", (now - c.used) / 1000)
+    text_field(mut out, " flags=", flags)
+    count_field(mut out, " db=", c.db)
+    count_field(mut out, " sub=", subs[0])
+    count_field(mut out, " psub=", subs[1])
+    count_field(mut out, " ssub=", subs[2])
+    text_field(mut out, " multi=", multi)
+    count_field(mut out, " watch=", watch)
+    count_field(mut out, " qbuf=", c.held)
+    count_field(mut out, " qbuf-free=", c.spare)
+    count_field(mut out, " argv-mem=0 multi-mem=", kept)
+    count_field(mut out, " rbs=", c.room)
+    count_field(mut out, " rbp=", c.room)
+    text_field(mut out, " obl=0 oll=", if c.owed > 0 { "1" } else { "0" })
+    count_field(mut out, " omem=", c.owed)
+    count_field(mut out, " omem-shared=0 omem-unshared=", c.owed)
+    count_field(mut out, " tot-mem=", c.weight + load_beside(s, c.id, c.parked))
+    text_field(mut out, " events=", if c.owed > 0 { "rw" } else { "r" })
+    text_field(mut out, " cmd=", name)
+    text_field(mut out, " user=", who_is(s, c.user))
+    text_field(mut out, " redir=", redir)
+    count_field(mut out, " resp=", c.proto)
+    text_field(mut out, " lib-name=", std.text.from_utf8_lossy(c.library.view_of()))
+    text_field(mut out, " lib-ver=", std.text.from_utf8_lossy(c.version.view_of()))
+    count_field(mut out, " io-thread=0 tot-net-in=", c.got)
+    count_field(mut out, " tot-net-out=", c.sent)
+    count_field(mut out, " tot-cmds=", c.runs)
+    count_field(mut out, " read-events=", c.reads)
+    count_field(mut out, " avg-pipeline-len-sum=", c.piped)
+    count_field(mut out, " avg-pipeline-len-cnt=", c.batches)
+    out.push_str("\n")
+}
+
+/// Whether a key that a session watches has changed.
+priv fn moved_on(s: State, at: u64) -> bool {
+    for w in s.tx.sessions[at].watches {
+        if w.db == s.k.db { if stamp(s.k, w.key) != w.edits || changes_to(s.k, w.key) != w.changes { return true } }
+        else if stamp_at(s.k, s.k.others[w.db].cache, w.key) != w.edits || changes_at(s.k.others[w.db].watched, w.key) != w.changes { return true }
+    }
+    false
+}
+
+/// Answers what the last commands asked about the connections. True when the one that asked must go too.
+priv fn answer_asks(mut s: State, mut net: bcache.net.Net, mut out: std.bytes.Bytes, now: u64) -> bool needs { std.sys.Fs, Lua, Outside, Begin, std.sys.Dns, bcache.net.Mac, std.os.Libc, Disk, Drive, Twin, std.sys.Env, std.sys.ProcSys } {
+    let asks = std.mem.replace(mut s.asks, std.Vec.new<Query>())
+    let grown: u64 = 0
+    let leaves = false
+    let refused = false
+    for q in asks {
+        // Apply metadata in command order without inserting another reply.
+        match q.what {
+            .Update { note, value } => {
+                bcache.net.note_for(mut net, s.b.place, s.client.id, note, value)
+                continue
+            }
+            _ => {}
+        }
+        let .Some(asked_at) = q.at else {
+            // A script went on without waiting for it.
+            if q.what is .Chore { what } {
+                let said = std.bytes.Bytes.new()
+                do_chore(what, mut s, mut net, mut said, now)
+            }
+            continue
+        }
+        // A reply too long took it along.
+        let at = asked_at + grown
+        if at > out.len() { continue }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(out.view_range(at, out.len()))
+        out.truncate(at)
+        match answer(q, mut s, mut net, mut out, mut refused, now) {
+            .Stays => {}
+            .Leaves => { leaves = true }
+            .Moved => { return true }
+        }
+        if q.mute { out.truncate(at) }
+        grown = out.len() - asked_at
+        out.push_bytes(rest.view_of())
+    }
+    leaves
+}
+
+/// What becomes of the client that asked. A debugger takes its connection away at once.
+priv enum Asker { Stays, Leaves, Moved }
+
+/// refused: whether settings that come before the files were turned down, which leaves the files as they are.
+priv fn answer(q: Query, mut s: State, mut net: bcache.net.Net, mut out: std.bytes.Bytes, mut refused: bool, now: u64) -> Asker needs { std.sys.Fs, Lua, Outside, Begin, std.sys.Dns, bcache.net.Mac, std.os.Libc, Disk, Drive, Twin, std.sys.Env, std.sys.ProcSys } {
+    match q.what {
+        .Info { view } => answer_info(view, q.part, s, net, mut out, now),
+        .List { view, filter } => answer_client_list(view, filter, q.part, s, net, mut out, now),
+        .Kill { filter, short } => return kill_listed(filter, short, s, mut net, mut out, now),
+        .Load => done_or(mut out, load_users(mut s)),
+        .Keep => done_or(mut out, if keep_users(s) != 0 { UNSAVED_USERS } else { "" }),
+        .Chore { what } => {
+            if what is .Debug { words } { return if debug_session(words, mut s, mut net, mut out, now) { .Moved } else { .Stays } }
+            do_chore(what, mut s, mut net, mut out, now)
+        }
+        .Sealed { words, files_follow, credentials } => {
+            let (why, which) = take_secure(mut s, mut net, words, now)
+            // Only suppress the file operation paired with this CONFIG SET.
+            refused = files_follow && why != ""
+            if why != "" {
+                not_set(mut out, std.bytes.of_str(which), why)
+            } else {
+                sweep_files(mut s)
+                if !files_follow {
+                    apply_credentials(mut s, credentials, now)
+                    hold_to_limits(mut s, now)
+                    out.push_str("+OK\r\n")
+                }
+            }
+        }
+        .Files { words, whole, credentials } => {
+            if refused { refused = false } else { answer_files(words, whole, credentials, mut s, mut net, mut out, now) }
+        }
+        .Backup { word, whole } => answer_backup(word, whole, mut s, mut out, now),
+        .Rewrite => {
+            if rewrite_files(mut s, now) { out.push_str("+Background append only file rewriting started\r\n") } else { say_fault(mut out, CANNOT_REWRITE) }
+        }
+        .Links => show_links(s, net, mut out),
+        .Track { words } => track(words, known_among(words, s, net), mut s, mut out),
+        .Learn { words } => learn_clients(known_among(words, s, net), mut s),
+        .Update { note, value } => {} // see `answer_asks`
+    }
+    .Stays
+}
+
+priv const UNSAVED_USERS: str = "There was an error trying to save the ACLs. Please check the server logs for more information"
+
+/// Reply OK on success or return the error from the deferred operation.
+priv fn done_or(mut out: std.bytes.Bytes, wrong: str) {
+    if wrong == "" { out.push_str("+OK\r\n") } else { say_fault(mut out, wrong) }
+}
+
+/// Turns the append-only files on or off, as CONFIG SET asked.
+priv fn answer_files(words: std.Vec<std.Vec<u8>>, whole: bool, credentials: std.Vec<(str, std.Vec<u8>)>, mut s: State, mut net: bcache.net.Net, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Fs, Lua, Outside, Begin, std.sys.Dns, bcache.net.Mac, std.os.Libc, Disk, Drive, Twin, std.sys.Env, std.sys.ProcSys } {
+    if s.z.filling.on {
+        // They are turned on or off when all is loaded.
+        s.aof.late = true
+    } else if !s.aof.yes {
+        s.backup.owned = false
+        turn_files_off(mut s, now)
+    } else if turn_files_on(mut s, whole, now) {
+        s.backup.owned = false
+    } else {
+        // What else the command set goes back, the last first.
+        s.aof.yes = false
+        let sealed = false
+        let listening = false
+        let i = words.len()
+        while i > 1 {
+            i -= 2
+            let name = setting_name(words[i])
+            if sealed_setting(name) { sealed = true }
+            if name == "port" || name == "bind" { listening = true }
+            restore_setting(mut s, name, words[i + 1], now)
+        }
+        if sealed { seal_anew(mut s, mut net) }
+        else if listening { let _ = listen_anew(mut s, mut net) }
+        out.push_str("-ERR CONFIG SET failed (possibly related to argument 'appendonly') - Unable to turn on AOF. Check server logs.\r\n")
+        return
+    }
+    apply_credentials(mut s, credentials, now)
+    hold_to_limits(mut s, now)
+    out.push_str("+OK\r\n")
+}
+
+/// The clients whose numbers are among the words: number, place and reply format.
+priv fn known_among(words: std.Vec<std.Vec<u8>>, s: State, net: bcache.net.Net) -> std.Vec<(u64, u64, u64)> {
+    let known = std.Vec.new<(u64, u64, u64)>()
+    for i in 1..bcache.net.places(net) {
+        if !bcache.net.is_client(net, i) { continue }
+        let id = bcache.net.id_of(net, i)
+        // Its own reply format may have changed since it was last put away.
+        let proto = if i == bcache.net.place(net) { s.client.proto } else { bcache.net.proto_of(net, i) }
+        for w in words {
+            if int(w) is .Some(v) { if v > 0 && v.to_u64() == id { known.push((id, i, proto)) } }
+        }
+    }
+    known
+}
+
+/// Collect slots only for this LIST. IDs increase as connections are opened, even when slots are reused.
+priv fn client_list_places(filter: ClientFilter, s: State, net: bcache.net.Net) -> std.Vec<(u64,u64)> {
+    let listed = std.Vec.new<(u64,u64)>()
+    if filter.ids is .Some(ids) {
+        if ids.len() == 0 { return listed }
+        let places = std.SecureMap.with_key<u64,u64>(s.k.seed)
+        for i in 1..bcache.net.places(net) {
+            if bcache.net.handle(net, i) >= 0 { let _ = places.put(bcache.net.id_of(net, i), i) }
+        }
+        for id in ids {
+            if places.get_cloned(id) is .Some(i) { listed.push((id, i)) }
+        }
+    } else {
+        for i in 1..bcache.net.places(net) {
+            if bcache.net.handle(net, i) >= 0 { listed.push((bcache.net.id_of(net, i), i)) }
+        }
+        listed.sort_by(|a: (u64,u64), b: (u64,u64)| -> std.Ordering {
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        })
+    }
+    listed
+}
+
+/// Only the requester sees its own transaction's protocol and database. command: the name it shows for itself.
+priv fn inspect_row(command: str, view: Option<(u64,u64)>, part: u64, s: State, mut c: bcache.net.Seen, mut out: std.bytes.Bytes, now: u64) {
+    if c.id != s.client.id { client_line(s, c, .None, mut out, now); return }
+    if view is .Some(seen) {
+        c.proto = seen.0
+        c.db = seen.1
+    }
+    client_line(s, c, .Some((command.clone(), part)), mut out, now)
+}
+
+/// An empty or filtered list also uses the protocol at the time of the query.
+priv fn inspection_protocol(view: Option<(u64,u64)>, s: State) -> u64 {
+    if view is .Some(seen) { seen.0 } else { s.client.proto }
+}
+
+priv fn answer_info(view: Option<(u64,u64)>, part: u64, s: State, net: bcache.net.Net, mut out: std.bytes.Bytes, now: u64) needs { std.os.Libc } {
+    let text = std.bytes.Bytes.new()
+    for i in 1..bcache.net.places(net) {
+        if bcache.net.id_of(net, i) != s.client.id { continue }
+        let .Some(c) = bcache.net.seen(net, i) else { continue }
+        if kind_of_client(s, c) == NONE { continue }
+        inspect_row("client|info", view, part, s, mut c, mut text, now)
+    }
+    verbatim(mut out, inspection_protocol(view, s), text)
+}
+
+/// About what the line of one connection takes.
+priv const LINE_ROOM: u64 = 512
+
+/// Render the matching connections in the requested order.
+priv fn answer_client_list(view: Option<(u64,u64)>, filter: ClientFilter, part: u64, s: State, net: bcache.net.Net, mut out: std.bytes.Bytes, now: u64) needs { std.os.Libc } {
+    let places = client_list_places(filter, s, net)
+    let text = std.bytes.Bytes.with_capacity(LINE_ROOM * places.len())
+    for (_id, i) in places {
+        let .Some(c) = bcache.net.seen(net, i) else { continue }
+        let kind = kind_of_client(s, c)
+        if kind == NONE || other_kind(filter, kind) { continue }
+        inspect_row("client|list", view, part, s, mut c, mut text, now)
+    }
+    verbatim(mut out, inspection_protocol(view, s), text)
+}
+
+priv fn other_kind(filter: ClientFilter, kind: u64) -> bool {
+    if filter.kind is .Some(wanted) { kind != wanted } else { false }
+}
+
+/// Whether a connection of a kind that shows is one that KILL names. me: it is the one that asks.
+priv fn named_by(filter: ClientFilter, c: bcache.net.Seen, kind: u64, me: bool, now: u64) -> bool {
+    if other_kind(filter, kind) { return false }
+    if filter.addr is .Some(addr) { if !same(addr, c.addr) { return false } }
+    if filter.laddr is .Some(local) { if !same(local, c.laddr) { return false } }
+    if me && filter.spare { return false }
+    if filter.user is .Some(user) { if (if c.user == 0 { DEFAULT_USER } else { c.user }) != user { return false } }
+    (now - c.born) / 1000 >= filter.age
+}
+
+/// CLIENT KILL. The one that asks goes only after its reply.
+priv fn kill_listed(filter: ClientFilter, short: bool, s: State, mut net: bcache.net.Net, mut out: std.bytes.Bytes, now: u64) -> Asker needs { std.os.Libc, bcache.net.Mac } {
+    let leaves = false
+    let killed: u64 = 0
+    for i in 1..bcache.net.places(net) {
+        let me = bcache.net.id_of(net, i) == s.client.id
+        if filter.ids is .Some(ids) { if !ids.contains(bcache.net.id_of(net, i)) { continue } }
+        let .Some(c) = bcache.net.seen(net, i) else { continue }
+        let kind = kind_of_client(s, c)
+        if kind == NONE || !named_by(filter, c, kind, me, now) { continue }
+        killed += 1
+        if me { leaves = true } else { bcache.net.dismiss(mut net, i, c.id) }
+    }
+    if !short { count(mut out, killed) }
+    else { out.push_str(if killed == 0 { "-ERR No such client\r\n" } else { "+OK\r\n" }) }
+    if leaves { .Leaves } else { .Stays }
+}

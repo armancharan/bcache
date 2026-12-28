@@ -1,0 +1,663 @@
+namespace bcache;
+
+// Vector sets: elements, each with a vector, that are found by how near their vectors point to another. The vectors lie side
+// by side in pages. A graph in layers leads to near ones: every element is in the lowest layer, and each layer above has a
+// fraction of the one below. A search walks from the highest layer down, always towards the vector it looks for.
+//
+// All links go both ways, and each layer hangs together: a link is only taken away when a path through the new element takes
+// its place, and the neighbours of an element that leaves are joined to each other. So no element gets lost.
+
+/// How a set keeps each number: in four bytes, in one byte, or as one bit that says whether it is above zero.
+@derive(Copy, Eq)
+priv enum Quant { Float, Byte, Bit }
+
+// For callers that make an empty set.
+priv const V_FLOAT: Quant = Quant.Float
+
+/// The number by which Redis knows each kind, in snapshots.
+priv fn quant_code(quant: Quant) -> u64 {
+    match quant {
+        .Float => 0,
+        .Byte => 1,
+        .Bit => 2,
+    }
+}
+
+priv fn quant_of(code: u64) -> Option<Quant> {
+    match code {
+        0 => .Some(.Float),
+        1 => .Some(.Byte),
+        2 => .Some(.Bit),
+        _ => .None,
+    }
+}
+
+/// The bytes that a vector of `dim` numbers takes.
+priv fn vector_size(quant: Quant, dim: u64) -> u64 {
+    match quant {
+        .Float => dim * 4,
+        .Byte => dim,
+        .Bit => (dim + 63) / 64 * 8,
+    }
+}
+priv const V_DIMS: u64 = 65536
+priv const V_LEVELS: u64 = 15
+priv const V_PAGE: u64 = 65536 // about the most bytes in a page of vectors
+priv const V_ORDER: u64 = 512 // the most names in a page of the order
+priv const V_NODE_COST: u64 = 136
+priv const V_LIST_COST: u64 = 24
+
+// note: its JSON. length: of the vector before it was made 1 long. range: what the byte 127 stands for.
+// near: its links in the lowest layer. far: those in the layers above.
+priv struct VectorNode { name: std.Vec<u8>, note: std.Vec<u8>, noted: bool, id: u64, length: f32, range: f32, near: std.Vec<u32>, far: std.Vec<std.Vec<u32>> }
+// links: how many an element looks for; it may have twice that in the lowest layer. input: the length of the vectors given,
+// when they are made shorter, or 0. matrix: how, when a snapshot said so in another way than usual. stride: the bytes from one
+// vector to the next. bits: a page holds 1<<bits vectors. order: the elements by name. last: the highest id so far.
+priv struct VectorSet {
+    dim: u64, quant: Quant, links: u64, input: u64, matrix: std.Vec<u8>, stride: u64, bits: u64, pages: std.Vec<std.Vec<u8>>, nodes: std.Vec<VectorNode>,
+    order: std.Vec<std.Vec<u32>>, entry: u64, top: u64, noted: u64, last: u64, uid: u64, bytes: u64, edits: u64,
+}
+// A vector as a set keeps it.
+priv struct Coded { data: std.Vec<u8>, length: f32, range: f32 }
+@derive(Copy)
+priv struct Near { gap: f32, at: u32 }
+@derive(Copy)
+priv struct NameSpot { page: u64, at: u64, found: bool }
+
+priv fn new_vectors(quant: Quant, dim: u64, links: u64) -> VectorSet {
+    let stride=(vector_size(quant, dim)+15)&~15
+    let bits=0u64
+    while bits < 8 && (stride<<(bits+1)) <= V_PAGE { bits += 1 }
+    VectorSet {
+        dim, quant, links, input: 0, matrix: std.Vec.new<u8>(), stride, bits, pages: std.Vec.new<std.Vec<u8>>(), nodes: std.Vec.new<VectorNode>(),
+        order: std.Vec.new<std.Vec<u32>>(), entry: 0, top: 0, noted: 0, last: 0, uid: 0, bytes: 0, edits: 0,
+    }
+}
+// The memory of the lists of pages and elements themselves, and of one element.
+priv fn vectors_frame(t: VectorSet) -> u64 { block(t.pages.cap()*V_LIST_COST)+block(t.nodes.cap()*V_NODE_COST)+block(t.order.cap()*V_LIST_COST)+block(t.matrix.cap()) }
+priv fn node_bytes(x: VectorNode) -> u64 {
+    let n=block(x.name.cap())+block(x.note.cap())+block(x.near.cap()*4)+block(x.far.cap()*V_LIST_COST)
+    for f in x.far { n=n+block(f.cap()*4) }
+    n
+}
+priv fn vectors_bytes(t: VectorSet) -> u64 {
+    let n=vectors_frame(t)
+    for p in t.pages { n=n+block(p.cap()) }
+    for p in t.order { n=n+block(p.cap()*4) }
+    for x in t.nodes { n += node_bytes(x) }
+    n
+}
+
+// ---- how near two vectors are: 0 for the same direction, 2 for opposite ones
+
+@overflow(wrap) priv fn dot_floats(a: [u8], i: u64, b: [u8], j: u64, n: u64) -> f32 {
+    let zero=std.simd.f32x4.splat(0.0)
+    let s0=zero
+    let s1=zero
+    let s2=zero
+    let s3=zero
+    let k=0u64
+    while k+64 <= n {
+        s0=std.simd.f32x4.fma(std.simd.f32x4.load(a,i+k),std.simd.f32x4.load(b,j+k),s0)
+        s1=std.simd.f32x4.fma(std.simd.f32x4.load(a,i+k+16),std.simd.f32x4.load(b,j+k+16),s1)
+        s2=std.simd.f32x4.fma(std.simd.f32x4.load(a,i+k+32),std.simd.f32x4.load(b,j+k+32),s2)
+        s3=std.simd.f32x4.fma(std.simd.f32x4.load(a,i+k+48),std.simd.f32x4.load(b,j+k+48),s3)
+        k += 64
+    }
+    while k < n { s0=std.simd.f32x4.fma(std.simd.f32x4.load(a,i+k),std.simd.f32x4.load(b,j+k),s0); k += 16 }
+    std.simd.f32x4.reduce_add(std.simd.f32x4.add(std.simd.f32x4.add(s0,s1),std.simd.f32x4.add(s2,s3)))
+}
+// At most 65,536 products of at most 16,129 each, so the sum fits.
+@overflow(wrap) priv fn dot_bytes(a: [u8], i: u64, b: [u8], j: u64, n: u64) -> i32 {
+    let zero=std.simd.i32x4.splat(0)
+    let s0=zero
+    let s1=zero
+    let s2=zero
+    let s3=zero
+    let k=0u64
+    while k+64 <= n {
+        s0=std.simd.i8x16.sdot(s0,std.simd.i8x16.load(a,i+k),std.simd.i8x16.load(b,j+k))
+        s1=std.simd.i8x16.sdot(s1,std.simd.i8x16.load(a,i+k+16),std.simd.i8x16.load(b,j+k+16))
+        s2=std.simd.i8x16.sdot(s2,std.simd.i8x16.load(a,i+k+32),std.simd.i8x16.load(b,j+k+32))
+        s3=std.simd.i8x16.sdot(s3,std.simd.i8x16.load(a,i+k+48),std.simd.i8x16.load(b,j+k+48))
+        k += 64
+    }
+    while k < n { s0=std.simd.i8x16.sdot(s0,std.simd.i8x16.load(a,i+k),std.simd.i8x16.load(b,j+k)); k += 16 }
+    std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(std.simd.i32x4.wrapping_add(s0,s1),std.simd.i32x4.wrapping_add(s2,s3)))
+}
+@overflow(wrap) priv fn bits_apart(a: [u8], i: u64, b: [u8], j: u64, n: u64) -> u64 {
+    let sum=0u64
+    let k=0u64
+    while k < n { sum=sum+std.u64.popcount(std.bytes.load_u64_le(a,i+k)^std.bytes.load_u64_le(b,j+k)); k += 8 }
+    sum
+}
+priv fn gap_between(t: VectorSet, a: [u8], i: u64, ra: f32, b: [u8], j: u64, rb: f32) -> f32 {
+    let gap: f32 = match t.quant {
+        .Float => 1.0 - dot_floats(a, i, b, j, t.stride),
+        .Byte => if ra == 0.0 || rb == 0.0 { 1.0 } else {
+            1.0 - dot_bytes(a, i, b, j, t.stride).to_f32() * ((ra / 127.0) * (rb / 127.0))
+        },
+        .Bit => bits_apart(a, i, b, j, t.stride).to_f32() * 2.0 / t.dim.to_f32(),
+    }
+    if gap >= 0.0 && gap <= 2.0 { gap } else if gap < 0.0 { 0.0 } else { 2.0 }
+}
+priv fn gap_to(t: VectorSet, q: Coded, x: u32) -> f32 {
+    let at=x.to_u64()
+    gap_between(t,q.data,0,q.range,t.pages[at>>t.bits],(at&((1<<t.bits)-1))*t.stride,t.nodes[at].range)
+}
+priv fn gap_in(t: VectorSet, x: u32, y: u32) -> f32 {
+    let i=x.to_u64()
+    let j=y.to_u64()
+    let mask=(1<<t.bits)-1
+    gap_between(t,t.pages[i>>t.bits],(i&mask)*t.stride,t.nodes[i].range,t.pages[j>>t.bits],(j&mask)*t.stride,t.nodes[j].range)
+}
+// Makes a vector 1 long and keeps it as the set does. None: it has a number that is none, or is longer than can be written.
+priv fn coded(quant: Quant, v: std.Vec<f32>) -> Option<Coded> {
+    let sum: f64 = 0.0
+    for x in v {
+        let y = x.to_f64()
+        sum = sum + y * y
+    }
+    let length = std.f64.sqrt(sum).to_f32()
+    if !length.is_finite() { return .None }
+    let unit = if length == 0.0 { std.Vec.new<f32>() } else {
+        let u = std.Vec.with_capacity<f32>(v.len())
+        for x in v { u.push(x / length) }
+        u
+    }
+    if length == 0.0 {
+        for x in v { unit.push(x) }
+        length = 1.0
+    }
+    let stride = (vector_size(quant, v.len()) + 15) & ~15
+    let data = std.Vec.with_capacity<u8>(stride)
+    let range: f32 = 0.0
+    match quant {
+        .Float => {
+            for x in unit { push_float(mut data, x) }
+        },
+        .Byte => {
+            for x in unit {
+                if x > range { range = x }
+                if 0.0 - x > range { range = 0.0 - x }
+            }
+            let scale: f32 = if range == 0.0 { 0.0 } else { 127.0 / range }
+            for x in unit {
+                let q = (x * scale).round().to_i32()
+                data.push((q & 255).to_u8())
+            }
+        },
+        .Bit => {
+            for j in 0..(v.len() + 7) / 8 {
+                let b = 0u8
+                for k in 0u64..8 {
+                    if j * 8 + k < unit.len() && unit[j * 8 + k] > 0.0 { b = b | (1 << k).to_u8() }
+                }
+                data.push(b)
+            }
+        },
+    }
+    while data.len() < stride { data.push(0) }
+    .Some(Coded { data: move data, length, range })
+}
+priv fn push_float(mut v: std.Vec<u8>, x: f32) { let b=std.f32.to_bits(x); for k in 0u32..4 { v.push((b>>(8*k)&255).to_u8()) } }
+// The vector of an element, as near to what was given as the set kept it.
+priv fn vector_of(t: VectorSet, at: u64) -> std.Vec<f32> {
+    let v=std.Vec.with_capacity<f32>(t.dim)
+    let from=(at&((1<<t.bits)-1))*t.stride
+    let page: [u8] = t.pages[at>>t.bits]
+    let length=t.nodes[at].length
+    let range=t.nodes[at].range
+        for j in 0..t.dim {
+            v.push(match t.quant {
+                .Float => std.f32.from_bits(std.bytes.load_u32_le(page, from + j * 4)) * length,
+                .Byte => {
+                    let q = page[from + j].to_i32()
+                    (if q > 127 { q - 256 } else { q }).to_f32() * range / 127.0 * length
+                },
+                .Bit => if (page[from + j / 8] >> (j & 7).to_u8()) & 1 == 1 { 1.0 } else { 0.0 - 1.0 },
+            })
+        }
+    v
+}
+// Makes a vector shorter: each number is the sum of all that are given, with signs by the bits that its place and theirs share.
+priv fn shortened(t: VectorSet, v: std.Vec<f32>) -> std.Vec<f32> {
+    let made=std.Vec.with_capacity<f32>(t.dim)
+    let scale: f32 = (1.0/std.f64.sqrt(t.input.to_f64())).to_f32()
+    for i in 0..t.dim {
+        let sum: f32 = 0.0
+        for j in 0..t.input { sum=sum+matrix_at(t,scale,i,j)*v[j] }
+        made.push(sum)
+    }
+    made
+}
+priv fn matrix_at(t: VectorSet, scale: f32, i: u64, j: u64) -> f32 {
+    if t.matrix.len() > 0 { return std.f32.from_bits(std.bytes.load_u32_le(t.matrix,(i*t.input+j)*4)) }
+    if std.u64.popcount(i&j)&1 == 0 { scale } else { 0.0-scale }
+}
+
+// ---- a pile that gives the smallest gap first
+
+@inline(always)
+priv fn pile_add(mut h: std.Vec<Near>, x: Near) {
+    h.push(x)
+    let i=h.len()-1
+    while i > 0 {
+        let up=(i-1)/2
+        if !(h[i].gap < h[up].gap) { break }
+        h.swap(i,up)
+        i=up
+    }
+}
+priv fn pile_take(mut h: std.Vec<Near>) -> Near {
+    let first=h[0]
+    let last=h.len()-1
+    h.swap(0,last)
+    h.truncate(last)
+    let i=0u64
+    loop {
+        let least=i
+        let l=2*i+1
+        if l < last && h[l].gap < h[least].gap { least=l }
+        if l+1 < last && h[l+1].gap < h[least].gap { least=l+1 }
+        if least == i { return first }
+        h.swap(i,least)
+        i=least
+    }
+}
+
+// ---- searching
+
+priv fn node_links(t: VectorSet, at: u32, level: u64) -> [u32] from { t } { if level == 0 { t.nodes[at.to_u64()].near } else { t.nodes[at.to_u64()].far[level-1] } }
+priv fn node_level(t: VectorSet, at: u64) -> u64 { t.nodes[at].far.len() }
+/// Where a search looks: at every element, or along the links of one layer, around at most `effort` elements.
+@derive(Copy)
+priv enum Depth { Everything, Layer { level: u64, effort: u64 } }
+
+// A search for the elements nearest to a vector, up to `most` of them, which can stop after any element and go on later as long as
+// nobody has changed the set. looked: how many elements it has looked at, or looked around from. seen and todo are for a layer:
+// a bit for each element, and those to look around from, nearest first. best: the answer, with the gaps below zero, so that the
+// farthest comes first.
+priv struct Look {
+    q: Coded,
+    most: u64,
+    reach: Depth,
+    looked: u64,
+    seen: std.Vec<u64>,
+    todo: std.Vec<Near>,
+    best: std.Vec<Near>,
+}
+
+// Starts a search in one layer. keep: whether an element may be in the answer; the search passes through the others all the same.
+priv fn look_around(t: VectorSet, q: Coded, from: std.Vec<Near>, most: u64, level: u64, effort: u64, keep: |u32| -> bool) -> Look {
+    let w = Look {
+        q: q.clone(),
+        most,
+        reach: .Layer { level, effort },
+        looked: 0,
+        seen: std.Vec.filled<u64>(t.nodes.len() / 64 + 1, 0),
+        todo: std.Vec.new<Near>(),
+        best: std.Vec.new<Near>(),
+    }
+    for x in from {
+        let i = x.at.to_u64()
+        if w.seen[i / 64] >> (i & 63) & 1 == 1 { continue }
+        w.seen[i / 64] = w.seen[i / 64] | 1 << (i & 63)
+        pile_add(mut w.todo, x)
+        if keep(x.at) { pile_add(mut w.best, Near { gap: 0.0 - x.gap, at: x.at }) }
+    }
+    while w.best.len() > most { let _ = pile_take(mut w.best) }
+    w
+}
+
+priv fn look_at_all(q: Coded, most: u64) -> Look {
+    Look {
+        q: q.clone(),
+        most,
+        reach: .Everything,
+        looked: 0,
+        seen: std.Vec.new<u64>(),
+        todo: std.Vec.new<Near>(),
+        best: std.Vec.new<Near>(),
+    }
+}
+
+// Goes on for about `work` comparisons, NONE for all of them. True when the answer is there.
+priv fn look_on(mut w: Look, t: VectorSet, work: u64, keep: |u32| -> bool) -> bool {
+    match w.reach {
+        .Everything => look_at_rest(mut w, t, work, keep),
+        .Layer { level, effort } => follow_links(mut w, t, level, effort, work, keep),
+    }
+}
+
+@inline
+priv fn look_at_rest(mut w: Look, t: VectorSet, work: u64, keep: |u32| -> bool) -> bool {
+    let left = work
+    while w.looked < t.nodes.len() {
+        if left == 0 { return false }
+        left -= 1
+        let at = w.looked.to_u32()
+        w.looked += 1
+        if !keep(at) { continue }
+        let gap = gap_to(t, w.q, at)
+        if w.best.len() >= w.most {
+            if !(gap < 0.0 - w.best[0].gap) { continue }
+            let _ = pile_take(mut w.best)
+        }
+        pile_add(mut w.best, Near { gap: 0.0 - gap, at })
+    }
+    true
+}
+
+priv fn follow_links(mut w: Look, t: VectorSet, level: u64, effort: u64, work: u64, keep: |u32| -> bool) -> bool {
+    let left = work
+    while w.todo.len() > 0 && w.looked < effort {
+        if left == 0 { return false }
+        let x = pile_take(mut w.todo)
+        if w.best.len() >= w.most && x.gap > 0.0 - w.best[0].gap { return true }
+        w.looked += 1
+        for y in node_links(t, x.at, level) {
+            let i = y.to_u64()
+            let bit = 1 << (i & 63)
+            if w.seen[i / 64] & bit != 0 { continue }
+            w.seen[i / 64] = w.seen[i / 64] | bit
+            if left > 0 { left -= 1 }
+            let gap = gap_to(t, w.q, y)
+            if w.best.len() >= w.most && !(gap < 0.0 - w.best[0].gap) { continue }
+            pile_add(mut w.todo, Near { gap, at: y })
+            if !keep(y) { continue }
+            pile_add(mut w.best, Near { gap: 0.0 - gap, at: y })
+            if w.best.len() > w.most { let _ = pile_take(mut w.best) }
+        }
+    }
+    true
+}
+
+// The answer, nearest first.
+priv fn looked_out(mut w: Look) -> std.Vec<Near> {
+    let found=std.Vec.with_capacity<Near>(w.best.len())
+    while w.best.len() > 0 { let x=pile_take(mut w.best); found.push(Near { gap: 0.0-x.gap, at: x.at }) }
+    found.reverse()
+    found
+}
+// The elements nearest to a vector in one layer, all at once.
+priv fn explore(t: VectorSet, q: Coded, from: std.Vec<Near>, most: u64, level: u64) -> std.Vec<Near> {
+    let w=look_around(t,q,from,most,level,NONE,|_: u32| -> bool { true })
+    let _ = look_on(mut w,t,NONE,|_: u32| -> bool { true })
+    looked_out(mut w)
+}
+// Walks down to a layer, and gives the nearest element met.
+priv fn descend(t: VectorSet, q: Coded, level: u64) -> Near {
+    let x=Near { gap: gap_to(t,q,t.entry.to_u32()), at: t.entry.to_u32() }
+    let l=t.top
+    while l > level {
+        let on=true
+        while on {
+            on=false
+            for y in node_links(t,x.at,l) { let gap=gap_to(t,q,y); if gap < x.gap { x=Near { gap, at: y }; on=true } }
+        }
+        l -= 1
+    }
+    x
+}
+// ---- links
+
+priv fn room_for_links(t: VectorSet, level: u64) -> u64 { if level == 0 { t.links*2 } else { t.links } }
+@inline
+priv fn is_linked(t: VectorSet, x: u32, y: u32, level: u64) -> bool { for z in node_links(t,x,level) { if z == y { return true } }; false }
+priv fn half_link(mut t: VectorSet, x: u32, y: u32, level: u64) {
+    let at=x.to_u64()
+    let was=if level == 0 { t.nodes[at].near.cap() } else { t.nodes[at].far[level-1].cap() }
+    let is=if level == 0 { t.nodes[at].near.push(y); t.nodes[at].near.cap() } else { t.nodes[at].far[level-1].push(y); t.nodes[at].far[level-1].cap() }
+    if is != was { t.bytes=t.bytes+block(is*4)-block(was*4) }
+}
+priv fn half_unlink(mut t: VectorSet, x: u32, y: u32, level: u64) {
+    let at=x.to_u64()
+    let i=0u64
+    for z in node_links(t,x,level) { if z == y { break }; i += 1 }
+    if level == 0 { let _ = t.nodes[at].near.swap_remove(i) ?? 0 } else { let _ = t.nodes[at].far[level-1].swap_remove(i) ?? 0 }
+}
+priv fn link(mut t: VectorSet, x: u32, y: u32, level: u64) { half_link(mut t,x,y,level); half_link(mut t,y,x,level) }
+priv fn unlink(mut t: VectorSet, x: u32, y: u32, level: u64) { half_unlink(mut t,x,y,level); half_unlink(mut t,y,x,level) }
+
+// Which of the elements found an element should be linked to: near ones, but not two in the same direction while there is a
+// choice, so that links lead everywhere.
+priv fn spread_out(t: VectorSet, found: std.Vec<Near>, most: u64) -> std.Vec<Near> {
+    let chosen=std.Vec.with_capacity<Near>(most)
+    let rest=std.Vec.new<Near>()
+    for x in found {
+        if chosen.len() == most { break }
+        let apart=for y in chosen { if gap_in(t,x.at,y.at) < x.gap { break false } } else { true }
+        if apart { chosen.push(x) } else { rest.push(x) }
+    }
+    for x in rest { if chosen.len() == most { break }; chosen.push(x) }
+    chosen
+}
+// Links a new element to one that was found. When that one has no room, the new element takes over one of its links: the
+// farthest that the new element is nearer to. A path through the new element stays in its place.
+priv fn take_link(mut t: VectorSet, new: u32, x: Near, level: u64) {
+    if is_linked(t,new,x.at,level) { return }
+    let room=room_for_links(t,level)
+    let has=node_links(t,new,level).len()
+    if has >= room { return }
+    if node_links(t,x.at,level).len() < room { link(mut t,new,x.at,level); return }
+    let far=Near { gap: 0.0-1.0, at: 0 }
+    let between=Near { gap: 0.0-1.0, at: 0 }
+    for y in node_links(t,x.at,level) {
+        let gap=gap_in(t,x.at,y)
+        if gap > far.gap { far=Near { gap, at: y } }
+        if gap > x.gap && gap > between.gap && gap_in(t,new,y) < gap { between=Near { gap, at: y } }
+    }
+    let gone=if between.gap >= 0.0 { between } else if far.gap > x.gap || has == 0 { far } else { return }
+    let known=is_linked(t,new,gone.at,level)
+    if !known && has+2 > room { return }
+    unlink(mut t,x.at,gone.at,level)
+    link(mut t,new,x.at,level)
+    if !known { link(mut t,new,gone.at,level) }
+}
+// Joins the former neighbours of an element that left: near ones first, until all hang together and each has a link for the
+// one it lost. Beyond 256 of them, which only sets with many links have, each is joined to the next.
+priv fn rejoin(mut t: VectorSet, all: std.Vec<u32>, level: u64) {
+    let n=all.len()
+    if n < 2 { return }
+    let room=room_for_links(t,level)
+    if n > 256 {
+        for i in 1..n { if !is_linked(t,all[i-1],all[i],level) { link(mut t,all[i-1],all[i],level) } }
+        return
+    }
+    let ways=std.Vec.with_capacity<Near>(n*(n-1)/2)
+    for i in 1..n { for j in 0..i { ways.push(Near { gap: gap_in(t,all[i],all[j]), at: (i*256+j).to_u32() }) } }
+    ways.sort_by(|a: Near, b: Near| -> std.Ordering { if a.gap < b.gap { .Less } else if a.gap > b.gap { .Greater } else { .Equal } })
+    let group=std.Vec.with_capacity<u64>(n)
+    let gained=std.Vec.with_capacity<u64>(n)
+    for i in 0..n { group.push(i); gained.push(0) }
+    for pass in 0u64..2 {
+        for w in ways {
+            let i=w.at.to_u64()/256
+            let j=w.at.to_u64()%256
+            let x=all[i]
+            let y=all[j]
+            let together=group[i] == group[j]
+            if together && (pass == 1 || gained[i] >= 2 || gained[j] >= 2) { continue }
+            if !is_linked(t,x,y,level) {
+                // The second time, joining the last groups comes before the usual number of links.
+                let most=if pass == 0 { room } else { room+t.links }
+                if node_links(t,x,level).len() >= most || node_links(t,y,level).len() >= most { continue }
+                link(mut t,x,y,level)
+                gained[i] += 1
+                gained[j] += 1
+            }
+            if !together { let old=group[i]; let to=group[j]; for k in 0..n { if group[k] == old { group[k]=to } } }
+        }
+    }
+}
+
+// ---- names in order
+
+priv fn find_name(t: VectorSet, name: [u8]) -> NameSpot {
+    let low=0u64
+    let high=t.order.len()
+    while low < high { let mid=(low+high)/2; if t.order[mid].len() > 0 && std.bytes.cmp(t.nodes[t.order[mid][0].to_u64()].name,name) == .Greater { high=mid } else { low=mid+1 } }
+    if low == 0 || (low == 1 && t.order[0].len() == 0) { return NameSpot { page: 0, at: 0, found: false } }
+    let page=low-1
+    low=0
+    high=t.order[page].len()
+    while low < high { let mid=(low+high)/2; if std.bytes.cmp(t.nodes[t.order[page][mid].to_u64()].name,name) == .Less { low=mid+1 } else { high=mid } }
+    NameSpot { page, at: low, found: low < t.order[page].len() && t.nodes[t.order[page][low].to_u64()].name == name }
+}
+// The number of an element, or NONE.
+priv fn element_of(t: VectorSet, name: [u8]) -> u64 { let p=find_name(t,name); if p.found { t.order[p.page][p.at].to_u64() } else { NONE } }
+priv fn order_add(mut t: VectorSet, at: u64) {
+    if t.order.len() == 0 { t.order.push(std.Vec.new<u32>()) }
+    let p=find_name(t,t.nodes[at].name)
+    let was=block(t.order[p.page].cap()*4)
+    put_in(mut t.order[p.page],p.at,at.to_u32())
+    t.bytes=t.bytes+block(t.order[p.page].cap()*4)-was
+    if t.order[p.page].len() <= V_ORDER { return }
+    was=block(t.order[p.page].cap()*4)
+    let half=t.order[p.page].len()/2
+    let next=std.Vec.with_capacity<u32>(V_ORDER)
+    for i in half..t.order[p.page].len() { next.push(t.order[p.page][i]) }
+    let kept=std.Vec.with_capacity<u32>(V_ORDER)
+    for i in 0..half { kept.push(t.order[p.page][i]) }
+    t.bytes=t.bytes+block(kept.cap()*4)+block(next.cap()*4)-was
+    t.order[p.page]=move kept
+    put_in(mut t.order,p.page+1,move next)
+}
+priv fn order_cut(mut t: VectorSet, p: NameSpot) {
+    try { let _ = t.order[p.page].remove(p.at)? } catch { std.NotFound { .. } => {} }
+    if t.order[p.page].len() > 0 { return }
+    t.bytes=t.bytes-block(t.order[p.page].cap()*4)
+    try { let _ = t.order.remove(p.page)? } catch { std.NotFound { .. } => {} }
+}
+
+// ---- adding and removing
+
+// Puts an element with its vector at the end, without links. level: the highest layer it is in.
+priv fn append_node(mut t: VectorSet, name: [u8], note: [u8], noted: bool, v: Coded, level: u64, id: u64) -> u64 {
+    let frame=vectors_frame(t)
+    let at=t.nodes.len()
+    let far=std.Vec.new<std.Vec<u32>>()
+    for _ in 0..level { far.push(std.Vec.new<u32>()) }
+    let x=VectorNode { name: owned(name), note: owned(note), noted, id, length: v.length, range: v.range, near: std.Vec.new<u32>(), far: move far }
+    t.bytes += node_bytes(x)
+    t.nodes.push(move x)
+    if at>>t.bits == t.pages.len() { t.pages.push(std.Vec.new<u8>()) }
+    let page=t.pages.len()-1
+    let was=block(t.pages[page].cap())
+    t.pages[page].push_bytes(v.data)
+    t.bytes=t.bytes+block(t.pages[page].cap())-was+vectors_frame(t)-frame
+    if noted { t.noted += 1 }
+    at
+}
+// Adds an element that is not there yet. effort: how many candidates to look at.
+priv fn add_vector(mut t: VectorSet, name: [u8], note: [u8], noted: bool, v: Coded, level: u64, effort: u64) {
+    let first=t.nodes.len() == 0
+    let from=std.Vec.new<Near>()
+    if !first { from.push(descend(t,v,if level < t.top { level } else { t.top })) }
+    t.last += 1
+    let id=t.last
+    let at=append_node(mut t,name,note,noted,v,level,id)
+    let frame=vectors_frame(t)
+    order_add(mut t,at)
+    t.bytes=t.bytes+vectors_frame(t)-frame
+    if first { t.entry=at; t.top=level; return }
+    let l=if level < t.top { level } else { t.top }
+    loop {
+        from=explore(t,v,from,effort,l)
+        let most=if l == 0 { t.links } else { (t.links+1)/2 }
+        for x in spread_out(t,from,most) { take_link(mut t,at.to_u32(),x,l) }
+        if l == 0 { break }
+        l -= 1
+    }
+    if level > t.top { t.entry=at; t.top=level }
+}
+priv fn remove_vector(mut t: VectorSet, at: u64) {
+    let next = leave_layers(mut t, at)
+    if at == t.entry { choose_entry(mut t, next) }
+    let frame = vectors_frame(t)
+    let p = find_name(t, t.nodes[at].name)
+    order_cut(mut t, p)
+    if t.nodes[at].noted { t.noted -= 1 }
+    t.bytes = t.bytes - node_bytes(t.nodes[at])
+    close_gap(mut t, at)
+    t.bytes = t.bytes + vectors_frame(t) - frame
+}
+
+/// Takes an element out of the graph and joins its neighbours to each other. Returns a neighbour in the highest layer where
+/// it had one, and lowers the top to that layer when searches started at the element.
+priv fn leave_layers(mut t: VectorSet, at: u64) -> Option<u64> {
+    let me = at.to_u32()
+    let level = node_level(t, at)
+    let next: Option<u64> = .None
+    for l in 0..level + 1 {
+        let all = std.Vec.new<u32>()
+        for x in node_links(t, me, l) { all.push(x) }
+        for x in all { half_unlink(mut t, x, me, l) }
+        rejoin(mut t, all, l)
+        if all.len() > 0 {
+            next = .Some(all[0].to_u64())
+            if at == t.entry { t.top = l }
+        }
+    }
+    next
+}
+
+/// Picks the element from which searches start, when the one that did so is leaving.
+priv fn choose_entry(mut t: VectorSet, next: Option<u64>) {
+    if next is .Some(x) {
+        t.entry = x
+    } else if t.nodes.len() > 1 {
+        // It had no links, which only a restored set can come to: the search now starts from the highest of the others.
+        let highest = NONE
+        for i in 0..t.nodes.len() {
+            if i != t.entry && (highest == NONE || node_level(t, i) > node_level(t, highest)) { highest = i }
+        }
+        t.top = node_level(t, highest)
+        t.entry = highest
+    }
+}
+
+/// Moves the last element into the place of the one that leaves, so that elements stay numbered without gaps, and everything
+/// that knows it learns its new number.
+priv fn close_gap(mut t: VectorSet, at: u64) {
+    let me = at.to_u32()
+    let last = t.nodes.len() - 1
+    let mask = (1 << t.bits) - 1
+    let end = t.pages.len() - 1
+    if at != last {
+        let old = last.to_u32()
+        for l in 0..node_level(t, last) + 1 {
+            let all = std.Vec.new<u32>()
+            for x in node_links(t, old, l) { all.push(x) }
+            for x in all {
+                let i = 0u64
+                for z in node_links(t, x, l) {
+                    if z == old { break }
+                    i += 1
+                }
+                if l == 0 { t.nodes[x.to_u64()].near[i] = me } else { t.nodes[x.to_u64()].far[l - 1][i] = me }
+            }
+        }
+        let q = find_name(t, t.nodes[last].name)
+        t.order[q.page][q.at] = me
+        if t.entry == last { t.entry = at }
+        let v = owned(t.pages[end][(last & mask) * t.stride..((last & mask) + 1) * t.stride])
+        for k in 0..t.stride { t.pages[at >> t.bits][(at & mask) * t.stride + k] = v[k] }
+    }
+    try { let _ = t.nodes.swap_remove(at)? } catch { std.NotFound { .. } => {} }
+    t.pages[end].truncate((last & mask) * t.stride)
+    if t.pages[end].len() == 0 {
+        t.bytes = t.bytes - block(t.pages[end].cap())
+        let _ = t.pages.try_pop()
+    }
+}
+
+priv fn set_note(mut t: VectorSet, at: u64, note: [u8], noted: bool) {
+    let was=block(t.nodes[at].note.cap())
+    if t.nodes[at].noted { t.noted -= 1 }
+    if noted { t.noted += 1 }
+    t.nodes[at].note=owned(note)
+    t.nodes[at].noted=noted
+    t.bytes=t.bytes+block(t.nodes[at].note.cap())-was
+}

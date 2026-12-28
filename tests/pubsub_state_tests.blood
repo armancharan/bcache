@@ -1,0 +1,128 @@
+namespace bcache;
+
+test "pubsub registrations and queued packets release memory across slot reuse" {
+    provide { std.sys.Random.Live } {
+        let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        s.client.id=10; s.b.place=1
+        let a=pub_ensure(mut s)
+        pub_add(mut s,a,b"topic",0); pub_add(mut s,a,b"*",1)
+        s.client.id=20; s.b.place=2
+        let b=pub_ensure(mut s)
+        pub_add(mut s,b,b"*",1)
+        assert s.p.lines[1].len() == 1 && s.p.lines[0].len() == 1
+        let registered=s.k.used
+        assert pub_publish(b"topic",b"value",mut s,NONE) == 3
+        assert s.p.held > 0 && s.k.used == registered+s.p.held
+        assert s.k.cache.rows.len() == 0 && s.k.dirty == 0 && s.k.edits == 0
+        let generation=s.p.clients[a].generation
+        pub_gone(mut s,10)
+        s.client.id=30; s.b.place=1
+        let reused=pub_ensure(mut s)
+        assert reused == a && s.p.clients[a].generation != generation
+        pub_add(mut s,a,b"new",0)
+        // The message left with its reader. The next one in that slot starts with none.
+        assert s.p.clients[a].pending.len() == 0 && s.p.held == s.p.clients[b].pending.len() && s.p.held > 0
+        assert !pub_current(s,s.p.ready[0]) && pub_current(s,s.p.ready[1])
+        let out=std.bytes.Bytes.new()
+        pub_before(mut s,mut out)
+        assert out.len() == 0
+        s.client.id=20
+        pub_before(mut s,mut out)
+        assert out.view_of() == b"*4\r\n$8\r\npmessage\r\n$1\r\n*\r\n$5\r\ntopic\r\n$5\r\nvalue\r\n"
+        assert s.p.held == 0 && s.p.clients[a].pending.len() == 0 && s.p.clients[b].pending.len() == 0
+        out.clear()
+        assert pub_publish(b"topic",b"x",mut s,20) == 1 && s.p.clients[b].pending.len() == 0 && s.p.own.len() == s.p.held
+        assert !pub_self(mut s,mut out) && out.len() > 0 && s.p.held == 0 && s.p.own.len() == 0
+        pub_gone(mut s,20); pub_gone(mut s,30)
+        assert s.k.used == 0 && s.p.live == 0 && s.p.ids.len() == 0 && s.p.lines[0].len() == 0 && s.p.lines[1].len() == 0
+    }
+}
+
+test "pubsub queued delivery is bounded and soft deadlines reset" {
+    provide { std.sys.Random.Live } {
+        let room=new_knobs().readers
+        let (soft,hard)=(room.soft,room.hard)
+        let (cut,start)=too_much(room,soft,1000,99999)
+        assert !cut && start == 0
+        let (cut,start)=too_much(room,soft+1,0,1000)
+        assert !cut && start == 1000
+        let (cut,start)=too_much(room,soft+1,1000,60999)
+        assert !cut && start == 1000
+        let (cut,start)=too_much(room,soft+1,1000,61000)
+        assert cut && start == 1000
+        let (cut,start)=too_much(room,soft,1000,61000)
+        assert !cut && start == 0
+        let (cut,start)=too_much(room,soft+1,0,70000)
+        assert !cut && start == 70000
+        let (cut,start)=too_much(room,hard+1,0,1)
+        assert cut
+        let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        s.client.id=10; s.b.place=1
+        let a=pub_ensure(mut s)
+        pub_add(mut s,a,b"topic",0)
+        let registered=s.k.used
+        let value=std.Vec.filled<u8>(1048576,120)
+        for _ in 0..40 { assert pub_publish(b"topic",value,mut s,NONE) == 1 }
+        assert s.p.clients[a].cut && s.p.cuts.len() == 1 && s.p.held <= hard && s.k.used == registered+s.p.held
+        let out=std.bytes.Bytes.new()
+        assert pub_self(mut s,mut out) && out.len() == 0
+        pub_gone(mut s,10)
+        assert s.p.held == 0 && s.k.used == 0
+        s.client.id=20
+        let b=pub_ensure(mut s)
+        assert b == a
+        assert s.p.clients[b].slow == 0 && !s.p.clients[b].ready && !s.p.clients[b].cut && pub_alarm(s) == 0
+        pub_gone(mut s,20)
+        assert s.k.used == 0
+    }
+}
+
+test "pubsub lines keep every place through random joins and departures" {
+    provide { std.sys.Random.Live } {
+        let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        let names=[b"a",b"b",b"c",b"d",b"e",b"f",b"g"]
+        let model=std.Vec.filled<bool>(12*7*2,false)
+        let turn=7919u64
+        for step in 0..6000 {
+            turn=(turn*1103515245+12345)%2147483648
+            let who=turn/8%12
+            let name=turn/128%7
+            let kind=turn/1024%2
+            s.client.id=who+1
+            if turn/4096%40 == 0 {
+                pub_gone(mut s,who+1)
+                for k in 0..14 { model[who*14+k]=false }
+            } else if turn/4096%5 < 3 {
+                let slot=pub_ensure(mut s)
+                pub_add(mut s,slot,names[name],kind)
+                model[who*14+name*2+kind]=true
+            } else {
+                let slot=pub_slot(s,who+1)
+                if slot != NONE {
+                    pub_remove(mut s,slot,names[name],kind)
+                    model[who*14+name*2+kind]=false
+                    if pub_count(s,who+1) == 0 { pub_reap(mut s,slot) }
+                }
+            }
+            if step%50 != 0 { continue }
+            let used=s.p.live*PUB_CLIENT
+            for k in 0..2 { for n in 0..7 {
+                let there=0u64
+                for w in 0..12 {
+                    let slot=pub_slot(s,w+1)
+                    let at=if slot == NONE { NONE } else if k == 1 { pub_at(s.p.clients[slot].names[1],names[n]) } else { pub_at(s.p.clients[slot].names[0],names[n]) }
+                    assert (at != NONE) == model[w*14+n*2+k]
+                    if at == NONE { continue }
+                    there=there+1
+                    used=used+PUB_NAME+2*names[n].len()
+                    let line=if k == 1 { std.SecureMap.index_of_slice_opt(s.p.lines[1],names[n]) ?? NONE } else { std.SecureMap.index_of_slice_opt(s.p.lines[0],names[n]) ?? NONE }
+                    assert (if k == 1 { s.p.lines[1].values_view()[line][at] } else { s.p.lines[0].values_view()[line][at] }) == slot
+                }
+                let line=if k == 1 { std.SecureMap.index_of_slice_opt(s.p.lines[1],names[n]) ?? NONE } else { std.SecureMap.index_of_slice_opt(s.p.lines[0],names[n]) ?? NONE }
+                let size=if line == NONE { 0 } else if k == 1 { s.p.lines[1].values_view()[line].len() } else { s.p.lines[0].values_view()[line].len() }
+                assert size == there
+            } }
+            assert s.k.used == used
+        }
+    }
+}

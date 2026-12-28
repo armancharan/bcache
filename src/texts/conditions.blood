@@ -1,0 +1,485 @@
+namespace bcache;
+
+// Writes that depend on what a text holds: the digest of a text, the conditions of SET and DELEX, and MSETEX and INCREX.
+
+// ---- the digest: XXH3 by Yann Collet, with 64 bits and no seed
+
+priv const DIGEST_KEYS: [u64; 24] = [
+    13712233961653862072,2066345149520216444,15823274712020931806,2262974939099578482,8711581037947681227,2410270004345854594,10242386182634080440,5487137525590930912,
+    14627906620379768892,11758427054878871688,5690594596133299313,15613098826807580984,4554437623014685352,2111919702937427193,3556072174620004746,7238261902898274248,
+    14117609679423849962,16961422590358880709,5321830579834785047,11414606528772380371,18203909772493592107,14857885871595124879,2883454493032893253,9097354517224871855,
+]
+priv const DP32A: u64 = 2654435761
+priv const DP32B: u64 = 2246822519
+priv const DP32C: u64 = 3266489917
+priv const DP64A: u64 = 11400714785074694791
+priv const DP64B: u64 = 14029467366897019727
+priv const DP64C: u64 = 1609587929392839161
+priv const DP64D: u64 = 9650029242287828579
+priv const DP64E: u64 = 2870177450012600261
+
+// 8 bytes of the key text that starts at a byte that need not be a multiple of 8.
+priv fn digest_key(at: u64) -> u64 {
+    let i=at/8
+    let by=(at%8)*8
+    if by == 0 { DIGEST_KEYS[i] } else { (DIGEST_KEYS[i]>>by)|(DIGEST_KEYS[i+1]<<(64-by)) }
+}
+// The product in 128 bits, with its halves put together.
+priv fn folded(a: u64, b: u64) -> u64 {
+    let low=4294967295u64
+    let ll=(a&low)*(b&low)
+    let hl=(a>>32)*(b&low)
+    let lh=(a&low)*(b>>32)
+    let mid=(ll>>32)+(hl&low)+lh // cannot overflow: three numbers that leave room for each other
+    ((a>>32)*(b>>32)+(hl>>32)+(mid>>32))^((mid<<32)|(ll&low))
+}
+priv fn mixed(x: u64) -> u64 { let y=(x^(x>>37)).wrapping_mul(1609587791953885689); y^(y>>32) }
+priv fn turned_left(x: u64, by: u64) -> u64 { (x<<by)|(x>>(64-by)) }
+priv fn mix_16(d: [u8], at: u64, key: u64) -> u64 { folded(std.bytes.load_u64_le(d,at)^digest_key(key),std.bytes.load_u64_le(d,at+8)^digest_key(key+8)) }
+priv fn digest_line(d: [u8], at: u64, key: u64, mut acc: std.Vec<u64>) {
+    for i in 0u64..8 {
+        let v=std.bytes.load_u64_le(d,at+i*8)
+        let x=v^digest_key(key+i*8)
+        acc[i^1]=acc[i^1].wrapping_add(v)
+        acc[i]=acc[i].wrapping_add((x&4294967295)*(x>>32))
+    }
+}
+priv fn digest(d: [u8]) -> u64 {
+    let n=d.len()
+    if n == 0 { let x=digest_key(56)^digest_key(64); let y=(x^(x>>33)).wrapping_mul(DP64B); let z=(y^(y>>29)).wrapping_mul(DP64C); return z^(z>>32) }
+    if n <= 3 {
+        let all=(d[0].to_u64()<<16)|(d[n/2].to_u64()<<24)|d[n-1].to_u64()|(n<<8)
+        let x=all^((digest_key(0)&4294967295)^(digest_key(4)&4294967295))
+        let y=(x^(x>>33)).wrapping_mul(DP64B)
+        let z=(y^(y>>29)).wrapping_mul(DP64C)
+        return z^(z>>32)
+    }
+    if n <= 8 {
+        let a=std.bytes.load_u32_le(d,0).to_u64()
+        let b=std.bytes.load_u32_le(d,n-4).to_u64()
+        let x=(b+(a<<32))^(digest_key(8)^digest_key(16))
+        let y=(x^turned_left(x,49)^turned_left(x,24)).wrapping_mul(11507291218515648293)
+        let z=(y^((y>>35)+n)).wrapping_mul(11507291218515648293)
+        return z^(z>>28)
+    }
+    if n <= 16 {
+        let a=std.bytes.load_u64_le(d,0)^(digest_key(24)^digest_key(32))
+        let b=std.bytes.load_u64_le(d,n-8)^(digest_key(40)^digest_key(48))
+        return mixed(n.wrapping_add(std.u64.swap_bytes(a)).wrapping_add(b).wrapping_add(folded(a,b)))
+    }
+    if n <= 128 {
+        let acc=n.wrapping_mul(DP64A)
+        let i=(n-1)/32
+        loop {
+            acc=acc.wrapping_add(mix_16(d,16*i,32*i)).wrapping_add(mix_16(d,n-16*(i+1),32*i+16))
+            if i == 0 { return mixed(acc) }
+            i -= 1
+        }
+    }
+    if n <= 240 {
+        let acc=n.wrapping_mul(DP64A)
+        for i in 0u64..8 { acc=acc.wrapping_add(mix_16(d,16*i,16*i)) }
+        acc=mixed(acc)
+        for i in 8..n/16 { acc=acc.wrapping_add(mix_16(d,16*i,16*(i-8)+3)) }
+        return mixed(acc.wrapping_add(mix_16(d,n-16,119)))
+    }
+    merged(digest_lanes(d),11,n.wrapping_mul(DP64A))
+}
+// What more than 240 bytes come to before the last step.
+priv fn digest_lanes(d: [u8]) -> std.Vec<u64> {
+    let n=d.len()
+    let acc=std.Vec.new<u64>()
+    for x in [DP32C,DP64A,DP64B,DP64C,DP64D,DP32B,DP64E,DP32A] { acc.push(x) }
+    let block=0u64 // of 16 lines of 64 bytes
+    loop {
+        let from=block*1024
+        let last=from+1024 >= n
+        for i in 0..(if last { (n-1-from)/64 } else { 16 }) { digest_line(d,from+i*64,i*8,mut acc) }
+        if last { break }
+        for i in 0u64..8 { let x=acc[i]; acc[i]=(x^(x>>47)^digest_key(128+i*8)).wrapping_mul(DP32A) }
+        block += 1
+    }
+    digest_line(d,n-64,121,mut acc)
+    move acc
+}
+priv fn merged(acc: std.Vec<u64>, key: u64, start: u64) -> u64 {
+    let sum=start
+    for i in 0u64..4 { sum=sum.wrapping_add(folded(acc[2*i]^digest_key(key+16*i),acc[2*i+1]^digest_key(key+8+16*i))) }
+    mixed(sum)
+}
+priv fn digest_text(x: u64) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.with_capacity(16)
+    for i in 0u64..16 { let c=((x>>(60-4*i))&15).to_u8(); out.push_byte(if c < 10 { 48+c } else { 87+c }) }
+    out
+}
+
+// ---- conditions
+
+/// What the old text must be for SET or DELEX to act: one with the operand as its text or as its digest, or one without.
+@derive(Copy, Eq)
+priv enum Condition { Same, Differs, SameDigest, OtherDigest }
+priv fn condition(o: [u8]) -> Option<Condition> {
+    if eq(o,"ifeq") { .Some(.Same) }
+    else if eq(o,"ifne") { .Some(.Differs) }
+    else if eq(o,"ifdeq") { .Some(.SameDigest) }
+    else if eq(o,"ifdne") { .Some(.OtherDigest) }
+    else { .None }
+}
+priv fn by_digest(c: Condition) -> bool { c is .SameDigest | .OtherDigest }
+priv fn fits_condition(c: Condition, v: [u8], want: [u8]) -> bool {
+    match c {
+        .Same => v == want,
+        .Differs => v != want,
+        .SameDigest => same_digest(v, want),
+        .OtherDigest => !same_digest(v, want),
+    }
+}
+/// `want` holds 16 hexadecimal characters, in either case.
+priv fn same_digest(v: [u8], want: [u8]) -> bool {
+    let x = digest_text(digest(v))
+    let same = true
+    for i in 0u64..16 { if lower(want[i]) != x.view_of()[i] { same = false } }
+    same
+}
+priv fn refuses_digest(c: Condition, want: [u8], mut out: std.bytes.Bytes) -> bool {
+    if !by_digest(c) || want.len() == 16 { return false }
+    out.push_str("-ERR must be exactly 16 hexadecimal characters\r\n")
+    true
+}
+priv fn digest_command(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let i=live(mut s.k,key(d,a,1),now)
+    if untext(s.k,i,mut out) { return }
+    if i == NONE { nil(mut out,s.client.proto) } else { bulk(mut out,digest_text(digest(value_of(s.k.cache,i))).view_of()) }
+}
+priv fn delex(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    if n != 2 && n != 4 { wrong_count(mut out, "delex"); return }
+    let k=key(d,a,1)
+    let i=live(mut s,k,now)
+    if i == NONE { count(mut out,0); return }
+    if n == 4 {
+        if kind(s,i) != TEXT { out.push_str("-ERR Key should be of string type if conditions are specified\r\n"); return }
+        let .Some(how) = condition(arg(d,a,2)) else { out.push_str("-ERR Invalid condition. Use IFEQ, IFNE, IFDEQ, or IFDNE\r\n"); return }
+        if refuses_digest(how,arg(d,a,3),mut out) { return }
+        if !fits_condition(how,value_of(s.cache,i),arg(d,a,3)) { count(mut out,0); return }
+    }
+    drop(mut s,k)
+    count(mut out,1)
+}
+
+// ---- several keys at once
+
+priv fn msetex(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let many: i64 = int(arg(d,a,1)) ?? 0
+    if many < 1 || many > 2147483647 { out.push_str("-ERR invalid numkeys value\r\n"); return }
+    let end=2+many.to_u64()*2
+    if end > n { out.push_str("-ERR wrong number of key-value pairs\r\n"); return }
+    let nx=false
+    let xx=false
+    let keep=false
+    let time: Option<(TimeUnit, u64)> = .None
+    let j=end
+    while j < n {
+        let o=arg(d,a,j)
+        if eq(o,"nx") && !xx { nx=true }
+        else if eq(o,"xx") && !nx { xx=true }
+        else if eq(o,"keepttl") && time is .None { keep=true }
+        else if !keep && j+1 < n && time_option(o, j+1, mut time) { j += 1 }
+        else { out.push_str(SYNTAX); return }
+        j += 1
+    }
+    let due_at=0u64
+    if time is .Some((unit, at)) {
+        due_at=read_moment(s.k, "msetex", unit, arg(d,a,at), now, mut out)
+        if due_at == 0 { return }
+    }
+    if nx || xx {
+        j=2
+        while j < end { if (live(mut s.k,key(d,a,j),now) == NONE) == xx { count(mut out,0); return }; j += 2 }
+    }
+    // NX and XX have already checked the whole batch. Otherwise expiry
+    // belongs beside each write, even when a key occurs more than once.
+    let notices = s.k.hears != 0 && !s.fx.replaying
+    j = 2
+    while j < end {
+        let k = key(d,a,j)
+        let value = arg(d,a,j+1)
+        // store already looks up the key. Only inspect the old value when
+        // preserving a deadline, reporting a change, or expiring a key.
+        if !keep && !notices && now < s.k.floor {
+            store(mut s.k,k,value,due_at,now)
+        } else {
+            let row = if keep { live(mut s.k,k,now) } else { quietly(mut s.k,k,now) }
+            let due = if keep { expiry(s.k,row) } else { due_at }
+            let was = if notices && row != NONE { kind(s.k,row) } else { NO_KIND }
+            store(mut s.k,k,value,due,now)
+            if notices { notify_pair(mut s,k,was,time is .Some(_)) }
+        }
+        j += 2
+    }
+    count(mut out,1)
+}
+
+// ---- INCREX
+
+priv fn float_reply(mut out: std.bytes.Bytes, s: State, x: f64) {
+    double_reply(mut out, s.client.proto, float_text(x).view_of())
+}
+/// The words of one command: its bytes, and where each word begins and ends.
+priv struct Args {
+    priv bytes: view [u8],
+    priv ends: view std.Vec<u64>,
+    priv count: u64,
+}
+
+priv fn Args.word(args: Args, i: u64) -> [u8] from { args } {
+    args.bytes[args.ends[2 * i]..args.ends[2 * i + 1]]
+}
+
+/// A command that is refused, and the reply that says why.
+priv struct Refused { priv reply: str }
+
+@derive(Copy)
+priv enum Number { Whole(i64), Decimal(f64) }
+
+/// What `INCREX` adds, and the range in which the sum has to stay.
+@derive(Copy)
+priv enum Increx.Step {
+    Whole { by: i64, low: i64, high: i64 },
+    Decimal { by: f64, low: f64, high: f64 },
+}
+
+/// What becomes of the moment at which the key lapses.
+@derive(Copy)
+priv enum Lapse { Keep, Never, At { due: u64 }, AtUnlessSet { due: u64 } }
+
+priv struct Increx { priv step: Increx.Step, priv saturates: bool, priv lapse: Lapse }
+
+/// The new value and how far it moved, or the old one when the step would leave the range.
+@derive(Copy)
+priv enum Outcome {
+    Moved { value: Number, by: Number },
+    Stayed { value: Number, by: Number },
+}
+
+/// One word that `INCREX` knows.
+@derive(Copy, Eq)
+priv enum Increx.Keyword { ByInt, ByFloat, LBound, UBound, Saturate, Enx, Persist, Time(TimeUnit) }
+
+/// How a client says when a key lapses: in how long, or at which moment.
+@derive(Copy, Eq)
+priv enum TimeUnit { Ex, Px, ExAt, PxAt }
+
+priv fn Increx.Keyword.from_word(word: [u8]) -> Option<Increx.Keyword> {
+    if eq(word, "byint") { return .Some(.ByInt) }
+    if eq(word, "ubound") { return .Some(.UBound) }
+    if eq(word, "lbound") { return .Some(.LBound) }
+    if eq(word, "saturate") { return .Some(.Saturate) }
+    if eq(word, "byfloat") { return .Some(.ByFloat) }
+    if eq(word, "enx") { return .Some(.Enx) }
+    if eq(word, "persist") { return .Some(.Persist) }
+    if TimeUnit.from_word(word) is .Some(unit) { return .Some(.Time(unit)) }
+    .None
+}
+
+priv fn TimeUnit.from_word(word: [u8]) -> Option<TimeUnit> {
+    if eq(word, "ex") { return .Some(.Ex) }
+    if eq(word, "px") { return .Some(.Px) }
+    if eq(word, "exat") { return .Some(.ExAt) }
+    if eq(word, "pxat") { return .Some(.PxAt) }
+    .None
+}
+
+// The milliseconds in one of what EX, PX, EXAT or PXAT counts, or 0 for any other word.
+priv fn term(o: [u8]) -> i64 {
+    let .Some(unit) = TimeUnit.from_word(o) else { return 0 }
+    TimeUnit.scale(unit)
+}
+
+priv fn TimeUnit.scale(unit: TimeUnit) -> i64 {
+    if unit is .Ex | .ExAt { 1000 } else { 1 }
+}
+
+/// SET, GETEX and MSETEX accept repeated units. Only the last value is read.
+priv fn time_option(word: [u8], at: u64, mut time: Option<(TimeUnit, u64)>) -> bool {
+    let .Some(unit) = TimeUnit.from_word(word) else { return false }
+    if time is .Some((old, _)) { if old != unit { return false } }
+    time = .Some((unit, at))
+    true
+}
+
+/// Zero signals that the command already has an error reply.
+priv fn read_moment(keys: Keyspace, command: str, unit: TimeUnit, word: [u8], now: u64, mut out: std.bytes.Bytes) -> u64 {
+    try { lapse_moment(keys, command, unit, word, now)? } catch {
+        Refused { reply } => { out.push_str(reply); 0 }
+    }
+}
+
+/// `INCREX key [BYINT n | BYFLOAT x] [LBOUND x] [UBOUND x] [SATURATE] [ENX] [EX s | PX ms | EXAT s | PXAT ms | PERSIST]`
+priv fn Increx.parse(args: Args, keys: Keyspace, now: u64) -> Increx fails { Refused } {
+    let step: Option<Increx.Step> = .None
+    let low: Option<u64> = .None
+    let high: Option<u64> = .None
+    let time: Option<(TimeUnit, u64)> = .None
+    let saturates = false
+    let only_new = false
+    let never = false
+    let i: u64 = 2
+    while i < args.count {
+        let .Some(keyword) = Increx.Keyword.from_word(args.word(i)) else { fail Refused { reply: SYNTAX } }
+        let value = i + 1
+        let valued = value < args.count
+        let takes_value = true
+        match keyword {
+            .ByInt if valued && step is .None => { step = .Some(Increx.Step.whole(args.word(value))?) }
+            .ByFloat if valued && step is .None => { step = .Some(Increx.Step.decimal(args.word(value))?) }
+            .LBound if valued && low is .None => { low = .Some(value) }
+            .UBound if valued && high is .None => { high = .Some(value) }
+            .Time(unit) if valued && time is .None && !never => { time = .Some((unit, value)) }
+            .Saturate if !saturates => { saturates = true; takes_value = false }
+            .Enx if !only_new && !never => { only_new = true; takes_value = false }
+            .Persist if !never && !only_new && time is .None => { never = true; takes_value = false }
+            _ => { fail Refused { reply: SYNTAX } }
+        }
+        i = if takes_value { value + 1 } else { value }
+    }
+    let bounded = (step ?? .Whole { by: 1, low: i64.MIN, high: i64.MAX }).within(args, low, high)?
+    let lapse: Lapse = match time {
+        .Some((unit, at)) => {
+            let due = lapse_moment(keys, "increx", unit, args.word(at), now)?
+            if only_new { .AtUnlessSet { due } } else { .At { due } }
+        }
+        .None if only_new => { fail Refused { reply: "-ERR ENX flag requires an expiration\r\n" } }
+        .None => if never { .Never } else { .Keep }
+    }
+    Increx { step: bounded, saturates, lapse }
+}
+
+priv fn Increx.Step.whole(word: [u8]) -> Increx.Step fails { Refused } {
+    let .Some(by) = int(word) else { fail Refused { reply: "-ERR Increment is not an integer or out of range\r\n" } }
+    .Whole { by, low: i64.MIN, high: i64.MAX }
+}
+
+priv fn Increx.Step.decimal(word: [u8]) -> Increx.Step fails { Refused } {
+    let .Some(by) = float(word) else { fail Refused { reply: "-ERR Increment is not a valid float\r\n" } }
+    if !is_finite(by) { fail Refused { reply: "-ERR BYFLOAT increment cannot be Infinity\r\n" } }
+    .Decimal { by, low: -f64.MAX, high: f64.MAX }
+}
+
+/// The same step with the bounds that stand at these words.
+priv fn Increx.Step.within(step: Increx.Step, args: Args, low_at: Option<u64>, high_at: Option<u64>) -> Increx.Step fails { Refused } {
+    let bounded: Increx.Step = match step {
+        .Whole { by, low, high } => .Whole { by, low: whole_bound("LBOUND", args, low_at, low)?, high: whole_bound("UBOUND", args, high_at, high)? }
+        .Decimal { by, low, high } => .Decimal { by, low: decimal_bound("LBOUND", args, low_at, low)?, high: decimal_bound("UBOUND", args, high_at, high)? }
+    }
+    let empty = match bounded { .Whole { low, high, .. } => low > high, .Decimal { low, high, .. } => low > high }
+    if empty { fail Refused { reply: "-ERR LBOUND can't be greater than UBOUND\r\n" } }
+    bounded
+}
+
+priv fn whole_bound(name: str, args: Args, at: Option<u64>, otherwise: i64) -> i64 fails { Refused } {
+    let .Some(i) = at else { return otherwise }
+    let .Some(bound) = int(args.word(i)) else { fail Refused { reply: "-ERR ${name} is not an integer or out of range\r\n" } }
+    bound
+}
+
+priv fn decimal_bound(name: str, args: Args, at: Option<u64>, otherwise: f64) -> f64 fails { Refused } {
+    let .Some(i) = at else { return otherwise }
+    let .Some(bound) = float(args.word(i)) else { fail Refused { reply: "-ERR ${name} is not a valid float\r\n" } }
+    bound
+}
+
+/// Adds the step to what the key holds, or to zero when there is no key.
+priv fn Increx.Step.add_to(step: Increx.Step, held: Option<[u8]>, saturates: bool) -> Outcome fails { Refused } {
+    match step {
+        .Whole { by, low, high } => {
+            let number: Option<i64> = match held { .Some(text) => int(text), .None => .Some(0) }
+            let .Some(old) = number else { fail Refused { reply: NOT_INT } }
+            let sum = sum(old, by)
+            let inside = sum is .Some(x) && low <= x && x <= high
+            if !inside && !saturates { return .Stayed { value: .Whole(old), by: .Whole(0) } }
+            let edge = if by >= 0 { high } else { low }
+            let reached = sum ?? edge
+            let new = if reached > high { high } else if reached < low { low } else { reached }
+            let .Some(by) = difference(new, old) else { fail Refused { reply: "-ERR applied increment would overflow\r\n" } }
+            .Moved { value: .Whole(new), by: .Whole(by) }
+        }
+        .Decimal { by, low, high } => {
+            let number: Option<f64> = match held { .Some(text) => float(text), .None => .Some(0.0) }
+            let .Some(old) = number else { fail Refused { reply: NOT_FLOAT } }
+            if !is_finite(old) { fail Refused { reply: "-ERR value cannot be Infinity\r\n" } }
+            let sum = old + by
+            let inside = is_finite(sum) && low <= sum && sum <= high
+            if !inside && !saturates { return .Stayed { value: .Decimal(old), by: .Decimal(0.0) } }
+            let new = if inside { sum } else if !is_finite(sum) { if by >= 0.0 { high } else { low } } else if sum > high { high } else { low }
+            if !is_finite(new - old) { fail Refused { reply: "-ERR applied increment would be Infinity\r\n" } }
+            .Moved { value: .Decimal(new), by: .Decimal(new - old) }
+        }
+    }
+}
+
+/// The moment that `EX`, `PX`, `EXAT` or `PXAT` names. One that has passed stays one that has passed.
+priv fn lapse_moment(keys: Keyspace, command: str, unit: TimeUnit, word: [u8], now: u64) -> u64 fails { Refused } {
+    let .Some(time) = int(word) else { fail Refused { reply: NOT_INT } }
+    let scale = TimeUnit.scale(unit)
+    let is_date = unit is .ExAt | .PxAt
+    let latest = expiry_limit(keys, now, is_date)
+    if time <= 0 || time > latest / scale { fail Refused { reply: "-ERR invalid expire time in '${command}' command\r\n" } }
+    let millis = (time * scale).to_u64()
+    if !is_date { now + millis } else if millis > keys.base { millis - keys.base } else { 1 }
+}
+
+priv fn reply_number(mut out: std.bytes.Bytes, s: State, number: Number) {
+    match number {
+        .Whole(x) => integer(mut out, x),
+        .Decimal(x) => float_reply(mut out, s, x),
+    }
+}
+
+priv fn Number.text(number: Number) -> std.bytes.Bytes {
+    match number {
+        .Whole(x) => { let text = std.bytes.Bytes.new(); text.push_i64(x); text }
+        .Decimal(x) => float_text(x),
+    }
+}
+
+priv fn increx(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    try { run_increx(Args { bytes: d, ends: a, count: n }, mut s, mut out, now)? } catch { Refused { reply } => out.push_str(reply) }
+}
+
+priv fn run_increx(args: Args, mut s: State, mut out: std.bytes.Bytes, now: u64) fails { Refused } {
+    let command = Increx.parse(args, s.k, now)?
+    let key = args.word(1)
+    let row = live(mut s.k, key, now)
+    if untext(s.k, row, mut out) { return }
+    let held: Option<[u8]> = if row == NONE { .None } else { .Some(value_of(s.k.cache, row)) }
+    let outcome = command.step.add_to(held, command.saturates)?
+
+    array(mut out, 2)
+    let (.Moved { value, by } | .Stayed { value, by }) = outcome
+    reply_number(mut out, s, value)
+    reply_number(mut out, s, by)
+    if outcome is .Stayed { .. } { return }
+
+    let had = if row == NONE { 0 } else { expiry(s.k, row) }
+    let due = match command.lapse {
+        .Keep => had,
+        .Never => 0,
+        .At { due } => due,
+        .AtUnlessSet { due } => if had == 0 { due } else { had },
+    }
+    let has_passed = due != had && due != 0 && due <= now && !s.k.applying
+    if has_passed {
+        s.k.tallies.lapsed += 1
+        if row != NONE { drop(mut s.k, key) }
+        return
+    }
+    let form: TextForm = if value is .Decimal(_) { .Decimal } else { .Automatic }
+    store_text(mut s.k, key, value.text().view_of(), due, now, form)
+}
+
+priv fn is_finite(x: f64) -> bool { x - x == 0.0 }
+/// `new - old`, unless that is out of range.
+priv fn difference(new: i64, old: i64) -> Option<i64> {
+    if (old < 0 && new > i64.MAX + old) || (old >= 0 && new < i64.MIN + old) { return .None }
+    .Some(new - old)
+}

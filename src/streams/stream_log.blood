@@ -1,0 +1,228 @@
+namespace bcache;
+
+// How changes to a stream are told to the log and to followers.
+
+// ---- the log
+
+// What commands did, written so that doing it again needs neither the clock nor the blocks: an entry with
+// its ID, a trim with the length it left, and what is pending with its times and counts.
+priv fn x_int(mut out: std.bytes.Bytes, v: i64) { let t=std.bytes.Bytes.with_capacity(20); t.push_i64(v); bulk(mut out,t.view_of()) }
+// producer: who sent it with IDMP, or nothing.
+priv fn x_log_add(mut e: std.bytes.Bytes, k: [u8], id: Id, producer: [u8], name: [u8], d: [u8], a: std.Vec<u64>, from: u64, n: u64) {
+    array(mut e,3+n-from+(if producer.len() == 0 { 0 } else { 3 }))
+    word(mut e,"XADD"); bulk(mut e,k)
+    if producer.len() > 0 { word(mut e,"IDMP"); bulk(mut e,producer); bulk(mut e,name) }
+    x_show(mut e,id)
+    for i in from..n { bulk(mut e,arg(d,a,i)) }
+}
+// The entries a trim removed are always the first it was allowed to, so the length tells which.
+priv fn x_log_trim(mut e: std.bytes.Bytes, k: [u8], left: u64, refs: RefPolicy) {
+    array(mut e,if refs == .Keep { 4 } else { 5 })
+    word(mut e,"XTRIM"); bulk(mut e,k); word(mut e,"MAXLEN"); x_int(mut e,left.to_i64())
+    if refs != .Keep { word(mut e,if refs == .Drop { "DELREF" } else { "ACKED" }) }
+}
+priv fn x_log_user(mut e: std.bytes.Bytes, k: [u8], group: [u8], user: [u8]) {
+    array(mut e,5)
+    word(mut e,"XGROUP"); word(mut e,"CREATECONSUMER"); bulk(mut e,k); bulk(mut e,group); bulk(mut e,user)
+}
+priv fn x_log_group(mut e: std.bytes.Bytes, k: [u8], name: [u8], last: Id, read: i64) {
+    array(mut e,8)
+    word(mut e,"XGROUP"); word(mut e,"CREATE"); bulk(mut e,k); bulk(mut e,name); x_show(mut e,last)
+    word(mut e,"MKSTREAM"); word(mut e,"ENTRIESREAD"); x_int(mut e,read)
+}
+priv fn x_log_place(mut e: std.bytes.Bytes, k: [u8], g: Group) {
+    array(mut e,7)
+    word(mut e,"XGROUP"); word(mut e,"SETID"); bulk(mut e,k); bulk(mut e,g.name); x_show(mut e,g.last)
+    word(mut e,"ENTRIESREAD"); x_int(mut e,g.read)
+}
+// The entries a consumer was just given: the first `most` after an ID, new ones or its own pending ones.
+priv fn x_handed(t: Stream, g: u64, who: u64, after: Id, most: u64, fresh: bool) -> std.Vec<Id> {
+    let v=std.Vec.new<Id>()
+    if fresh {
+        let .Some(low) = x_after(after) else { return v }
+        let p=x_from(t,low)
+        while p.ok && v.len() < most { v.push(p.id); p=x_next(t,p) }
+        return v
+    }
+    let q=x_seat(t.groups[g].users[who].pel,x_after(after) ?? after)
+    for _ in 0..most {
+        let id=x_here(t.groups[g].users[who].pel,q)
+        if x_find(t,id) is .Some(_) { v.push(id) }
+        q=x_step(t.groups[g].users[who].pel,q)
+    }
+    v
+}
+priv fn x_log_claims(mut e: std.bytes.Bytes, k: [u8], g: Group, who: u64, ids: std.Vec<Id>) {
+    let i: u64 = 0
+    while i < ids.len() {
+        let note=x_note(g.pel,ids[i])
+        let end=i+1
+        while end < ids.len() && end-i < GROUP {
+            let next=x_note(g.pel,ids[end])
+            if x_when(next) != x_when(note) || next.count != note.count { break }
+            end += 1
+        }
+        begin_claim(mut e,k,g,who,end-i)
+        for j in i..end { x_show(mut e,ids[j]) }
+        x_log_claimed(mut e,x_when(note),note.count)
+        i=end
+    }
+}
+/// Write five words. The caller adds n IDs and end_claim supplies the last six.
+priv fn begin_claim(mut e: std.bytes.Bytes, k: [u8], g: Group, who: u64, n: u64) {
+    array(mut e,11+n)
+    word(mut e,"XCLAIM"); bulk(mut e,k); bulk(mut e,g.name); bulk(mut e,g.users[who].name); word(mut e,"0")
+}
+priv fn x_log_claimed(mut e: std.bytes.Bytes, when: i64, count: i64) {
+    word(mut e,"TIME"); x_int(mut e,when); word(mut e,"RETRYCOUNT"); x_int(mut e,count); word(mut e,"FORCE"); word(mut e,"JUSTID")
+}
+priv fn x_log_taking(mut s: State, k: [u8], h: At<Streams>, g: u64, who: u64, fresh: bool, ahead: bool, taken: std.Vec<Id>, lost: std.Vec<Id>) {
+    let e=std.bytes.Bytes.new()
+    if fresh { x_log_user(mut e,k,s.k.streams[h.at].groups[g].name,s.k.streams[h.at].groups[g].users[who].name) }
+    if ahead { x_log_place(mut e,k,s.k.streams[h.at].groups[g]) }
+    if lost.len() > 0 {
+        array(mut e,3+lost.len())
+        word(mut e,"XACK"); bulk(mut e,k); bulk(mut e,s.k.streams[h.at].groups[g].name)
+        for id in lost { x_show(mut e,id) }
+    }
+    // An ID asked for twice was counted twice, and its note already says so.
+    x_log_claims(mut e,k,s.k.streams[h.at].groups[g],who,taken)
+    s.fx.extra.push_bytes(e.view_of())
+}
+
+// A stream block has no fixed entry count. Resume at a byte within it, using the
+// number of blocks as the stride. The walk restarts if the blocks move.
+priv const GROUPS: u64 = 9223372036854775808
+priv const PARTS: u64 = 68719476736
+// From here on it is 1 + the producer, the last one first: one that leaves meanwhile gives its place to the last.
+priv const SENDERS: u64 = 13835058055282163712
+// Only the shared portion interface uses a packed offset.
+priv enum StreamCursor {
+    Entries { block: u64, offset: u64 },
+    Groups { index: u64, part: u64 },
+    Producers { left: u64 },
+    End,
+}
+
+priv fn resume_stream(t: Stream, from: u64) -> StreamCursor {
+    if from == NONE { return .End }
+    if from >= SENDERS { return .Producers { left: from - SENDERS - 1 } }
+    if from >= GROUPS { return .Groups { index: (from - GROUPS) / PARTS, part: (from - GROUPS) % PARTS } }
+    if from == 0 { return .Entries { block: t.head, offset: 0 } }
+    let blocks = t.blocks.len()
+    .Entries { block: (from - 1) % blocks, offset: (from - 1) / blocks }
+}
+
+priv fn stream_offset(cursor: StreamCursor, blocks: u64) -> u64 {
+    match cursor {
+        .Entries { block, offset } => 1 + block + offset * blocks,
+        .Groups { index, part } => GROUPS + index * PARTS + part,
+        .Producers { left } => SENDERS + 1 + left,
+        .End => NONE,
+    }
+}
+
+priv fn x_portion(mut out: std.bytes.Bytes, k: [u8], t: Stream, from: u64) -> u64 {
+    let next = match resume_stream(t, from) {
+        .Entries { block, offset } => log_entries(mut out, k, t, block, offset),
+        .Groups { index, part } => log_groups(mut out, k, t, index, part),
+        .Producers { left } => log_producers(mut out, k, t, left),
+        .End => StreamCursor.End,
+    }
+    stream_offset(next, t.blocks.len())
+}
+
+priv fn producers_after(t: Stream) -> StreamCursor {
+    if remembers(t) { .Producers { left: t.once[0].makers.len() } } else { .End }
+}
+
+priv fn log_producers(mut out: std.bytes.Bytes, k: [u8], t: Stream, remaining: u64) -> StreamCursor {
+    let mark=out.len()
+    let left=if t.once.len() == 0 { 0 } else { t.once[0].makers.len() }
+    if remaining < left { left=remaining }
+    while left > 0 {
+        if out.len()-mark >= PIECE { return .Producers { left } }
+        left -= 1
+        for i in t.once[0].makers[left].head..t.once[0].makers[left].line.len() { if t.once[0].makers[left].line[i].good { x_log_name(mut out,k,t.once[0].makers[left].name,t.once[0].makers[left].line[i]) } }
+    }
+    .End
+}
+
+priv fn log_entries(mut out: std.bytes.Bytes, k: [u8], t: Stream, block: u64, offset: u64) -> StreamCursor {
+    let mark=out.len()
+    let b=block
+    let resume=offset
+    let blocks=t.blocks.len()
+    if t.len == 0 {
+        // Added and trimmed at once, the entry leaves an empty stream.
+        array(mut out,7)
+        word(mut out,"XADD"); bulk(mut out,k); word(mut out,"MAXLEN"); word(mut out,"0")
+        x_show(mut out,if x_same(t.last,x_zero()) { Id { ms: 0, seq: 1 } } else { t.last })
+        word(mut out,"x"); word(mut out,"y")
+    }
+    while b < t.blocks.len() {
+        let at=if resume == 0 { t.blocks[b].begin } else { resume }
+        while at < t.blocks[b].data.len() {
+            let e=x_entry(t.blocks[b],at)
+            if !e.dead {
+                // If the byte offset would overlap the group cursors, finish this block.
+                if out.len()-mark >= PIECE && at <= (GROUPS-2-b)/blocks { return .Entries { block: b, offset: at } }
+                x_log_entry(mut out,k,t.blocks[b],e)
+            }
+            at=e.next
+        }
+        resume=0
+        b += 1
+    }
+    let cut=!x_same(t.cut,x_zero())
+    array(mut out,if cut { 7 } else { 5 })
+    word(mut out,"XSETID"); bulk(mut out,k); x_show(mut out,t.last); word(mut out,"ENTRIESADDED"); x_int(mut out,t.added)
+    if cut { word(mut out,"MAXDELETEDID"); x_show(mut out,t.cut) }
+    if t.life != LIFE || t.most != NAMES || remembers(t) { x_log_settings(mut out,k,t) }
+    if t.names.len == 0 { producers_after(t) } else { .Groups { index: 0, part: 0 } }
+}
+
+priv fn log_groups(mut out: std.bytes.Bytes, k: [u8], t: Stream, index: u64, start_part: u64) -> StreamCursor {
+    let mark=out.len()
+    let n=index
+    let part=start_part
+    let run: u64 = 0
+    let i=n
+    while i >= t.names.runs[run].len() { i -= t.names.runs[run].len(); run += 1 }
+    while run < t.names.runs.len() {
+        let g=t.names.runs[run][i]
+        if part == 0 {
+            if out.len()-mark >= PIECE { return .Groups { index: n, part: 0 } }
+            x_log_group(mut out,k,t.groups[g].name,t.groups[g].last,t.groups[g].read)
+            for r in t.groups[g].order.runs { for w in r { x_log_user(mut out,k,t.groups[g].name,t.groups[g].users[w].name) } }
+        }
+        while part < t.groups[g].pel.parts.len() {
+            if part > 0 && out.len()-mark >= PIECE { return .Groups { index: n, part } }
+            let start: u64 = 0
+            let size=t.groups[g].pel.parts[part].ids.len()
+            while start < size {
+                let note=t.groups[g].pel.parts[part].notes[start]
+                let end=start+1
+                while end < size && x_alike(note,t.groups[g].pel.parts[part].notes[end]) { end += 1 }
+                if note.who == NONE { start=end; continue }
+                begin_claim(mut out,k,t.groups[g],note.who,end-start)
+                for j in start..end { x_show(mut out,t.groups[g].pel.parts[part].ids[j]) }
+                x_log_claimed(mut out,x_when(note),note.count)
+                start=end
+            }
+            part += 1
+        }
+        if t.groups[g].loose > 0 { x_log_returned(mut out,k,t.groups[g].name,x_returned(t.groups[g])) }
+        part=0
+        n += 1
+        i += 1
+        if i == t.names.runs[run].len() { i=0; run += 1 }
+    }
+    producers_after(t)
+}
+priv fn x_alike(a: Note, b: Note) -> bool { a.who == b.who && x_when(a) == x_when(b) && a.count == b.count }
+priv fn x_log_entry(mut out: std.bytes.Bytes, k: [u8], c: Chunk, e: Entry) {
+    array(mut out,3+2*e.fields)
+    word(mut out,"XADD"); bulk(mut out,k); x_show(mut out,e.id)
+    x_told(mut out,c,e)
+}

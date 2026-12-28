@@ -1,0 +1,280 @@
+// Where a connection comes from or goes to, and the sockets that new ones come in by.
+namespace bcache.net;
+
+@derive(Copy, Eq)
+pub enum At { Four { ip: u32 }, Six { high: u64, low: u64 }, Local } // Four in network byte order. Local: a socket in the file system
+priv const ANYWHERE: At = At.Four { ip: 0 }
+priv const ONLY_SIX: i32 = if std.os.linux() { 26 } else { 27 } // IPV6_V6ONLY
+priv const STORAGE: u32 = 128
+/// The same, perhaps with the name of a network after it, as in fe80::1%en0. Only an address that every network has needs one. It is
+/// kept inside the address, where nothing else can be, as the system does itself.
+pub fn ip_on(v: str) -> Option<At> needs { Mac } {
+    let cut=std.text.find(v,"%") ?? v.len
+    if cut == v.len { return ip(v) }
+    let .Some(At.Six { high, low })=ip(v[0..cut].clone()) else { return Option.None }
+    if high>>54 != 1018 { return Option.Some { value: At.Six { high, low } } }
+    let name=v[cut+1..v.len].clone()
+    let scope=std.text.parse_u64(name) ?? provide { std.mem.Arena } { try { Mac.if_nametoindex(std.ffi.CStr.from_str(name)?).to_u64() } catch { std.Malformed { .. } => 0 } }
+    Option.Some { value: At.Six { high: (high&18446462603027808255)|((scope&65535)<<32), low } }
+}
+// Takes an address apart that ip_on made.
+priv fn unscoped(high: u64) -> (u64,u32) { if high>>54 == 1018 { (high&18446462603027808255,((high>>32)&65535).to_u32()) } else { (high,0) } }
+/// An address as it is written, of either kind.
+pub fn ip(v: str) -> Option<At> {
+    let found=try { std.sys.IpAddr.parse(v)? } catch { std.Malformed { .. } => return Option.None }
+    Option.Some { value: match found { std.sys.IpAddr.V4(x) => At.Four { ip: std.os.htonl(std.sys.Ipv4Addr.bits(x)) }, std.sys.IpAddr.V6(x) => At.Six { high: x.hi, low: x.lo } } }
+}
+pub fn shown(at: At) -> str {
+    match at {
+        At.Four { ip } => { let a=ip.to_u64(); "${a&255}.${(a>>8)&255}.${(a>>16)&255}.${(a>>24)&255}" }
+        At.Six { high, low } => { let (hi,_)=unscoped(high); std.sys.Ipv6Addr.text(std.sys.Ipv6Addr { hi, lo: low }) }
+        At.Local => "",
+    }
+}
+/// One end of a connection, as CLIENT LIST has it. path: where the socket in the file system is.
+pub fn end_text(at: At, port: u64, path: str) -> str {
+    match at { At.Six { .. } => "[${shown(at)}]:${port}", At.Local => "${path}:0", _ => "${shown(at)}:${port}" }
+}
+/// Whether whoever is there runs on this computer, by the rule of protected-mode.
+pub fn near(at: At) -> bool { match at { At.Four { ip } => ip&255 == 127, At.Six { high, low } => high == 0 && low == 1, At.Local => true } }
+/// Whether these are addresses, one at least. A dash before one lets it be missing.
+pub fn addresses(binds: str) -> bool needs { Mac } {
+    let n=0u64
+    for w in std.text.split(binds," ") { if w.len == 0 { continue }; if ip_on(if w.byte(0) == 45 { w[1..w.len].clone() } else { w.clone() }) is .None { return false }; n += 1 }
+    n > 0
+}
+/// Whether other machines can reach what listens there. A name counts as if they could.
+pub fn outside(binds: str) -> bool needs { Mac } {
+    for word in std.text.split(binds," ") {
+        let w=if word.len > 0 && word.byte(0) == 45 { word[1..word.len].clone() } else { word.clone() }
+        if w.len > 0 && !(if ip_on(w) is .Some(at) { near(at) } else { false }) { return true }
+    }
+    false
+}
+priv fn socket_at(at: At, port: u64) -> (std.os.SockAddrIn,u32) {
+    let p=std.os.htons(port.to_u16())
+    match at {
+        At.Six { high, low } => { let (hi,scope)=unscoped(high); (std.os.sockaddr_in6(p,std.sys.Ipv6Addr.octets(std.sys.Ipv6Addr { hi, lo: low }),scope),28u32) }
+        At.Four { ip } => (std.os.sockaddr_in(p,ip),16u32)
+        At.Local => (std.os.sockaddr_in(p,0),16u32),
+    }
+}
+priv fn no_address() -> std.os.SockAddrIn { std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] } }
+// Reads what the system wrote. It gives no address for the other end of a socket in the file system.
+priv fn read_address(a: std.os.SockAddrIn) -> (At,u64) {
+    let family=if std.os.linux() { a.len.to_i32()+256*a.family.to_i32() } else { a.family.to_i32() }
+    let p=a.port.to_u64()
+    let port=(p&255)*256+p/256
+    if family == std.os.AF_INET { return (At.Four { ip: a.addr },port) }
+    if family != std.os.AF_INET6 { return (At.Local,0) }
+    let b: [u8; 16]=[0; 16]
+    for i in 0u64..16 { b[i]=a.zero[i] }
+    let x=std.sys.Ipv6Addr.from_octets(b)
+    (At.Six { high: x.hi, low: x.lo },port)
+}
+priv fn family_of(at: At) -> i32 { match at { At.Six { .. } => std.os.AF_INET6, _ => std.os.AF_INET } }
+
+// ---- listening
+
+// tcp: it listens on a port, and goes when `port`, `tls-port` or `bind` changes. sealed: whoever comes in by it speaks TLS.
+@derive(Copy)
+priv struct Door { fd: i32, tcp: bool, sealed: bool, at: At, port: u64 }
+// Someone who is here but has no slot yet.
+@derive(Copy)
+priv struct Arrival { fd: i32, at: At, port: u64, sealed: bool }
+/// What to listen on: `port` for clients in the clear, `tls` for encrypted ones, 0 for none. plain: its settings came from a file or
+/// the command line, so it says what Redis says.
+pub struct Opening { pub binds: str, pub port: u64, pub tls: u64, pub backlog: u64, pub path: str, pub perm: u32, pub most: u64, pub plain: bool }
+priv fn text_of_error(code: i32) -> str { std.os.Errno.message(std.os.Errno { code }) }
+priv fn listener(at: At, port: u64, backlog: u64) -> i32 needs { Mac, std.os.Libc } fails { std.os.Errno } {
+    let s=std.os.Libc.socket(family_of(at),std.os.SOCK_STREAM,0)?
+    try {
+        // A socket for one kind of address leaves the other kind to another socket.
+        if family_of(at) == std.os.AF_INET6 { option(s,41,ONLY_SIX,1) }
+        option(s,std.os.SOL_SOCKET,std.os.SO_REUSEADDR,1)
+        let (a,size)=socket_at(at,port)
+        std.os.Libc.bind(s,a,size)?
+        std.os.Libc.listen(s,if backlog > 2147483647 { 2147483647 } else { backlog.to_i32() })?
+    } catch { std.os.Errno { code } => { close(s); fail std.os.Errno { code } } }
+    nonblocking(s)
+    s
+}
+// The address that a word of `bind` stands for.
+priv fn place_named(word: str) -> Option<At> needs { Mac, std.sys.Dns } {
+    if word == "*" { return Option.Some { value: ANYWHERE } }
+    if word == "::*" { return Option.Some { value: At.Six { high: 0, low: 0 } } }
+    if ip_on(word) is .Some(at) { return Option.Some { value: at } }
+    let found=try { std.sys.Dns.resolve(word)? } catch { _ => Vec.new<str>() }
+    for f in found { if ip(f) is .Some(at) { if family_of(at) == std.os.AF_INET { return Option.Some { value: at } } } }
+    Option.None
+}
+/// What listens for clients. came: connections that waited at a door that has closed. moved: the event loop has not
+/// heard of the change yet.
+pub struct Doors { priv list: Vec<Door>, priv came: Vec<Arrival>, pub moved: bool }
+pub fn no_doors() -> Doors { Doors { list: Vec.new<Door>(), came: Vec.new<Arrival>(), moved: false } }
+/// Those that a server started with.
+pub fn doors_of(t: Net) -> Doors { let o=no_doors(); for d in t.doors { o.list.push(d) }; o }
+// Closes a door. Whoever waits there comes in first.
+priv fn shut_door(mut o: Doors, d: Door) needs { Mac, std.os.Libc } {
+    loop {
+        let a=no_address()
+        let s=accept(d.fd,mut a)
+        if s < 0 { break }
+        let (at,from)=read_address(a)
+        o.came.push(Arrival { fd: s, at, port: from, sealed: d.sealed })
+    }
+    close(d.fd)
+}
+priv const EAFNOSUPPORT: i32 = if LINUX { 97 } else { 47 }
+priv const EPROTONOSUPPORT: i32 = if LINUX { 93 } else { 43 }
+
+@derive(Copy, Eq)
+priv enum Fate { Undecided, Stays, Closed }
+priv struct Standing { door: Door, fate: Fate }
+
+/// A single old listener can satisfy only one requested binding.
+priv fn keep_door(mut old: Vec<Standing>, at: At, port: u64, sealed: bool) -> Option<Door> {
+    for i in 0..old.len() {
+        let d = old[i].door
+        if old[i].fate == Fate.Undecided && d.at == at && d.port == port && d.sealed == sealed {
+            old[i].fate = .Stays
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+/// A wildcard listener can block a more specific address. Retry once after
+/// draining any unclaimed listeners on this port.
+priv fn open_door(mut o: Doors, mut old: Vec<Standing>, at: At, port: u64, backlog: u64) -> i32 needs { Mac, std.os.Libc } fails { std.os.Errno } {
+    let fd = try { listener(at, port, backlog)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EADDRINUSE { fail std.os.Errno { code } }
+            -1
+        }
+    }
+    if fd >= 0 { return fd }
+    for i in 0..old.len() {
+        if old[i].fate == Fate.Undecided && old[i].door.port == port {
+            shut_door(mut o, old[i].door)
+            old[i].fate = .Closed
+        }
+    }
+    listener(at, port, backlog)?
+}
+
+/// Drop new sockets first so that the old bindings can be restored.
+priv fn reopen_closed(mut o: Doors, old: Vec<Standing>, fresh: Vec<i32>, backlog: u64) needs { Mac, std.os.Libc } {
+    for fd in fresh { close(fd) }
+    let kept = Vec.new<Door>()
+    for item in old {
+        let d = item.door
+        if item.fate != Fate.Closed { kept.push(d); continue }
+        let fd = try { listener(d.at, d.port, backlog)? } catch {
+            std.os.Errno { code } => {
+                say("Could not listen again on port ${d.port}: ${text_of_error(code)}\n")
+                -1
+            }
+        }
+        if fd >= 0 { kept.push(Door { fd, tcp: true, sealed: d.sealed, at: d.at, port: d.port }) }
+        o.moved = true
+    }
+    o.list = move kept
+}
+
+/// Replace listeners without interrupting existing bindings where possible.
+/// On failure try to restore the previous set and report "tcp" or "tls".
+pub fn open_doors(mut o: Doors, binds: str, plain_port: u64, tls_port: u64, backlog: u64, plain: bool) -> str needs { Mac, std.os.Libc, std.sys.Dns } {
+    let old = Vec.new<Standing>()
+    let next = Vec.new<Door>()
+    let fresh = Vec.new<i32>()
+    for d in o.list {
+        let fate = if d.tcp { Fate.Undecided } else { Fate.Stays }
+        old.push(Standing { door: d, fate })
+        if !d.tcp { next.push(d) }
+    }
+    for (sealed, port) in [(false, plain_port), (true, tls_port)] {
+        if port == 0 { continue }
+        for word in std.text.split(binds.clone(), " ") {
+            if word.len == 0 { continue }
+            let optional = word.byte(0) == '-'
+            let name = if optional { word[1..word.len].clone() } else { word.clone() }
+            let code = 0i32
+            let why = "no such address"
+            if place_named(name) is .Some(at) {
+                if keep_door(mut old, at, port, sealed) is .Some(d) { next.push(d); continue }
+                let fd = try { open_door(mut o, mut old, at, port, backlog)? } catch {
+                    std.os.Errno { code: c } => { code = c; -1 }
+                }
+                if fd >= 0 {
+                    next.push(Door { fd, tcp: true, sealed, at, port })
+                    fresh.push(fd)
+                    continue
+                }
+                why = text_of_error(code)
+            }
+            say(if plain { "Warning: Could not create server TCP listening socket ${name}:${port}: bind: ${why}\n" } else { "listen: ${why}\n" })
+            if (optional && code == std.os.EADDRNOTAVAIL) || code == EAFNOSUPPORT || code == EPROTONOSUPPORT { continue }
+            reopen_closed(mut o, old, fresh, backlog)
+            return if sealed { "tls" } else { "tcp" }
+        }
+    }
+    for item in old { if item.fate == Fate.Undecided { shut_door(mut o, item.door) } }
+    o.list = move next
+    o.moved = true
+    ""
+}
+/// The event loop goes by the new doors, and serves those who waited at the old ones.
+pub fn take_doors(mut t: Net, mut o: Doors) needs { Mac, std.os.Libc } {
+    t.doors=Vec.new<Door>()
+    for d in o.list { t.doors.push(d) }
+    t.slots[0].watched=0
+    want(mut t,0,std.os.POLLIN)
+    let now=ms()
+    for x in o.came { admit(mut t,x,now) }
+    o.came.clear()
+    o.moved=false
+}
+// A socket in the file system. One that is left from before makes way.
+priv fn listen_in(path: str, perm: u32, backlog: u64) -> i32 needs { Mac, std.os.Libc } fails { std.os.Errno } {
+    if path.len > (if LINUX { 107 } else { 103 }) { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+    try { std.os.Libc.unlink(path)?; () } catch { std.os.Errno { code: _ } => () }
+    let s=std.os.Libc.socket(std.os.AF_UNIX,std.os.SOCK_STREAM,0)?
+    try {
+        let b=[0u8; 128]
+        b[0]=if LINUX { 1 } else { (path.len+3).to_u8() }
+        b[1]=if LINUX { 0 } else { 1 }
+        for i in 0..path.len { b[i+2]=path.byte(i) }
+        let a=std.os.SockAddrIn { len: b[0], family: b[1], port: b[2].to_u16()+256*b[3].to_u16(), addr: std.bytes.load_u32_le(b[0..128],4), zero: [0; 120] }
+        for i in 0u64..120 { a.zero[i]=b[i+8] }
+        std.os.Libc.bind(s,a,(path.len+3).to_u32())?
+        std.os.Libc.listen(s,if backlog > 2147483647 { 2147483647 } else { backlog.to_i32() })?
+        if perm != 0 {
+            let bad=provide { std.mem.Arena } { try { Mac.chmod(std.ffi.CStr.from_str(path)?,perm)?; 0i32 } catch { std.os.Errno { code } => code, std.Malformed { .. } => std.os.ENOENT } }
+            if bad != 0 { fail std.os.Errno { code: bad } }
+        }
+    } catch { std.os.Errno { code } => { close(s); fail std.os.Errno { code } } }
+    nonblocking(s)
+    s
+}
+/// Whether clients from other machines are turned away, since anybody could come in without a password.
+pub fn guard(mut t: Net, v: bool) { t.guarded=v }
+/// From where connections to other servers go out.
+pub fn leave_from(mut t: Net, v: str) needs { Mac } { t.source=ip_on(v) }
+/// The socket in the file system goes with the server.
+pub fn close_up(t: Net) needs { std.os.Libc } { if t.path != "" { try { std.os.Libc.unlink(t.path)?; () } catch { std.os.Errno { code: _ } => () } } }
+priv const TURNED_AWAY: str = "-DENIED Redis is running in protected mode because protected mode is enabled and no password is set for the default user. In this mode connections are only accepted from the loopback interface. If you want to connect from external computers to Redis you may adopt one of the following solutions: 1) Just disable protected mode sending the command 'CONFIG SET protected-mode no' from the loopback interface by connecting to Redis from the same host the server is running, however MAKE SURE Redis is not publicly accessible from internet if you do so. Use CONFIG REWRITE to make this change permanent. 2) Alternatively you can just disable the protected mode by editing the Redis configuration file, and setting the protected mode option to 'no', and then restarting the server. 3) If you started the server manually just for testing, restart it with the '--protected-mode no' option. 4) Set up an authentication password for the default user. NOTE: You only need to do one of the above things in order for the server to start accepting connections from the outside.\r\n"
+priv const TOO_MANY: str = "-ERR max number of clients reached\r\n"
+priv const TOO_MANY_HERE: str = "-ERR max number of clients + cluster connections reached\r\n"
+priv fn crowded(t: Net) -> str { if t.buses.len() > 0 { TOO_MANY_HERE } else { TOO_MANY } }
+// Sends a client away. What it sent already is read first, since closing would else destroy the answer on its way. One that waits
+// for a handshake could not read the answer.
+priv fn turn_away(fd: i32, sealed: bool, why: str) needs { Mac, std.os.Libc } {
+    if sealed { close(fd); return }
+    let b=std.bytes.Bytes.zeroed(4096)
+    for _ in 0..16 { let n=try { Mac.recv(fd,mut b.slice_mut(0,4096),0)? } catch { std.os.Errno { code: _ } => 0i64 }; if n < 4096 { break } }
+    let _ = push(fd,why)
+    close(fd)
+}
+// What a new client is told before it is sent away, or "".
+priv fn unwelcome(guarded: bool, at: At) -> str { if guarded && !near(at) { TURNED_AWAY } else { "" } }

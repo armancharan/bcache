@@ -1,0 +1,411 @@
+// The cache inside a program, and the same calls to a server.
+namespace bcache.embedded;
+
+fn told(e: bcache.Error) -> str {
+    match e {
+        .Full => "full", .WrongKind => "wrong kind", .NotNumber => "not a number", .TooLong => "too long", .Encoding => "encoding",
+        .Network { sent } => "network ${sent}", .Refused { why } => "refused ${why}"
+    }
+}
+fn bytes(b: [u8]) -> str { bcache.client.short(bcache.client.show(b)) }
+fn maybe(x: std.Option<std.Vec<u8>>) -> str { match x { .Some(b) => "${b.len()} ${bytes(b)}", .None => "none" } }
+fn listed(xs: std.Vec<std.Vec<u8>>, ordered: bool) -> str {
+    let all=std.Vec.new<str>()
+    for x in xs { all.push(bytes(x)) }
+    if !ordered { all.sort() }
+    "${all.len()}: ${std.text.join(all," ")}"
+}
+fn ranked(xs: std.Vec<bcache.Scored>) -> str {
+    let all=std.Vec.new<str>()
+    for x in xs { all.push("${bytes(x.member)}=${x.score}") }
+    "${all.len()}: ${std.text.join(all," ")}"
+}
+fn word(mut r: std.rand.Rng) -> str {
+    match r.below(12) {
+        0 => "", 1 => "7", 2 => "-3", 3 => "9223372036854775807", 4 => "x\u{0}y\r\n", 5 => std.text.repeat("long",200), 6 => std.text.repeat("L",9000),
+        _ => "m${r.below(40)}"
+    }
+}
+fn number(mut r: std.rand.Rng) -> f64 {
+    match r.below(8) { 0 => 0.1, 1 => -2.5, 2 => 1.0e300, 3 => std.f64.INFINITY, 4 => 0.0-std.f64.INFINITY, _ => r.below(9).to_f64() }
+}
+
+// One random call and what it answered.
+fn step(mut r: std.rand.Rng) -> str needs { bcache.Store } fails { bcache.Error } {
+    let long=std.time.seconds(1000)
+    match r.below(44) {
+        0 | 1 => { let k=key(mut r,"s"); "get ${k} ${maybe(bcache.Store.get(k)?)}" }
+        2 => { let k=key(mut r,"s"); "text ${k} ${bcache.Store.get_text(k)? ?? "none"}" }
+        3 | 4 => { let k=key(mut r,"s"); let v=word(mut r); bcache.Store.set(k,v)?; "set ${k}" }
+        5 => { let k=key(mut r,"s"); let v=word(mut r); bcache.Store.set_for(k,v,long)?; "set_for ${k} ${bcache.Store.ttl(k)?.is_some()}" }
+        6 => { let k=key(mut r,"s"); bcache.Store.set_for(k,"gone",std.time.seconds(0))?; "set_for 0 ${k} ${bcache.Store.exists(k)?}" }
+        7 => {
+            let s="many"
+            for x in bcache.Store.get_many(["s0","l0","s1","none","s2"])? { s="${s} ${maybe(x)}" }
+            s
+        }
+        8 => { let a=word(mut r); let b=word(mut r); bcache.Store.set_many([("s0",a),("s1",b)])?; "set_many" }
+        9 => { let k=key(mut r,"any"); "delete ${k} ${bcache.Store.delete(k)?}" }
+        10 => { let k=key(mut r,"any"); "exists ${k} ${bcache.Store.exists(k)?}" }
+        11 => { let k=key(mut r,"any"); "expire ${k} ${bcache.Store.expire(k,if r.below(4) == 0 { std.time.seconds(-1) } else { long })?} ${bcache.Store.ttl(k)?.is_some()}" }
+        12 => { let k=key(mut r,"any"); "ttl ${k} ${bcache.Store.ttl(k)?.is_some()}" }
+        13 | 14 => { let k=key(mut r,"s"); "incr ${k} ${bcache.Store.incr(k,[1i64,-7,9223372036854775807][r.below(3)])?}" }
+        15 => { let k=key(mut r,"s"); "count_for ${k} ${bcache.Store.count_for(k,long)?} ${bcache.Store.ttl(k)?.is_some()}" }
+        16 | 17 | 18 => { let k=key(mut r,"h"); let f=word(mut r); let v=word(mut r); "hset ${k} ${bcache.Store.hset(k,f,v)?}" }
+        19 => { let k=key(mut r,"h"); let f=word(mut r); "hget ${k} ${maybe(bcache.Store.hget(k,f)?)}" }
+        20 => { let k=key(mut r,"h"); let f=word(mut r); "hdel ${k} ${bcache.Store.hdel(k,f)?} ${bcache.Store.hlen(k)?}" }
+        21 => {
+            let k=key(mut r,"h")
+            let all=std.Vec.new<std.Vec<u8>>()
+            for (f,v) in bcache.Store.hgetall(k)? { let b=std.bytes.Bytes.new(); b.push_bytes(f); b.push_str("="); b.push_u64(v.len()); b.push_bytes(v); all.push(b.into_vec()) }
+            "hgetall ${k} ${listed(all,false)}"
+        }
+        22 => { let k=key(mut r,"h"); let f=word(mut r); "hincr ${k} ${bcache.Store.hincr(k,f,5)?}" }
+        23 | 24 => { let k=key(mut r,"l"); let v=word(mut r); "rpush ${k} ${bcache.Store.rpush(k,v)?}" }
+        25 => { let k=key(mut r,"l"); let v=word(mut r); "lpush ${k} ${bcache.Store.lpush(k,v)?}" }
+        26 => { let k=key(mut r,"l"); "lpop ${k} ${maybe(bcache.Store.lpop(k)?)}" }
+        27 => { let k=key(mut r,"l"); "rpop ${k} ${maybe(bcache.Store.rpop(k)?)} ${bcache.Store.llen(k)?}" }
+        28 => { let k=key(mut r,"l"); "lrange ${k} ${listed(bcache.Store.lrange(k,r.below(4).to_i64()-2,r.below(9).to_i64()-4)?,true)}" }
+        29 | 30 | 31 => { let k=key(mut r,"e"); let m=word(mut r); "sadd ${k} ${bcache.Store.sadd(k,m)?}" }
+        32 => { let k=key(mut r,"e"); let m=word(mut r); "srem ${k} ${bcache.Store.srem(k,m)?} ${bcache.Store.scard(k)?}" }
+        33 => { let k=key(mut r,"e"); let m=word(mut r); "sismember ${k} ${bcache.Store.sismember(k,m)?}" }
+        34 => { let k=key(mut r,"e"); "smembers ${k} ${listed(bcache.Store.smembers(k)?,false)}" }
+        35 | 36 | 37 => { let k=key(mut r,"z"); let m=word(mut r); let x=number(mut r); "zadd ${k} ${bcache.Store.zadd(k,m,x)?}" }
+        38 => { let k=key(mut r,"z"); let m=word(mut r); let x=number(mut r); "zincr ${k} ${bcache.Store.zincr(k,m,x)?}" }
+        39 => { let k=key(mut r,"z"); let m=word(mut r); "zrem ${k} ${bcache.Store.zrem(k,m)?} ${bcache.Store.zcard(k)?}" }
+        40 => { let k=key(mut r,"z"); let m=word(mut r); "zscore ${k} ${match bcache.Store.zscore(k,m)? { .Some(x) => "${x}", .None => "none" }}" }
+        41 => { let k=key(mut r,"z"); "zrange ${k} ${ranked(bcache.Store.zrange(k,r.below(6).to_i64()-3,r.below(12).to_i64()-4)?)}" }
+        42 => { let k=key(mut r,"z"); "zrevrange ${k} ${ranked(bcache.Store.zrevrange(k,r.below(6).to_i64()-3,r.below(12).to_i64()-4)?)}" }
+        _ => { let k=key(mut r,"z"); "zadd nan ${bcache.Store.zadd(k,"m",std.f64.NAN)?}" }
+    }
+}
+// A key of the kind, or now and then of any other.
+fn key(mut r: std.rand.Rng, kind: str) -> str {
+    let of=["s","h","l","e","z"]
+    "${if kind == "any" || r.below(12) == 0 { of[r.below(5)] } else { kind }}${r.below(3)}"
+}
+// The answers to `count` random calls, which `seed` decides.
+fn script(seed: u64, count: u64) -> std.Vec<str> needs { bcache.Store } {
+    let r=std.rand.seeded(seed)
+    let log=std.Vec.new<str>()
+    for _ in 0..count { log.push(try { step(mut r)? } catch { e => "failed: ${told(e)}" }) }
+    log
+}
+fn agree(what: str, a: std.Vec<str>, b: std.Vec<str>) needs { std.test.Asserts } {
+    assert a.len() == b.len()
+    for i in 0..a.len() { if a[i] != b[i] { bcache.client.same("${what}, call ${i}",a[i],b[i]); return } }
+}
+fn at(port: u64) -> bcache.Server { bcache.Server { host: "127.0.0.1", port: port.to_u16() } }
+
+test "the same calls get the same answers inside a program, from bcache and from Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        let redis = bcache.client.launch_redis("")?
+        defer bcache.client.stop(move redis)
+        bcache.client.ready(redis.port)?
+        bcache.client.served(|port: u64| -> () {
+            let count: u64 = 30000
+            let inside=std.Vec.new<str>()
+            let ours=std.Vec.new<str>()
+            let theirs=std.Vec.new<str>()
+            provide { bcache.Embedded(bcache.Config {}) } { inside=script(41,count) }
+            provide { bcache.Remote(at(port)) } { ours=script(41,count) }
+            provide { bcache.Remote(at(redis.port)) } { theirs=script(41,count) }
+            agree("inside and Redis",inside,theirs)
+            agree("bcache and Redis",ours,theirs)
+            // The script must reach errors as well as answers.
+            let failed: u64 = 0
+            for x in inside { if std.text.starts_with(x,"failed") { failed=failed+1 } }
+            assert failed > count/50
+            assert failed < count/3
+        })?
+    }
+}
+
+// A clock that stands still until a test moves it.
+layer HandClock(at: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock {
+    fn now() -> u64 { at.with { a => a.load(std.sync.Ordering.SeqCst) } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { let _ = at.with { a => a.fetch_add(d.ns.to_u64(),std.sync.Ordering.SeqCst) } }
+}
+
+test "values end when their time is up, and counters keep the end of their first count" {
+    let at=std.sync.Shared.new_atomic<u64>(5000000000)
+    defer std.sync.Shared.release_atomic(move at)
+    provide { HandClock(at), std.sys.Random.Live } {
+        let c=bcache.Cache.open(bcache.Config {})?
+        c.set_for("a","1",std.time.millis(100))?
+        c.set("b","1")?
+        assert c.count_for("n",std.time.millis(100))? == 1
+        std.sys.Clock.sleep(std.time.millis(60))
+        assert c.count_for("n",std.time.millis(100))? == 2
+        assert (c.ttl("a") ?? std.time.seconds(0)) == std.time.millis(40)
+        assert c.ttl("b").is_none()
+        // As on a server, a value is there up to its last millisecond, and that one too.
+        std.sys.Clock.sleep(std.time.millis(40))
+        assert c.exists("a") && c.exists("n")
+        std.sys.Clock.sleep(std.time.millis(1))
+        assert !c.exists("a") && !c.exists("n") && c.exists("b")
+        assert c.count_for("n",std.time.millis(100))? == 1
+        // A new value has no end, and one that is counted up keeps it.
+        c.set("n","5")?
+        assert c.ttl("n").is_none()
+        c.set_for("n","5",std.time.millis(1))?
+        let _ = c.incr("n",1)?
+        std.sys.Clock.sleep(std.time.millis(1))
+        assert c.exists("n")
+        std.sys.Clock.sleep(std.time.millis(1))
+        assert !c.exists("n")
+        // Lapsed keys go while others are written, though nobody asks for them.
+        for i in 0..1000 { c.set_for("t${i}","x",std.time.millis(5))? }
+        std.sys.Clock.sleep(std.time.millis(200))
+        for i in 0..600 { c.set("b","${i}")? }
+        assert c.len() == 1
+    }
+}
+
+test "a full cache refuses writes or drops keys, as it was told" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let c=bcache.Cache.open(bcache.Config { memory: 100000 })?
+        let stored: u64 = 0
+        let full=false
+        while stored < 100000 && !full { try { c.set("k${stored}","some value")?; stored=stored+1 } catch { e => { assert e == bcache.Error.Full; full=true } } }
+        assert full
+        assert stored > 500
+        assert c.len() == stored
+        assert (try { let _ = c.rpush("new","x")?; "kept" } catch { e => told(e) }) == "full"
+        // Reading and deleting still work, and make room.
+        assert (c.get_text("k0")? ?? "") == "some value"
+        for i in 0..100 { assert c.delete("k${i}") }
+        c.set("again","x")?
+        c.empty()
+        assert c.len() == 0
+        let start=c.used()
+        // Everything that is taken is given back.
+        let r=std.rand.seeded(5)
+        for i in 0..3000 {
+            let k="${r.below(40)}"
+            let _ = match i%5 { 0 => c.hset("h${k}",k,"v")?, 1 => c.rpush("l${k}",k)? > 0, 2 => c.sadd("e${k}","${i}")?, 3 => c.zadd("z${k}","${i}",1.5)?, _ => c.incr("n${k}",1)? > 0 }
+        }
+        assert c.used() > start+10000
+        for i in 0..40 { for kind in ["h","l","e","z","n"] { let _ = c.delete("${kind}${i}") } }
+        assert c.len() == 0
+        assert c.used() == start
+
+        let e=bcache.Cache.open(bcache.Config { memory: 100000, eviction: .LeastRecent })?
+        for i in 0..20000 { e.set("k${i}","some value")? }
+        assert e.len() > 500 && e.len() < 5000
+        assert e.used() < 101000
+        assert e.exists("k19999")
+        let d=bcache.Cache.open(bcache.Config { memory: 100000, eviction: .Soonest })?
+        d.set("stays","x")?
+        for i in 0..20000 { d.set_for("k${i}","some value",std.time.seconds(1000))? }
+        assert d.exists("stays")
+    }
+}
+
+@derive(std.Json, std.Eq)
+struct Page { title: str, views: u64, tags: std.Vec<str>, note: std.Option<str> }
+
+fn typed() needs { bcache.Store, std.test.Asserts } fails { bcache.Error } {
+    let page=Page { title: "Größe \"x\"", views: 3, tags: std.Vec.from_fn<str>(2,|i: u64| -> str { "t${i}" }), note: .None }
+    bcache.set_json<Page>("page",page)?
+    assert bcache.get_json<Page>("page")? == .Some(page)
+    assert bcache.get_json<Page>("other")?.is_none()
+    bcache.Store.set("page","{")?
+    assert (try { let _ = bcache.get_json<Page>("page")?; "read" } catch { e => told(e) }) == "encoding"
+    let made: u64 = 0
+    for _ in 0..3 { assert bcache.cached<u64>("made",std.time.seconds(100)) { made=made+1; 7u64 }? == 7 }
+    assert made == 1
+    assert bcache.Store.ttl("made")?.is_some()
+    let binary: [u8; 3] = [0u8,255,10]
+    bcache.Store.set("raw",binary)?
+    assert (try { let _ = bcache.Store.get_text("raw")?; "read" } catch { e => told(e) }) == "encoding"
+}
+fn count_up() needs { bcache.Store } { for i in 0..500 { let _ = bcache.Store.incr("shared${i%3}",1) ?? 0 } }
+// Eight tasks count the same keys.
+fn together() needs { bcache.Store, std.tasks.Tasks, std.test.Asserts } fails { bcache.Error } {
+    let tasks=std.Vec.from_fn<u64>(8,|i: u64| -> u64 { i })
+    std.tasks.par_for(tasks,|_i: u64| -> () { count_up() })
+    let total: i64 = 0
+    for i in 0..3 { total=total+bcache.Store.incr("shared${i}",0)? }
+    assert total == 4000
+}
+
+test "typed values, computed values and tasks work the same inside a program and on a server" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        provide { bcache.Embedded(bcache.Config {}) } { typed()?; together()? }
+        bcache.client.served(|port: u64| -> () {
+            provide { bcache.Remote(at(port)) } { typed()?; together()? }
+            provide { bcache.Remote(bcache.Server { host: "localhost", port: port.to_u16(), keep: 0 }) } { assert bcache.Store.exists("shared0")? }
+        })?
+    }
+}
+
+struct NoRow { row: u64 }
+fn looked_up(row: u64) -> u64 fails { NoRow } { if row == 0 { fail NoRow { row } }; row }
+
+test "a computed value is returned when it cannot be kept, and a failure to compute it is the caller's own" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        provide { bcache.Embedded(bcache.Config { memory: 100000 }) } {
+            let full=false
+            for i in 0..100000 {
+                if full { break }
+                try { bcache.Store.set("k${i}","some value")? } catch { _ => { full=true } }
+            }
+            assert full
+            assert bcache.cached<u64>("late",std.time.seconds(100)) { looked_up(7)? }? == 7
+            assert !bcache.Store.exists("late")?
+            let said=try { let _ = bcache.cached<u64>("gone",std.time.seconds(100)) { looked_up(0)? }?; "kept" } catch { NoRow { row } => "no row ${row}", e => told(e) }
+            assert said == "no row 0"
+        }
+    }
+}
+
+test "a batch of any size gets its replies in order, and errors in their places" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live } {
+        bcache.client.served(|port: u64| -> () {
+            provide { bcache.Remote(at(port)) } {
+                let few=bcache.Raw.batch([std.text.split("SET a 5"," "),std.text.split("INCR a"," "),std.text.split("LPUSH a x"," "),std.text.split("MGET a none"," "),std.text.split("LRANGE none 0 -1"," ")])?
+                assert few.len() == 5
+                assert few[1] == bcache.Reply.Whole(6)
+                assert few[2] is .Failed(_)
+                let .Many(two) = few[3] else { assert false; return }
+                assert two[1] == bcache.Reply.Missing
+                let .Many(nothing) = few[4] else { assert false; return }
+                assert nothing.len() == 0
+                assert bcache.Raw.batch([])?.len() == 0
+                // More than either side can hold on its way: both must read while they write.
+                let long=std.text.repeat("v",60000)
+                let many=std.Vec.new<std.Vec<str>>()
+                for i in 0..1000 { let set=std.text.split("SET big${i%7}"," "); set.push("${i}${long}"); many.push(set); many.push(std.text.split("GET big${i%7}"," ")) }
+                let replies=bcache.Raw.batch(many)?
+                assert replies.len() == 2000
+                let right: u64 = 0
+                for i in 0..1000 { if replies[i*2+1] is .Bytes(b) { if b.len() == 60000+"${i}".len && std.text.starts_with(std.text.from_utf8_lossy(b),"${i}v") { right=right+1 } } }
+                assert right == 1000
+            }
+        })?
+    }
+}
+
+fn counted() -> str needs { bcache.Store } { try { "${bcache.Store.incr("n",1)?}" } catch { e => told(e) } }
+fn asked() -> str needs { bcache.Store } { try { "${bcache.Store.exists("n")?}" } catch { e => told(e) } }
+
+// A server that answers the first command of a connection and hangs up on the second, three times.
+fn hang_up_on_second(door: std.os.Fd, heard: std.sync.Shared<std.sync.Mutex<std.Vec<str>>>) needs { std.sys.Net } {
+    for _ in 0..3 {
+        let line=try { std.sys.Net.accept(door)? } catch { _ => return }
+        let got=std.bytes.Bytes.new()
+        for turn in 0..2 {
+            got.clear()
+            let n=std.sys.Net.recv_upto(line,mut got,1000) ?? 0
+            if n == 0 { break }
+            let name=std.text.split(std.text.from_utf8_lossy(got),"\r\n")[2].clone()
+            heard.with_mutex(|mut h: std.Vec<str>| -> () { h.push(name.clone()) })
+            if turn == 0 { std.sys.Net.send(line,":1\r\n") ?? () }
+        }
+        std.sys.Net.close(move line) ?? ()
+    }
+}
+
+test "a connection that the server closed is replaced, and a change is never sent twice" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        bcache.client.served(|port: u64| -> () {
+            provide { bcache.Remote(bcache.Server { host: "127.0.0.1", port: port.to_u16(), timeout: std.time.millis(700) }) } {
+                let other=bcache.client.connect(port)?
+                for i in 1..20 {
+                    assert counted() == "${i}"
+                    // Closes the kept connection.
+                    let _ = bcache.client.ask(mut other,"CLIENT KILL TYPE normal")?
+                }
+                bcache.client.close(other)
+                // No reply in time: the command may have run.
+                assert (try { let _ = bcache.Raw.batch([std.text.split("BLPOP none 5"," ")])?; "answered" } catch { e => told(e) }) == "network true"
+                assert counted() == "20"
+            }
+        })?
+        // Nobody listens: nothing was sent.
+        provide { bcache.Remote(bcache.Server { host: "127.0.0.1", port: 1 }) } { assert counted() == "network false" }
+
+        let door=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let port=std.sys.Net.local_port(door)?
+        let heard=std.sync.Shared.new_mutex<std.Vec<str>>(std.Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move heard)
+        scope {
+            let server=fork { hang_up_on_second(door,heard) }
+            provide { bcache.Remote(at(port.to_u64())) } {
+                assert counted() == "1"
+                assert counted() == "network true" // on the kept connection, once
+                assert counted() == "1"
+                assert asked() == "true" // read on the kept connection, then again
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+        let all=heard.with_mutex(|mut h: std.Vec<str>| -> str { std.text.join(h," ") })
+        assert all == "INCRBY INCRBY INCRBY EXISTS EXISTS"
+    }
+}
+
+test "a counter recreated by eviction starts a fresh lifetime" {
+    let at = std.sync.Shared.new_atomic<u64>(5000000000)
+    defer std.sync.Shared.release_atomic(move at)
+    provide { HandClock(at), std.sys.Random.Live } {
+        let c = bcache.Cache.open(bcache.Config { memory: 40, eviction: .LeastRecent })?
+        for _ in 0..2 {
+            assert c.count_for("k", std.time.millis(100))? == 1
+            std.sys.Clock.sleep(std.time.millis(60))
+        }
+        assert c.exists("k")
+        std.sys.Clock.sleep(std.time.millis(40))
+        assert c.exists("k")
+        std.sys.Clock.sleep(std.time.millis(1))
+        assert !c.exists("k")
+    }
+}
+
+test "an increment that evicts its own key starts again from nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let c = bcache.Cache.open(bcache.Config { memory: 64, eviction: .LeastRecent })?
+        // Each call makes room first, and the only key there is to drop is the one that it is about.
+        for _ in 0..3 {
+            assert c.hincr("h", "n", 5)? == 5
+            assert c.hlen("h")? == 1
+        }
+        for _ in 0..3 {
+            assert c.zincr("z", "m", 2.0)? == 2.0
+            assert c.zcard("z")? == 1
+        }
+    }
+}
+
+// Answers each command on one connection with the next reply.
+fn say_each(door: std.os.Fd, replies: [str]) needs { std.sys.Net } {
+    let line = try { std.sys.Net.accept(door)? } catch { _ => return }
+    let got = std.bytes.Bytes.new()
+    for reply in replies {
+        got.clear()
+        if (std.sys.Net.recv_upto(line, mut got, 1000) ?? 0) == 0 { break }
+        std.sys.Net.send(line, reply) ?? ()
+    }
+    std.sys.Net.close(move line) ?? ()
+}
+
+test "members and scores that do not pair up are refused, not made up" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let port = std.sys.Net.local_port(door)?
+        scope {
+            let server = fork { say_each(door, ["*2\r\n$$1\r\na\r\n$$1\r\n2\r\n", "*2\r\n$$1\r\na\r\n$$1\r\nx\r\n", "*3\r\n$$1\r\na\r\n$$1\r\n2\r\n$$1\r\nb\r\n", "*1\r\n$$1\r\na\r\n"]) }
+            provide { bcache.Remote(at(port.to_u64())) } {
+                for wanted in ["1: a=2.0", "refused an unexpected kind of reply", "refused an unexpected kind of reply"] {
+                    assert (try { ranked(bcache.Store.zrange("z", 0, -1)?) } catch { e => told(e) }) == wanted
+                }
+                assert (try { "${bcache.Store.hgetall("h")?.len()}" } catch { e => told(e) }) == "refused an unexpected kind of reply"
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}

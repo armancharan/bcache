@@ -1,0 +1,329 @@
+/// One cache for a whole program, inside it or on a server.
+///
+/// Code that `needs { bcache.Store }` calls `bcache.Store.get(..)` and the rest without knowing where the cache is.
+/// `main` decides, in one line:
+///
+/// ```blood
+/// provide { bcache.Embedded(bcache.Config { memory: 64000000, eviction: .LeastRecent }) } { serve() }
+/// provide { bcache.Remote(bcache.Server { host: "127.0.0.1", port: 16380 }) } { serve() }
+/// ```
+///
+/// Both may be used from several tasks at once.
+namespace bcache;
+
+/// See the functions of the same name on `Cache` for what each one does.
+pub shareable service Store {
+    /// Read the bytes at a key, or return `.None` if it is absent.
+    fn get(key: [u8]) -> std.Option<std.Vec<u8>> fails { Error };
+    /// Read a UTF-8 value, failing with `Error.Encoding` for invalid text.
+    fn get_text(key: [u8]) -> std.Option<str> fails { Error };
+    /// Replace the value and clear any expiry.
+    fn set(key: [u8], value: [u8]) fails { Error };
+    /// Replace the value for the given lifetime. A nonpositive lifetime deletes the key.
+    fn set_for(key: [u8], value: [u8], ttl: std.time.Duration) fails { Error };
+    /// Read keys in order. Missing keys and other kinds of values give `.None`.
+    fn get_many(keys: [[u8]]) -> std.Vec<std.Option<std.Vec<u8>>> fails { Error };
+    /// Write the given pairs. An embedded cache may keep earlier writes if a later one fails.
+    fn set_many(pairs: [(str, str)]) fails { Error };
+    /// Remove a key and report whether it existed.
+    fn delete(key: [u8]) -> bool fails { Error };
+    /// Check whether the key exists.
+    fn exists(key: [u8]) -> bool fails { Error };
+    /// Set the remaining lifetime and report whether the key exists.
+    fn expire(key: [u8], ttl: std.time.Duration) -> bool fails { Error };
+    /// Return the remaining lifetime, or `.None` for a missing or persistent key.
+    fn ttl(key: [u8]) -> std.Option<std.time.Duration> fails { Error };
+    /// Add to an integer, starting at zero, and return the sum.
+    fn incr(key: [u8], by: i64) -> i64 fails { Error };
+    /// Increment a counter whose lifetime starts on first use. A lifetime that is not positive is refused.
+    fn count_for(key: [u8], ttl: std.time.Duration) -> i64 fails { Error };
+
+    /// Read a hash field, or return `.None` if it is absent.
+    fn hget(key: [u8], field: [u8]) -> std.Option<std.Vec<u8>> fails { Error };
+    /// Set a hash field and report whether it is new.
+    fn hset(key: [u8], field: [u8], value: [u8]) -> bool fails { Error };
+    /// Remove a hash field and report whether it existed.
+    fn hdel(key: [u8], field: [u8]) -> bool fails { Error };
+    /// Count the fields in a hash.
+    fn hlen(key: [u8]) -> u64 fails { Error };
+    /// Read every field and value in a hash, in no particular order.
+    fn hgetall(key: [u8]) -> std.Vec<(std.Vec<u8>, std.Vec<u8>)> fails { Error };
+    /// Add to an integer field and return the sum.
+    fn hincr(key: [u8], field: [u8], by: i64) -> i64 fails { Error };
+
+    /// Prepend an item and return the new list length.
+    fn lpush(key: [u8], value: [u8]) -> u64 fails { Error };
+    /// Append an item and return the new list length.
+    fn rpush(key: [u8], value: [u8]) -> u64 fails { Error };
+    /// Remove and return the first item, if any.
+    fn lpop(key: [u8]) -> std.Option<std.Vec<u8>> fails { Error };
+    /// Remove and return the last item, if any.
+    fn rpop(key: [u8]) -> std.Option<std.Vec<u8>> fails { Error };
+    /// Count the items in a list.
+    fn llen(key: [u8]) -> u64 fails { Error };
+    /// Read both endpoints and the items between them. Index -1 is the last item.
+    fn lrange(key: [u8], first: i64, last: i64) -> std.Vec<std.Vec<u8>> fails { Error };
+
+    /// Add a member and report whether it is new.
+    fn sadd(key: [u8], member: [u8]) -> bool fails { Error };
+    /// Remove a member and report whether it was present.
+    fn srem(key: [u8], member: [u8]) -> bool fails { Error };
+    /// Check whether the set contains a member.
+    fn sismember(key: [u8], member: [u8]) -> bool fails { Error };
+    /// Count the members of a set.
+    fn scard(key: [u8]) -> u64 fails { Error };
+    /// Read all members in no particular order.
+    fn smembers(key: [u8]) -> std.Vec<std.Vec<u8>> fails { Error };
+
+    /// Set a score and report whether the member is new.
+    fn zadd(key: [u8], member: [u8], score: f64) -> bool fails { Error };
+    /// Add to a score and return the sum.
+    fn zincr(key: [u8], member: [u8], by: f64) -> f64 fails { Error };
+    /// Remove a scored member and report whether it was present.
+    fn zrem(key: [u8], member: [u8]) -> bool fails { Error };
+    /// Read a member's score, or return `.None` if it is absent.
+    fn zscore(key: [u8], member: [u8]) -> std.Option<f64> fails { Error };
+    /// Count the members of a sorted set.
+    fn zcard(key: [u8]) -> u64 fails { Error };
+    /// Read an inclusive range of ranks, lowest score first.
+    fn zrange(key: [u8], first: i64, last: i64) -> std.Vec<Scored> fails { Error };
+    /// Read an inclusive range of ranks, highest score first.
+    fn zrevrange(key: [u8], first: i64, last: i64) -> std.Vec<Scored> fails { Error };
+}
+
+/// Any command, for what `Store` does not offer. Only a server has it.
+pub shareable service Raw {
+    /// Sends all commands at once and answers with their replies in order. Each command is its words.
+    fn batch(commands: [std.Vec<str>]) -> std.Vec<Reply> fails { Error };
+}
+
+/// What a server answered to one command.
+@derive(Eq)
+pub enum Reply {
+    Missing,
+    Bytes(std.Vec<u8>),
+    Whole(i64),
+    Many(std.Vec<Reply>),
+    Failed(str),
+}
+
+// ---- Typed values, as JSON ----
+
+/// The value of a key as a `T`. Fails with `Error.Encoding` when it holds something else.
+pub fn get_json<T: std.Json>(key: [u8]) -> std.Option<T> needs { Store } fails { Error } {
+    let .Some(text) = Store.get(key)? else { return .None }
+    .Some(try { std.json.decode_bytes<T>(text)? } catch { std.json.Bad { .. } => fail Error.Encoding })
+}
+
+/// Replace the value with its JSON encoding.
+pub fn set_json<T: std.Json>(key: [u8], x: T) needs { Store } fails { Error } {
+    Store.set(key, std.json.encode<T>(x))?
+}
+
+/// Encode the value as JSON and store it for `ttl`.
+pub fn set_json_for<T: std.Json>(key: [u8], x: T, ttl: std.time.Duration) needs { Store } fails { Error } {
+    Store.set_for(key, std.json.encode<T>(x), ttl)?
+}
+
+/// On a miss, compute the value outside the cache lock and keep it for `ttl`.
+/// Concurrent misses can each call `make`. The last write wins.
+/// A failure of `make` is passed on. A value that cannot be written is still returned, and is computed again next time.
+pub fn cached<T: std.Json>(key: [u8], ttl: std.time.Duration, make: () -> T fails E) -> T needs { Store } fails { Error, E } {
+    if get_json<T>(key)? is .Some(x) { return x }
+    let x = make()?
+    // The caller has its value, so a full or unreachable cache is no reason to lose it.
+    try { set_json_for<T>(key, x, ttl)? } catch { _ => () }
+    x
+}
+
+// ---- In this program ----
+
+/// Open the cache once and share its mutex across tasks.
+priv fn shared_cache(config: Config) -> std.sync.Shared<std.sync.Mutex<Cache>> needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    std.sync.Shared.new_mutex<Cache>(Cache.open(config)?)
+}
+
+/// The cache lives in this program, behind a lock that is held for one call at a time.
+pub layer Embedded(config: Config): Store needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let held: std.sync.Shared<std.sync.Mutex<Cache>> = shared_cache(config)?;
+
+    /// See `Cache.get`.
+    fn get(key: [u8]) -> std.Option<std.Vec<u8>> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.get(key)? })
+    }
+
+    /// See `Cache.get_text`.
+    fn get_text(key: [u8]) -> std.Option<str> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.get_text(key)? })
+    }
+
+    /// See `Cache.set`.
+    fn set(key: [u8], value: [u8]) fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.set(key, value)? })
+    }
+
+    /// See `Cache.set_for`.
+    fn set_for(key: [u8], value: [u8], ttl: std.time.Duration) fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.set_for(key, value, ttl)? })
+    }
+
+    /// See `Cache.get_many`.
+    fn get_many(keys: [[u8]]) -> std.Vec<std.Option<std.Vec<u8>>> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.get_many(keys) })
+    }
+
+    /// See `Cache.set_many`.
+    fn set_many(pairs: [(str, str)]) fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.set_many(pairs)? })
+    }
+
+    /// See `Cache.delete`.
+    fn delete(key: [u8]) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.delete(key) })
+    }
+
+    /// See `Cache.exists`.
+    fn exists(key: [u8]) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.exists(key) })
+    }
+
+    /// See `Cache.expire`.
+    fn expire(key: [u8], ttl: std.time.Duration) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.expire(key, ttl) })
+    }
+
+    /// See `Cache.ttl`.
+    fn ttl(key: [u8]) -> std.Option<std.time.Duration> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.ttl(key) })
+    }
+
+    /// See `Cache.incr`.
+    fn incr(key: [u8], by: i64) -> i64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.incr(key, by)? })
+    }
+
+    /// See `Cache.count_for`.
+    fn count_for(key: [u8], ttl: std.time.Duration) -> i64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.count_for(key, ttl)? })
+    }
+
+    /// See `Cache.hget`.
+    fn hget(key: [u8], field: [u8]) -> std.Option<std.Vec<u8>> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.hget(key, field)? })
+    }
+
+    /// See `Cache.hset`.
+    fn hset(key: [u8], field: [u8], value: [u8]) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.hset(key, field, value)? })
+    }
+
+    /// See `Cache.hdel`.
+    fn hdel(key: [u8], field: [u8]) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.hdel(key, field)? })
+    }
+
+    /// See `Cache.hlen`.
+    fn hlen(key: [u8]) -> u64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.hlen(key)? })
+    }
+
+    /// See `Cache.hgetall`.
+    fn hgetall(key: [u8]) -> std.Vec<(std.Vec<u8>, std.Vec<u8>)> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.hgetall(key)? })
+    }
+
+    /// See `Cache.hincr`.
+    fn hincr(key: [u8], field: [u8], by: i64) -> i64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.hincr(key, field, by)? })
+    }
+
+    /// See `Cache.lpush`.
+    fn lpush(key: [u8], value: [u8]) -> u64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.lpush(key, value)? })
+    }
+
+    /// See `Cache.rpush`.
+    fn rpush(key: [u8], value: [u8]) -> u64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.rpush(key, value)? })
+    }
+
+    /// See `Cache.lpop`.
+    fn lpop(key: [u8]) -> std.Option<std.Vec<u8>> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.lpop(key)? })
+    }
+
+    /// See `Cache.rpop`.
+    fn rpop(key: [u8]) -> std.Option<std.Vec<u8>> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.rpop(key)? })
+    }
+
+    /// See `Cache.llen`.
+    fn llen(key: [u8]) -> u64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.llen(key)? })
+    }
+
+    /// See `Cache.lrange`.
+    fn lrange(key: [u8], first: i64, last: i64) -> std.Vec<std.Vec<u8>> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.lrange(key, first, last)? })
+    }
+
+    /// See `Cache.sadd`.
+    fn sadd(key: [u8], member: [u8]) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.sadd(key, member)? })
+    }
+
+    /// See `Cache.srem`.
+    fn srem(key: [u8], member: [u8]) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.srem(key, member)? })
+    }
+
+    /// See `Cache.sismember`.
+    fn sismember(key: [u8], member: [u8]) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.sismember(key, member)? })
+    }
+
+    /// See `Cache.scard`.
+    fn scard(key: [u8]) -> u64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.scard(key)? })
+    }
+
+    /// See `Cache.smembers`.
+    fn smembers(key: [u8]) -> std.Vec<std.Vec<u8>> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.smembers(key)? })
+    }
+
+    /// See `Cache.zadd`.
+    fn zadd(key: [u8], member: [u8], score: f64) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.zadd(key, member, score)? })
+    }
+
+    /// See `Cache.zincr`.
+    fn zincr(key: [u8], member: [u8], by: f64) -> f64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.zincr(key, member, by)? })
+    }
+
+    /// See `Cache.zrem`.
+    fn zrem(key: [u8], member: [u8]) -> bool fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.zrem(key, member)? })
+    }
+
+    /// See `Cache.zscore`.
+    fn zscore(key: [u8], member: [u8]) -> std.Option<f64> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.zscore(key, member)? })
+    }
+
+    /// See `Cache.zcard`.
+    fn zcard(key: [u8]) -> u64 fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.zcard(key)? })
+    }
+
+    /// See `Cache.zrange`.
+    fn zrange(key: [u8], first: i64, last: i64) -> std.Vec<Scored> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.zrange(key, first, last)? })
+    }
+
+    /// See `Cache.zrevrange`.
+    fn zrevrange(key: [u8], first: i64, last: i64) -> std.Vec<Scored> fails { Error } {
+        held.with_mutex(|mut c: Cache| { c.zrevrange(key, first, last)? })
+    }
+}

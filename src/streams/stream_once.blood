@@ -1,0 +1,292 @@
+namespace bcache;
+
+// Adding once: XADD with IDMP or IDMPAUTO, XCFGSET, and XIDMPRECORD. A producer names each of its messages, and one that it sends again within the
+// stream's `life`, in seconds, is not added again. The last `most` names of each producer are remembered.
+
+priv const LIFE: u32 = 100; // Redis's defaults
+priv const NAMES: u32 = 100;
+priv const LONGEST_LIFE: i64 = 86400;
+priv const MOST_NAMES: i64 = 10000;
+priv const SWEEP: u64 = 1000; // ms between looks for names that are too old
+priv const ONCE_COST: u64 = 400
+priv const MAKER_COST: u64 = 300
+priv const SENT_COST: u64 = 130
+// makers: the producers, of which `ids` knows the places. added, repeats: how many names came, and how many came again.
+priv struct Once { priv ids: std.SecureMap<std.Vec<u8>, u64>, priv makers: std.Vec<Maker>, priv added: u64, priv repeats: u64, priv listed: bool }
+// line: what a producer sent, the oldest first, from `head` on. The first in `line` has the number `base`, and `ids` has the number of each name.
+priv struct Maker { priv name: std.Vec<u8>, priv ids: std.SecureMap<std.Vec<u8>, u64>, priv line: std.Vec<Sent>, priv head: u64, priv base: u64 }
+// good: false when the name came again with another entry, further on.
+priv struct Sent { priv name: std.Vec<u8>, priv id: Id, priv good: bool }
+priv fn empty_sent() -> Sent { Sent { name: std.Vec.new<u8>(), id: x_zero(), good: false } }
+
+priv fn once_cost(t: Stream) -> u64 {
+    if t.once.len() == 0 { return 0 }
+    let n=ONCE_COST
+    for m in t.once[0].makers { n=n+maker_cost(m.name)+m.ids.len()*SENT_COST; for x in m.ids.keys_view() { n=n+2*rounded(x.len()) } }
+    n
+}
+priv fn maker_cost(name: [u8]) -> u64 { MAKER_COST+2*rounded(name.len()) }
+priv fn sent_cost(name: [u8]) -> u64 { SENT_COST+2*rounded(name.len()) }
+priv fn remembers(t: Stream) -> bool { t.once.len() > 0 && t.once[0].makers.len() > 0 }
+
+// The place of a producer, made when missing.
+priv fn maker(mut s: Keyspace, h: At<Streams>, name: [u8]) -> u64 {
+    if s.streams[h.at].once.len() == 0 {
+        let v=std.Vec.with_capacity<Once>(1)
+        v.push(Once { ids: std.SecureMap.with_key<std.Vec<u8>, u64>(s.seed), makers: std.Vec.new<Maker>(), added: 0, repeats: 0, listed: false })
+        s.streams[h.at].once=move v
+        s.streams[h.at].bytes += ONCE_COST
+    }
+    if s.streams[h.at].once[0].ids.index_of_slice_opt(name) is .Some(i) { return s.streams[h.at].once[0].ids.values_view()[i] }
+    let m=s.streams[h.at].once[0].makers.len()
+    s.streams[h.at].once[0].makers.push(Maker { name: owned(name), ids: std.SecureMap.with_key<std.Vec<u8>, u64>(s.seed), line: std.Vec.new<Sent>(), head: 0, base: 0 })
+    let _ = s.streams[h.at].once[0].ids.put(owned(name),m)
+    s.streams[h.at].bytes += maker_cost(name)
+    watch_names(mut s,h)
+    m
+}
+// Has the sweep look at a stream that remembers names.
+priv fn watch_names(mut s: Keyspace, h: At<Streams>) {
+    if !remembers(s.streams[h.at]) || s.streams[h.at].once[0].listed { return }
+    s.streams[h.at].once[0].listed=true
+    s.senders.push(h.at)
+    if s.sweep_at == NONE { s.sweep_at=0 }
+}
+// Where in `line` a producer has a name.
+priv fn place_in_line(p: Maker, name: [u8]) -> Option<u64> {
+    let .Some(i) = p.ids.index_of_slice_opt(name) else { return .None }
+    .Some(p.ids.values_view()[i]-p.base)
+}
+// The entry that a name of a producer stands for.
+priv fn known_name(t: Stream, m: u64, name: [u8]) -> Option<Id> {
+    let .Some(at) = place_in_line(t.once[0].makers[m],name) else { return .None }
+    .Some(t.once[0].makers[m].line[at].id)
+}
+// Gives back the room taken by what was dropped from the front of `line`, once that is half of it.
+priv fn compact_line(mut p: Maker) {
+    let n=p.line.len()
+    if p.head < 32 || 2*p.head < n { return }
+    let rest=std.Vec.with_capacity<Sent>(n-p.head)
+    for i in p.head..n { rest.push(p.line.replace(i,empty_sent()) ?? empty_sent()) }
+    p.line=move rest
+    p.base += p.head
+    p.head=0
+}
+// Forgets the oldest of what a producer sent. Returns the memory that its name took, none when the name stands for a later entry.
+priv fn drop_first(mut p: Maker) -> u64 {
+    let old=p.line.replace(p.head,empty_sent()) ?? empty_sent()
+    let freed: u64 = 0
+    if old.good { freed=sent_cost(old.name); let _ = p.ids.remove(old.name) }
+    p.head += 1
+    compact_line(mut p)
+    freed
+}
+// Remembers a name. One that is known already, which only a leader or the log can bring, now stands for the new entry.
+priv fn remember(mut t: Stream, m: u64, name: [u8], id: Id) {
+    if place_in_line(t.once[0].makers[m],name) is .Some(at) {
+        t.once[0].makers[m].line[at].good=false
+        t.bytes -= sent_cost(name)
+    }
+    let number=t.once[0].makers[m].base+t.once[0].makers[m].line.len()
+    let _ = t.once[0].makers[m].ids.put(owned(name),number)
+    t.once[0].makers[m].line.push(Sent { name: owned(name), id, good: true })
+    t.once[0].added += 1
+    t.bytes += sent_cost(name)
+    while t.once[0].makers[m].ids.len() > t.most.to_u64() { t.bytes=t.bytes-drop_first(mut t.once[0].makers[m]) }
+}
+// Forgets what a producer sent more than `life` ago.
+priv fn outlive(mut t: Stream, m: u64, time: i64) {
+    let back=t.life.to_i64()*1000
+    if time < back { return }
+    let last=(time-back).to_u64()
+    loop {
+        let head=t.once[0].makers[m].head
+        if head == t.once[0].makers[m].line.len() { return }
+        if t.once[0].makers[m].line[head].good && t.once[0].makers[m].line[head].id.ms > last { return }
+        t.bytes=t.bytes-drop_first(mut t.once[0].makers[m])
+    }
+}
+priv fn drop_maker(mut t: Stream, m: u64) {
+    let old=try { t.once[0].makers.swap_remove(m)? } catch { _ => return }
+    t.bytes -= maker_cost(old.name)
+    let _ = t.once[0].ids.remove(old.name)
+    if m < t.once[0].makers.len() { let name=t.once[0].makers[m].name.clone(); let _ = t.once[0].ids.put(move name,m) }
+}
+// Forgets what is too old in a stream, and the producers that have nothing left.
+priv fn outlive_all(mut s: Keyspace, h: At<Streams>) {
+    if !remembers(s.streams[h.at]) { return }
+    let time=x_clock(s)
+    let was=s.streams[h.at].bytes
+    let m=s.streams[h.at].once[0].makers.len()
+    while m > 0 {
+        m -= 1
+        outlive(mut s.streams[h.at],m,time)
+        if s.streams[h.at].once[0].makers[m].ids.len() == 0 { drop_maker(mut s.streams[h.at],m) }
+    }
+    x_settle(mut s,h,was)
+}
+priv fn forget_makers(mut t: Stream) {
+    if t.once.len() == 0 { return }
+    while t.once[0].makers.len() > 0 {
+        let last=t.once[0].makers.len()-1
+        for x in t.once[0].makers[last].ids.keys_view() { t.bytes -= sent_cost(x) }
+        drop_maker(mut t,last)
+    }
+}
+// Once a second: all streams that remember something.
+priv fn sweep_senders(mut s: Keyspace, now: u64) {
+    if s.applying { return }
+    let all=std.mem.replace(mut s.senders,std.Vec.new<u64>())
+    for h in all { if s.streams[h].once.len() > 0 { s.streams[h].once[0].listed=false } }
+    for h in all {
+        outlive_all(mut s,At<Streams> { at: h })
+        if remembers(s.streams[h]) && !s.streams[h].once[0].listed { s.streams[h].once[0].listed=true; s.senders.push(h) }
+    }
+    s.sweep_at=if s.senders.len() == 0 { NONE } else { now+SWEEP }
+}
+
+// ---- the commands
+
+priv fn xcfgset(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if live(mut s.k,key(d,a,1),now) == NONE { out.push_str(NO_KEY); return }
+    let .Some(h) = open<Streams>(mut s.k,key(d,a,1),now,mut out) else { return }
+    let life: i64 = -1
+    let most: i64 = -1
+    let i: u64 = 2
+    while i < n {
+        let long=eq(arg(d,a,i),"idmp-duration")
+        if i+1 >= n || (!long && !eq(arg(d,a,i),"idmp-maxsize")) { out.push_str(SYNTAX); return }
+        if (if long { life } else { most }) != -1 { say_fault(mut out,if long { "IDMP-DURATION specified multiple times" } else { "IDMP-MAXSIZE specified multiple times" }); return }
+        let .Some(v) = int(arg(d,a,i+1)) else { out.push_str(NOT_INT); return }
+        if v < 1 || v > (if long { LONGEST_LIFE } else { MOST_NAMES }) { say_fault(mut out,if long { "IDMP-DURATION must be between 1 and 86400 seconds" } else { "IDMP-MAXSIZE must be between 1 and 10000 entries" }); return }
+        if long { life=v } else { most=v }
+        i += 2
+    }
+    if life == -1 && most == -1 { say_fault(mut out,"At least one parameter must be specified"); return }
+    let changed=(life != -1 && life != s.k.streams[h.at].life.to_i64()) || (most != -1 && most != s.k.streams[h.at].most.to_i64())
+    if changed {
+        let was=s.k.streams[h.at].bytes
+        if life != -1 { s.k.streams[h.at].life=life.to_u32() }
+        if most != -1 { s.k.streams[h.at].most=most.to_u32() }
+        forget_makers(mut s.k.streams[h.at])
+        x_settle(mut s.k,h,was)
+        x_turn(mut s.k,h)
+    }
+    out.push_str("+OK\r\n")
+}
+priv fn xidmprecord(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(id) = x_strict(arg(d,a,4),mut out) else { return }
+    if arg(d,a,2).len() == 0 { say_fault(mut out,"producer ID must be non-empty"); return }
+    if arg(d,a,3).len() == 0 { say_fault(mut out,"idempotent ID must be non-empty"); return }
+    if live(mut s.k,key(d,a,1),now) == NONE { out.push_str(NO_KEY); return }
+    let .Some(h) = open<Streams>(mut s.k,key(d,a,1),now,mut out) else { return }
+    let told=s.fx.replaying || s.k.applying
+    // The log and a snapshot also know names of entries that are gone since.
+    if !told && x_find(s.k.streams[h.at],id) is .None { say_fault(mut out,"No such message in stream"); return }
+    let was=s.k.streams[h.at].bytes
+    let m=maker(mut s.k,h,arg(d,a,2))
+    let known=known_name(s.k.streams[h.at],m,arg(d,a,3))
+    let same=known is .Some(old) && x_same(old,id)
+    let taken=!same && known is .Some(_) && !told
+    if !same && !taken { remember(mut s.k.streams[h.at],m,arg(d,a,3),id) }
+    x_settle(mut s.k,h,was)
+    if taken { say_fault(mut out,"IID already exists for this producer with a different stream ID"); return }
+    if !same { x_turn(mut s.k,h) }
+    out.push_str("+OK\r\n")
+}
+priv fn x_log_name(mut e: std.bytes.Bytes, k: [u8], producer: [u8], x: Sent) {
+    array(mut e,5); word(mut e,"XIDMPRECORD"); bulk(mut e,k); bulk(mut e,producer); bulk(mut e,x.name); x_show(mut e,x.id)
+}
+priv fn x_log_settings(mut e: std.bytes.Bytes, k: [u8], t: Stream) {
+    array(mut e,6); word(mut e,"XCFGSET"); bulk(mut e,k)
+    word(mut e,"IDMP-DURATION"); x_int(mut e,t.life.to_i64()); word(mut e,"IDMP-MAXSIZE"); x_int(mut e,t.most.to_i64())
+}
+
+// ---- names made from the message: XXH3 by Yann Collet, with 128 bits and no seed
+
+priv struct Wide { low: u64, high: u64 }
+priv fn times(a: u64, b: u64) -> Wide {
+    let low=4294967295u64
+    let ll=(a&low)*(b&low)
+    let hl=(a>>32)*(b&low)
+    let mid=(ll>>32)+(hl&low)+(a&low)*(b>>32)
+    Wide { low: (mid<<32)|(ll&low), high: (a>>32)*(b>>32)+(hl>>32)+(mid>>32) }
+}
+priv fn scattered(x: u64) -> u64 { let y=(x^(x>>33)).wrapping_mul(DP64B); let z=(y^(y>>29)).wrapping_mul(DP64C); z^(z>>32) }
+priv fn half_key(at: u64) -> u64 { digest_key(at)&4294967295 }
+priv fn swapped_half(x: u64) -> u64 { std.u64.swap_bytes(x)>>32 }
+priv fn mix_32(d: [u8], one: u64, two: u64, key: u64, w: Wide) -> Wide {
+    Wide {
+        low: w.low.wrapping_add(mix_16(d,one,key))^std.bytes.load_u64_le(d,two).wrapping_add(std.bytes.load_u64_le(d,two+8)),
+        high: w.high.wrapping_add(mix_16(d,two,key+16))^std.bytes.load_u64_le(d,one).wrapping_add(std.bytes.load_u64_le(d,one+8)),
+    }
+}
+priv fn closed(w: Wide, n: u64) -> Wide {
+    let high=w.low.wrapping_mul(DP64A).wrapping_add(w.high.wrapping_mul(DP64D)).wrapping_add(n.wrapping_mul(DP64B))
+    Wide { low: mixed(w.low.wrapping_add(w.high)), high: 0u64.wrapping_sub(mixed(high)) }
+}
+priv fn wide_digest(d: [u8]) -> Wide {
+    let n=d.len()
+    if n == 0 { return Wide { low: scattered(digest_key(64)^digest_key(72)), high: scattered(digest_key(80)^digest_key(88)) } }
+    if n <= 3 {
+        let x=(d[0].to_u64()<<16)|(d[n/2].to_u64()<<24)|d[n-1].to_u64()|(n<<8)
+        let y=swapped_half(x)
+        let z=((y<<13)|(y>>19))&4294967295
+        return Wide { low: scattered(x^(half_key(0)^half_key(4))), high: scattered(z^(half_key(8)^half_key(12))) }
+    }
+    if n <= 8 {
+        let x=std.bytes.load_u32_le(d,0).to_u64()+(std.bytes.load_u32_le(d,n-4).to_u64()<<32)
+        let w=times(x^(digest_key(16)^digest_key(24)),DP64A.wrapping_add(n<<2))
+        let high=w.high.wrapping_add(w.low<<1)
+        let low=w.low^(high>>3)
+        low=(low^(low>>35)).wrapping_mul(11507291218515648293)
+        return Wide { low: low^(low>>28), high: mixed(high) }
+    }
+    if n <= 16 {
+        let a=std.bytes.load_u64_le(d,0)
+        let b=std.bytes.load_u64_le(d,n-8)
+        let w=times(a^b^(digest_key(32)^digest_key(40)),DP64A)
+        let low=w.low.wrapping_add((n-1)<<54)
+        b=b^(digest_key(48)^digest_key(56))
+        let high=w.high.wrapping_add(b).wrapping_add((b&4294967295)*(DP32B-1))
+        low=low^std.u64.swap_bytes(high)
+        let v=times(low,DP64B)
+        return Wide { low: mixed(v.low), high: mixed(v.high.wrapping_add(high.wrapping_mul(DP64B))) }
+    }
+    if n <= 128 {
+        let w=Wide { low: n.wrapping_mul(DP64A), high: 0 }
+        let i=(n-1)/32
+        loop {
+            w=mix_32(d,16*i,n-16*(i+1),32*i,w)
+            if i == 0 { return closed(w,n) }
+            i -= 1
+        }
+    }
+    if n <= 240 {
+        let w=Wide { low: n.wrapping_mul(DP64A), high: 0 }
+        for i in 0u64..4 { w=mix_32(d,32*i,32*i+16,32*i,w) }
+        w=Wide { low: mixed(w.low), high: mixed(w.high) }
+        for i in 4..n/32 { w=mix_32(d,32*i,32*i+16,3+32*(i-4),w) }
+        return closed(mix_32(d,n-16,n-32,103,w),n)
+    }
+    let acc=digest_lanes(d)
+    Wide { low: merged(acc,11,n.wrapping_mul(DP64A)), high: merged(acc,117,n.wrapping_mul(DP64B)^NONE) }
+}
+// The 16 bytes that stand for a message, whatever the order of its fields.
+priv fn message_name(d: [u8], a: std.Vec<u64>, from: u64, n: u64) -> std.Vec<u8> {
+    let sum=Wide { low: 0, high: 0 }
+    let odd=Wide { low: 0, high: 0 }
+    let i=from
+    while i+1 < n {
+        let t=std.bytes.Bytes.with_capacity(arg(d,a,i).len()+arg(d,a,i+1).len()+8)
+        t.push_bytes(arg(d,a,i)); t.push_u64_le(arg(d,a,i).len()); t.push_bytes(arg(d,a,i+1))
+        let w=wide_digest(t.view_of())
+        sum=Wide { low: sum.low.wrapping_add(w.low), high: sum.high.wrapping_add(w.high) }
+        odd=Wide { low: odd.low^w.low, high: odd.high^w.high }
+        i += 2
+    }
+    let out=std.bytes.Bytes.with_capacity(16)
+    out.push_u64_le(sum.low^turned_left(odd.high,1))
+    out.push_u64_le(sum.high^turned_left(odd.low,1))
+    owned(out.view_of())
+}

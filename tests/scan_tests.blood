@@ -1,0 +1,343 @@
+// Finding names: patterns against Redis, and full scans while names come and go.
+namespace bcache.compat;
+
+// A scan's or KEYS' reply with its names in order, pairs kept together.
+fn unordered_names(d: [u8], two: bool) -> str {
+    if d.len() == 0 || d[0] != 42 { return bcache.client.show(d) }
+    let parts = items(d)
+    let first = ""
+    let list = parts.clone()
+    if parts.len() == 2 && parts[1].len() > 0 && d[header(d,0).1] == 36 && d[after(d,header(d,0).1)] == 42 {
+        first = parts[0].clone()
+        list = items(d[after(d,header(d,0).1)..])
+    }
+    let rows: std.Vec<str> = std.Vec.new()
+    let i = 0u64
+    while i < list.len() {
+        if two && i+1 < list.len() { rows.push("${list[i]} ${list[i+1]}"); i += 2 } else { rows.push(list[i].clone()); i += 1 }
+    }
+    rows.sort()
+    let out = "${first}:"
+    for r in rows { out = "${out} ${r}" }
+    out
+}
+
+fn compare_names(mut p: Pair, command: str) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let two = (std.text.starts_with(command,"HSCAN") || std.text.starts_with(command,"ZSCAN")) && !std.text.contains(command,"NOVALUES")
+    let sent = bcache.client.frame(command)
+    bcache.client.send(p.ours,sent.view_of())?
+    bcache.client.send(p.theirs,sent.view_of())?
+    let a = bcache.client.read(mut p.ours)?
+    let b = bcache.client.read(mut p.theirs)?
+    let ours = unordered_names(a.view_of(),two)
+    let theirs = unordered_names(b.view_of(),two)
+    p.compared += 1
+    if ours != theirs { p.differ.push("${command}: ours ${ours}, Redis ${theirs}") }
+}
+
+const PIECES: [str; 26] = ["a","b","c","A","*","**","?","[","]","^","-","\\x5c","[ab]","[^a]","[a-c]","[c-a]","[^b-]","[","\\x5c*","\\x5c[","-","0","\\xff","\\x80","[\\x80-\\xff]","[a\\x5c-c]"]
+
+// Text made of a few pieces, quoted for a command.
+fn pieced(mut r: std.rand.Rng, most: u64) -> str {
+    let out = ""
+    for _ in 0u64..r.below(most+1) { out = "${out}${PIECES[r.below(26)]}" }
+    "'${out}'"
+}
+
+fn patterns(protocol: u64, seed: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p| -> () {
+        let r = std.rand.seeded(seed)
+        for _ in 0u64..90 {
+            let name = pieced(mut r,4)
+            compare_names(mut p,"SET ${name} v")?
+            compare_names(mut p,"HSET !h ${name} ${name}")?
+            compare_names(mut p,"SADD !s ${name}")?
+            compare_names(mut p,"ZADD !z ${r.below(9)} ${name}")?
+        }
+        for _ in 0u64..1500 {
+            let like = pieced(mut r,5)
+            compare_names(mut p,"KEYS ${like}")?
+            compare_names(mut p,"SCAN 0 MATCH ${like} COUNT 5000")?
+            compare_names(mut p,"HSCAN !h 0 MATCH ${like} COUNT 5000")?
+            compare_names(mut p,"HSCAN !h 0 COUNT 5000 MATCH ${like} NOVALUES")?
+            compare_names(mut p,"SSCAN !s 0 MATCH ${like} COUNT 5000")?
+            compare_names(mut p,"ZSCAN !z 0 MATCH ${like} COUNT 5000")?
+        }
+    })?
+}
+
+test "random name patterns match Redis" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { patterns(2+seed%2,seed)? }
+}
+
+const SCANS: [str; 45] = [
+    "SCAN 01 COUNT 100 MATCH nothing",
+    "SCAN","SCAN 0","SCAN x","SCAN -1","SCAN 1.5","SCAN ''","SCAN 00","SCAN 0 COUNT","SCAN 0 COUNT 0","SCAN 0 COUNT -3","SCAN 0 COUNT x","SCAN 0 COUNT 100",
+    "SCAN 0 MATCH","SCAN 0 MATCH *","SCAN 0 TYPE string","SCAN 0 TYPE HASH","SCAN 0 TYPE list","SCAN 0 TYPE set","SCAN 0 TYPE zset","SCAN 0 TYPE nothing","SCAN 0 TYPE",
+    "SCAN 0 NOVALUES","SCAN 0 WHAT 1","SCAN 0 MATCH k COUNT 100 MATCH h","SCAN 0 COUNT 9999999999999999999","KEYS","KEYS *","KEYS h k","KEYS none",
+    "HSCAN","HSCAN h","HSCAN h x","HSCAN h 0","HSCAN h 0 NOVALUES","HSCAN h 0 TYPE string","HSCAN none 0","HSCAN k 0","SSCAN s 0","SSCAN s 0 NOVALUES","SSCAN k 0","ZSCAN z 0","ZSCAN z 0 NOVALUES","ZSCAN k 0","SSCAN none x"]
+
+fn scan_edges(protocol: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    both(protocol,|mut p| -> () {
+        for c in SCANS { compare_names(mut p,c)? }
+        compare_names(mut p,"RANDOMKEY")?
+        for c in ["SET k v","SET gone v PX 1","HSET h a 1 b 2","SADD s a b","ZADD z 1 a 2.5 b","RPUSH l a"] { compare_names(mut p,c)? }
+        std.sys.Clock.sleep(std.time.millis(20))
+        for c in SCANS { compare_names(mut p,c)? }
+    })?
+}
+
+test "scan edges match Redis in RESP2" { provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { scan_edges(2)? } }
+test "scan edges match Redis in RESP3" { provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { scan_edges(3)? } }
+
+// The plain text of each item in a flat reply of bulk strings.
+fn plain_items(d: [u8]) -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    let (n,start) = header(d,0)
+    let at = start
+    for _ in 0i64..n {
+        let (len,from) = header(d,at)
+        let text = std.bytes.Bytes.new()
+        text.push_bytes(d[from..from+len.to_u64()])
+        out.push(text.to_str() ?? "?")
+        at = after(d,at)
+    }
+    out
+}
+
+/// One step of a scan: the cursor to go on from and the names it gave.
+struct Step { next: str, names: std.Vec<str> }
+
+fn scan_step(mut c: bcache.client.Client, command: str) -> Step needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.client.send(c,bcache.client.frame(command).view_of())?
+    let reply = bcache.client.read(mut c)?
+    let d = reply.view_of()
+    let (_,first) = header(d,0)
+    let (len,text) = header(d,first)
+    Step { next: reply.to_str_range(text,text+len.to_u64()) ?? "bad", names: plain_items(d[after(d,first)..]) }
+}
+
+/// Sends `step`, with the cursor for its "@", from `from` until the cursor comes back to "0", and gives
+/// every name seen, taking one name in each `stride` items. A walk of more than `most` steps fails.
+/// `meanwhile` runs after each step and gets the cursor to go on from.
+fn walked(mut c: bcache.client.Client, step: str, from: str, stride: u64, most: u64,
+    meanwhile: |mut bcache.client.Client, str| -> () fails E) -> (std.Map<str,bool>,u64) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost, E } {
+    let seen: std.Map<str,bool> = std.Map.new()
+    let at = from.clone()
+    let steps = 0u64
+    while steps == 0 || at != "0" {
+        assert steps < most
+        let page = scan_step(mut c,std.text.replace(step,"@",at))?
+        at = page.next.clone()
+        let i = 0u64
+        while i < page.names.len() { seen.insert(page.names[i].clone(),true); i += stride }
+        meanwhile(mut c,at.clone())?
+        steps += 1
+    }
+    (seen,steps)
+}
+
+// Walks everything in small steps while other names are removed and added. Names s0 to s2999 stay throughout.
+fn walked_whole(fill: str, cut_one: str, step: str, pairs: u64, seed: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.client.served(|port: u64| -> () {
+        let c = bcache.client.connect(port)?
+        let r = std.rand.seeded(seed)
+        let names: std.Vec<str> = std.Vec.new()
+        for i in 0u64..3000 { names.push("s${i}"); names.push("t${i}") }
+        r.shuffle(mut names)
+        for name in names { let _ = bcache.client.ask(mut c,std.text.replace(fill,"#",name))? }
+        let added = 0u64
+        let (seen,steps) = walked(mut c,step,"0",pairs,20000,|mut c: bcache.client.Client, _: str| -> () {
+            for _ in 0u64..r.below(12) { let _ = bcache.client.ask(mut c,std.text.replace(cut_one,"#","t${r.below(3000)}"))? }
+            for _ in 0u64..r.below(6) { let _ = bcache.client.ask(mut c,std.text.replace(fill,"#","u${added}"))?; added += 1 }
+        })?
+        let foreign = 0u64
+        for name in seen.keys_view() {
+            let start = if name.len() == 0 { 0 } else { name.byte(0) }
+            if start != 115 && start != 116 && start != 117 { foreign += 1 }
+        }
+        let missed = 0u64
+        for i in 0u64..3000 { if !seen.contains("s${i}") { missed += 1 } }
+        assert steps > 100
+        assert missed == 0
+        assert foreign == 0
+        bcache.client.close(c)
+    })?
+}
+
+test "a full scan of keys misses none that stay" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { walked_whole("SET # v","DEL #","SCAN @ COUNT 20",1,seed)? }
+}
+test "a full scan of a hash misses no field that stays" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { walked_whole("HSET k # v","HDEL k #","HSCAN k @ COUNT 20",2,seed)? }
+}
+test "a full scan of a set misses no member that stays" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { walked_whole("SADD k #","SREM k #","SSCAN k @ COUNT 20",1,seed)? }
+}
+test "a full scan of a sorted set misses no member that stays" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { walked_whole("ZADD k 1 #","ZREM k #","ZSCAN k @ COUNT 20",2,seed)? }
+}
+
+// Keys that stay are overwritten throughout the walk, always by a command that replaces the whole key.
+test "a full scan of keys misses none that are overwritten meanwhile" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for over in ["SUNIONSTORE # from","SINTERSTORE # from from","SDIFFSTORE # from none","RENAME spare #","ZUNIONSTORE # 1 from","COPY from # REPLACE"] {
+            bcache.client.served(|port: u64| -> () {
+                let c = bcache.client.connect(port)?
+                let r = std.rand.seeded(seed)
+                for i in 0u64..1000 { let _ = bcache.client.ask(mut c,"SET s${i} v")? }
+                let _ = bcache.client.ask(mut c,"SADD from a b")?
+                let (seen,steps) = walked(mut c,"SCAN @ COUNT 20","0",1,1000,|mut c: bcache.client.Client, _: str| -> () {
+                    for _ in 0u64..10 {
+                        let _ = bcache.client.ask(mut c,"SADD spare a b")?
+                        let _ = bcache.client.ask(mut c,std.text.replace(over,"#","s${r.below(1000)}"))?
+                    }
+                })?
+                let missed = 0u64
+                for i in 0u64..1000 { if !seen.contains("s${i}") { missed += 1 } }
+                assert steps > 20
+                assert missed == 0
+                assert bcache.client.ask(mut c,"DBSIZE")? == (if std.text.starts_with(over,"RENAME") { ":1001\r\n" } else { ":1002\r\n" })
+                bcache.client.close(c)
+            })?
+        }
+    }
+}
+
+test "RANDOMKEY reaches every key and no expired one" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            for i in 0u64..20 { let _ = bcache.client.ask(mut c,"SET a${i} v")?; let _ = bcache.client.ask(mut c,"SET b${i} v PX 1")? }
+            std.sys.Clock.sleep(std.time.millis(20))
+            let seen: std.Map<str,u64> = std.Map.new()
+            for _ in 0u64..1000 { seen.insert(bcache.client.ask(mut c,"RANDOMKEY")?,1) }
+            let expired = 0u64
+            for name in seen.keys_view() { if std.text.contains(name,"b") { expired += 1 } }
+            assert seen.len() == 20
+            assert expired == 0
+            bcache.client.close(c)
+        })?
+    }
+}
+
+/// Redis chooses its own cursor and order. Require the same one-page decision
+/// and all the names, without prescribing the size of a hash-table page.
+fn check_set_scan(mut c: bcache.client.Client, key: str, whole: bool) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    bcache.client.send(c,bcache.client.frame("SMEMBERS ${key}"))?
+    let expected = plain_items(bcache.client.read(mut c)?.view_of())
+    assert expected.len() > 10
+    expected.sort()
+    let found = std.Vec.new<str>()
+    let cursor = "0"
+    for step in 0..expected.len()+1 {
+        let page = scan_step(mut c,"SSCAN ${key} ${cursor}")?
+        cursor = page.next.clone()
+        if step == 0 { assert (cursor == "0") == whole }
+        for name in page.names.view_of() { found.push(name.clone()) }
+        if cursor == "0" { break }
+    }
+    assert cursor == "0"
+    found.sort()
+    assert found.len() == expected.len()
+    for i in 0..found.len() { assert found[i] == expected[i] }
+}
+
+test "SSCAN returns a compact integer set whole until it converts" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let integers = many_words(1,301,|i: u64| -> str { "${i}" })
+            compare_names(mut p,"SADD s${integers}")?
+            check_set_scan(mut p.theirs,"s",true)?
+            check_set_scan(mut p.ours,"s",true)?
+            compare_names(mut p,"SSCAN s 0 COUNT 1 MATCH 2*")?
+            compare_names(mut p,"SADD s 01")?
+            compare_names(mut p,"SREM s 01")?
+            check_set_scan(mut p.theirs,"s",false)?
+            check_set_scan(mut p.ours,"s",false)?
+        })?
+    }
+}
+
+test "SSCAN pages a set after a long member converts it" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let short = many_words(0,99,|i: u64| -> str { "s${i}" })
+            let edge = std.text.repeat("x",64)
+            compare_names(mut p,"SADD packed${short} ${edge}")?
+            check_set_scan(mut p.theirs,"packed",true)?
+            check_set_scan(mut p.ours,"packed",true)?
+            compare_names(mut p,"SADD s${short} ${edge}x")?
+            check_set_scan(mut p.theirs,"s",false)?
+            check_set_scan(mut p.ours,"s",false)?
+            compare_names(mut p,"SREM s ${edge}x")?
+            check_set_scan(mut p.theirs,"s",false)?
+            check_set_scan(mut p.ours,"s",false)?
+        })?
+    }
+}
+
+test "SSCAN uses configured set limits at insertion" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let integers = many_words(1,201,|i: u64| -> str { "${i}" })
+            let short = many_words(0,24,|i: u64| -> str { "s${i}" })
+            compare_names(mut p,"CONFIG SET set-max-intset-entries 200 set-max-listpack-entries 25 set-max-listpack-value 4")?
+            compare_names(mut p,"SADD s${integers}")?
+            check_set_scan(mut p.theirs,"s",true)?
+            check_set_scan(mut p.ours,"s",true)?
+            compare_names(mut p,"SADD s 201")?
+            check_set_scan(mut p.theirs,"s",false)?
+            check_set_scan(mut p.ours,"s",false)?
+            compare_names(mut p,"SADD words${short} abcde")?
+            check_set_scan(mut p.theirs,"words",false)?
+            check_set_scan(mut p.ours,"words",false)?
+        })?
+    }
+}
+
+test "compact integer sets expose signed numeric order across commands" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64, 3] {
+            both(proto, |mut p: Pair| -> () {
+                let descending = many_words(0, 512, |i: u64| -> str { "${512 - i}" })
+                // Compare wire replies directly. Unordered set comparisons hide this difference.
+                for cmd in [
+                    "SADD s 3 1 2", "SMEMBERS s", "SINTER s", "SUNION s", "SDIFF s",
+                    "SSCAN s 0 COUNT 1", "SORT s BY nosort", "SORT_RO s BY nosort DESC LIMIT 1 2",
+                    "SRANDMEMBER s 3", "SRANDMEMBER s 7", "SADD t 4 2 1", "SUNION s t",
+                    "SUNIONSTORE out s t", "SMEMBERS out", "SINTER out s", "SDIFF out t",
+                    "SADD signed -6 2 10 0 -1 9223372036854775807 -9223372036854775808 5",
+                    "SMEMBERS signed", "SSCAN signed 0 MATCH -* COUNT 1", "SREM signed 2",
+                    "SMOVE signed s 10", "SMEMBERS signed", "SMEMBERS s", "SPOP s 10", "EXISTS s",
+                    "SADD text 03 1 2", "SMEMBERS text", "SADD big${descending}", "SMEMBERS big",
+                    "SSCAN big 101 COUNT 1", "SRANDMEMBER big 512", "SORT big BY nosort DESC LIMIT 0 3",
+                    "CONFIG SET set-max-intset-entries 3", "SADD small 2 1 0", "SMEMBERS small"
+                ] {
+                    let ours = bcache.client.ask(mut p.ours, cmd)?
+                    let theirs = bcache.client.ask(mut p.theirs, cmd)?
+                    bcache.client.same(bcache.client.short(cmd), ours, theirs)
+                    p.compared += 1
+                }
+            })?
+        }
+    }
+}
+
+test "a step of SCAN as large as the keys gives all of them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0, p.ports.1] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                // Their names pass one megabyte.
+                bcache.client.expect(mut c, [("EVAL 'for i=1,60000 do redis.call(\"set\",string.format(\"key:%020d\",i),1); redis.call(\"hset\",\"h\",string.format(\"field:%020d\",i),1) end' 0", "$$-1\r\n")])?
+                for (command, lines) in [("SCAN 0 COUNT 1000000", "*60001\r\n"), ("HSCAN h 0 COUNT 1000000", "*120000\r\n")] {
+                    let said = bcache.client.ask(mut c, command)?
+                    bcache.client.same(command, said[0..11 + lines.len()], "*2\r\n$$1\r\n0\r\n${lines}")
+                }
+            }
+            p.compared += 2
+        })?
+    }
+}

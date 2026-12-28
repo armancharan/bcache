@@ -1,0 +1,204 @@
+namespace bcache;
+
+// Reading words and writing replies and errors in the client protocol.
+
+// ---- parsing and replies
+
+priv fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c+32 } else { c } }
+priv fn eq(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a[i]) != b.byte(i) { return false } }
+    true
+}
+// Case matters here, unlike in eq.
+priv fn same(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b.byte(i) { return false } }
+    true
+}
+// What Redis allows in client names and library details. It stops looking at the first zero byte.
+priv fn printable(v: [u8]) -> bool {
+    for c in v {
+        if c == 0 { return true }
+        if c < 33 || c > 126 { return false }
+    }
+    true
+}
+// Redis accepts one spelling per integer: no plus sign, leading zero, "-0" or space.
+priv fn int(d: [u8]) -> Option<i64> {
+    if d.len() == 0 { return .None }
+    let neg = d[0] == 45
+    let at: u64 = if neg { 1 } else { 0 }
+    let n = d.len()-at
+    if n == 0 || n > 19 { return .None }
+    if d[at] == 48 && (n > 1 || neg) { return .None }
+    let x: u64 = 0
+    for c in d[at..d.len()] { if c < 48 || c > 57 { return .None }; x = x*10+c.to_u64()-48 }
+    if x > 9223372036854775808 { return .None }
+    if x == 9223372036854775808 { if neg { return .Some(-9223372036854775807-1) } else { return .None } }
+    .Some(if neg { 0-x.to_i64() } else { x.to_i64() })
+}
+priv const NOT_POSITIVE: str = "-ERR value is out of range, must be positive\r\n"
+// How many LPOP, SPOP and ZPOPMIN take: the word after the key, or 1. None, with the error written, when it is no such number.
+priv fn pop_count(d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    if n < 3 { return .Some(1) }
+    let v=int(arg(d,a,2)) ?? -1
+    if v < 0 { out.push_str(NOT_POSITIVE); return .None }
+    .Some(v.to_u64())
+}
+priv fn bulk(mut out: std.bytes.Bytes, v: [u8]) {
+    bcache.net.room_for_bytes(mut out,v.len()+25)
+    let n=v.len()
+    // Most are short, and their head goes out in one piece.
+    if n < 10 { out.push_bytes([36u8,(48+n).to_u8(),13u8,10u8]) }
+    else if n < 100 { out.push_bytes([36u8,(48+n/10).to_u8(),(48+n%10).to_u8(),13u8,10u8]) }
+    else { out.push_str("$"); out.push_u64(n); out.push_str("\r\n") }
+    out.push_bytes(v)
+    out.push_str("\r\n")
+}
+priv fn text(mut out: std.bytes.Bytes, v: str) {
+    bcache.net.room_for_bytes(mut out,v.len()+25)
+    out.push_str("$"); out.push_u64(v.len()); out.push_str("\r\n"); out.push_str(v); out.push_str("\r\n")
+}
+priv fn integer(mut out: std.bytes.Bytes, v: i64) { out.push_str(":"); out.push_i64(v); out.push_str("\r\n") }
+priv fn count(mut out: std.bytes.Bytes, v: u64) { out.push_str(":"); out.push_u64(v); out.push_str("\r\n") }
+priv fn nil(mut out: std.bytes.Bytes, proto: u64) { out.push_str(if proto == 3 { "_\r\n" } else { "$-1\r\n" }) }
+priv fn pairs(mut out: std.bytes.Bytes, proto: u64, v: u64) {
+    if proto == 3 { out.push_str("%"); out.push_u64(v); out.push_str("\r\n") } else { array(mut out,v*2) }
+}
+priv fn array(mut out: std.bytes.Bytes, v: u64) { out.push_str("*"); out.push_u64(v); out.push_str("\r\n") }
+priv fn value(mut out: std.bytes.Bytes, s: State, i: u64) {
+    if i == NONE { nil(mut out,s.client.proto) } else { bulk(mut out,value_of(s.k.cache,i)) }
+}
+// Client text inside an error line: stops at NUL, and line breaks become spaces.
+priv fn quote(mut out: std.bytes.Bytes, v: [u8], max: u64) {
+    for i in 0..v.len() {
+        if i >= max || v[i] == 0 { return }
+        out.push_byte(if v[i] == 13 || v[i] == 10 { 32 } else { v[i] })
+    }
+}
+/// SCAN cursors, stream ID components and array indices allow leading spaces, a sign and leading zeros.
+/// A plain negative is refused. Other negative spellings wrap modulo 2^64.
+priv fn unsigned_word(b: [u8]) -> Option<u64> {
+    if int(b) is .Some(v) { return if v < 0 { .None } else { .Some(v.to_u64()) } }
+    let i=0u64
+    while i < b.len() && (b[i] == 32 || (b[i] >= 9 && b[i] <= 13)) { i += 1 }
+    let negative=i < b.len() && b[i] == 45
+    if negative || (i < b.len() && b[i] == 43) { i += 1 }
+    if i == b.len() { return .None }
+    let v=0u64
+    while i < b.len() {
+        let c=b[i]
+        if c < 48 || c > 57 { return .None }
+        let x=(c-48).to_u64()
+        if v > (NONE-x)/10 { return .None }
+        v=v*10+x
+        i += 1
+    }
+    .Some(if negative && v != 0 { NONE-v+1 } else { v })
+}
+
+/// Validate a whole-millisecond timeout against the clock used by the command.
+priv fn wait_of(word: [u8], clock: i64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let .Some(ms) = int(word) else { say_fault(mut out, "timeout is not an integer or out of range"); return .None }
+    if ms < 0 { say_fault(mut out, "timeout is negative"); return .None }
+    if ms > i64.MAX - clock { say_fault(mut out, "timeout is out of range"); return .None }
+    .Some(ms.to_u64())
+}
+
+/// A quoted byte escape consumes exactly two hexadecimal digits.
+priv fn hex_pair(high: u8, low: u8) -> Option<u8> {
+    let .Some(a) = std.enc.hex_nibble(high) else { return .None }
+    let .Some(b) = std.enc.hex_nibble(low) else { return .None }
+    .Some(a * 16 + b)
+}
+
+priv fn arg(d: [u8], a: Vec<u64>, i: u64) -> [u8] from { d } { d[a[2*i]..a[2*i+1]] }
+priv fn key(d: [u8], a: Vec<u64>, i: u64) -> [u8] from { d } { arg(d,a,i) }
+priv fn bad_expire(mut out: std.bytes.Bytes, name: str) {
+    out.push_str("-ERR invalid expire time in '"); out.push_str(name); out.push_str("' command\r\n")
+}
+/// A null list has its own representation in RESP2.
+priv fn null_list(mut out: std.bytes.Bytes, proto: u64) {
+    out.push_str(if proto == 3 { "_\r\n" } else { "*-1\r\n" })
+}
+
+/// Start an unordered reply, a set in RESP3 and an array in RESP2.
+priv fn unordered(mut out: std.bytes.Bytes, proto: u64, v: u64) {
+    if proto == 3 {
+        out.push_str("~")
+        out.push_u64(v)
+        out.push_str("\r\n")
+    } else { array(mut out, v) }
+}
+
+/// Text for people: RESP3 says so.
+priv fn verbatim(mut out: std.bytes.Bytes, proto: u64, t: std.bytes.Bytes) {
+    if proto == 3 {
+        out.push_str("=")
+        out.push_u64(t.len() + 4)
+        out.push_str("\r\ntxt:")
+        out.push_bytes(t.view_of())
+        out.push_str("\r\n")
+    }
+    else { bulk(mut out, t.view_of()) }
+}
+
+/// Prefix an ordinary command error and terminate the line.
+priv fn say_fault(mut out: std.bytes.Bytes, why: str) {
+    out.push_str("-ERR ")
+    out.push_str(why)
+    out.push_str("\r\n")
+}
+
+/// Preserve the original entry point used by serve.
+priv fn x_fault(mut out: std.bytes.Bytes, why: str) { say_fault(mut out, why) }
+
+/// HELP uses the name the client typed, including any rename.
+priv fn called(d: [u8], a: std.Vec<u64>) -> str {
+    std.text.ascii_upper_str(std.text.from_utf8_lossy(arg(d, a, 0)))
+}
+
+/// Only the first line of HELP starts with the command name.
+priv fn say_help(mut out: std.bytes.Bytes, title: str, lines: [str]) {
+    array(mut out, lines.len())
+    for i in 0..lines.len() {
+        out.push_str("+")
+        if i == 0 { out.push_str(title) }
+        out.push_str(lines[i])
+        out.push_str("\r\n")
+    }
+}
+
+/// Keep the caller's choice of decimal digits. Only RESP3 has a double frame.
+priv fn double_reply(mut out: std.bytes.Bytes, proto: u64, digits: [u8]) {
+    if proto != 3 { bulk(mut out, digits); return }
+    out.push_byte(',')
+    out.push_bytes(digits)
+    out.push_str("\r\n")
+}
+
+/// Module commands use their displayed names in argument errors.
+priv fn wrong_count(mut out: std.bytes.Bytes, name: str) {
+    out.push_str("-ERR wrong number of arguments for '")
+    out.push_str(shown_name(name))
+    out.push_str("' command\r\n")
+}
+
+/// Redis prints the parent and child separated by a bar.
+priv fn wrong_subcommand_count(mut out: std.bytes.Bytes, whole: str, sub: str) {
+    out.push_str("-ERR wrong number of arguments for '")
+    out.push_str(whole)
+    out.push_str("|")
+    out.push_str(sub)
+    out.push_str("' command\r\n")
+}
+
+/// Some commands combine unknown names and wrong argument counts in one diagnostic.
+priv fn unknown_subcommand(mut out: std.bytes.Bytes, sub: [u8], or_count: bool, whole: str) {
+    out.push_str(if or_count { "-ERR unknown subcommand or wrong number of arguments for '" } else { "-ERR unknown subcommand '" })
+    quote(mut out, sub, 128)
+    out.push_str("'. Try ")
+    out.push_str(whole)
+    out.push_str(" HELP.\r\n")
+}

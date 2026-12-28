@@ -1,0 +1,960 @@
+namespace bcache;
+
+// Sorted sets. A small one is packed (see pack.blood), lowest member first, each as its score and then its name, and
+// `big` is 0. A larger one is s.k.rankings[big-1] (see ranking.blood).
+
+priv const NOT_RANGE: str = "-ERR min or max is not a float\r\n"
+priv const NOT_NAMES: str = "-ERR min or max not valid string range item\r\n"
+priv const NOT_SCORE: str = "-ERR resulting score is not a number (NaN)\r\n"
+
+// wide: it once had more members, or a longer one, than Redis keeps in its small form. Only there does a score of -0 stay one.
+// tail: where the last packed member starts.
+priv struct Zset { priv spot: EntrySpot, priv len: u32, priv edits: u64, priv count: u32, priv big: u32, priv tail: u32, priv wide: bool, priv width: u8 }
+
+priv impl Entered for Zset {
+    fn spot(x: Zset) -> EntrySpot { x.spot }
+    fn len(x: Zset) -> u64 { x.len.to_u64() }
+    fn stand(mut x: Zset, spot: EntrySpot, len: u64) { x.spot=spot; x.len=len.to_u32() }
+}
+/// The members of a packed sorted set.
+@inline(always)
+priv fn zset_flat(s: Keyspace, h: At<Zsets>) -> [u8] from { s } { entry_view(s.zset_pages,s.zsets[h.at]) }
+/// How many bytes each score takes there.
+@inline(always)
+priv fn zset_width(s: Keyspace, h: At<Zsets>) -> u64 { s.zsets[h.at].width.to_u64() }
+priv fn zset_gap(mut s: Keyspace, h: At<Zsets>, from: u64, to: u64, size: u64) { open_gap(mut s.zset_pages,mut s.zsets,h.at,from,to,size) }
+
+priv fn new_zset() -> Zset { Zset { spot: no_spot(), len: 0, edits: 0, count: 0, big: 0, tail: 0, wide: false, width: 1 } }
+priv fn new_ranking(s: Keyspace) -> Ranking { empty_ranking(s.seed,0) }
+priv fn zset_bytes(s: Keyspace, h: At<Zsets>) -> u64 {
+    let b=s.zsets[h.at].big.to_u64()
+    if b == 0 { spot_bytes(s.zsets[h.at].spot) } else { ranking_bytes(s.rankings[b-1]) }
+}
+// Counts a change to a sorted set, which took `before` until then.
+priv fn zset_changed(mut s: Keyspace, h: At<Zsets>, before: u64) {
+    reweigh(mut s,before,zset_bytes(s,h))
+    s.edits += 1
+    s.zsets[h.at].edits=s.edits
+}
+priv fn zset_free(mut s: Keyspace, h: At<Zsets>) {
+    let b=s.zsets[h.at].big.to_u64()
+    if b != 0 { s.rankings[b-1]=new_ranking(s); s.vacant.push(b-1) }
+    let len=s.zsets[h.at].len.to_u64()
+    zset_gap(mut s,h,0,len,0)
+    s.zsets[h.at]=new_zset()
+}
+priv fn ranked_count(s: Keyspace, h: At<Zsets>) -> u64 { s.zsets[h.at].count.to_u64() }
+
+// A packed member is its score, then its name. All scores of a set have one width: a byte or two or four for whole
+// numbers, or all eight. A score that needs more widens the others.
+priv const SCORE_FULL: u64 = 8
+/// The width that a score needs. Minus zero is no whole number here.
+priv fn score_width(x: f64) -> u64 {
+    if !(x >= -2147483648.0 && x <= 2147483647.0) { return SCORE_FULL }
+    let whole=x.to_i64()
+    if whole.to_f64().to_bits() != x.to_bits() { SCORE_FULL }
+    else if whole >= 0 && whole <= 255 { 1 }
+    else if whole >= -32768 && whole <= 32767 { 2 } else { 4 }
+}
+@inline(always)
+priv fn packed_score(d: [u8], width: u64, at: u64) -> f64 {
+    if width == SCORE_FULL { return std.f64.from_bits(std.bytes.load_u64_le(d,at)) }
+    if width == 1 { return d[at].to_f64() }
+    if width == 2 { return (std.bytes.load_u16_le(d,at).to_i64()-32768).to_f64() }
+    (std.bytes.load_u32_le(d,at).to_i64()-2147483648).to_f64()
+}
+@inline(always)
+priv fn packed_name(d: [u8], width: u64, at: u64) -> [u8] from { d } { body(d,at+width) }
+@inline(always)
+priv fn next_member(d: [u8], width: u64, at: u64) -> u64 { past(d,at+width) }
+/// The start of the last packed member, looked for from the one at `at` up.
+priv fn last_place(d: [u8], width: u64, at: u64) -> u64 {
+    let last = at
+    let next = next_member(d,width,at)
+    while next < d.len() {
+        last = next
+        next = next_member(d,width,next)
+    }
+    last
+}
+
+/// Where a packed member starts, or NONE.
+priv fn packed_member(d: [u8], width: u64, name: [u8]) -> u64 {
+    let size = width + head_size(name.len()) + name.len()
+    let last = if name.len() == 0 { 0u8 } else { name[name.len() - 1] }
+    let at = 0u64
+    while at < d.len() {
+        let end = next_member(d,width,at)
+        // Names of one length mostly differ in their last byte.
+        if end - at == size && d[end - 1] == last && packed_name(d,width,at) == name { return at }
+        at = end
+    }
+    NONE
+}
+/// The start of the packed member just below the one at `to`, or 0.
+priv fn place_below(d: [u8], width: u64, to: u64) -> u64 {
+    let at = 0u64
+    let below = 0u64
+    while at < to {
+        below = at
+        at = next_member(d,width,at)
+    }
+    below
+}
+
+/// Writes a packed member in its order. False, with the members as they were, when it does not fit.
+priv fn pack_member(mut s: Keyspace, h: At<Zsets>, name: [u8], x: f64) -> bool {
+    if score_width(x) > zset_width(s,h) && !widen_scores(mut s,h,score_width(x)) { return false }
+    let size=zset_width(s,h)+head_size(name.len())+name.len()
+    let len=s.zsets[h.at].len.to_u64()
+    let tail=s.zsets[h.at].tail.to_u64()
+    let from=packed_member(zset_flat(s,h),zset_width(s,h),name)
+    if from == NONE && (s.zsets[h.at].count.to_u64() >= PACK_MOST || len+size > PACK_BYTES) { return false }
+    // Where it goes among the others.
+    let at=0u64
+    {
+        let d=zset_flat(s,h)
+        let width=zset_width(s,h)
+        while at < len && (at == from || pair_under(packed_score(d,width,at),packed_name(d,width,at),x,name)) { at=next_member(d,width,at) }
+    }
+    if from == NONE { zset_gap(mut s,h,at,at,size); s.zsets[h.at].count += 1 } else {
+        let start=s.zsets[h.at].spot.at.to_u64()
+        let q=s.zsets[h.at].spot.page.to_u64()
+        if at > from { at -= size; s.zset_pages.all[q].data.copy_within(start+from,start+from+size,at-from) }
+        else { s.zset_pages.all[q].data.copy_within(start+at+size,start+at,from-at) }
+    }
+    write_member(mut s,h,at,name,x)
+    // The last member keeps its place when another moved from below it, and gives it up when it moved itself.
+    if at+size == s.zsets[h.at].len.to_u64() { s.zsets[h.at].tail=at.to_u32() }
+    else if from == NONE { s.zsets[h.at].tail += size.to_u32() }
+    else if from == tail { s.zsets[h.at].tail=last_place(zset_flat(s,h),zset_width(s,h),at).to_u32() }
+    true
+}
+priv fn write_member(mut s: Keyspace, h: At<Zsets>, at: u64, name: [u8], x: f64) {
+    let spot=s.zsets[h.at].spot
+    let width=zset_width(s,h)
+    let q=spot.page.to_u64()
+    let to=spot.at.to_u64()+at
+    if width == 1 { s.zset_pages.all[q].data[to]=x.to_i64().to_u8() }
+    else if width == 2 { s.zset_pages.all[q].data.put_u16_le(to,(x.to_i64()+32768).to_u16()) }
+    else if width == 4 { s.zset_pages.all[q].data.put_u32_le(to,(x.to_i64()+2147483648).to_u32()) }
+    else { s.zset_pages.all[q].data.put_u64_le(to,x.to_bits()) }
+    let _ = write_packed(mut s.zset_pages,spot,at+width,name)
+}
+/// Gives every score of a packed set more bytes. False, with nothing changed, when they do not fit.
+priv fn widen_scores(mut s: Keyspace, h: At<Zsets>, width: u64) -> bool {
+    let had=zset_width(s,h)
+    let len=s.zsets[h.at].len.to_u64()
+    let need=len+s.zsets[h.at].count.to_u64()*(width-had)
+    if need > PACK_BYTES { return false }
+    let old=owned(zset_flat(s,h))
+    zset_gap(mut s,h,0,len,need)
+    s.zsets[h.at].width=width.to_u8()
+    let from=0u64
+    let at=0u64
+    while from < len {
+        s.zsets[h.at].tail=at.to_u32()
+        write_member(mut s,h,at,packed_name(old,had,from),packed_score(old,had,from))
+        let next=next_member(old,had,from)
+        at += next-from+width-had
+        from=next
+    }
+    true
+}
+priv fn unpack_zset(mut s: Keyspace, h: At<Zsets>) {
+    let r=empty_ranking(s.seed,ranked_count(s,h)*3/2)
+    let at: u64 = 0
+    for _ in 0..ranked_count(s,h) {
+        let d=zset_flat(s,h)
+        let width=zset_width(s,h)
+        rank_append(mut r,packed_name(d,width,at),packed_score(d,width,at))
+        at=next_member(d,width,at)
+    }
+    s.zsets[h.at].big=(hold_ranking(mut s,move r)+1).to_u32()
+    let len=s.zsets[h.at].len.to_u64()
+    zset_gap(mut s,h,0,len,0)
+}
+// Gives a ranking a place in `rankings`.
+priv fn hold_ranking(mut s: Keyspace, move r: Ranking) -> u64 {
+    match s.vacant.try_pop() {
+        .Some(i) => { s.rankings[i]=move r; i }
+        .None => { s.rankings.push(move r); s.rankings.len()-1 }
+    }
+}
+priv fn earlier(a: [u8], b: [u8]) -> bool {
+    let n=if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// Where a walk up a sorted set stops: the members that come before it are those counted.
+@derive(Copy)
+priv enum Bound {
+    /// Lower scores.
+    Below(f64),
+    /// This score and lower ones.
+    UpTo(f64),
+    /// Earlier names.
+    NameBelow(view [u8]),
+    /// This name and earlier ones.
+    NameUpTo(view [u8]),
+    /// Lower scores, and earlier names with this score: the place of a member.
+    PairBelow(f64, view [u8]),
+}
+
+/// The answer when a score settles it, so that the name need not be read.
+priv fn by_score(at: f64, bound: Bound) -> Option<bool> {
+    match bound {
+        .Below(x) => .Some(at < x),
+        .UpTo(x) => .Some(at <= x),
+        .PairBelow(x, _) => if at != x { .Some(at < x) } else { .None },
+        .NameBelow(_) => .None,
+        .NameUpTo(_) => .None,
+    }
+}
+
+/// Whether a member comes before the place of another. Writing a small set asks this of each member,
+/// so it takes the score and the name as they are.
+priv fn pair_under(at: f64, member: [u8], x: f64, name: [u8]) -> bool {
+    if at != x { at < x } else { earlier(member, name) }
+}
+
+/// Whether a member comes before a bound.
+priv fn under(at: f64, member: [u8], bound: Bound) -> bool {
+    match bound {
+        .Below(x) => at < x,
+        .UpTo(x) => at <= x,
+        .NameBelow(name) => earlier(member, name),
+        .NameUpTo(name) => !earlier(name, member),
+        .PairBelow(x, name) => pair_under(at, member, x, name),
+    }
+}
+
+priv fn score_of(s: Keyspace, h: At<Zsets>, name: [u8]) -> Option<f64> { sought(s,h,name).score }
+/// What looking for a member found: its score, or None when it is not there, and the hash of its name when the set is
+/// large, so that a change that follows need not work it out again.
+@derive(Copy)
+priv struct Sought { score: Option<f64>, mark: Option<u32> }
+priv fn sought(s: Keyspace, h: At<Zsets>, name: [u8]) -> Sought {
+    let b=s.zsets[h.at].big.to_u64()
+    if b == 0 {
+        let d=zset_flat(s,h)
+        let width=zset_width(s,h)
+        let at=packed_member(d,width,name)
+        return Sought { score: if at == NONE { .None } else { .Some(packed_score(d,width,at)) }, mark: .None }
+    }
+    let mark=mark_of(s.seed,name)
+    let i=seek_marked_place(s.rankings[b-1],name,mark)
+    Sought { score: if i == NONE { .None } else { .Some(place_score(s.rankings[b-1],i)) }, mark: .Some(mark) }
+}
+
+/// How many members come before a bound.
+priv fn rank_of(s: Keyspace, h: At<Zsets>, bound: Bound) -> u64 {
+    let b=s.zsets[h.at].big.to_u64()
+    if b != 0 { return rank(s.rankings[b-1],seat(s.rankings[b-1],bound)) }
+    let d=zset_flat(s,h)
+    let width=zset_width(s,h)
+    let at: u64 = 0
+    let n=0u64
+    while at < d.len() && under(packed_score(d,width,at),packed_name(d,width,at),bound) { at=next_member(d,width,at); n += 1 }
+    n
+}
+/// A walk up a packed set: where it stands, and how many members it has passed.
+@derive(Copy)
+priv struct Passed { at: u64, count: u64 }
+/// Goes on past every lower score, and past an equal one when `equal`.
+priv fn pass_scores(d: [u8], width: u64, from: Passed, x: f64, equal: bool) -> Passed {
+    let at=from.at
+    let count=from.count
+    while at < d.len() {
+        let score=packed_score(d,width,at)
+        if !(score < x || (equal && score == x)) { break }
+        at=next_member(d,width,at)
+        count += 1
+    }
+    Passed { at, count }
+}
+
+/// The name of a member, by where it stands among packed ones or by its place in a ranking.
+@inline(always)
+priv fn member_name(s: Keyspace, h: At<Zsets>, i: u64) -> [u8] from { s } {
+    let b=s.zsets[h.at].big.to_u64()
+    if b != 0 { place_name(s.rankings[b-1],i) } else { packed_name(zset_flat(s,h),zset_width(s,h),i) }
+}
+
+// Called when members are about to come: how many, and how long the first of a new set is.
+priv fn widen(mut s: Keyspace, h: At<Zsets>, many: u64, long: u64) { if many > s.zset_most || long > s.zset_long { s.zsets[h.at].wide=true } }
+priv fn put_score(mut s: Keyspace, h: At<Zsets>, name: [u8], score: f64) { let was=sought(s,h,name); put_known(mut s,h,name,score,was) }
+/// The same for a member that was looked for.
+priv fn put_known(mut s: Keyspace, h: At<Zsets>, name: [u8], score: f64, was: Sought) {
+    let had=zset_bytes(s,h)
+    if !s.zsets[h.at].wide && (s.zsets[h.at].count.to_u64() >= s.zset_most || name.len() > s.zset_long) && was.score is .None { s.zsets[h.at].wide=true }
+    // Adding zero turns -0 into 0, which is how Redis keeps it in small sets.
+    let x=if s.zsets[h.at].wide { score } else { score+0.0 }
+    if s.zsets[h.at].big == 0 {
+        if pack_member(mut s,h,name,x) { zset_changed(mut s,h,had); return }
+        unpack_zset(mut s,h)
+    }
+    let b=s.zsets[h.at].big.to_u64()-1
+    rank_put(mut s.rankings[b],name,x,was.score,was.mark ?? mark_of(s.seed,name))
+    if was.score is .None { s.zsets[h.at].count += 1 }
+    zset_changed(mut s,h,had)
+}
+
+// Removes a member. Call `shrink` once a command has finished removing.
+priv fn strike(mut s: Keyspace, h: At<Zsets>, name: [u8]) -> bool {
+    let b=s.zsets[h.at].big.to_u64()
+    if b != 0 {
+        let i=seek_place(s.rankings[b-1],name)
+        if i == NONE { return false }
+        let p=seat(s.rankings[b-1],.PairBelow(place_score(s.rankings[b-1],i),name))
+        take_out(mut s,h,p)
+        return true
+    }
+    let at=packed_member(zset_flat(s,h),zset_width(s,h),name)
+    if at == NONE { return false }
+    let had=zset_bytes(s,h)
+    let size=next_member(zset_flat(s,h),zset_width(s,h),at)-at
+    let tail=s.zsets[h.at].tail.to_u64()
+    if at == tail { tail=place_below(zset_flat(s,h),zset_width(s,h),at) } else { tail -= size }
+    s.zsets[h.at].tail=tail.to_u32()
+    zset_gap(mut s,h,at,at+size,0)
+    s.zsets[h.at].count -= 1
+    zset_changed(mut s,h,had)
+    true
+}
+
+// Removes the member that stands at a place in a ranking.
+priv fn take_out(mut s: Keyspace, h: At<Zsets>, p: Rung) {
+    let had=zset_bytes(s,h)
+    let b=s.zsets[h.at].big.to_u64()-1
+    rank_take(mut s.rankings[b],p)
+    s.zsets[h.at].count -= 1
+    zset_changed(mut s,h,had)
+}
+
+// Builds the set again without ranks `from` to `to`: cheaper than removing many members one by one.
+priv fn rebuild(mut s: Keyspace, h: At<Zsets>, from: u64, to: u64) {
+    let had=zset_bytes(s,h)
+    let g=s.zsets[h.at].big.to_u64()-1
+    let kept=s.rankings[g].count-(to-from)
+    let r=empty_ranking(s.seed,kept)
+    let k=0u64
+    for i in all_places(s.rankings[g]) {
+        if k < from || k >= to { rank_append(mut r,place_name(s.rankings[g],i),place_score(s.rankings[g],i)) }
+        k += 1
+    }
+    s.rankings[g]=move r
+    s.zsets[h.at].count=kept.to_u32()
+    zset_changed(mut s,h,had)
+}
+
+priv fn shrink(mut s: Keyspace, key: [u8], h: At<Zsets>) {
+    let len=ranked_count(s,h)
+    if len == 0 { drop(mut s,key); return }
+    let b=s.zsets[h.at].big.to_u64()
+    if b == 0 || s.rankings[b-1].peak <= 64 || len >= s.rankings[b-1].peak/4 { return }
+    rebuild(mut s,h,0,0)
+}
+
+priv fn take_ranks(mut s: Keyspace, key: [u8], h: At<Zsets>, from: u64, to: u64) {
+    let len=ranked_count(s,h)
+    if to-from == len { drop(mut s,key); return }
+    let b=s.zsets[h.at].big.to_u64()
+    if b == 0 {
+        let had=zset_bytes(s,h)
+        let all=s.zsets[h.at].len.to_u64()
+        let low: u64 = 0
+        let below: u64 = 0
+        let high: u64 = 0
+        {
+            let d=zset_flat(s,h)
+            let width=zset_width(s,h)
+            for _ in 0..from { below=low; low=next_member(d,width,low) }
+            high=low
+            for _ in from..to { high=next_member(d,width,high) }
+        }
+        zset_gap(mut s,h,low,high,0)
+        s.zsets[h.at].tail=(if high == all { below } else { s.zsets[h.at].tail.to_u64()-(high-low) }).to_u32()
+        s.zsets[h.at].count=(len-(to-from)).to_u32()
+        zset_changed(mut s,h,had)
+        return
+    }
+    if to-from > 64 && to-from > len/16 { rebuild(mut s,h,from,to); return }
+    for _i in from..to {
+        let p=ranked(s.rankings[b-1],from)
+        take_out(mut s,h,p)
+    }
+    shrink(mut s,key,h)
+}
+
+// A score as Redis writes it: whole numbers plainly, others in the fewest digits that read back the same.
+priv fn score_text(x: f64) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.new()
+    let size=x.abs()
+    if x.is_nan() { out.push_str("nan"); return out }
+    if x == 0.0 { out.push_str(if x.to_bits() == 0 { "0" } else { "-0" }); return out }
+    if size > 1.7976931348623157e308 { out.push_str(if x > 0.0 { "inf" } else { "-inf" }); return out }
+    if size <= 4611686018427387904.0 {
+        let whole=x.to_i64()
+        if whole.to_f64() == x { out.push_i64(whole); return out }
+    }
+    if x < 0.0 { out.push_str("-") }
+    let shown=decimal(size)
+    let digits=shown.text
+    let power=shown.power
+    while digits.len() > 1 && digits.byte(digits.len()-1) == 48 { digits.truncate(digits.len()-1); power += 1 }
+    let n=digits.len().to_i64()
+    let lead=power+n-1
+    let far=if lead < 0 { 0-lead } else { lead }
+    if power >= 0 && far < n+7 {
+        out.push_bytes(digits)
+        for _k in 0i64..power { out.push_byte(48) }
+        return out
+    }
+    if power < 0 && (power > -7 || far < 4) {
+        if n+power <= 0 {
+            out.push_str("0.")
+            for _k in 0i64..(0-n-power) { out.push_byte(48) }
+            out.push_bytes(digits)
+        } else {
+            let whole=(n+power).to_u64()
+            out.push_bytes(digits.view_range(0,whole))
+            out.push_byte(46)
+            out.push_bytes(digits.view_range(whole,digits.len()))
+        }
+        return out
+    }
+    out.push_byte(digits.byte(0))
+    if digits.len() > 1 { out.push_byte(46); out.push_bytes(digits.view_range(1,digits.len())) }
+    out.push_str(if lead < 0 { "e-" } else { "e+" })
+    out.push_i64(far)
+    out
+}
+
+priv fn score(mut out: std.bytes.Bytes, proto: u64, x: f64) {
+    double_reply(mut out, proto, score_text(x).view_of())
+}
+
+// ZADD, and ZINCRBY as ZADD with INCR.
+priv fn zadd(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let incr=name == "zincrby"
+    let nx=false
+    let xx=false
+    let gt=false
+    let lt=false
+    let ch=false
+    let at=2
+    while at < n {
+        let w=arg(d,a,at)
+        if eq(w,"nx") { nx=true } else if eq(w,"xx") { xx=true } else if eq(w,"ch") { ch=true }
+        else if eq(w,"incr") { incr=true } else if eq(w,"gt") { gt=true } else if eq(w,"lt") { lt=true } else { break }
+        at += 1
+    }
+    if at == n || (n-at)%2 != 0 { out.push_str(SYNTAX); return }
+    if nx && xx { out.push_str("-ERR XX and NX options at the same time are not compatible\r\n"); return }
+    if (gt && nx) || (lt && nx) || (gt && lt) { out.push_str("-ERR GT, LT, and/or NX options at the same time are not compatible\r\n"); return }
+    if incr && n-at > 2 { out.push_str("-ERR INCR option supports a single increment-element pair\r\n"); return }
+    let how = ZaddWays { incr, nx, xx, gt, lt, ch }
+    let .Some(first) = sorted_number(arg(d,a,at)) else { out.push_str(NOT_FLOAT); return }
+    if n-at == 2 {
+        zadd_all(d,a,at+1,2,[first],how,mut s,mut out,now)
+        return
+    }
+    // Validate all scores before changing the set.
+    let scores = std.Vec.with_capacity<f64>((n-at)/2)
+    scores.push(first)
+    let i = at+2
+    while i < n {
+        let .Some(x) = sorted_number(arg(d,a,i)) else { out.push_str(NOT_FLOAT); return }
+        scores.push(x)
+        i += 2
+    }
+    zadd_all(d,a,at+1,2,scores,how,mut s,mut out,now)
+}
+
+@derive(Copy)
+priv struct ZaddWays { incr: bool, nx: bool, xx: bool, gt: bool, lt: bool, ch: bool }
+// The members stand at argument `first` and every `every` after it.
+priv fn zadd_all(d: [u8], a: std.Vec<u64>, first: u64, every: u64, scores: [f64], how: ZaddWays, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let incr=how.incr
+    let nx=how.nx
+    let xx=how.xx
+    let k=key(d,a,1)
+    let .Some(h) = open<Zsets>(mut s.k,k,now,mut out) else { return }
+    if lacks(h) {
+        if xx { if incr { nil(mut out,s.client.proto) } else { count(mut out,0) }; return }
+        h=make<Zsets>(mut s.k,k,now)
+        widen(mut s.k,h,scores.len(),arg(d,a,first).len())
+    } else { widen(mut s.k,h,scores.len(),0); s.k.old=true }
+    let added=0u64
+    let changed=0u64
+    for j in 0..scores.len() {
+        let member=arg(d,a,first+j*every)
+        let x=scores[j]
+        let was=sought(s.k,h,member)
+        match was.score {
+            .Some(old) => {
+                if nx { if incr { nil(mut out,s.client.proto); return }; continue }
+                if incr {
+                    x += old
+                    if x.is_nan() { out.push_str(NOT_SCORE); return }
+                }
+                if (how.lt && x >= old) || (how.gt && x <= old) { if incr { nil(mut out,s.client.proto); return }; continue }
+                if x != old { put_known(mut s.k,h,member,x,was); changed += 1 }
+                // The reply shows -0 when that is the sum, though a small set keeps 0.
+            }
+            .None => {
+                if xx { if incr { nil(mut out,s.client.proto); return }; continue }
+                put_known(mut s.k,h,member,x,was)
+                added += 1
+            }
+        }
+        if incr { score(mut out,s.client.proto,x); return }
+    }
+    count(mut out,if how.ch { added+changed } else { added })
+}
+
+priv fn zrem(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let k=key(d,a,1)
+    let .Some(h) = open<Zsets>(mut s,k,now,mut out) else { return }
+    let removed=0u64
+    if !lacks(h) {
+        let was=s.dirty+s.edits
+        for i in 2..n {
+            if strike(mut s,h,arg(d,a,i)) { removed += 1 }
+        }
+        if removed > 0 {
+            shrink(mut s,k,h)
+            correct_worth(mut s,s.dirty+s.edits-was,removed)
+        }
+    }
+    count(mut out,removed)
+}
+
+// ZSCORE, ZMSCORE, and ZCARD.
+priv fn zread(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(h) = open<Zsets>(mut s.k,key(d,a,1),now,mut out) else { return }
+    if name == "zcard" { count(mut out,if lacks(h) { 0 } else { ranked_count(s.k,h) }); return }
+    let mark=out.len()
+    if name == "zmscore" { array(mut out,n-2) }
+    for i in 2..n {
+        let x: Option<f64>=if lacks(h) { .None } else { score_of(s.k,h,arg(d,a,i)) }
+        match x { .Some(v) => score(mut out,s.client.proto,v), .None => nil(mut out,s.client.proto) }
+        if huge(mut out,mark) { return }
+    }
+}
+
+priv fn zrank(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if n > 4 { wrong_count(mut out,name); return }
+    if n == 4 && !eq(arg(d,a,3),"withscore") { out.push_str(SYNTAX); return }
+    let .Some(h) = open<Zsets>(mut s.k,key(d,a,1),now,mut out) else { return }
+    let member=arg(d,a,2)
+    let x: Option<f64>=if lacks(h) { .None } else { score_of(s.k,h,member) }
+    let .Some(v) = x else {
+        if n == 4 && s.client.proto != 3 { out.push_str("*-1\r\n") } else { nil(mut out,s.client.proto) }
+        return
+    }
+    let r=rank_of(s.k,h,.PairBelow(v,member))
+    if name == "zrevrank" { r=ranked_count(s.k,h)-1-r }
+    if n == 4 { array(mut out,2) }
+    count(mut out,r)
+    if n == 4 { score(mut out,s.client.proto,v) }
+}
+
+// One end of a range of scores: `5` includes 5, `(5` leaves it out. As in Redis, an empty number reads as 0.
+@derive(Copy)
+priv struct Edge { x: f64, open: bool }
+
+// Bounds are read as C's strtod reads them, which is looser than a score: what follows a zero byte
+// is ignored, spaces may come first, and numbers out of reach become infinity or zero.
+priv fn edge(d: [u8]) -> Option<Edge> {
+    let open=d.len() > 0 && d[0] == 40
+    let from: u64 = if open { 1 } else { 0 }
+    let to=from
+    while to < d.len() && d[to] != 0 { to += 1 }
+    if from == to { return .Some(Edge { x: 0.0, open: open }) }
+    while from < to && (d[from] == 32 || (d[from] >= 9 && d[from] <= 13)) { from += 1 }
+    let .Some(x) = number(d[from..to]) else { return .None }
+    .Some(Edge { x: x, open: open })
+}
+
+priv fn name_edge(d: [u8]) -> bool {
+    if d.len() == 0 { return false }
+    if d[0] == 91 || d[0] == 40 { return true }
+    (d[0] == 45 || d[0] == 43) && (d.len() == 1 || d[1] == 0)
+}
+
+// The ranks from `low` up to and not including `high`.
+@derive(Copy)
+priv struct Ranks { low: u64, high: u64 }
+
+priv fn score_ranks(s: Keyspace, h: At<Zsets>, x: Edge, y: Edge) -> Ranks {
+    if s.zsets[h.at].big == 0 {
+        let d = zset_flat(s, h)
+        let width=zset_width(s,h)
+        let low = pass_scores(d, width, Passed { at: 0, count: 0 }, x.x, x.open)
+        return Ranks { low: low.count, high: pass_scores(d, width, low, y.x, !y.open).count }
+    }
+    let low = rank_of(s, h, if x.open { Bound.UpTo(x.x) } else { Bound.Below(x.x) })
+    let high = rank_of(s, h, if y.open { Bound.Below(y.x) } else { Bound.UpTo(y.x) })
+    Ranks { low: low, high: if high < low { low } else { high } }
+}
+
+priv fn name_rank(s: Keyspace, h: At<Zsets>, d: [u8], upper: bool) -> u64 {
+    if d[0] == '-' { return 0 }
+    if d[0] == '+' { return ranked_count(s, h) }
+    let name = d[1..d.len()]
+    let inclusive = d[0] == '['
+    rank_of(s, h, if inclusive == upper { Bound.NameUpTo(name) } else { Bound.NameBelow(name) })
+}
+
+/// Members above the packed byte limit can still fit in Redis's listpack,
+/// which is walked by name whether or not all scores are equal.
+priv fn ranking_is_mixed(s: Keyspace, h: At<Zsets>) -> bool {
+    if s.zsets[h.at].wide || ranked_count(s, h) > PACK_MOST { return false }
+    let b = s.zsets[h.at].big.to_u64() - 1
+    let last = ranked(s.rankings[b], s.rankings[b].count - 1)
+    place_score(s.rankings[b], stand_place(s.rankings[b], ranked(s.rankings[b], 0))) != place_score(s.rankings[b], stand_place(s.rankings[b], last))
+}
+
+/// A lower endpoint admits members above it, an upper one those below it.
+@inline(always)
+priv fn meets_name_bound(member: [u8], edge: [u8], upper: bool) -> bool {
+    if edge[0] == '-' { return !upper }
+    if edge[0] == '+' { return upper }
+    let name = edge[1..edge.len()]
+    if upper {
+        if edge[0] == '[' { !earlier(name, member) } else { earlier(member, name) }
+    } else {
+        if edge[0] == '[' { !earlier(member, name) } else { earlier(name, member) }
+    }
+}
+
+/// The rank of the member that a walk from either end reaches after `steps`.
+priv fn from_end(steps: u64, len: u64, back: bool) -> u64 { if back { len - 1 - steps } else { steps } }
+
+/// Redis checks the outside members before seeking from the requested end.
+/// The first hit must satisfy both bounds. After LIMIT skips its offset,
+/// only the far bound stops the walk, even if the names are out of order.
+/// `meets` says whether the member of a rank is within one bound: the upper one, or the lower.
+priv fn seek_names(len: u64, back: bool, skip: i64, meets: |u64, bool| -> bool) -> Ranks {
+    let empty = Ranks { low: 0, high: 0 }
+    if skip < 0 || skip.to_u64() >= len { return empty }
+    if !meets(len - 1, false) || !meets(0, true) { return empty }
+    let start = 0u64
+    while start < len && !meets(from_end(start, len, back), back) { start += 1 }
+    if start == len || !meets(from_end(start, len, back), !back) { return empty }
+
+    // Keep the skipped ranks in the interval. limited removes them once.
+    let end = start + skip.to_u64()
+    if end >= len { return empty }
+    while end < len && meets(from_end(end, len, back), !back) { end += 1 }
+    if back { Ranks { low: len - end, high: len - start } } else { Ranks { low: start, high: end } }
+}
+priv fn compact_name_ranks(s: Keyspace, h: At<Zsets>, first: [u8], last: [u8], back: bool, skip: i64) -> Ranks {
+    let b = s.zsets[h.at].big.to_u64()
+    if b == 0 {
+        // Where each member begins. A packed set has PACK_MOST of them at most.
+        let places = [0u32; 128]
+        let d = zset_flat(s, h)
+        let width = zset_width(s, h)
+        let at = 0u64
+        let len = ranked_count(s, h)
+        for i in 0..len { places[i] = at.to_u32(); at = next_member(d, width, at) }
+        return seek_names(len, back, skip, |i, upper| -> bool {
+            meets_name_bound(packed_name(d, width, places[i].to_u64()), if upper { last } else { first }, upper)
+        })
+    }
+    let order = all_places(s.rankings[b - 1])
+    seek_names(order.len(), back, skip, |i, upper| -> bool {
+        meets_name_bound(place_name(s.rankings[b - 1], order[i]), if upper { last } else { first }, upper)
+    })
+}
+
+/// Only Redis's small form is walked by name whatever the scores are.
+priv fn packed_is_mixed(s: Keyspace, h: At<Zsets>) -> bool {
+    if s.zsets[h.at].wide { return false }
+    let d = zset_flat(s,h)
+    let width=zset_width(s,h)
+    packed_score(d,width,0) != packed_score(d,width,s.zsets[h.at].tail.to_u64())
+}
+
+/// Both ends in one walk up a packed set. Equal scores leave the names in
+/// order, where only the near and the far bound matter.
+priv fn packed_name_ranks(s: Keyspace, h: At<Zsets>, first: [u8], last: [u8], skip: u64) -> Ranks {
+    let empty = Ranks { low: 0, high: 0 }
+    let d = zset_flat(s,h)
+    let width=zset_width(s,h)
+    let len = ranked_count(s, h)
+    if packed_is_mixed(s, h) {
+        let tail = s.zsets[h.at].tail.to_u64()
+        if !meets_name_bound(packed_name(d,width,0), last, true) { return empty }
+        if !meets_name_bound(packed_name(d,width,tail), first, false) { return empty }
+    }
+    let at = 0u64
+    let low = 0u64
+    while at < d.len() && !meets_name_bound(packed_name(d,width,at), first, false) {
+        at = next_member(d,width,at)
+        low += 1
+    }
+    if low + skip >= len || !meets_name_bound(packed_name(d,width,at), last, true) { return empty }
+    for _ in 0..skip { at = next_member(d,width,at) }
+    let high = low + skip
+    while at < d.len() && meets_name_bound(packed_name(d,width,at), last, true) {
+        at = next_member(d,width,at)
+        high += 1
+    }
+    Ranks { low, high }
+}
+
+/// Counts and removals always walk forward, without an offset. Equal scores
+/// give the same ranks in both directions, and limited takes the offset off.
+priv fn name_ranks(s: Keyspace, h: At<Zsets>, first: [u8], last: [u8], back: bool, skip: i64) -> Ranks {
+    if first[0] == '-' && last[0] == '+' { return Ranks { low: 0, high: ranked_count(s, h) } }
+    if s.zsets[h.at].big == 0 {
+        if back && packed_is_mixed(s, h) { return compact_name_ranks(s, h, first, last, back, skip) }
+        return packed_name_ranks(s, h, first, last, if back || skip < 0 { 0 } else { skip.to_u64() })
+    }
+    if ranking_is_mixed(s, h) { return compact_name_ranks(s, h, first, last, back, skip) }
+    let low = name_rank(s, h, first, false)
+    let high = name_rank(s, h, last, true)
+    Ranks { low, high: if high < low { low } else { high } }
+}
+
+@derive(Copy, Eq)
+priv enum RangeBy { Rank, Score, Name }
+
+/// Validate both ends before looking up the key. Names stay in the request.
+priv enum Bounds { Ranks { from: i64, to: i64 }, Scores { from: Edge, to: Edge }, Names }
+
+priv fn bounds_of(by: RangeBy, first: [u8], last: [u8], mut out: std.bytes.Bytes) -> Option<Bounds> {
+    match by {
+        .Rank => {
+            let .Some(from) = int(first) else { out.push_str(NOT_INT); return .None }
+            let .Some(to) = int(last) else { out.push_str(NOT_INT); return .None }
+            .Some(Bounds.Ranks { from, to })
+        }
+        .Score => {
+            let .Some(from) = edge(first) else { out.push_str(NOT_RANGE); return .None }
+            let .Some(to) = edge(last) else { out.push_str(NOT_RANGE); return .None }
+            .Some(Bounds.Scores { from, to })
+        }
+        .Name => {
+            if !name_edge(first) || !name_edge(last) { out.push_str(NOT_NAMES); return .None }
+            .Some(Bounds.Names)
+        }
+    }
+}
+
+priv fn ranks_within(s: Keyspace, h: At<Zsets>, bounds: Bounds, first: [u8], last: [u8], back: bool, skip: i64) -> Ranks {
+    match bounds {
+        .Ranks { from, to } => {
+            let len = ranked_count(s, h)
+            let part = span(from, to, len)
+            let low = if back { len - part.from - part.len } else { part.from }
+            Ranks { low, high: low + part.len }
+        }
+        .Scores { from, to } => score_ranks(s, h, from, to),
+        .Names => name_ranks(s, h, first, last, back, skip),
+    }
+}
+
+priv fn zlexcount(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    if !name_edge(arg(d,a,2)) || !name_edge(arg(d,a,3)) { out.push_str(NOT_NAMES); return }
+    let .Some(h) = open<Zsets>(mut s,key(d,a,1),now,mut out) else { return }
+    if lacks(h) { count(mut out,0); return }
+    let r=name_ranks(s,h,arg(d,a,2),arg(d,a,3),false,0)
+    count(mut out,r.high-r.low)
+}
+priv fn zcount(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(x) = edge(arg(d,a,2)) else { out.push_str(NOT_RANGE); return }
+    let .Some(y) = edge(arg(d,a,3)) else { out.push_str(NOT_RANGE); return }
+    let .Some(h) = open<Zsets>(mut s,key(d,a,1),now,mut out) else { return }
+    if lacks(h) { count(mut out,0); return }
+    let r=score_ranks(s,h,x,y)
+    count(mut out,r.high-r.low)
+}
+
+@derive(Copy, Eq)
+priv enum RangeForm { Range, Store, Reverse, Scores, ReverseScores, Names, ReverseNames }
+
+priv struct RangeWords { by: RangeBy, back: bool, scores: bool, skip: i64, most: i64 }
+
+/// The older commands fix both the order and the kind of bounds in their names.
+priv fn range_defaults(form: RangeForm) -> RangeWords {
+    let by = match form {
+        .Names | .ReverseNames => RangeBy.Name,
+        .Scores | .ReverseScores => RangeBy.Score,
+        _ => RangeBy.Rank,
+    }
+    let back = form == .Reverse || form == .ReverseScores || form == .ReverseNames
+    RangeWords { by, back, scores: false, skip: 0, most: -1 }
+}
+
+/// Parse only the trailing options. Legacy commands cannot change their ordering.
+priv fn range_options(form: RangeForm, d: [u8], a: std.Vec<u64>, n: u64, mut words: RangeWords, mut out: std.bytes.Bytes) -> bool {
+    let keep = form == .Store
+    let plain = form == .Range || keep
+    let i: u64 = if keep { 5 } else { 4 }
+    while i < n {
+        let w = arg(d, a, i)
+        if !keep && eq(w, "withscores") { words.scores = true }
+        else if eq(w, "limit") && i + 2 < n {
+            let .Some(x) = int(arg(d, a, i + 1)) else { out.push_str(NOT_INT); return false }
+            let .Some(y) = int(arg(d, a, i + 2)) else { out.push_str(NOT_INT); return false }
+            words.skip = x
+            words.most = y
+            i += 2
+        }
+        else if plain && !words.back && eq(w, "rev") { words.back = true }
+        else if plain && words.by == .Rank && eq(w, "byscore") { words.by = .Score }
+        else if plain && words.by == .Rank && eq(w, "bylex") { words.by = .Name }
+        else { out.push_str(SYNTAX); return false }
+        i += 1
+    }
+    if words.most != -1 && words.by == .Rank {
+        out.push_str("-ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX\r\n")
+        return false
+    }
+    if words.scores && words.by == .Name {
+        out.push_str("-ERR syntax error, WITHSCORES not supported in combination with BYLEX\r\n")
+        return false
+    }
+    true
+}
+
+/// A reverse read starts just below at. Its upper bound is exclusive.
+priv struct RankSlice { at: u64, total: u64 }
+
+priv fn limited(r: Ranks, words: RangeWords) -> RankSlice {
+    let total = r.high - r.low
+    let at = if words.back { r.high } else { r.low }
+    if words.by == .Rank { return RankSlice { at, total } }
+    let gone = if words.skip < 0 || words.skip.to_u64() > total { total } else { words.skip.to_u64() }
+    total -= gone
+    if words.most >= 0 && words.most.to_u64() < total { total = words.most.to_u64() }
+    RankSlice { at: if words.back { at - gone } else { at + gone }, total }
+}
+
+priv fn zrange(form: RangeForm, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let keep = form == .Store
+    let off: u64 = if keep { 1 } else { 0 }
+    let words = range_defaults(form)
+    if n > 4 + off && !range_options(form, d, a, n, mut words, mut out) { return }
+    let swap = words.back && words.by != .Rank
+    let first = arg(d, a, off + if swap { 3 } else { 2 })
+    let last = arg(d, a, off + if swap { 2 } else { 3 })
+    let .Some(bounds) = bounds_of(words.by, first, last, mut out) else { return }
+    let .Some(h) = open<Zsets>(mut s.k, key(d, a, 1 + off), now, mut out) else { return }
+    if lacks(h) {
+        if keep { put_scores(mut s.k, key(d, a, 1), new_members(s.k.seed, 0), .Some(0), mut out, now) }
+        else { array(mut out, 0) }
+        return
+    }
+    let ranks = ranks_within(s.k, h, bounds, first, last, words.back, words.skip)
+    let part = limited(ranks, words)
+    if keep {
+        let picked = portion_of(s.k, h, part.at, part.total, words.back)
+        let hint: Option<u64> = .Some(if words.by == .Rank { part.total } else { 0 })
+        put_scores(mut s.k, key(d, a, 1), move picked, hint, mut out, now)
+    } else {
+        let nested = words.scores && s.client.proto == 3
+        let _ = write_ranks(s, h, part.at, part.total, words.back, words.scores, nested, mut out)
+    }
+}
+
+// Writes `total` members going up from rank `at`, or down from just under it. False when the reply was too long.
+priv fn write_ranks(s: State, h: At<Zsets>, at: u64, total: u64, back: bool, scores: bool, nested: bool, mut out: std.bytes.Bytes) -> bool {
+    let mark=out.len()
+    array(mut out,if scores && !nested { total*2 } else { total })
+    if total == 0 { return true }
+    let b=s.k.zsets[h.at].big.to_u64()
+    if b == 0 {
+        let d = zset_flat(s.k,h)
+        let width=zset_width(s.k,h)
+        // Forward reads stream directly. Only reverse reads need places,
+        // and only for the requested slice.
+        let start = if back { at - total } else { at }
+        let pos = 0u64
+        for _ in 0..start { pos = next_member(d,width,pos) }
+        let places = [0u32; 128]
+        if back {
+            for k in 0..total {
+                places[k] = pos.to_u32()
+                pos = next_member(d,width,pos)
+            }
+        }
+        for k in 0..total {
+            let i = if back { places[total - 1 - k].to_u64() } else { pos }
+            if nested { array(mut out, 2) }
+            bulk(mut out, packed_name(d,width,i))
+            if scores { score(mut out, s.client.proto, packed_score(d,width,i)) }
+            if beyond(mut out, mark, s) { return false }
+            if !back { pos = next_member(d,width,pos) }
+        }
+        return true
+    }
+    write_rows(s, s.k.rankings[b - 1], if back { at - 1 } else { at }, total, back, scores, nested, mark, mut out)
+}
+
+/// The same for a ranking, from rank `at` in either direction, leaf by leaf.
+priv fn write_rows(s: State, r: Ranking, at: u64, total: u64, back: bool, scores: bool, nested: bool, mark: u64, mut out: std.bytes.Bytes) -> bool {
+    let p = if back { leaf_of_rank(r, at) } else { ranked(r, at) }
+    let left = total
+    let places = [0u16; 48]
+    loop {
+        let d = leaf_view(r, leaf_at(r, p))
+        let next = p.at
+        if back {
+            next = LEAF_HEAD
+            for k in 0..p.index { places[k] = next.to_u16(); next = leaf_next(d, next) }
+        }
+        let here = std.num.min(left, if back { p.index + 1 } else { d[0].to_u64() - p.index })
+        for k in 0..here {
+            if back && k > 0 { next = places[p.index - k].to_u64() }
+            if nested { array(mut out, 2) }
+            bulk(mut out, leaf_name(r, d, next))
+            if scores { score(mut out, s.client.proto, leaf_score(d, next)) }
+            if beyond(mut out, mark, s) { return false }
+            if !back { next = leaf_next(d, next) }
+        }
+        left -= here
+        if left == 0 { return true }
+        // From the last member of this leaf that way to the first of the next.
+        let edge = if back { 0 } else { d[0].to_u64() - 1 }
+        p = onward(r, Rung { group: p.group, leaf: p.leaf, at: p.at, index: edge }, back)
+    }
+}
+
+priv fn zpop(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    if n > 3 { out.push_str(SYNTAX); return }
+    let .Some(most) = pop_count(d,a,n,mut out) else { return }
+    let k=key(d,a,1)
+    let .Some(h) = open<Zsets>(mut s.k,k,now,mut out) else { return }
+    if lacks(h) || most == 0 { array(mut out,0); return }
+    let len=ranked_count(s.k,h)
+    if most > len { most=len }
+    let back=name == "zpopmax"
+    // Written out in full before anything is removed: a reply that is too long must change nothing.
+    if !write_ranks(s,h,if back { len } else { 0 },most,back,true,s.b.nested || (n == 3 && s.client.proto == 3),mut out) { return }
+    if back { take_ranks(mut s.k,k,h,len-most,len) } else { take_ranks(mut s.k,k,h,0,most) }
+}
+
+// ZREMRANGEBYRANK, ZREMRANGEBYSCORE, and ZREMRANGEBYLEX.
+priv fn zcut(name: str, d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let by = match name {
+        "zremrangebyrank" => RangeBy.Rank,
+        "zremrangebylex" => RangeBy.Name,
+        _ => RangeBy.Score,
+    }
+    let first = arg(d, a, 2)
+    let last = arg(d, a, 3)
+    let .Some(bounds) = bounds_of(by, first, last, mut out) else { return }
+    let k = key(d, a, 1)
+    let .Some(h) = open<Zsets>(mut s, k, now, mut out) else { return }
+    if lacks(h) { count(mut out, 0); return }
+    let r = ranks_within(s, h, bounds, first, last, false, 0)
+    if r.high > r.low { take_ranks(mut s, k, h, r.low, r.high) }
+    count(mut out, r.high - r.low)
+}

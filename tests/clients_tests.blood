@@ -1,0 +1,362 @@
+// CLIENT LIST, INFO, KILL and NO-EVICT, CONFIG, and MEMORY USAGE, beside a real Redis where the two can agree.
+namespace bcache.clients;
+
+const SHARED: [str; 14] = ["name","flags","db","sub","psub","ssub","multi","watch","cmd","user","redir","resp","lib-name","lib-ver"]
+// The value of a field in one line of CLIENT LIST.
+fn field_of(line: str, name: str) -> str {
+    for part in std.text.split(line," ") { if std.text.starts_with(part,"${name}=") { return part[name.len+1..part.len()].clone() } }
+    "(none)"
+}
+fn lines(reply: str) -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new()
+    for line in std.text.split(reply,"\n") { let at = std.text.find(line,"id=") ?? 9999; if at < 9 && std.text.contains(line," addr=") { out.push(line[at..line.len()].clone()) } }
+    move out
+}
+fn await_flag(mut c: bcache.client.Client, flag: str) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let wanted = " flags=${flag} "
+    bcache.client.until(mut c,"CLIENT LIST",wanted)?
+}
+fn of(all: [str], name: str) -> str { for line in all { if field_of(line,"name") == name { return line.clone() } }; "" }
+fn id(all: [str], name: str) -> str { field_of(of(all,name),"id") }
+// Eight connections, each left in a state of its own.
+fn opened(port: u64) -> std.Vec<bcache.client.Client> needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let cs: std.Vec<bcache.client.Client> = std.Vec.new()
+    let does = ["CLIENT SETNAME a1; GET k","CLIENT SETNAME a2; HELLO 3; CLIENT SETINFO LIB-NAME redis-py(x); CLIENT SETINFO lib-ver 5.1; CLIENT NO-EVICT on; PING",
+        "CLIENT SETNAME a3; SUBSCRIBE c1; SUBSCRIBE c2; PSUBSCRIBE p*; SSUBSCRIBE s1","CLIENT SETNAME a4; WATCH w1 w2; MULTI; SET x 1; GET x","CLIENT SETNAME a5; WATCH k; PING","CLIENT SETNAME a6; BLPOP nolist 0",
+        "CLIENT SETNAME a7; CLIENT NO-EVICT on; CLIENT NO-EVICT off; CLIENT SETINFO LIB-NAME x; CLIENT SETINFO LIB-NAME ''; PING","CLIENT SETNAME a8; CLIENT NO-EVICT on; CLIENT SETINFO LIB-NAME y; RESET"]
+    for line in does {
+        let c = bcache.client.connect(port)?
+        for command in std.text.split(line,"; ") {
+            bcache.client.send(c,bcache.client.frame(command))?
+            if !std.text.starts_with(command,"BLPOP") { let _ = bcache.client.read(mut c)? }
+        }
+        cs.push(move c)
+    }
+    move cs
+}
+// What CLIENT LIST and CLIENT INFO show of them, in the fields both servers share.
+fn listed(mut c: bcache.client.Client) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out = ""
+    for ask in ["CLIENT LIST","CLIENT LIST TYPE normal","CLIENT LIST TYPE PubSub","CLIENT LIST TYPE replica","CLIENT LIST TYPE master","CLIENT INFO"] {
+        let rows: std.Vec<str> = std.Vec.new()
+        for line in lines(bcache.client.ask(mut c,ask)?) {
+            let row = ""
+            for f in SHARED { row.push("${f}=${field_of(line,f)} ") }
+            rows.push(move row)
+        }
+        rows.sort()
+        out.push("${ask}\n")
+        for row in rows { if !std.text.contains(row,"name=(none)") && !std.text.contains(row,"name= flags=N db=0 sub=0 psub=0 ssub=0 multi=-1 watch=0 cmd=ping") { out.push("${row}\n") } }
+    }
+    move out
+}
+// Picking clients out of the list, and the addresses a line gives.
+fn picked(mut c: bcache.client.Client, all: std.Vec<str>, port: u64) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out = ""
+    out.push("two ids ${lines(bcache.client.ask(mut c,"CLIENT LIST ID ${id(all,"a1")} 999999 ${id(all,"a4")}")?).len()}\n")
+    out.push("near ${field_of(of(all,"a1"),"laddr") == "127.0.0.1:${port}"} ${std.text.starts_with(field_of(of(all,"a1"),"addr"),"127.0.0.1:")}\n")
+    move out
+}
+// CLIENT KILL in its forms, and which of the connections are cut off by it.
+fn killed(mut c: bcache.client.Client, all: std.Vec<str>, port: u64, mut cs: std.Vec<bcache.client.Client>) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out = ""
+    for ask in ["CLIENT KILL ${field_of(of(all,"a1"),"addr")}","CLIENT KILL ${field_of(of(all,"a1"),"addr")}","CLIENT KILL ID ${id(all,"a2")}","CLIENT KILL ID ${id(all,"a2")}","CLIENT KILL TYPE pubsub ID ${id(all,"a4")}","CLIENT KILL ID ${id(all,"a4")} MAXAGE 100000",
+        "CLIENT KILL TYPE pubsub","CLIENT KILL ADDR ${field_of(of(all,"a6"),"addr")} LADDR 127.0.0.1:${port} USER default","CLIENT KILL ID ${id(all,"eye")}","CLIENT KILL ID ${id(all,"a4")} SKIPME no"] { out.push("${std.text.find(ask," ") ?? 0} ${bcache.client.ask(mut c,ask)?}") }
+    // Those killed are cut off, and the others are not.
+    for i in 0..cs.len() { out.push("${i+1} ${bcache.client.ping(mut cs[i],2000)}\n") }
+    move out
+}
+// One that kills itself gets its answer, and nothing after it runs.
+fn kills_itself(mut c: bcache.client.Client, all: std.Vec<str>) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out = ""
+    bcache.client.send(c,bcache.client.frames(["SET last 1","CLIENT KILL ID ${id(all,"eye")} SKIPME no","SET last 2"]))?
+    out.push(bcache.client.show(bcache.client.rest(mut c,3000)?.view_of()))
+    move out
+}
+// CLIENT INFO and CLIENT KILL inside a transaction, between other replies.
+fn in_a_transaction(port: u64) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out = ""
+    let d = bcache.client.connect(port)?
+    out.push(bcache.client.ask(mut d,"GET last")?)
+    bcache.client.send(d,bcache.client.frames(["MULTI","CLIENT SETNAME in","GET last","CLIENT INFO","CLIENT KILL ID 999999","CLIENT KILL ID 0","GET last","EXEC","PING"]))?
+    for i in 0u64..9 {
+        let r = bcache.client.show(bcache.client.read(mut d)?.view_of())
+        if i == 7 { out.push("exec ${std.text.starts_with(r,"*6\r\n+OK\r\n$$1\r\n1\r\n$$")} ${std.text.contains(r," name=in ")} ${std.text.ends_with(r,"\n\r\n:0\r\n-ERR client-id should be greater than 0\r\n$$1\r\n1\r\n")}\n") } else { out.push(r) }
+    }
+    bcache.client.close(d)
+    move out
+}
+// Connections in every state, and what one more sees of them and does to them.
+fn scene(port: u64) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let cs = opened(port)?
+    let c = bcache.client.connect(port)?
+    let _ = bcache.client.ask(mut c,"SET k changed")?
+    let _ = bcache.client.ask(mut c,"CLIENT SETNAME eye")?
+    await_flag(mut c,"b")?
+    let out = listed(mut c)?
+    let all = lines(bcache.client.ask(mut c,"CLIENT LIST")?)
+    out.push(picked(mut c,all,port)?)
+    out.push(killed(mut c,all,port,mut cs)?)
+    out.push(kills_itself(mut c,all)?)
+    out.push(in_a_transaction(port)?)
+    for x in cs { bcache.client.close(x) }
+    move out
+}
+test "CLIENT LIST, INFO and KILL show and cut connections as Redis does" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let (ours,theirs) = p.ports
+            for port in [ours,theirs] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("CLIENT KILL ''","-ERR No such client\r\n"),("CLIENT KILL ADDR ''",":0\r\n"),("CLIENT KILL LADDR ''",":0\r\n"),("PING","+PONG\r\n")])?
+            }
+            bcache.client.same("scene",scene(ours)?,scene(theirs)?)
+            bcache.compat.compare(mut p,"",["PING"])?
+        })?
+    }
+}
+test "CLIENT, CONFIG and MEMORY refuse what Redis refuses" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2+seed%2,|mut p: bcache.compat.Pair| -> () {
+            bcache.compat.compare(mut p,"",["CLIENT INFO x","CLIENT LIST x","CLIENT LIST TYPE","CLIENT LIST TYPE x","CLIENT LIST TYPE normal x","CLIENT LIST ID","CLIENT LIST ID x","CLIENT LIST ID 1 x","CLIENT LIST ID 999999",
+                "CLIENT KILL","CLIENT KILL x","CLIENT KILL 1.2.3.4:5","CLIENT KILL ID","CLIENT KILL ID x","CLIENT KILL ID 0","CLIENT KILL ID -1","CLIENT KILL ID 1 ADDR","CLIENT KILL FOO x","CLIENT KILL TYPE x","CLIENT KILL USER x","CLIENT KILL MAXAGE x","CLIENT KILL MAXAGE 0","CLIENT KILL MAXAGE 5 SKIPME x",
+                "CLIENT KILL ID 999999 ID 999998","CLIENT KILL ADDR 1.2.3.4:5","CLIENT KILL LADDR 1.2.3.4:5","CLIENT NO-EVICT","CLIENT NO-EVICT x","CLIENT NO-EVICT ON","CLIENT NO-EVICT off","CLIENT SETINFO lib-name 'a b'","CLIENT SETINFO x y",
+                "CONFIG SET maxmemory 0","CONFIG SET","CONFIG SET maxmemory","CONFIG SET maxmemory 1gb x","CONFIG SET nosuch 1","CONFIG SET maxmemory x","CONFIG SET maxmemory 100mb maxmemory x","CONFIG SET maxmemory x nosuch 1","CONFIG GET","CONFIG GET maxmemory","CONFIG GET maxmemory maxmemory","CONFIG SET databases 3",
+                "CONFIG SET maxmemory 1gb","CONFIG GET maxmemory","CONFIG SET maxmemory 100mb maxmemory-policy allkeys-lru","CONFIG GET MaxMemory","CONFIG GET maxmemory-polic?","CONFIG SET maxmemory 5gb nosuch 1","CONFIG GET maxmemory","CONFIG SET maxmemory 0","CONFIG GET maxmemory","CONFIG SET appendfsync always","CONFIG GET appendfsync",
+                "CONFIG SET auto-aof-rewrite-min-size 1kb","CONFIG GET auto-aof-rewrite-min-size","CONFIG GET save","CONFIG GET appendonly",
+                "MEMORY USAGE","MEMORY USAGE none","SET k v","SADD s a","MEMORY USAGE k SAMPLES","MEMORY USAGE k x 5","MEMORY USAGE k SAMPLES x","MEMORY USAGE k SAMPLES -1","MEMORY USAGE none SAMPLES 5","COMMAND GETKEYS MEMORY USAGE k"])?
+        })?
+    }
+}
+test "a lower limit set while running drops keys, or refuses writes, at once" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let body = std.text.repeat("v",1000)
+            for i in 0u64..2000 { bcache.client.expect(mut c,[("SET k${i} ${body}","+OK\r\n")])? }
+            bcache.client.expect(mut c,[("CONFIG SET maxmemory 1mb","+OK\r\n"),("DBSIZE",":2000\r\n"),("SET more x","-OOM"),("GET k0","$$1000"),("CONFIG SET maxmemory-policy allkeys-lru","+OK\r\n")])?
+            let left = number(bcache.client.ask(mut c,"DBSIZE")?)
+            assert left > 300
+            assert left < 1100
+            bcache.client.expect(mut c,[("SET more x","+OK\r\n"),("CONFIG SET maxmemory-policy noeviction maxmemory 2gb","+OK\r\n"),("SET more ${body}","+OK\r\n"),("MEMORY USAGE more SAMPLES 0",":")])?
+            // What a key is said to hold is what it adds to the whole.
+            let before = bcache.client.used_memory(mut c)?
+            let _ = bcache.client.ask(mut c,"RPUSH list ${body} ${body} ${body}")?
+            assert bcache.client.used_memory(mut c)? == before+number(bcache.client.ask(mut c,"MEMORY USAGE list")?)
+            bcache.client.close(c)
+        })?
+    }
+}
+fn number(r: str) -> u64 { std.text.parse_u64(std.text.trim_view(r[1..r.len()])) ?? 0 }
+
+test "a connection has nothing of the one that had its place before" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let plain = ""
+            for round in 0..3 {
+                let c = bcache.client.connect(port)?
+                // What differs between any two connections goes.
+                let now = ""
+                for w in std.text.split(bcache.client.ask(mut c,"CLIENT INFO")?," ") {
+                    if !std.text.starts_with(w,"id=") && !std.text.starts_with(w,"addr=") && !std.text.contains(w,"\r\nid=") { now = "${now}${w} " }
+                }
+                if round == 0 { plain = now.clone() }
+                bcache.client.same("round ${round}",now,plain)
+                let _ = bcache.client.ask(mut c,"CLIENT SETNAME a")?
+                for w in ["CLIENT SETINFO LIB-NAME b","CLIENT SETINFO LIB-VER 1","CLIENT NO-EVICT on","CLIENT NO-TOUCH on","CLIENT TRACKING on","SELECT 5","HELLO 3","SUBSCRIBE a"] { let _ = bcache.client.ask(mut c,w)? }
+                bcache.client.close(c)
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        })?
+    }
+}
+
+test "CLIENT REPLY SKIP suppresses RESET and replies resume at PING" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0,p.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                let wire=bcache.client.frames(["CLIENT REPLY SKIP","RESET","PING","ECHO after"])
+                bcache.client.send(c,wire.view_of())?
+                assert bcache.client.show(bcache.client.read(mut c)?.view_of()) == "+PONG\r\n"
+                assert bcache.client.show(bcache.client.read(mut c)?.view_of()) == "$$5\r\nafter\r\n"
+            }
+            p.compared += 2
+        })?
+    }
+}
+
+test "CLIENT LIST keeps requested duplicates and creation order after a connection closes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0,p.ports.1] {
+                let eye = bcache.client.connect(port)?
+                defer bcache.client.close(eye)
+                let first = bcache.client.connect(port)?
+                bcache.client.expect(mut first,[("CLIENT SETNAME order-a","+OK\r\n")])?
+                let second = bcache.client.connect(port)?
+                defer bcache.client.close(second)
+                bcache.client.expect(mut second,[("CLIENT SETNAME order-b","+OK\r\n")])?
+                let third = bcache.client.connect(port)?
+                defer bcache.client.close(third)
+                bcache.client.expect(mut third,[("CLIENT SETNAME order-c","+OK\r\n")])?
+                let before = lines(bcache.client.ask(mut eye,"CLIENT LIST")?)
+                let gone = id(before,"order-a")
+                let b = id(before,"order-b")
+                let c = id(before,"order-c")
+                assert gone != "(none)" && b != "(none)" && c != "(none)"
+                bcache.client.expect(mut first,[("QUIT","+OK\r\n")])?
+                assert bcache.client.quiet_end(mut first,2000)?
+                bcache.client.close(first)
+                let still_present = true
+                for _ in 0..100 {
+                    still_present = of(lines(bcache.client.ask(mut eye,"CLIENT LIST")?),"order-a") != ""
+                    if !still_present { break }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                assert !still_present
+                let fourth = bcache.client.connect(port)?
+                defer bcache.client.close(fourth)
+                bcache.client.expect(mut fourth,[("CLIENT SETNAME order-d","+OK\r\n")])?
+                for command in ["CLIENT LIST","CLIENT LIST TYPE normal"] {
+                    let names = ""
+                    for line in lines(bcache.client.ask(mut eye,command)?) {
+                        let name = field_of(line,"name")
+                        if std.text.starts_with(name,"order-") { names.push("${name} ") }
+                    }
+                    assert names == "order-b order-c order-d "
+                }
+                let names = ""
+                for line in lines(bcache.client.ask(mut eye,"CLIENT LIST ID ${c} ${gone} ${b} ${c}")?) {
+                    names.push("${field_of(line,"name")} ")
+                }
+                assert names == "order-c order-b order-c "
+            }
+            p.compared += 3
+        })?
+    }
+}
+
+test "CLIENT LIST identifies a paused writer and its pending command" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0,p.ports.1] {
+                let admin=bcache.client.connect(port)?
+                defer bcache.client.close(admin)
+                let writer=bcache.client.connect(port)?
+                defer bcache.client.close(writer)
+                bcache.client.expect(mut writer,[("CLIENT SETNAME paused-writer","+OK\r\n")])?
+                let before=of(lines(bcache.client.ask(mut admin,"CLIENT LIST")?),"paused-writer")
+                assert field_of(before,"flags") == "N"
+                bcache.client.expect(mut admin,[("CLIENT PAUSE 5000 WRITE","+OK\r\n")])?
+                bcache.client.send(writer,bcache.client.frame("SET paused-key value").view_of())?
+                let paused=""
+                for _ in 0..100 {
+                    paused=of(lines(bcache.client.ask(mut admin,"CLIENT LIST")?),"paused-writer")
+                    if field_of(paused,"flags") == "b" { break }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                assert field_of(paused,"flags") == "b"
+                assert field_of(paused,"cmd") == "set"
+                bcache.client.expect(mut admin,[("GET paused-key","$$-1\r\n"),("CLIENT UNPAUSE","+OK\r\n")])?
+                assert bcache.client.show(bcache.client.read(mut writer)?.view_of()) == "+OK\r\n"
+                let after=of(lines(bcache.client.ask(mut admin,"CLIENT LIST")?),"paused-writer")
+                assert field_of(after,"flags") == "N"
+                bcache.client.expect(mut admin,[("GET paused-key","$$5\r\nvalue\r\n")])?
+            }
+            p.compared += 6
+        })?
+    }
+}
+
+test "CLIENT INFO in EXEC uses its own database and reply protocol" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.0,p.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("MULTI","+OK\r\n"),("CLIENT INFO","+QUEUED\r\n"),
+                    ("SELECT 5","+QUEUED\r\n"),("HELLO 3","+QUEUED\r\n")])?
+                let reply=bcache.client.ask(mut c,"EXEC")?
+                assert std.text.starts_with(reply,"*3\r\n$$")
+                let after_info=std.text.find(reply,"\r\n+OK\r\n%") ?? reply.len()
+                assert after_info < reply.len()
+                let first=reply[4..after_info]
+                assert std.text.contains(first," db=0 ") && std.text.contains(first," resp=2 ")
+                let current=bcache.client.ask(mut c,"CLIENT INFO")?
+                assert std.text.starts_with(current,"=")
+                assert std.text.contains(current," db=5 ") && std.text.contains(current," resp=3 ")
+            }
+            p.compared += 2
+        })?
+    }
+}
+
+test "CLIENT LIST in EXEC keeps the query protocol and only overrides the requesting row" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.1, p.ports.0] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                let peer = bcache.client.connect(port)?
+                defer bcache.client.close(peer)
+                bcache.client.expect(mut peer, [("SELECT 7", "+OK"), ("CLIENT SETNAME peer", "+OK")])?
+                let other = field_of(lines(bcache.client.ask(mut peer, "CLIENT INFO")?)[0], "id")
+                bcache.client.expect(mut c, [("CLIENT SETNAME self", "+OK"), ("SELECT 1", "+OK")])?
+                let mine = field_of(lines(bcache.client.ask(mut c, "CLIENT INFO")?)[0], "id")
+                bcache.client.expect(mut c, [
+                    ("MULTI", "+OK"), ("CLIENT LIST ID ${mine} ${other} ${mine}", "+QUEUED"),
+                    ("SELECT 5", "+QUEUED"), ("HELLO 3", "+QUEUED"),
+                ])?
+                let reply = bcache.client.ask(mut c, "EXEC")?
+                assert std.text.starts_with(reply, "*3\r\n$$")
+                let rows = lines(reply)
+                assert rows.len() == 3
+                for i in 0..3 {
+                    assert field_of(rows[i], "name") == (if i == 1 { "peer" } else { "self" })
+                    assert field_of(rows[i], "db") == (if i == 1 { "7" } else { "1" })
+                    assert field_of(rows[i], "resp") == "2"
+                }
+                bcache.client.expect(mut c, [
+                    ("MULTI", "+OK"), ("CLIENT LIST TYPE pubsub", "+QUEUED"), ("HELLO 2", "+QUEUED"),
+                ])?
+                assert std.text.starts_with(bcache.client.ask(mut c, "EXEC")?, "*2\r\n=4\r\ntxt:\r\n")
+                let after = lines(bcache.client.ask(mut c, "CLIENT INFO")?)
+                assert field_of(after[0], "db") == "5" && field_of(after[0], "resp") == "2"
+                p.compared += 2
+            }
+        })?
+    }
+}
+
+test "CLIENT INFO in EXEC sees client changes only after they run" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for port in [p.ports.1, p.ports.0] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c, [("CLIENT SETNAME first", "+OK"), ("MULTI", "+OK")])?
+                for command in [
+                    "CLIENT INFO", "CLIENT SETNAME second", "CLIENT SETINFO LIB-NAME app",
+                    "CLIENT NO-TOUCH ON", "CLIENT INFO", "CLIENT SETINFO LIB-VER 42",
+                    "CLIENT NO-EVICT ON", "CLIENT NO-TOUCH OFF", "CLIENT INFO", "CLIENT SETNAME last",
+                ] {
+                    bcache.client.same(command, bcache.client.ask(mut c, command)?, "+QUEUED\r\n")
+                }
+                let rows = lines(bcache.client.ask(mut c, "EXEC")?)
+                assert rows.len() == 3
+                assert field_of(rows[0], "name") == "first" && field_of(rows[0], "flags") == "x"
+                assert field_of(rows[0], "lib-name") == ""
+                assert field_of(rows[1], "name") == "second" && field_of(rows[1], "flags") == "xT"
+                assert field_of(rows[1], "lib-name") == "app" && field_of(rows[1], "lib-ver") == ""
+                assert field_of(rows[2], "name") == "second" && field_of(rows[2], "flags") == "xe"
+                assert field_of(rows[2], "lib-ver") == "42"
+                let current = lines(bcache.client.ask(mut c, "CLIENT INFO")?)
+                assert field_of(current[0], "name") == "last" && field_of(current[0], "flags") == "e"
+                p.compared += 3
+            }
+        })?
+    }
+}

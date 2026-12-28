@@ -1,0 +1,1364 @@
+// What BC_SAVE keeps: restarts, crashes, torn and damaged logs, rewriting, and disks that refuse.
+// kill -9 stops the server but not the system, so these tests say nothing about a power cut.
+namespace bcache.save;
+
+// A server on a log in a folder of its own. What it prints goes to `err` there.
+fn start(dir: str, settings: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    start_log(dir, settings, "")?
+}
+
+fn start_log(dir: str, settings: str, password: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let s = bcache.client.launch("BC_SAVE=${dir}/log ${settings} ${bcache.client.BCACHE} 2>>${dir}/err")?
+    let up = try {
+        bcache.client.ready(s.port)?
+        let probe = bcache.client.connect(s.port)?
+        defer bcache.client.close(probe)
+        if password != "" && bcache.client.ask(mut probe,"AUTH ${password}")? != "+OK\r\n" { fail bcache.client.Lost.Garbled }
+        bcache.snapshot.wait_loaded(mut probe)?
+        true
+    } catch { _ => false }
+    if !up { bcache.client.stop(move s); fail bcache.client.Lost.NoServer { why: bcache.client.run("tail -1 ${dir}/err") } }
+    s
+}
+fn folder() -> str needs { std.sys.Process } { std.text.trim_view(bcache.client.run("mktemp -d")).clone() }
+// Kills the server and waits until its port, which it opens last, is closed.
+fn crash(s: bcache.client.Server) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } {
+    let _ = bcache.client.Sys.kill(s.pid,9)
+    for _ in 0..500 {
+        if !bcache.client.listens(s.port) { return }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+// Runs a server that must refuse to start: what it prints and its exit code. It gets ten seconds.
+// The port is a guess, so when another program holds it the next guess is tried.
+fn refusal(settings: str) -> str needs { std.sys.Process } {
+    let said = ""
+    for i in 0..5 {
+        said = bcache.client.run("BC_PORT=$$((20000+($$$$+${i}*3001)%20000)) ${settings} perl -e 'alarm 10; exec @ARGV' ${bcache.client.BCACHE} 2>&1 >/dev/null; echo \"exit $$?\"")
+        if !std.text.starts_with(said,"listen:") { return said }
+    }
+    said
+}
+fn size_of(path: str) -> u64 needs { std.sys.Process } { std.text.parse_u64(std.text.trim_view(bcache.client.run("wc -c < ${path}"))) ?? 0 }
+fn field_of(mut c: bcache.client.Client, name: str) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.client.told(mut c, name)?
+}
+// Asks for a rewrite and waits until it is done.
+fn rewrite(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let before = field_of(mut c,"aof_rewrites")?
+    bcache.client.expect(mut c,[("BGREWRITEAOF","+Background append only file rewriting started\r\n")])?
+    for _ in 0..1000 {
+        if field_of(mut c,"aof_rewrites")? != before && field_of(mut c,"aof_rewrite_in_progress")? == "0" { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert "the rewrite" == "done within ten seconds"
+}
+
+/// Waits until the first rewrite of a server is done, and fails after five seconds.
+fn until_first_rewrite(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    for _ in 0..1000 {
+        if field_of(mut c, "aof_rewrites")? == "1" { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert field_of(mut c, "aof_rewrites")? == "1"
+}
+
+// Everything stored, one text per key in the order of the keys, and the dates in the same order.
+struct Dump { rows: std.Vec<str>, dates: std.Vec<str> }
+
+fn dump(mut c: bcache.client.Client, but: str) -> Dump needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let out = Dump { rows: std.Vec.new(), dates: std.Vec.new() }
+    bcache.client.send(c,bcache.client.frame("KEYS *"))?
+    let names = bcache.client.read(mut c)?
+    if names.len() == 0 || names.view_of()[0] != 42 { fail bcache.client.Lost.Garbled }
+    let keys = bcache.compat.sorted(names.view_of(),1)
+    for i in 0..keys.len()-1 {
+        let shown = bcache.client.show(keys[i].view_of())
+        if but != "" && std.text.contains(shown,but) { continue }
+        let key = keys[i].view_of()
+        let kind = about(mut c,["TYPE"],key,[],0)?
+        let held = match kind {
+            "+string\r\n" => about(mut c,["GET"],key,[],0)?
+            "+list\r\n" => about(mut c,["LRANGE"],key,["0","-1"],0)?
+            "+hash\r\n" => with_dates(mut c,"HGETALL",2,"HPEXPIRETIME","FIELDS",key)?
+            "+set\r\n" => with_dates(mut c,"SMEMBERS",1,"SPEXPIRETIME","MEMBERS",key)?
+            "+zset\r\n" => about(mut c,["ZRANGE"],key,["0","-1","WITHSCORES"],0)?
+            "+stream\r\n" => steady(about(mut c,["XINFO","STREAM"],key,["FULL","COUNT","0"],0)?)
+            "+array\r\n" => { let held = about(mut c,["ARSCAN"],key,["0","18446744073709551614"],0)?; let next = about(mut c,["ARNEXT"],key,[],0)?; "${held}${next}" }
+            "+vectorset\r\n" => vectors(mut c,key)?
+            _ => "(gone)"
+        }
+        out.rows.push("${shown}${kind}${held}")
+        out.dates.push(about(mut c,["PEXPIRETIME"],key,[],0)?)
+    }
+    out
+}
+// What a hash or a set holds, and the dates of the fields that the tests use.
+fn with_dates(mut c: bcache.client.Client, read: str, size: u64, dates: str, listed: str, key: [u8]) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let held = about(mut c,[read.clone()],key,[],size)?
+    let ends = about(mut c,[dates.clone()],key,[listed.clone(),"11","a","b","c","d","e","f","g","h","i","j","k"],0)?
+    "${held}${ends}"
+}
+// Each element of a vector set with its numbers and its note, and how many elements are near it.
+fn vectors(mut c: bcache.client.Client, key: [u8]) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let held = about(mut c,["VINFO"],key,[],0)?
+    let told = "${held[0..std.text.find(held,"max-level") ?? 0]}"
+    let first = true
+    for name in bcache.compat.flat(std.bytes.of_str(about(mut c,["VRANGE"],key,["-","+"],0)?)) {
+        if first { first = false; continue }
+        std.text.push(mut told, bcache.client.bulk(name))
+        for part in bcache.compat.flat(std.bytes.of_str(about(mut c,["VEMB"],key,[name.clone()],0)?)) { let x = std.num.parse_f64(part) ?? 0.0; std.text.push(mut told," ${(x*10000.0).round().to_i64()}") }
+        std.text.push(mut told,about(mut c,["VGETATTR"],key,[name.clone()],0)?)
+        let near = bcache.compat.flat(std.bytes.of_str(about(mut c,["VSIM"],key,["ELE",name.clone()],0)?))
+        std.text.push(mut told,"${near.len()}")
+    }
+    told
+}
+// The reply to one command about a key, with entries of this many items sorted.
+// The key is already written as a bulk string, and `before` and `after` are the words on either side of it.
+fn about(mut c: bcache.client.Client, before: [str], key: [u8], after: [str], size: u64) -> str needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("*${before.len()+1+after.len()}\r\n")
+    for word in before { ask.push_str(bcache.client.bulk(word.clone())) }
+    ask.push_bytes(key)
+    for word in after { ask.push_str(bcache.client.bulk(word.clone())) }
+    bcache.client.send(c,ask)?
+    let r = bcache.client.read(mut c)?
+    if size == 0 { return bcache.client.show(r.view_of()) }
+    let s = ""
+    for part in bcache.compat.sorted(r.view_of(),size) { std.text.push(mut s,bcache.client.show(part.view_of())) }
+    s
+}
+// XINFO STREAM FULL without what a restart may change: how entries sit in blocks, and when a consumer was last seen.
+fn steady(told: str) -> str {
+    let out = ""
+    let skip = false
+    for line in std.text.split(told,"\r\n") {
+        if !skip { std.text.push(mut out,"${line}\r\n") }
+        skip = line == "radix-tree-keys" || line == "radix-tree-nodes" || line == "seen-time" || line == "active-time"
+    }
+    out
+}
+// Leaves out what has lapsed by now, for a dump taken while keys were running out.
+fn unlapsed(d: Dump, now: i64) -> Dump {
+    let out = Dump { rows: std.Vec.new(), dates: std.Vec.new() }
+    for i in 0..d.rows.len() {
+        if date(d.dates[i]) > 0 && date(d.dates[i]) <= now || date(d.dates[i]) == -2 || std.text.contains(d.rows[i],"+none") { continue }
+        out.rows.push(d.rows[i].clone())
+        out.dates.push(d.dates[i].clone())
+    }
+    out
+}
+fn date(s: str) -> i64 { bcache.compat.left(s) }
+// The same keys, contents and dates. Between two servers dates may be `slack` ms apart.
+fn alike(what: str, got: Dump, wanted: Dump, slack: i64) needs { std.test.Asserts } {
+    for i in 0..got.rows.len() {
+        if i >= wanted.rows.len() { break }
+        if got.rows[i] != wanted.rows[i] { bcache.client.same("${what}, dates ${got.dates[i]} and ${wanted.dates[i]}",got.rows[i],wanted.rows[i]) }
+        let d = date(got.dates[i])-date(wanted.dates[i])
+        if d > slack || d < 0-slack || (date(got.dates[i]) < 0) != (date(wanted.dates[i]) < 0) {
+            assert "${what}: ${got.rows[i]} until ${got.dates[i]}" == "${what}: ${wanted.rows[i]} until ${wanted.dates[i]}"
+        }
+    }
+    assert "${what}: ${got.rows.len()} keys" == "${what}: ${wanted.rows.len()} keys"
+}
+fn look(port: u64, but: str) -> Dump needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    dump(mut c,but)?
+}
+
+// ---- Every write command ----
+
+// Keys with a ~ hold what a random choice left, which differs between two servers.
+const WRITES: [str; 382] = ["XADD v8 19000000000001-1 f 1","XADD v8 19000000000002-1 f 2","XADD v8 19000000000003-1 f 3","XADD v8 19000000000004-1 f 4","XADD v8 19000000000005-1 f 5","XADD v8 19000000000006-1 f 6","XGROUP CREATE v8 g 0","XGROUP CREATE v8 h 0","XREADGROUP GROUP g a COUNT 5 STREAMS v8 >","XREADGROUP GROUP h a CLAIM 0 COUNT 2 STREAMS v8 >","XCLAIM v8 g a 0 19000000000001-1 19000000000002-1 19000000000003-1 19000000000004-1 19000000000005-1 TIME 1798000000000 JUSTID","XCLAIM v8 h a 0 19000000000001-1 19000000000002-1 TIME 1798000000007 JUSTID","XNACK v8 g FAIL IDS 2 19000000000003-1 19000000000001-1","XNACK v8 g FATAL IDS 1 19000000000002-1","XNACK v8 h SILENT IDS 3 19000000000006-1 19000000000001-1 19000000000009-9 FORCE","XDEL v8 19000000000003-1","XCFGSET v8 IDMP-MAXSIZE 9 IDMP-DURATION 80000","XIDMPRECORD v8 p one 19000000000001-1","XIDMPRECORD v8 p two 19000000000002-1","XIDMPRECORD v8 other '\\x00\\xff' 19000000000002-1","XADD v9~ IDMP p one * f v","XADD v9~ IDMPAUTO p * f v","XGROUP CREATE v9~ g 0","XREADGROUP GROUP g a CLAIM 0 COUNT 1 STREAMS v9~ >","XREADGROUP GROUP g b CLAIM 0 STREAMS v9~ >","RPUSH k1 a b c d e f g h","LMOVEM k1 k2 LEFT RIGHT","LMOVEM k1 k2 RIGHT LEFT COUNT 3 OBO","LMOVEM k1 k1 LEFT RIGHT COUNT 2 BULK","LMOVEM k1 k3 LEFT LEFT EXACTLY 9 OBO","BLMOVEM k1 k3 LEFT RIGHT 1 EXACTLY 2 OBO","BLMOVEM k1 k4 RIGHT RIGHT 1 COUNT 9 BULK","ZADD k5 1 a 2 b 3 c 4 d 5 e 6 f 7 g","ZMOVE k5 k6 MIN","ZMOVE k5 k6 BYSCORE 2 3 COUNT 1","ZMOVE k5 k6 MAX COUNT 2","ZMOVEMEMBER k5 k7 MEMBERS 2 c none","ZMOVEMEMBER k5 k6 XX MEMBERS 1 d","BZMOVE k5 k8 MIN 1","BZMOVE k5 k8 MAX 1 COUNT 9","HIMPORT PREPARE f bb a","HSET k9 z 1","EXPIRE k9 100","HIMPORT SET k9 f 1 2","HIMPORT SET k10 f x ''",
+    "SADD m1 a b c d e","SEXPIREAT m1 4000000000 MEMBERS 2 a b","SPEXPIREAT m1 4200000000123 MEMBERS 2 c zz","SPERSIST m1 MEMBERS 2 a d","SPEXPIREAT m1 5 MEMBERS 1 e","SADD m2~ a b","SEXPIRE m2~ 1000 MEMBERS 1 a","SPEXPIRE m2~ 1000000 MEMBERS 1 b","SADDEX m3 PXAT 4100000000000 MEMBERS 3 a b c","SADDEX m3 MEMBERS 1 b","SADDEX m3 KEEPTTL MEMBERS 2 a f","SADDEX m3 MXX PXAT 1 MEMBERS 1 f","SADDEX m3 MNX MEMBERS 2 a g","SADDEX m9 PXAT 1 MEMBERS 1 a","SUNIONSTORE m4 m1 m3","SINTERSTORE m5 m1 m3","SDIFFSTORE m6 m3 m1","SMOVE m3 m1 a","SMOVE m1 m3 b","COPY m3 m7","RENAME m7 m8","SADD m9 a","SPEXPIREAT m9 1 MEMBERS 1 a","SADD m10 a b","SPEXPIREAT m10 4000000000000 MEMBERS 2 a b","SREM m10 a","SPOP m10","SORT m1 ALPHA STORE m11",
+    "SET v1 a","SET v1 b IFEQ a","SET v1 c IFEQ zz","SET v1 d IFNE zz EX 100","MSETEX 2 v2 a v3 b EX 100","MSETEX 2 v2 x v4 y NX","MSETEX 2 v2 x v3 y XX KEEPTTL","MSETEX 2 v5 1 v6 2","MSETEX 2 v5 1 v7 2 EXAT 5","INCREX v8 BYINT 5 EX 100","INCREX v8 BYFLOAT 0.1","INCREX v8 UBOUND 5 SATURATE PERSIST","INCREX v9 BYINT 3","INCREX v6 EXAT 5","SET v10 z","DELEX v10 IFEQ z","SET v11 z","DELEX v11 IFEQ q","BITFIELD v12 SET u8 #1 65 INCRBY i5 100 -3 GET u4 0","BITFIELD v12 OVERFLOW FAIL INCRBY u2 90 5","BITFIELD v12 OVERFLOW SAT INCRBY u63 200 9223372036854775807",
+    "VADD q1 VALUES 3 1 2 3 a","VADD q1 VALUES 3 -1 2 0.5 b SETATTR {\"a\":1}","VADD q1 VALUES 3 4 0 0 c SETATTR '{}'","VADD q1 VALUES 3 0 0 0 d","VADD q1 VALUES 3 9 9 1 a","VREM q1 b","VREM q1 none","VSETATTR q1 d note","VSETATTR q1 none note","VADD q2 VALUES 2 1 2 a NOQUANT M 5","VADD q2 VALUES 2 3 -2 b NOQUANT M 5 SETATTR x","VADD q3 VALUES 9 1 2 3 4 5 -6 7 8 -9 a BIN","VADD q4 REDUCE 2 VALUES 4 1 2 3 4 a","VADD q4 REDUCE 2 VALUES 4 -1 0 3 1 b","VADD q5 VALUES 1 1 a","VREM q5 a","EXPIRE q3 1000","RENAME q2 q6",
+    "SET s1 text","SET s2 '\\x00\\xff\\x0d\\x0a'","SET s3 ''","SET '' empty","SET s4 v EX 100","SET s5 v PX 100000","SET s6 v EX 100","SET s6 w KEEPTTL",
+    "SET s7 v","EXPIREAT s7 4000000000","SET s8 v","PEXPIREAT s8 4000000000123","SET s9 v NX","SET s9 w XX GET","SET s9 no NX","SET s10 v EX 100","SET s10 w",
+    "SETNX n1 a","SETNX n1 b","SETEX x1 100 a","PSETEX x2 100000 b","GETSET s1 other","GETSET g1 first","GETDEL s3","GETDEL none",
+    "SET g2 v","GETEX g2 EX 100","SET g3 v EX 100","GETEX g3 PERSIST","GETEX g1 PX 1","SET g4 v","GETEX g4",
+    "INCR i1","INCR i1","DECR i2","INCRBY i1 40","DECRBY i2 9","INCRBYFLOAT f1 0.1","INCRBYFLOAT f1 0.2","INCRBYFLOAT f1 1e15","SET f2 5 EX 100","INCRBYFLOAT f2 1.5","INCR s1",
+    "APPEND a1 one","APPEND a1 two","APPEND a1 ''","SETRANGE r1 5 abc","SETRANGE r1 0 z","SETRANGE r2 0 ''",
+    "MSET m1 a m2 b m1 c","MSETNX m3 a m4 b","MSETNX m4 x m5 y",
+    "SET e1 v","EXPIRE e1 100","SET e2 v","PEXPIRE e2 100000","SET e3 v","EXPIREAT e3 4000000000","SET e4 v","PEXPIREAT e4 4000000000123","SET e5 v","EXPIRE e5 -1","SET e6 v EX 100","PERSIST e6","EXPIRE e4 10 GT","EXPIRE e4 10 LT",
+    "SET d1 v","SET d2 v","DEL d1 none d2","SET d3 v","UNLINK d3","SET o1 v EX 100","SET o2 w","RENAME o1 o2","SET o3 v","RENAMENX o3 o2","RENAMENX o3 o4",
+    "HSET h1 a 1 b 2 c 3","HSET h1 a 9 d 4","HMSET h1 e 5","HSETNX h1 e 6","HSETNX h1 f 6","HINCRBY h1 a 5","HINCRBYFLOAT h1 g 0.1","HINCRBYFLOAT h1 g 0.2","HDEL h1 b none","HSET h2 a 1","HDEL h2 a","SETBIT b1 77 1","SETBIT b1 77 0","SETBIT b1 200 1","SET b2 abcdefghijklmnopqrstuvwxyz","BITOP XOR b3 b1 b2","BITOP NOT b1 b3","SET b4 x","BITOP AND b4 none",
+    "HSET h3 a 1 b 2 c 3 d 4 e 5","HEXPIREAT h3 4000000000 FIELDS 2 a b","HPEXPIREAT h3 4200000000123 FIELDS 1 c","HSET h6~ a 1 b 2","HEXPIRE h6~ 1000 FIELDS 1 a","HPEXPIRE h6~ 1000000 FIELDS 1 b","HINCRBY h3 a 5","HINCRBYFLOAT h3 b 0.5","HPERSIST h3 FIELDS 1 a","HGETEX h3 PXAT 4000000000123 FIELDS 2 d zz","HGETDEL h3 FIELDS 1 e","HSETEX h3 EXAT 4100000000 FIELDS 2 f 6 g 7","HSETEX h3 KEEPTTL FIELDS 1 f 8","HSETEX h3 FIELDS 1 g 9","HEXPIREAT h3 1 FIELDS 1 a","HSET h4 a 1","HPEXPIREAT h4 1 FIELDS 1 a","HGETEX h3 PERSIST FIELDS 1 d","COPY h3 h5","HGETEX h3 FIELDS 1 c",
+    "SADD t1 a b c 1 2","SADD t1 a","SREM t1 b none","SADD t2 b c d","SMOVE t1 t2 a","SMOVE t1 t2 none","SINTERSTORE t3 t1 t2","SUNIONSTORE t4 t1 t2","SDIFFSTORE t5 t2 t1","SET t6 v EX 100","SINTERSTORE t6 t1 none","SADD t7~ a b c d e f g h i j k l m n o p","SPOP t7~","SPOP t7~ 5","SADD t8 a b","SPOP t8 9",
+    "RPUSH l1 a b c d e a","LPUSH l1 z y","LPUSHX l1 x","RPUSHX l1 w","RPUSHX none w","LPOP l1","RPOP l1 2","LSET l1 0 first","LINSERT l1 BEFORE b mid","LREM l1 0 a","LTRIM l1 0 3","LMOVE l1 l2 LEFT RIGHT","RPOPLPUSH l1 l1","RPOPLPUSH l1 l2",
+    "ZADD z1 1 a 2 b 3.5 c inf d 0.1 e 7 f 8 g 9 h","ZADD z1 GT CH 9 a 1 b","ZADD z1 INCR 0.2 e","ZINCRBY z1 0.7 e","ZREM z1 b","ZPOPMIN z1","ZPOPMAX z1","ZREMRANGEBYRANK z1 0 0","ZREMRANGEBYSCORE z1 7 7","EXPIRE z1 100",
+    "ZADD z2 1 a 2 b 0.1 c","ZADD z3 5 b 6 d","ZUNIONSTORE z4 3 z2 z3 t4 WEIGHTS 1 2 3","ZINTERSTORE z5 2 z2 z3 AGGREGATE MIN","ZDIFFSTORE z6 2 z2 z3","ZRANGESTORE z7 z4 1 3 REV","ZUNIONSTORE z2 2 z2 z3","ZRANGESTORE z5 none 0 1","ZREMRANGEBYLEX z3 - (d","ZINTERSTORE z6 1 none",
+    "GEOADD w1 13.361389 38.115556 Palermo 15.087269 37.502669 Catania","GEOSEARCHSTORE w2 w1 FROMLONLAT 15 37 BYRADIUS 200 km","GEORADIUS w1 15 37 200 km STORE w3","GEORADIUS w1 15 37 100 km","GEORADIUSBYMEMBER w1 Palermo 1 km STOREDIST w4","SORT t4 ALPHA STORE w5","SORT l1 ALPHA STORE z7","SORT l1 ALPHA DESC","SORT none STORE w5","SORT w3 BY nosort GET # GET s* STORE w6","PFADD p1 a b c","PFADD p1 a","PFADD p2 d","PFADD p3","PFMERGE p2 p1 none","PFMERGE p4 p1 p2","PFCOUNT p1 p2",
+    "ARSET j1 0 a b c","ARSET j1 5000 7 1.5 ''","ARMSET j1 9 x 3 y 18446744073709551614 last","ARDEL j1 1 9","ARDELRANGE j1 5001 5000 2 2","ARINSERT j2 a b c d","ARSEEK j2 9","ARINSERT j2 e","ARSET j3 1 a","ARDEL j3 1","ARRING j4 3 a b c d e","ARRING j4 5 f","ARRING j4 2 g","EXPIRE j4 1000",
+    "RESTORE u1 0 \\x01\\x02\\x01a\\x01b\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00","RESTORE u1 4000000000000 \\x01\\x02\\x01a\\x01b\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00 ABSTTL REPLACE","RESTORE u2 100000 \\x01\\x02\\x01a\\x01b\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00","RESTORE u2 5 \\x01\\x02\\x01a\\x01b\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00 REPLACE ABSTTL",
+    "COPY s4 c1","COPY h1 c2","COPY t1 c3","COPY l1 c4","COPY z1 c5","COPY z4 c1 REPLACE","COPY none c2 REPLACE",
+    "XADD v1 1-1 f a g b","XADD v1 1-2 f c g d","XADD v1 2-0 h ''","XADD v1 3-* f '\\x00\\x0d\\x0a'","XADD v1 MAXLEN 3 4-0 f v","XADD v1 NOMKSTREAM 5-0 f v","XADD none NOMKSTREAM 5-0 f v","XADD v1 MINID ~ 2 6-0 f v","XDEL v1 3-0 9-9","XSETID v1 9-0 ENTRIESADDED 40 MAXDELETEDID 8-1",
+    "XGROUP CREATE v1 g 0","XGROUP CREATE v1 h $$ ENTRIESREAD 3","XGROUP CREATECONSUMER v1 g idle","XGROUP CREATECONSUMER v1 g gone","XGROUP DELCONSUMER v1 g gone","XGROUP SETID v1 h 4-0","XGROUP CREATE v1 k 0","XGROUP DESTROY v1 k","XTRIM v1 MAXLEN 3",
+    "XGROUP CREATE v2 g $$ MKSTREAM","XADD v3 7-7 a b","XDEL v3 7-7","XADD v4 * a b MAXLEN","XADD v4 1-1 a b","XTRIM v4 MAXLEN 0","XADD v7 1-1 a b","XADD v7 1-2 a b","XADD v7 MAXLEN 1 2-0 a b",
+    "XADD v5~ * f a","XADD v5~ * f b","XADD v5~ * f c","XADD v5~ * f d","XGROUP CREATE v5~ g 0","XGROUP CREATE v5~ n 0","XREADGROUP GROUP g a COUNT 3 STREAMS v5~ >","XREADGROUP GROUP g a STREAMS v5~ 0","XREADGROUP GROUP n a COUNT 1 NOACK STREAMS v5~ >",
+    "XADD v6~ 1-1 f a","XADD v6~ 1-2 f b","XADD v6~ 1-3 f c","XGROUP CREATE v6~ g 0","XREADGROUP GROUP g a STREAMS v6~ v5~ > >","XCLAIM v6~ g b 0 1-1 1-2 RETRYCOUNT 7","XAUTOCLAIM v6~ g c 0 1-2 COUNT 1","XACK v6~ g 1-1","XDEL v6~ 1-3","XDELEX v6~ ACKED IDS 1 1-1","XACKDEL v6~ g IDS 1 1-2","XADD v6~ 2-1 f d","XREADGROUP GROUP g a STREAMS v6~ >",
+    "RPUSH l7 a b c d e f g h","BLPOP none l7 1","BRPOP l7 1","BLMOVE l7 l8 LEFT RIGHT 1","BRPOPLPUSH l7 l8 1","BLMPOP 1 2 none l7 LEFT COUNT 2","LMPOP 1 l8 RIGHT","ZADD z8 1 a 2 b 3 c 4 d 5 e","BZPOPMIN none z8 1","BZPOPMAX z8 1","BZMPOP 1 1 z8 MIN","ZMPOP 1 z8 MAX",
+]
+
+fn first_word(s: str) -> str { let at = std.text.find(s," ") ?? s.len(); let w = s[0..at].clone(); std.text.ascii_lower_str(w) }
+
+test "every write command survives a crash, before and after a rewrite, and leaves what Redis holds" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let redis = bcache.client.launch_redis("")?
+        defer bcache.client.stop(move redis)
+        bcache.client.ready(redis.port)?
+        let theirs = bcache.client.connect(redis.port)?
+        for flush in ["","FLUSHDB","FLUSHALL"] {
+            let s = start(dir,"BC_SYNC=always")?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            if flush == "" {
+                // Every command that COMMAND INFO marks as writing must be in the table.
+                let names: std.Vec<str> = std.Vec.new()
+                for name in bcache.more.COMMANDS { names.push(name.clone()) }
+                for name in names {
+                    let info = bcache.client.ask(mut c,"COMMAND INFO ${name}")?
+                    if !std.text.contains(info,"+write\r\n") || std.text.starts_with(name,"flush") || name == "migrate" { continue } // MIGRATE needs a second server
+                    let there = false
+                    for w in WRITES { if first_word(w) == name { there = true } }
+                    assert "${name} ${there}" == "${name} true"
+                }
+            } else {
+                bcache.client.expect(mut c,[(flush.clone(),"+OK\r\n")])?
+                bcache.client.expect(mut theirs,[(flush.clone(),"+OK\r\n")])?
+            }
+            for w in WRITES {
+                let a = bcache.client.ask(mut c,w)?
+                let b = bcache.client.ask(mut theirs,w)?
+                if !std.text.contains(w,"SPOP") && !std.text.contains(w,"~") { bcache.client.same(w,a,b) }
+            }
+            let before = dump(mut c,"")?
+            assert before.rows.len() > 40
+            crash(s)
+            std.sys.Clock.sleep(std.time.millis(1100))
+            let again = start(dir,"BC_SYNC=always")?
+            defer bcache.client.stop(move again)
+            let d = bcache.client.connect(again.port)?
+            alike("after a crash",dump(mut d,"")?,before,0)
+            alike("beside Redis",dump(mut d,"~")?,dump(mut theirs,"~")?,1500)
+            rewrite(mut d)?
+            crash(again)
+            let last = start(dir,"BC_SYNC=always")?
+            defer bcache.client.stop(move last)
+            alike("after a rewrite",look(last.port,"")?,before,0)
+            crash(last)
+        }
+    }
+}
+
+// Failed commands and those that change nothing leave the log as it was.
+test "only commands that change something are logged" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let s = start(dir,"BC_SYNC=always")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        for w in ["SET t text","SET n 5","HSET h a 1","SADD s a b","RPUSH l a b","ZADD z 1 a","SET d v EX 90000","XADD x 5-1 f v","XADD x 5-2 f v","XGROUP CREATE x g 0","XREADGROUP GROUP g c STREAMS x >"] { let _ = bcache.client.ask(mut c,w)? }
+        let size = size_of("${dir}/log")
+        assert size > 8
+        for w in ["GET t","SET t x NX","SET none x XX","SETNX t x","INCR t","INCRBY n 9223372036854775807","LPUSH t a","DEL none","EXPIRE none 5","EXPIRE d 5 GT","PERSIST t","GETDEL none","GETEX t",
+            "HDEL h b","HSETNX h a 2","SADD s a","SREM s z","SPOP none","SMOVE s h a","LPUSHX none a","LREM l 0 z","LSET l 9 a","LINSERT l BEFORE z a","LTRIM l 0 -1","LTRIM l 0 9","LPOP none",
+            "ZADD z 1 a","ZADD z NX 5 a","ZREM z b","ZADD z x b","MSETNX t 1 u 2","RENAMENX t n","RENAME none t","SET t","BOGUS","HINCRBY h a x","ZREMRANGEBYRANK z 5 9","SINTERSTORE none none",
+            "XADD x 5-1 f v","XADD x 9-9 f","XADD none NOMKSTREAM 1-1 f v","XTRIM x MAXLEN 2","XDEL x 7-7","XACK x g 7-7","XREADGROUP GROUP g c STREAMS x >","XCLAIM x g c 99999999 5-1","XGROUP CREATE x g 0","XGROUP DESTROY x none","XGROUP CREATECONSUMER x g c","XGROUP DELCONSUMER x g none","XREAD STREAMS x 0","XRANGE x - +","XINFO STREAM x","XPENDING x g","MULTI","EXEC","PING"] {
+                let r = bcache.client.ask(mut c,w)?
+                if size_of("${dir}/log") != size { assert "${w} -> ${bcache.client.short(r)}" == "leaves the log alone" }
+            }
+        bcache.client.expect(mut c,[("SET t x","+OK\r\n")])?
+        assert size_of("${dir}/log") > size
+    }
+}
+
+// ---- Random commands ----
+
+fn any_command(mut r: std.rand.Rng, at: u64) -> str {
+    match r.below(14) {
+        13 => bcache.compat.member_dating(mut r)
+        12 => bcache.compat.bitting(mut r)
+        10 => bcache.compat.combining(mut r)
+        11 => bcache.compat.dating(mut r)
+        0 | 1 => bcache.compat.command(mut r,at)
+        2 => bcache.compat.hash_command(mut r)
+        3 => bcache.compat.set_command(mut r)
+        4 => bcache.compat.list_command(mut r)
+        5 => "SPOP k${r.below(4)} ${1+r.below(3)}"
+        6 | 7 | 8 => bcache.streams.stream_command(mut r,at)
+        _ => bcache.compat.zset_command(mut r)
+    }
+}
+
+const MIXES: u64 = 40
+
+test "random commands, with rewrites between them, come back the same after each of forty crashes" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let r = std.rand.seeded(seed)
+        let before = Dump { rows: std.Vec.new(), dates: std.Vec.new() }
+        let kept = 0u64
+        for round in 0..MIXES {
+            let s = start(dir,"BC_REWRITE=${[0u64,1000,20000][r.below(3)]} BC_SYNC=${["always","everysec","no"][r.below(3)]}")?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            let after = dump(mut c,"")?
+            let _ = bcache.client.ask(mut c,"SET clock 1 PX 100000")?
+            let now = date(bcache.client.ask(mut c,"PEXPIRETIME clock")?)-100000
+            alike("seed ${seed}, round ${round}",unlapsed(after,now),unlapsed(before,now),0)
+            for _ in 0..12 {
+                let part: std.Vec<str> = std.Vec.new()
+                let whole = r.below(4) == 0
+                if whole { part.push("MULTI") }
+                if r.below(3) == 0 { part.push("BGREWRITEAOF") }
+                for at in 0..1+r.below(40) { part.push(any_command(mut r,at)) }
+                if whole { part.push("EXEC") }
+                bcache.client.send(c,bcache.client.frames(part))?
+                for _ in 0..part.len() { let _ = bcache.client.read(mut c)? }
+            }
+            before = dump(mut c,"")?
+            kept += before.rows.len()
+            crash(s)
+        }
+        assert kept > MIXES
+    }
+}
+
+// ---- Crashes under load ----
+
+const CLIENTS: u64 = 4
+
+// What a bulk reply holds.
+fn text_of(r: str) -> str { let at = std.text.find(r,"\r\n") ?? 0; std.text.trim_view(r[at..r.len()]).clone() }
+
+// Four clients each send numbered transactions without waiting. The server is killed once a random
+// number of replies is in. Then every acknowledged one must be there, whole, and none out of order.
+// One of the numbered pairs, every other one as a transaction.
+fn pair_of(i: u64, j: u64, n: u64) -> std.bytes.Bytes {
+    let all: std.Vec<str> = std.Vec.new()
+    if j%2 == 0 { all.push("MULTI"); all.push("RPUSH l${i} ${n}"); all.push("INCR n${i}"); all.push("EXEC") }
+    else { all.push("RPUSH l${i} ${n}"); all.push("INCR n${i}") }
+    bcache.client.frames(all)
+}
+/// What keeps the writes that have to survive the crashes.
+/// With append-only files a second server, Redis, then says what is in them, and another client may send commands meanwhile.
+pub enum Keeper { Log, Files { meanwhile: std.Vec<str>, seals: bool } }
+
+// One client that pushes numbered pairs. `had` pairs were kept by earlier rounds.
+struct Writer { c: bcache.client.Client, had: u64, acked: u64, pushed: u64, open: bool }
+
+// How many pairs each client sends in a round, and how many of them are on their way at once.
+struct Load { sent: u64, ahead: u64 }
+
+// With files the clients keep only a few pairs on their way, so that rewrites and backups begin and end among them.
+fn load_of(keeper: Keeper) -> Load {
+    match keeper {
+        .Log => Load { sent: 150, ahead: 150 }
+        .Files { meanwhile: _, seals: _ } => Load { sent: 1500, ahead: 8 }
+    }
+}
+
+fn started(keeper: Keeper, dir: str, settings: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    match keeper {
+        .Log => start(dir,"BC_SYNC=always ${settings}")?
+        .Files { meanwhile: _, seals: _ } => bcache.aof.ours(dir,"BC_APPENDFSYNC=always ${settings}")?
+    }
+}
+
+// Connects the clients, and each sends its first pairs without waiting.
+fn writers_on(port: u64, had: [u64], load: Load) -> std.Vec<Writer> needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    let writers: std.Vec<Writer> = std.Vec.new()
+    for i in 0..CLIENTS {
+        let c = bcache.client.connect(port)?
+        let all = std.bytes.Bytes.new()
+        for j in 0..load.ahead {
+            all.push_bytes(pair_of(i,j,had[i]+j).view_of())
+        }
+        bcache.client.send(c,all)?
+        writers.push(Writer { c: c, had: had[i], acked: 0, pushed: 0, open: true })
+    }
+    writers
+}
+
+// Whether the server's answer to the next pair was read whole.
+fn answered(mut w: Writer) -> bool needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } {
+    let whole = w.acked%2 == 0
+    let replies: u64 = if whole { 4 } else { 2 }
+    try {
+        for j in 0u64..replies {
+            let reply = bcache.client.read(mut w.c)?
+            assert reply.len() > 0 && reply.view_of()[0] != 45
+            if !whole && j == 0 {
+                w.pushed = w.acked + 1
+            }
+        }
+        true
+    } catch {
+        _ => false
+    }
+}
+
+// The first client's replies set the pace of the other client's commands.
+fn send_meanwhile(mut more: bcache.client.Client, keeper: Keeper, acked: u64) needs { std.os.Libc, bcache.client.Sys } {
+    match keeper {
+        .Log => {}
+        .Files { meanwhile, seals: _ } => {
+            if meanwhile.len() > 0 && acked%40 == 3 {
+                try {
+                    bcache.client.send(more,bcache.client.frame(meanwhile[(acked/40)%meanwhile.len()]))?
+                } catch {
+                    _ => ()
+                }
+            }
+        }
+    }
+}
+
+// Reads replies and keeps the clients sending until every connection is done or lost.
+// The server is killed once the first client has `kill_at` replies.
+fn run_until_killed(pid: i32, mut writers: std.Vec<Writer>, mut more: bcache.client.Client, keeper: Keeper, kill_at: u64) needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } {
+    let load = load_of(keeper)
+    let open = CLIENTS
+    while open > 0 {
+        for i in 0..CLIENTS {
+            if !writers[i].open {
+                continue
+            }
+            if writers[i].acked == load.sent || !answered(mut writers[i]) {
+                writers[i].open = false
+                open -= 1
+                continue
+            }
+            let next = writers[i].acked+load.ahead
+            if next < load.sent {
+                try {
+                    bcache.client.send(writers[i].c,pair_of(i,next,writers[i].had+next))?
+                } catch {
+                    _ => ()
+                }
+            }
+            writers[i].acked += 1
+            if i == 0 {
+                send_meanwhile(mut more,keeper,writers[i].acked)
+                if writers[i].acked == kill_at {
+                    let _ = bcache.client.Sys.kill(pid,9)
+                }
+            }
+        }
+    }
+}
+
+// Every acknowledged pair is there, whole, and in order. Returns how long the client's list is.
+fn kept(mut look: bcache.client.Client, round: u64, i: u64, had: u64, acked: u64, pushed: u64, sent: u64) -> u64 needs { std.os.Libc, bcache.client.Sys, std.test.Asserts } fails { bcache.client.Lost } {
+    let n = bcache.more.number(bcache.client.ask(mut look,"LLEN l${i}")?)
+    if n < had+acked || n > had+sent {
+        assert "round ${round}: ${n} kept" == "round ${round}: at least ${had+acked} acknowledged, ${had+sent} sent"
+    }
+    // The pair outside a transaction may be split, so the counter may be one behind there, never otherwise.
+    let count = std.text.parse_u64(text_of(bcache.client.ask(mut look,"GET n${i}")?)) ?? 0
+    assert n >= had + pushed
+    assert count >= had + acked
+    let split = (n-had)%2 == 0 && count+1 == n
+    if count != n && !split {
+        assert "round ${round}: list ${n}" == "round ${round}: counter ${count}"
+    }
+    if split {
+        let _ = bcache.client.ask(mut look,"INCR n${i}")?
+    }
+    bcache.client.send(look,bcache.client.frame("LRANGE l${i} 0 -1"))?
+    let held = bcache.client.read(mut look)?
+    let at = 0u64
+    for one in bcache.compat.items(held.view_of()).view_of() {
+        if one != bcache.client.bulk("${at}") {
+            assert "item ${at}" == one
+        }
+        at += 1
+    }
+    n
+}
+
+// Redis, reading a copy of the files, has as many of each client's pairs.
+fn same_in_redis(mut look: bcache.client.Client, dir: str, twin: str, round: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    assert bcache.aof.faults(dir) == "" // what a crash cut off is cut away now
+    let other = bcache.aof.redis(twin,"")?
+    defer bcache.client.stop(move other)
+    let there = bcache.client.connect(other.port)?
+    for i in 0..CLIENTS {
+        bcache.client.same("round ${round}, in Redis",bcache.client.ask(mut there,"LLEN l${i}")?,bcache.client.ask(mut look,"LLEN l${i}")?)
+    }
+    bcache.client.close(there)
+}
+
+// A round ends in a kill. In half of them it comes from outside at a random moment, in the others after a random reply.
+fn hammer(rounds: u64, seed: u64, settings: str) -> u64 needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    hammer_on(rounds,seed,settings,.Log)?
+}
+
+/// Four clients each send numbered pairs without waiting. The server is killed once a random number of replies is in.
+/// Then every acknowledged one must be there, whole, and none out of order. Returns how many were acknowledged.
+fn hammer_on(rounds: u64, seed: u64, settings: str, keeper: Keeper) -> u64 needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let r = std.rand.seeded(seed)
+    let dir = folder()
+    let load = load_of(keeper)
+    let saved = 0u64
+    let have: std.Vec<u64> = std.Vec.new()
+    for _ in 0..CLIENTS {
+        have.push(0)
+    }
+    for round in 0..rounds {
+        let s = started(keeper,dir,settings)?
+        defer bcache.client.stop(move s)
+        let more = bcache.client.connect(s.port)?
+        let writers = writers_on(s.port,have.view_of(),load)?
+        let until = if round%2 == 0 { r.below(load.sent) } else { NEVER }
+        if until == NEVER {
+            let seconds = match keeper {
+                .Log => 0
+                .Files { meanwhile: _, seals: _ } => r.below(5)
+            }
+            let _ = bcache.client.run("(sleep 0.${seconds}${r.below(10)}; kill -9 ${s.pid}) >/dev/null 2>&1 &")
+        }
+        run_until_killed(s.pid,mut writers,mut more,keeper,until)
+        bcache.client.close(more)
+        crash(s)
+        let twin = match keeper {
+            .Log => ""
+            .Files { meanwhile: _, seals: _ } => bcache.aof.copied(dir)
+        }
+        let again = started(keeper,dir,settings)?
+        defer bcache.client.stop(move again)
+        let look = bcache.client.connect(again.port)?
+        for i in 0..CLIENTS {
+            have[i] = kept(mut look,round,i,have[i],writers[i].acked,writers[i].pushed,load.sent)?
+            saved += writers[i].acked
+        }
+        for w in writers {
+            bcache.client.close(w.c)
+        }
+        match keeper {
+            .Log => {}
+            .Files { meanwhile, seals: _ } => {
+                same_in_redis(mut look,dir,twin,round)?
+                if meanwhile.len() > 0 {
+                    bcache.aof.sealed(dir, [])?
+                }
+            }
+        }
+        bcache.client.close(look)
+        crash(again)
+    }
+    // Backups were sealed, not only begun.
+    match keeper {
+        .Files { meanwhile: _, seals: true } => {
+            let before = size_of("${dir}/sealed")
+            bcache.aof.crash_after_seal(dir, have.view_of())?
+            assert size_of("${dir}/sealed") > before
+        }
+        _ => {}
+    }
+    saved
+}
+
+const NEVER: u64 = 1000000
+
+test "no acknowledged write is lost in sixty crashes under load" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { assert hammer(60,seed,"")? > 1000 }
+}
+test "nor in sixty more with the log being rewritten all the time" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { assert hammer(60,500+seed,"BC_REWRITE=1000")? > 1000 }
+}
+
+// ---- Torn and damaged logs ----
+
+const STEPS: [str; 9] = ["SET a 1","RPUSH l x y z","SETEX b 90000 2","MULTI; INCR a; SADD s m; HSET h f v; EXEC","SADD p a b c d","SPOP p 2","DEL b","ZADD z 1.5 m","APPEND a tail"]
+
+// A log of one record for each step, where each record ends, and what was stored by then.
+fn small(dir: str, mut ends: std.Vec<u64>, mut states: std.Vec<Dump>) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let s = start(dir,"BC_SYNC=always")?
+    defer bcache.client.stop(move s)
+    let c = bcache.client.connect(s.port)?
+    ends.push(size_of("${dir}/log"))
+    states.push(dump(mut c,"")?)
+    for step in STEPS {
+        let part = std.text.split(step,"; ")
+        bcache.client.send(c,bcache.client.frames(part))?
+        for _ in part { let _ = bcache.client.read(mut c)? }
+        ends.push(size_of("${dir}/log"))
+        states.push(dump(mut c,"")?)
+    }
+}
+
+// Cuts a log at byte `from` and every fourth byte after it: four tests share the bytes, since each cut is a start.
+fn cuts(from: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let dir = folder()
+    let ends: std.Vec<u64> = std.Vec.new()
+    let states: std.Vec<Dump> = std.Vec.new()
+    small(dir,mut ends,mut states)?
+    let size = ends[ends.len()-1]
+    assert size > 400
+    let to = folder()
+    for i in 0..size/4+1 {
+        let cut = from+4*i
+        if cut > size { break }
+        let _ = bcache.client.run("head -c ${cut} ${dir}/log > ${to}/log; : > ${to}/err")
+        let last = 0u64
+        for e in 0..ends.len() { if ends[e] <= cut { last = e } }
+        let s = start(to,"BC_SYNC=no")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        alike("cut to ${cut} bytes",dump(mut c,"")?,states[last],0)
+        let said = bcache.client.run("cat ${to}/err")
+        let wanted = if cut <= ends[0] || cut == ends[last] { "" } else { "BC_SAVE: ${to}/log ended in the middle of a record. Its last ${cut-ends[last]} bytes were cut off and the rest was loaded.\n" }
+        assert "${cut}: ${said}" == "${cut}: ${wanted}"
+        // What is written next follows the last whole record.
+        bcache.client.expect(mut c,[("SET after cut","+OK\r\n")])?
+        let now = dump(mut c,"")?
+        crash(s)
+        if cut%9 == 0 {
+            let again = start(to,"")?
+            defer bcache.client.stop(move again)
+            alike("cut to ${cut} bytes, then written to",look(again.port,"")?,now,0)
+            crash(again)
+        }
+    }
+}
+
+test "a log cut at any byte loads up to its last whole record" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { cuts(0)? }
+}
+test "a log cut at any byte loads up to its last whole record, one byte on" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { cuts(1)? }
+}
+test "a log cut at any byte loads up to its last whole record, two bytes on" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { cuts(2)? }
+}
+test "a log cut at any byte loads up to its last whole record, three bytes on" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { cuts(3)? }
+}
+
+test "a flipped bit in any byte of the log stops the start and changes nothing" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let ends: std.Vec<u64> = std.Vec.new()
+        let states: std.Vec<Dump> = std.Vec.new()
+        small(dir,mut ends,mut states)?
+        let size = ends[ends.len()-1]
+        let to = folder()
+        for at in 0..size {
+            let _ = bcache.client.run("perl -e 'undef $$/; $$_=<STDIN>; substr($$_,${at},1)^=chr(1<<${at*5%8}); print' < ${dir}/log > ${to}/log; cp ${to}/log ${to}/copy")
+            let last = 0u64
+            for i in 0..ends.len() { if ends[i] <= at { last = i } }
+            let said = refusal("BC_SAVE=${to}/log")
+            let wanted = if at < ends[0] { "BC_SAVE: ${to}/log is not a bcache log, or its first bytes are damaged\nexit 1\n" }
+                else { "BC_SAVE: ${to}/log is damaged at byte ${ends[last]}: a checksum does not match. Not starting, and the file is unchanged. Restore a copy, or cut the file to ${ends[last]} bytes to keep only what came before.\nexit 1\n" }
+            assert "${at}: ${said}" == "${at}: ${wanted}"
+            assert bcache.client.run("cmp ${to}/log ${to}/copy && echo same") == "same\n"
+        }
+        // A record moved to another place is damage too, though it is whole.
+        let _ = bcache.client.run("(head -c 8 ${dir}/log; tail -c +$$((${ends[1]}+1)) ${dir}/log) > ${to}/log")
+        assert std.text.contains(refusal("BC_SAVE=${to}/log"),"is damaged at byte 8")
+        // Zeros after the last record are what a power cut can leave of a write that never finished.
+        let _ = bcache.client.run("(cat ${dir}/log; head -c 5000 /dev/zero) > ${to}/log")
+        let s = start(to,"")?
+        defer bcache.client.stop(move s)
+        alike("zeros at the end",look(s.port,"")?,states[states.len()-1],0)
+        crash(s)
+    }
+}
+
+// Zeros at the end of a record that is there in full: its length reached the disk and the rest did not.
+test "a last record whose end is still zeros is cut off, and one with other damage is not" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let s = start(dir,"BC_SYNC=always")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        let value = std.text.repeat("v",3000)
+        bcache.client.expect(mut c,[("SET a 1","+OK\r\n"),("SET b ${value}","+OK\r\n")])?
+        let middle = size_of("${dir}/log")
+        bcache.client.expect(mut c,[("SET c ${value}","+OK\r\n")])?
+        crash(s)
+        let size = size_of("${dir}/log")
+        let to = folder()
+        let from = (size-1)/512*512
+        for (at,keep) in [(from,0u64),(from-512,0),(middle+20,0),(from-100,0),(from+1,1),(size-1,1)] {
+            // `keep` says that something of the last 512 bytes is left, which no write cut short leaves.
+            let _ = bcache.client.run("(head -c ${at} ${dir}/log; head -c ${size-at} /dev/zero) > ${to}/log; : > ${to}/err")
+            if keep == 1 {
+                assert std.text.contains(refusal("BC_SAVE=${to}/log"),"is damaged at byte ${middle}: a checksum does not match")
+                assert size_of("${to}/log") == size
+                continue
+            }
+            let again = start(to,"")?
+            defer bcache.client.stop(move again)
+            let d = bcache.client.connect(again.port)?
+            bcache.client.expect(mut d,[("STRLEN b",":3000\r\n"),("EXISTS c",":0\r\n"),("SET d 1","+OK\r\n")])?
+            assert bcache.client.run("cat ${to}/err") == "BC_SAVE: ${to}/log ended in the middle of a record. Its last ${size-middle} bytes were cut off and the rest was loaded.\n"
+            crash(again)
+        }
+        // More zeros may follow, where the file had grown for a record after it.
+        let _ = bcache.client.run("(head -c ${from} ${dir}/log; head -c 5000 /dev/zero) > ${to}/log")
+        let more = start(to,"")?
+        defer bcache.client.stop(move more)
+        assert size_of("${to}/log") == middle
+        crash(more)
+        // The same where the end of a sector falls inside the record's first 20 bytes.
+        let far = folder()
+        let t = start(far,"BC_SYNC=always")?
+        defer bcache.client.stop(move t)
+        let e = bcache.client.connect(t.port)?
+        let longer = std.text.repeat("v",3000+(1012-middle%512)%512)
+        bcache.client.expect(mut e,[("SET a 1","+OK\r\n"),("SET b ${longer}","+OK\r\n")])?
+        let edge = size_of("${far}/log")
+        assert edge%512 == 500
+        bcache.client.expect(mut e,[("SET c ${value}","+OK\r\n")])?
+        crash(t)
+        let whole = size_of("${far}/log")
+        for (at,torn) in [(edge+12,true),(edge+13,false)] {
+            let _ = bcache.client.run("(head -c ${at} ${far}/log; head -c ${whole-at} /dev/zero) > ${to}/log; : > ${to}/err")
+            if !torn { assert std.text.contains(refusal("BC_SAVE=${to}/log"),"is damaged at byte ${edge}: a checksum does not match"); continue }
+            let again = start(to,"")?
+            defer bcache.client.stop(move again)
+            assert std.text.contains(bcache.client.run("cat ${to}/err"),"Its last ${whole-edge} bytes were cut off")
+            crash(again)
+        }
+        // Only the last record can be one that never finished.
+        let _ = bcache.client.run("(head -c ${middle-512} ${dir}/log; head -c 512 /dev/zero; tail -c +$$((${middle}+1)) ${dir}/log) > ${to}/log")
+        assert std.text.contains(refusal("BC_SAVE=${to}/log"),"a checksum does not match")
+    }
+}
+
+// Puts one record that holds this, with good checksums, in a log of its own.
+fn forge(dir: str, body: str) needs { std.sys.Process } {
+    let raw: [u8] = body
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(raw.len())
+    let sum = std.hash.xxh64(raw,8)
+    head.push_u64_le(sum)
+    let check = std.hash.crc32c(head.view_of())
+    head.push_u32_le(check)
+    head.push_bytes(raw)
+    let codes = ""
+    for b in head.view_of() { std.text.push(mut codes,"${b},") }
+    let _ = bcache.client.run("perl -e 'print \"BCSAVE1\\n\",map{chr}(${codes})' > ${dir}/log")
+}
+fn framed(commands: str) -> str { bcache.client.show(bcache.client.frames(std.text.split(commands,"; ")).view_of()) }
+
+test "a record is run only when it holds what the server writes" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        for good in ["SET a 1","set a 1; APPEND a 2; DEL b","RPUSH l 1 2; PEXPIREAT l 9000000000000; PERSIST l","FLUSHALL","MULTI; SET a 1; EXEC","SET a 1 PXAT 9000000000000"] {
+            forge(dir,framed(good))
+            let s = start(dir,"")?
+            defer bcache.client.stop(move s)
+            crash(s)
+        }
+        forge(dir,"*3\r\n$$3\r\nSET\r\n$$1\r\na\r\n$$0\r\n\r\n")
+        let s = start(dir,"")?
+        defer bcache.client.stop(move s)
+        crash(s)
+        let bad = std.Vec.new<str>()
+        for commands in ["MULTI; SET a 1","EXEC","MULTI; MULTI; SET a 1; EXEC","SET a 1 PX 5","SET a 1 NX GET","SET a 1; QUIT","BGREWRITEAOF","GET a","PING","WATCH a","SET a 1 EX 5","SETEX a 5 1","EXPIRE a 5","SPOP s","RESTORE a 0 \\x00\\x01x\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00","NONE a","SET a","XREADGROUP GROUP g c STREAMS x >","XAUTOCLAIM x g c 0 0","XINFO STREAM x","XGROUP SETID none g 0"] { bad.push(framed(commands)) }
+        for body in ["*3xx$$3\r\nSET\r\n$$1\r\na\r\n$$1\r\n1\r\n","*3\rx$$3\r\nSET\r\n$$1\r\na\r\n$$1\r\n1\r\n","*3\r\n$$3\rxSET\r\n$$1\r\na\r\n$$1\r\n1\r\n",
+            "*3\r\n$$3\r\nSETxx$$1\r\na\r\n$$1\r\n1\r\n","*3\r\n$$3\r\nSET\r\n$$1\r\na\r\n$$1\r\n1\rx","*3\r\n$$3\r\nSET\r\n$$1\r\na\r\n$$1\r\n1x\n","*3\r\n$$3\r\nSET\r\n$$1\r\na\r\n$$x\r\n\r\n",
+            "*3\r\n$$3\r\nSET\r\n$$1\r\na\r\n$$00\r\n\r\n","*3\r\n$$3\r\nSET\r\n$$1\r\na\r\n","*3\r\n$$3\r\nSET\r\n$$1\r\na\r\n$$9\r\n1\r\n","SET a 1\r\n","\r\n"] { bad.push(body.clone()) }
+        for body in bad {
+            forge(dir,body)
+            let said = refusal("BC_SAVE=${dir}/log")
+            if !std.text.contains(said,"is damaged at byte 8: a command in it cannot be run") { assert "${body} gives ${said}" == "a refusal" }
+        }
+    }
+}
+
+// ---- Rewriting ----
+
+test "a crash at each step of a rewrite leaves one good log" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let ends: std.Vec<u64> = std.Vec.new()
+        let states: std.Vec<Dump> = std.Vec.new()
+        small(dir,mut ends,mut states)?
+        let wanted = states[states.len()-1]
+        let _ = bcache.client.run("cp ${dir}/log ${dir}/old")
+        let s = start(dir,"BC_SYNC=always")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        rewrite(mut c)?
+        crash(s)
+        let _ = bcache.client.run("cp ${dir}/log ${dir}/new")
+        let size = size_of("${dir}/new")
+        assert size < ends[ends.len()-1]
+        // Before the rename the new file holds any part of itself. After it there is only the new one.
+        for part in 0..size+2 {
+            let _ = bcache.client.run(if part > size { "cp ${dir}/new ${dir}/log; : > ${dir}/log.new" } else { "cp ${dir}/old ${dir}/log; head -c ${part} ${dir}/new > ${dir}/log.new" })
+            let a = start(dir,"BC_SYNC=always")?
+            defer bcache.client.stop(move a)
+            alike("${part} of ${size} bytes written",look(a.port,"")?,wanted,0)
+            if part%16 == 0 {
+                let d = bcache.client.connect(a.port)?
+                rewrite(mut d)?
+                crash(a)
+                let b = start(dir,"BC_SYNC=always")?
+                defer bcache.client.stop(move b)
+                alike("rewritten over ${part} bytes",look(b.port,"")?,wanted,0)
+                crash(b)
+            } else { crash(a) }
+        }
+    }
+}
+
+const KEYS: u64 = 12000
+
+test "a crash at a random moment of a long rewrite loses nothing, in thirty rounds" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let r = std.rand.seeded(seed)
+        let body = std.text.repeat("v",400)
+        let count = 0u64
+        let during = 0u64
+        for round in 0u64..30 {
+            let s = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            if round == 0 {
+                for block in 0..KEYS/100 {
+                    let line = "MSET"
+                    for i in 0u64..100 { std.text.push(mut line," k${block*100+i} ${block*100+i}-${body}") }
+                    bcache.client.expect(mut c,[(line,"+OK\r\n")])?
+                }
+            }
+            bcache.client.expect(mut c,[("DBSIZE",if count == 0 { ":${KEYS}\r\n" } else { ":${KEYS+3}\r\n" })])?
+            if count > 0 { bcache.client.expect(mut c,[("GET n",bcache.client.bulk("${count}")),("LLEN l",":${count}\r\n"),("HGET h f",bcache.client.bulk("${count}"))])? }
+            for _ in 0..40 { let i = r.below(KEYS); bcache.client.expect(mut c,[("GET k${i}",bcache.client.bulk("${i}-${body}"))])? }
+            bcache.client.expect(mut c,[("BGREWRITEAOF","+Background")])?
+            // Writes go on during the rewrite, to old keys and new ones, some removed and put back.
+            for _ in 0..r.below([5u64,30][round%2]) {
+                let i = r.below(KEYS)
+                bcache.client.expect(mut c,[("INCR n",":"),("RPUSH l x",":"),("HINCRBY h f 1",":"),("DEL k${i}",":1\r\n"),("SET k${i} ${i}-${body}","+OK\r\n")])?
+                count += 1
+            }
+            if field_of(mut c,"aof_rewrite_in_progress")? == "1" { during += 1 }
+            crash(s)
+        }
+        let _ = bcache.client.run(": > ${dir}/log; : > ${dir}/log.new")
+        assert during > 3
+    }
+}
+
+test "a stream and its groups keep every change made while they are being copied" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let r = std.rand.seeded(seed)
+        let during = 0u64
+        let body = std.text.repeat("v",300)
+        // At least eight rounds, and more when a busy machine leaves few changes during the copies.
+        for round in 0u64..24 {
+            if round >= 8 && during > 20 { break }
+            let _ = bcache.client.run(": > ${dir}/log")
+            let s = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            // Two streams of about 2 MB with 6,000 entries pending each: many portions, of entries and then of groups.
+            for k in ["x1","x2"] {
+                for block in 0u64..60 {
+                    let part: std.Vec<str> = std.Vec.new()
+                    for i in 0u64..100 { part.push("XADD ${k} ${1+block*100+i}-1 f ${i}-${body}") }
+                    bcache.client.send(c,bcache.client.frames(part))?
+                    for _ in 0u64..100 { let _ = bcache.client.read(mut c)? }
+                }
+                bcache.client.expect(mut c,[("XGROUP CREATE ${k} g 0","+OK"),("XGROUP CREATE ${k} h 0","+OK")])?
+                // Neighbours differ in their counts, so that each takes a command in the log.
+                let _ = bcache.client.ask(mut c,"XREADGROUP GROUP g a STREAMS ${k} >")?
+                for block in 0u64..60 {
+                    let part: std.Vec<str> = std.Vec.new()
+                    for i in 0u64..100 { part.push("XCLAIM ${k} g b 0 ${1+block*100+i}-1 RETRYCOUNT ${i%2+3} JUSTID") }
+                    bcache.client.send(c,bcache.client.frames(part))?
+                    for _ in 0u64..100 { let _ = bcache.client.read(mut c)? }
+                }
+            }
+            bcache.client.expect(mut c,[("BGREWRITEAOF","+Background")])?
+            for step in 0u64..60 {
+                let k = "x${1+r.below(2)}"
+                let id = "${1+r.below(6000)}-1"
+                let w = match r.below(12) {
+                    0 => "XACK ${k} g ${id}"
+                    1 => "XDEL ${k} ${id}"
+                    2 => "XCLAIM ${k} g c 0 ${id} FORCE JUSTID"
+                    3 => "XREADGROUP GROUP h a COUNT 5 STREAMS ${k} >"
+                    4 => "XREADGROUP GROUP h b COUNT 5 STREAMS x1 x2 > >"
+                    5 => "XREADGROUP GROUP g a COUNT 5 STREAMS ${k} ${id}"
+                    6 => "XADD ${k} * f new"
+                    7 => "XGROUP CREATECONSUMER ${k} g u${step}"
+                    8 => "XGROUP SETID ${k} h ${id}"
+                    9 => "XTRIM ${k} MAXLEN ~ ${5900-step*10}"
+                    10 => "XDELEX ${k} DELREF IDS 1 ${id}"
+                    _ => "XAUTOCLAIM ${k} g d 0 ${id} COUNT 5 JUSTID"
+                }
+                let said = bcache.client.ask(mut c,w)?
+                if std.text.starts_with(said,"-") { assert "${w} -> ${bcache.client.short(said)}" == "no error" }
+                if field_of(mut c,"aof_rewrite_in_progress")? == "1" { during += 1 }
+            }
+            until_first_rewrite(mut c)?
+            let before = dump(mut c,"")?
+            crash(s)
+            let again = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+            defer bcache.client.stop(move again)
+            alike("seed ${seed}, round ${round}",look(again.port,"")?,before,0)
+            crash(again)
+        }
+        let _ = bcache.client.run(": > ${dir}/log")
+        assert during > 20
+    }
+}
+
+test "fields that lapse while their hash is being copied stay away, and the others keep their dates" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let during = 0u64
+        for round in 0u64..6 {
+            let s = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            let _ = bcache.client.ask(mut c,"FLUSHALL")?
+            let lapse: std.Vec<str> = std.Vec.new()
+            for block in 0u64..60 {
+                let line = "HSET k"
+                let short = ""
+                let long = ""
+                for i in 0u64..500 { let f = "f${block*500+i}"; line.push(" ${f} v"); if i%3 == 0 { short.push(" ${f}") } else if i%3 == 1 { long.push(" ${f}") } }
+                let _ = bcache.client.ask(mut c,line)?
+                lapse.push("HPEXPIRE k ${2+round*2+block/2} FIELDS 167${short}")
+                let _ = bcache.client.ask(mut c,"HPEXPIREAT k ${4000000000000+block} FIELDS 167${long}")?
+            }
+            // Sent together, so that the fields lapse while the copy is being made.
+            lapse.push("BGREWRITEAOF")
+            bcache.client.send(c,bcache.client.frames(lapse))?
+            for _ in 0..lapse.len() { let _ = bcache.client.read(mut c)? }
+            for _ in 0..2000 {
+                if field_of(mut c,"aof_rewrites")? == "1" { break }
+                let left = bcache.client.ask(mut c,"HLEN k")?
+                if left != ":30000\r\n" && left != ":19980\r\n" { during+=1 }
+            }
+            assert field_of(mut c,"aof_rewrites")? == "1"
+            crash(s)
+            std.sys.Clock.sleep(std.time.millis(60))
+            let again = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+            defer bcache.client.stop(move again)
+            let d = bcache.client.connect(again.port)?
+            bcache.client.expect(mut d,[("HLEN k",":19980\r\n"),("HGET k f0","$$-1\r\n"),("HPEXPIRETIME k FIELDS 5 f0 f1 f2 f29998 f29999","*5\r\n:-2\r\n:4000000000000\r\n:-1\r\n:-2\r\n:4000000000059\r\n")])?
+            crash(again)
+        }
+        let _ = bcache.client.run(": > ${dir}/log")
+        assert during > 5
+    }
+}
+
+test "a field that lapsed and was counted up again starts from nothing after a restart, during a rewrite too" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        for rewriting in [false,true] {
+            let s = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            let _ = bcache.client.ask(mut c,"FLUSHALL")?
+            if rewriting {
+                let body = std.text.repeat("v",4000)
+                for block in 0..KEYS/50 {
+                    let line = "MSET"
+                    for i in 0u64..50 { std.text.push(mut line," k${block*50+i} ${body}") }
+                    bcache.client.expect(mut c,[(line,"+OK\r\n")])?
+                }
+            }
+            // The newest key is copied first, so its field has been copied when it lapses.
+            bcache.client.expect(mut c,[("HSET h a 5 b 1",":2\r\n"),("HPEXPIRE h 4 FIELDS 1 a","*1\r\n:1\r\n")])?
+            if rewriting { bcache.client.expect(mut c,[("BGREWRITEAOF","+Background")])? }
+            std.sys.Clock.sleep(std.time.millis(6))
+            bcache.client.expect(mut c,[("HINCRBY h a 1",":1\r\n"),("HSETNX h b 2",":0\r\n")])?
+            if rewriting {
+                assert field_of(mut c,"aof_rewrite_in_progress")? == "1"
+                until_first_rewrite(mut c)?
+            }
+            crash(s)
+            let again = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+            defer bcache.client.stop(move again)
+            let d = bcache.client.connect(again.port)?
+            bcache.client.expect(mut d,[("HMGET h a b","*2\r\n$$1\r\n1\r\n$$1\r\n1\r\n"),("HTTL h FIELDS 1 a","*1\r\n:-1\r\n")])?
+            crash(again)
+        }
+        let _ = bcache.client.run(": > ${dir}/log")
+    }
+}
+
+test "a command on several keys during a rewrite keeps all of them, when any of them has just lapsed" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let s = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        // The walk of a rewrite goes from the newest key down, so it comes to these last. The keys that
+        // start with x lapse before it begins.
+        let first = ["SET y1 old","SET y11 old","RPUSH y3 a b","SADD y4 a b","SADD y5 b c","SET y6 v","RPUSH y7 a b","SADD y8 a b","SET y9 v","SADD y10 z",
+            "SET x1 v","SET x2 v","SET x3 v","SET x4 v","SET x5 v","SET x6 v","SET x7 v","SET x8 v","SET x9 v","SET x10 v","SET x11 v","SET x12 v","SET x13 v","SET x14 v","SET x15 v","SET x22 v","SET x23 v","SET x24 v","ARSET y15 0 a b c"]
+        for w in first { let _ = bcache.client.ask(mut c,w)? }
+        let body = std.text.repeat("v",1000)
+        for block in 0..KEYS/50 {
+            let line = "MSET"
+            for i in 0u64..50 { std.text.push(mut line," k${block*50+i} ${body}") }
+            bcache.client.expect(mut c,[(line,"+OK\r\n")])?
+        }
+        crash(s)
+        let writes = ["MSETNX x1 new n1 new","MSETNX n2 new x2 new","MSETNX x3 new y11 new","MSET x4 new n5 new","MSET n6 new x5 new","DEL x6 y1","UNLINK y9 x7",
+            "RENAME y6 x8","RENAMENX y3 x9","LMOVE y7 x10 LEFT RIGHT","RPOPLPUSH y3 x11","SMOVE y8 x12 a","SUNIONSTORE x13 y4 y5","SINTERSTORE x14 y4 y5","SDIFFSTORE y10 x15 y4","ZUNIONSTORE x16 2 y4 y5","ZDIFFSTORE y12 2 y4 x17","ZINTERSTORE y4 2 y4 y5","COPY y4 x18","COPY y5 y13 REPLACE","BITOP OR x21 y11 y9","SORT y7 ALPHA STORE x22","PFMERGE x23 none","COPY y15 x24","ARINSERT y15 new"]
+        // Each starts from the same log, so that the walk has not reached its keys.
+        let _ = bcache.client.run("cp ${dir}/log ${dir}/first")
+        // On a busy machine the rewrite can be over before the write came: then the round starts again.
+        let i: u64=0
+        let tries: u64=0
+        while i < writes.len() {
+            tries=tries+1
+            assert tries < 10*writes.len()
+            let _ = bcache.client.run("cp ${dir}/first ${dir}/log")
+            let s = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+            defer bcache.client.stop(move s)
+            let c = bcache.client.connect(s.port)?
+            bcache.client.expect(mut c,[("PEXPIRE x${i+1} 10","")])?
+            std.sys.Clock.sleep(std.time.millis(15))
+            bcache.client.expect(mut c,[("BGREWRITEAOF","+Background")])?
+            let r = bcache.client.ask(mut c,writes[i])?
+            assert !std.text.starts_with(r,"-")
+            if field_of(mut c,"aof_rewrite_in_progress")? != "1" { crash(s); continue }
+            until_first_rewrite(mut c)?
+            let before = dump(mut c,"k")?
+            crash(s)
+            let again = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
+            defer bcache.client.stop(move again)
+            alike(writes[i],look(again.port,"k")?,before,0)
+            crash(again)
+            i=i+1
+        }
+        let _ = bcache.client.run(": > ${dir}/log; : > ${dir}/first")
+    }
+}
+
+test "the log is rewritten by itself when it has doubled past the size set" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let s = start(dir,"BC_SYNC=no BC_REWRITE=20000")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("SET k 0","+OK\r\n")])?
+        let most = 0u64
+        for i in 1u64..2000 {
+            bcache.client.expect(mut c,[("SET k ${i}","+OK\r\n")])?
+            if i%50 == 0 { let n = size_of("${dir}/log"); if n > most { most = n } }
+        }
+        assert most > 10000
+        assert most < 30000
+        assert (std.text.parse_u64(field_of(mut c,"aof_rewrites")?) ?? 0) >= 4
+        assert field_of(mut c,"aof_enabled")? == "1"
+        assert field_of(mut c,"aof_last_bgrewrite_status")? == "ok"
+    }
+}
+
+test "the commands about saving answer as Redis does" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            bcache.compat.compare(mut p,"saving",["BGREWRITEAOF x","LASTSAVE x"])?
+            for name in ["bgrewriteaof","lastsave"] {
+                let a = bcache.client.ask(mut p.ours,"COMMAND INFO ${name}")?
+                let b = bcache.client.ask(mut p.theirs,"COMMAND INFO ${name}")?
+                let end = std.text.find(a,":0\r\n") ?? 0
+                assert end > 20
+                assert a[0..end] == b[0..end]
+            }
+            // Both started a moment ago.
+            let a = bcache.more.number(bcache.client.ask(mut p.ours,"LASTSAVE")?)
+            let b = bcache.more.number(bcache.client.ask(mut p.theirs,"LASTSAVE")?)
+            assert a <= b+10 && b <= a+10
+        })?
+        let dir = folder()
+        let s = start(dir,"")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("MULTI","+OK\r\n"),("BGREWRITEAOF","+QUEUED\r\n"),("EXEC","*1\r\n+Background append only file rewriting scheduled\r\n")])?
+    }
+}
+
+// ---- Dates, lapsed keys and eviction ----
+
+test "keys keep their dates across a restart, and lapse while the server is down" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let s = start(dir,"BC_SYNC=always")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[
+            ("SET soon v PX 1500","+OK\r\n"),("SET later v PX 60000","+OK\r\n"),("HSET hash f v",":1\r\n"),("PEXPIRE hash 1500",":1\r\n"),("SET far v","+OK\r\n"),("PEXPIREAT far 9000000000000000",":1\r\n"),
+            ("SET over v PX 1500","+OK\r\n"),("SET over w","+OK\r\n"),("SET now v PX 30","+OK\r\n"),("SET live v","+OK\r\n"),
+        ])?
+        let date = bcache.client.ask(mut c,"PEXPIRETIME later")?
+        std.sys.Clock.sleep(std.time.millis(200))
+        bcache.client.expect(mut c,[("EXISTS now",":0\r\n")])?
+        assert std.text.contains(bcache.client.run("tr '\\r\\n' '  ' < ${dir}/log | grep -c 'DEL  .3  now'"),"1")
+        crash(s)
+        std.sys.Clock.sleep(std.time.millis(1700))
+        let again = start(dir,"BC_SYNC=always")?
+        defer bcache.client.stop(move again)
+        let d = bcache.client.connect(again.port)?
+        bcache.client.expect(mut d,[
+            ("GET soon","$$-1\r\n"),("EXISTS hash now",":0\r\n"),("PEXPIRETIME later",date),("GET over","$$1\r\nw\r\n"),("TTL over",":-1\r\n"),("PEXPIRETIME far",":9000000000000000\r\n"),
+            ("DBSIZE",":4\r\n"),
+        ])?
+    }
+}
+
+test "what was evicted stays away after a restart" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let s = start(dir,"BC_MEMORY=1mb BC_EVICTION=allkeys-lru BC_SYNC=no")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        let body = std.text.repeat("v",500)
+        for i in 0u64..6000 { bcache.client.expect(mut c,[("SET k${i} ${body}","+OK\r\n")])? }
+        // Reading evicts too, so read until nothing more goes.
+        let before = dump(mut c,"")?
+        for _ in 0..20 {
+            let next = dump(mut c,"")?
+            let still = next.rows.len() == before.rows.len()
+            before = next
+            if still { break }
+        }
+        assert before.rows.len() < 3000
+        crash(s)
+        let again = start(dir,"")?
+        defer bcache.client.stop(move again)
+        alike("after eviction",look(again.port,"")?,before,0)
+        crash(again)
+        let _ = bcache.client.run(": > ${dir}/log")
+    }
+}
+
+// ---- Trouble ----
+
+test "a full disk refuses writes, keeps reads, and recovers" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        // A limit on file sizes stands in for the disk: 32 blocks of 512 bytes, or 1024 in some shells.
+        let line = "BC_SAVE=${dir}/log BC_SYNC=everysec sh -c \"trap '' XFSZ; ulimit -f 32; exec \\\"$${BCACHE:-./bcache}\\\"\" 2>>${dir}/err"
+        let s = bcache.client.launch(line)?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        let body = std.text.repeat("v",1000)
+        let refused = ""
+        let kept = 0u64
+        let reader = bcache.client.connect(s.port)?
+        defer bcache.client.close(reader)
+        bcache.client.expect(mut reader,[("GET k0","$$-1\r\n")])?
+        // The write that finds the disk full was run but may not last, so it gets no answer at all.
+        for i in 0u64..100 {
+            let r = try { bcache.client.ask(mut c,"SET k${i%5} ${i}-${body}")? } catch { _ => "" }
+            if r != "+OK\r\n" { refused = "(${r})"; break }
+            kept = i
+        }
+        assert refused == "()"
+        let wanted = "MISCONF Errors writing to the AOF file: File too large\r\n"
+        c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("SET k${(kept+1)%5} again","-${wanted}")])?
+        bcache.client.expect(mut reader,[("GET k${kept%5}",bcache.client.bulk("${kept}-${body}"))])?
+        let last = dump(mut c,"")?
+        bcache.client.expect(mut c,[
+            ("GET k${kept%5}",bcache.client.bulk("${kept}-${body}")),("DEL k0","-${wanted}"),("PING","-${wanted}"),("HSET h a 1","-${wanted}"),
+            ("MULTI","+OK\r\n"),("SET k0 x","-${wanted}"),("EXEC","-EXECABORT"),("EXISTS k0 k1",":2\r\n"),
+        ])?
+        assert field_of(mut c,"aof_last_write_status")? == "err"
+        // A rewrite makes room.
+        bcache.client.expect(mut c,[("BGREWRITEAOF","+Background append only file rewriting started\r\n")])?
+        let back = false
+        for _ in 0..100 { if bcache.client.ask(mut c,"PING")? == "+PONG\r\n" { back = true; break }; std.sys.Clock.sleep(std.time.millis(50)) }
+        assert back
+        alike("while full",dump(mut c,"")?,last,0)
+        bcache.client.expect(mut c,[("SET after full","+OK\r\n")])?
+        assert field_of(mut c,"aof_last_write_status")? == "ok"
+        let all = dump(mut c,"")?
+        crash(s)
+        let again = start(dir,"")?
+        defer bcache.client.stop(move again)
+        alike("after the disk was full",look(again.port,"")?,all,0)
+        crash(again)
+    }
+}
+
+test "every write that was answered survives a crash while the disk is full" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let body = std.text.repeat("v",1000)
+        for how in ["everysec","no"] {
+            for whole in [false,true] {
+                let dir = folder()
+                let s = bcache.client.launch("BC_SAVE=${dir}/log BC_SYNC=${how} sh -c \"trap '' XFSZ; ulimit -f 16; exec \\\"$${BCACHE:-./bcache}\\\"\" 2>>${dir}/err")?
+                defer bcache.client.stop(move s)
+                bcache.client.ready(s.port)?
+                let c = bcache.client.connect(s.port)?
+                let answered = 0u64
+                for i in 0u64..100 {
+                    if whole { bcache.client.expect(mut c,[("MULTI","+OK\r\n"),("SET k${i} ${body}","+QUEUED\r\n")])? }
+                    let r = try { bcache.client.ask(mut c,if whole { "EXEC" } else { "SET k${i} ${body}" })? } catch { _ => "" }
+                    if r == "" || std.text.starts_with(r,"-") { break }
+                    answered += 1
+                }
+                assert answered > 5 && answered < 100
+                crash(s)
+                let again = start(dir,"")?
+                defer bcache.client.stop(move again)
+                let d = bcache.client.connect(again.port)?
+                for i in 0u64..answered { bcache.client.expect(mut d,[("STRLEN k${i}",":1000\r\n")])? }
+                crash(again)
+            }
+        }
+    }
+}
+
+test "with BC_SYNC=always a write that cannot be saved gets no answer, and the server stops" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let s = bcache.client.launch("BC_SAVE=${dir}/log BC_SYNC=always sh -c \"trap '' XFSZ; ulimit -f 16; exec \\\"$${BCACHE:-./bcache}\\\"\" 2>>${dir}/err")?
+        defer bcache.client.stop(move s)
+        bcache.client.ready(s.port)?
+        let c = bcache.client.connect(s.port)?
+        let body = std.text.repeat("v",1000)
+        let kept = 0u64
+        let ended = false
+        for i in 0u64..100 {
+            let r = try { bcache.client.ask(mut c,"SET k${i} ${body}")? } catch { _ => "" }
+            if r == "" { ended = true; break }
+            assert r == "+OK\r\n"
+            kept += 1
+        }
+        assert ended
+        assert kept > 5
+        crash(s)
+        assert std.text.contains(bcache.client.run("cat ${dir}/err"),"stopping, because BC_SYNC is always and a write was not saved")
+        let again = start(dir,"")?
+        defer bcache.client.stop(move again)
+        let d = bcache.client.connect(again.port)?
+        bcache.client.expect(mut d,[("DBSIZE",":${kept}\r\n")])?
+        crash(again)
+    }
+}
+
+test "a second server cannot take the log, by any name, and settings are checked" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let s = start(dir,"BC_SYNC=always")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("SET a 1","+OK\r\n")])?
+        assert refusal("BC_SAVE=${dir}/log") == "BC_SAVE: another server is using ${dir}/log\nexit 1\n"
+        let _ = bcache.client.run("ln -s ${dir}/log ${dir}/link")
+        assert refusal("BC_SAVE=${dir}/link") == "BC_SAVE: another server is using ${dir}/link\nexit 1\n"
+        rewrite(mut c)?
+        assert refusal("BC_SAVE=${dir}/log") == "BC_SAVE: another server is using ${dir}/log\nexit 1\n"
+        bcache.client.expect(mut c,[("SET a 2","+OK\r\n")])?
+        crash(s)
+        let again = start(dir,"")?
+        defer bcache.client.stop(move again)
+        let d = bcache.client.connect(again.port)?
+        bcache.client.expect(mut d,[("GET a","$$1\r\n2\r\n")])?
+        crash(again)
+        assert refusal("BC_SAVE=${dir}/none/log") == "BC_SAVE: cannot open ${dir}/none/log: No such file or directory\nexit 1\n"
+        assert refusal("BC_SAVE=${dir}/log BC_SYNC=often") == "BC_SYNC must be always, everysec or no\nexit 1\n"
+        assert refusal("BC_SAVE=${dir}/log BC_REWRITE=lots") == "BC_REWRITE must be a size such as 64mb, or 0 to rewrite only when asked\nexit 1\n"
+    }
+}
+
+test "the log is private, and a rewrite keeps the permissions it was given" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let mode = "ls -l ${dir}/log | cut -c1-10"
+        let s = start(dir,"")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("SET a 1","+OK\r\n")])?
+        assert bcache.client.run(mode) == "-rw-------\n"
+        assert bcache.client.run("ls -l ${dir}/log.lock | cut -c1-10") == "-rw-------\n"
+        rewrite(mut c)?
+        assert bcache.client.run(mode) == "-rw-------\n"
+        let _ = bcache.client.run("chmod 640 ${dir}/log")
+        rewrite(mut c)?
+        assert bcache.client.run(mode) == "-rw-r-----\n"
+        crash(s)
+        let again = start(dir,"")?
+        defer bcache.client.stop(move again)
+        assert bcache.client.run(mode) == "-rw-r-----\n"
+        crash(again)
+    }
+}
+
+test "a log behind a symbolic link stays there when it is rewritten, and has one user" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        // The link comes first, so the server makes the file it names.
+        let _ = bcache.client.run("mkdir ${dir}/far; ln -s far/data ${dir}/log")
+        let s = start(dir,"BC_SYNC=always")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("SET a 1","+OK\r\n"),("SET a 2","+OK\r\n")])?
+        assert refusal("BC_SAVE=${dir}/far/data") == "BC_SAVE: another server is using ${dir}/far/data\nexit 1\n"
+        rewrite(mut c)?
+        bcache.client.expect(mut c,[("SET b 3","+OK\r\n")])?
+        assert bcache.client.run("readlink ${dir}/log") == "far/data\n"
+        assert refusal("BC_SAVE=${dir}/far/data") == "BC_SAVE: another server is using ${dir}/far/data\nexit 1\n"
+        crash(s)
+        let again = bcache.client.launch("BC_SAVE=${dir}/far/data ${bcache.client.BCACHE} 2>>${dir}/err")?
+        defer bcache.client.stop(move again)
+        bcache.client.ready(again.port)?
+        let d = bcache.client.connect(again.port)?
+        bcache.client.expect(mut d,[("GET a","$$1\r\n2\r\n"),("GET b","$$1\r\n3\r\n")])?
+        crash(again)
+    }
+}
+
+test "a rewrite does not write through a link left at its file's name" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let _ = bcache.client.run("echo precious > ${dir}/other; ln -s other ${dir}/log.new")
+        let s = start(dir,"")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("SET a 1","+OK\r\n")])?
+        rewrite(mut c)?
+        assert bcache.client.run("cat ${dir}/other") == "precious\n"
+        assert bcache.client.run("test -L ${dir}/log; echo $$?") == "1\n"
+        // Nor does it fail over what an earlier one left.
+        let _ = bcache.client.run("echo half > ${dir}/log.new; chmod 400 ${dir}/log.new")
+        rewrite(mut c)?
+        crash(s)
+        let again = start(dir,"")?
+        defer bcache.client.stop(move again)
+        let d = bcache.client.connect(again.port)?
+        bcache.client.expect(mut d,[("GET a","$$1\r\n1\r\n")])?
+        crash(again)
+    }
+}
+
+test "a server with a password loads its own log, and still asks clients for the password" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = folder()
+        let s = start_log(dir,"BC_SYNC=always BC_PASSWORD=open","open")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        assert bcache.client.ask(mut c,"AUTH open")? == "+OK\r\n"
+        assert bcache.client.ask(mut c,"SET k kept")? == "+OK\r\n"
+        crash(s)
+        let t = start_log(dir,"BC_SYNC=always BC_PASSWORD=open","open")?
+        defer bcache.client.stop(move t)
+        let e = bcache.client.connect(t.port)?
+        assert std.text.starts_with(bcache.client.ask(mut e,"GET k")?,"-NOAUTH")
+        assert bcache.client.ask(mut e,"AUTH open")? == "+OK\r\n"
+        assert bcache.client.ask(mut e,"GET k")? == "$$4\r\nkept\r\n"
+    }
+}

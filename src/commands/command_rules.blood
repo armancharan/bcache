@@ -1,0 +1,48 @@
+namespace bcache;
+
+// Whether this command changes something. Its container does not tell, nor does that of HIMPORT.
+priv fn alters(x: Spec, name: str, d: [u8], a: std.Vec<u64>) -> bool {
+    x.writes && match name { "himport" => eq(arg(d,a,1),"set"), "bless" => eq(arg(d,a,1),"set") || eq(arg(d,a,1),"clear"), _ => true }
+}
+
+// Whether a command may run while the database is loading.
+priv fn runs_early(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64) -> bool {
+    match name {
+        "acl" | "client" | "config" | "latency" | "slowlog" | "pubsub" => true
+        "cluster" => n > 1 && cluster_while_loading(arg(d, a, 1))
+        "backup" | "function" | "himport" | "hotkeys" | "memory" | "module" | "object" | "script" | "xinfo" | "xgroup" => n > 1 && eq(arg(d, a, 1), "help")
+        _ => x.loading
+    }
+}
+
+/// Which commands a follower may run when its data is stale.
+priv fn runs_stale(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64) -> bool {
+    match name {
+        "acl" | "client" | "cluster" | "command" | "config" | "latency" | "slowlog" | "pubsub" => true
+        "backup" => n > 1 && (eq(arg(d, a, 1), "help") || eq(arg(d, a, 1), "status") || eq(arg(d, a, 1), "list"))
+        "function" | "himport" | "hotkeys" | "memory" | "module" | "object" | "xinfo" | "xgroup" => n > 1 && eq(arg(d, a, 1), "help")
+        "script" => n > 1 && (eq(arg(d, a, 1), "help") || eq(arg(d, a, 1), "load"))
+        _ => std.text.contains(command_flags(x), "stale")
+    }
+}
+
+// What runs although a script is set aside.
+priv fn passes_busy(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64) -> bool {
+    match name { "script" => n > 1 && eq(arg(d,a,1),"kill"), "function" => n > 1 && (eq(arg(d,a,1),"kill") || eq(arg(d,a,1),"stats")), _ => std.text.contains(command_flags(x),"allow_busy") }
+}
+
+/// Whether a command is refused once memory is full: the ones that can only add.
+priv fn refused(x: Spec, d: [u8], a: Vec<u64>) -> bool {
+    if x.grows { return true }
+    match command_name(x) {
+        "bless" => eq(arg(d, a, 1), "set"),
+        "himport" => eq(arg(d, a, 1), "set") || eq(arg(d, a, 1), "prepare"),
+        "xgroup" => eq(arg(d, a, 1), "create") || eq(arg(d, a, 1), "createconsumer"),
+        _ => false,
+    }
+}
+
+// Whether a command reads data, or tells followers something: a client that monitors cannot send it.
+priv fn of_data(x: Spec) -> bool { let f=command_flags(x); std.text.contains(f,"readonly") || std.text.contains(f,"may_replicate") || command_name(x) == "publish" || command_name(x) == "spublish" }
+
+priv fn changes_libraries(name: str, d: [u8], a: std.Vec<u64>, n: u64) -> bool { name == "function" && n > 1 && (eq(arg(d,a,1),"load") || eq(arg(d,a,1),"delete") || eq(arg(d,a,1),"flush") || eq(arg(d,a,1),"restore")) }

@@ -1,0 +1,405 @@
+namespace bcache;
+
+// Texts and compressed bitmaps as rows of bits: SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP. Bit 0 is the highest of the first byte.
+
+priv const NOT_OFFSET: str = "-ERR bit offset is not an integer or out of range\r\n"
+
+/// What a key holds, for the commands that read and write bits.
+@derive(Copy)
+priv enum Bits {
+    Missing,
+    /// The row of a text.
+    Text(u64),
+    Packed(At<Bitmaps>),
+}
+
+/// The bits at a row. None, with the reply written, for a key that holds something else.
+priv fn bits_in(s: Keyspace, i: u64, mut out: std.bytes.Bytes) -> Option<Bits> {
+    if unbits(s, i, mut out) { return .None }
+    if i == NONE { return .Some(.Missing) }
+    if is_bitmap(s, i) { return .Some(.Packed(slot<Bitmaps>(s, i))) }
+    .Some(.Text(i))
+}
+
+priv fn bit_offset(d: [u8], most: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let v: i64 = int(d) ?? -1
+    if v < 0 || v.to_u64()/8 >= most { out.push_str(NOT_OFFSET); return .None }
+    .Some(v.to_u64())
+}
+priv fn setbit(d: [u8], a: std.Vec<u64>, mut z: State, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(at) = bit_offset(arg(d, a, 2), longest_bits(z.k), mut out) else { return }
+    let on: i64 = int(arg(d, a, 3)) ?? -1
+    if on != 0 && on != 1 { out.push_str("-ERR bit is not an integer or out of range\r\n"); return }
+    let k = key(d, a, 1)
+    let i = live(mut z.k, k, now)
+    let .Some(bits) = bits_in(z.k, i, mut out) else { return }
+    match bits {
+        .Packed(h) => set_packed_bit(k, h, at, on == 1, mut z.k, mut out),
+        .Missing | .Text(_) => {
+            if packs_bits(z) {
+                if bits_name_too_long(k, mut out) { return }
+                begin_packed(mut z, k, i, now)
+                let row = seek(z.k.cache, k)
+                set_packed_bit(k, slot<Bitmaps>(z.k, row), at, on == 1, mut z.k, mut out)
+                return
+            }
+            if at / 8 >= MAX_VALUE { out.push_str(NOT_OFFSET); return }
+            set_text_bit(k, i, at, on, mut z.k, mut out, now)
+        }
+    }
+}
+
+priv fn set_packed_bit(k: [u8], h: At<Bitmaps>, at: u64, on: bool, mut s: Keyspace, mut out: std.bytes.Bytes) {
+    let had = packed_bit(s, h, at)
+    let before = s.bitmaps[h.at].bytes
+    if put_bit(mut s.bitmaps[h.at], at, on) {
+        bitmap_changed(mut s, h, before)
+        tell(mut s, TELL_BITS, "setbit", k)
+    }
+    count(mut out, if had { 1 } else { 0 })
+}
+
+priv fn packed_bit(s: Keyspace, h: At<Bitmaps>, at: u64) -> bool {
+    at / 8 < s.bitmaps[h.at].len && bit_in(s.bitmaps[h.at], at)
+}
+// The log and followers must hear first that the key became a compressed bitmap.
+priv fn begin_packed(mut s: State, k: [u8], i: u64, now: u64) {
+    if s.fx.on { array(mut s.fx.extra,2); word(mut s.fx.extra,"BITCONVERT"); bulk(mut s.fx.extra,k) }
+    pack_key(mut s.k,k,i,now)
+}
+priv fn set_text_bit(k: [u8], i: u64, at: u64, on: i64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let place=at/8
+    let bit=(128u64>>(at%8)).to_u8()
+    let len: u64 = if i == NONE { 0 } else { value_of(s.cache,i).len() }
+    let was: u8 = if place < len { value_of(s.cache,i)[place] } else { 0 }
+    let next=if on == 1 { was|bit } else { was&(255-bit) }
+    if i == NONE {
+        let data=std.bytes.Bytes.zeroed(place)
+        data.push_byte(next)
+        store_text(mut s,k,data,0,now,.Raw)
+    } else { set_form(mut s.cache,i,.Raw) }
+    if i != NONE && (place >= len || next != was) {
+        let before=entry_bytes(s.cache,i)
+        patch(mut s.cache,i,place,[next])
+        edited(mut s,i,before)
+    }
+    count(mut out,if was&bit == 0 { 0 } else { 1 })
+}
+priv fn getbit(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(at) = bit_offset(arg(d, a, 2), longest(s), mut out) else { return }
+    let i = live(mut s, key(d, a, 1), now)
+    let .Some(bits) = bits_in(s, i, mut out) else { return }
+    let set = match bits {
+        .Missing => false,
+        .Packed(h) => packed_bit(s, h, at),
+        .Text(row) => text_bit(value_of(s.cache, row), at),
+    }
+    count(mut out, if set { 1 } else { 0 })
+}
+
+priv fn text_bit(v: [u8], at: u64) -> bool { at / 8 < v.len() && v[at / 8] & (128u64 >> (at % 8)).to_u8() != 0 }
+
+// How far a bit may be written: a compressed bitmap from a leader or a log may be longer than any text.
+priv fn longest_bits(s: Keyspace) -> u64 { if s.applying { B_LONGEST } else { s.bulk } }
+
+/// BYTE or BIT, as a number of bits.
+priv fn bit_unit(d: [u8]) -> Option<u64> {
+    if eq(d, "bit") { return .Some(1) }
+    if eq(d, "byte") { return .Some(8) }
+    .None
+}
+
+/// The bits from start to end, which count units of 8 or 1 bits. Both ends are 0 when there are none.
+priv fn bit_range(start: i64, end: i64, unit: u64, len: u64) -> (u64, u64) {
+    let (from, to) = clamped_range(start, end, len * (8 / unit)) ?? (0, 0)
+    (from * unit, to * unit)
+}
+
+priv fn bitcount(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    if n == 3 || n > 5 { out.push_str(SYNTAX); return }
+    let start: i64 = 0
+    let end: i64 = -1
+    let unit: u64 = 8
+    if n > 3 {
+        let .Some(x) = int(arg(d, a, 2)) else { out.push_str(NOT_INT); return }
+        let .Some(y) = int(arg(d, a, 3)) else { out.push_str(NOT_INT); return }
+        start = x
+        end = y
+        if n == 5 {
+            let .Some(u) = bit_unit(arg(d, a, 4)) else { out.push_str(SYNTAX); return }
+            unit = u
+        }
+    }
+    let i = live(mut s, key(d, a, 1), now)
+    let .Some(bits) = bits_in(s, i, mut out) else { return }
+    if crossed_from_end(start, end) { count(mut out, 0); return }
+    let ones_there = match bits {
+        .Missing => 0,
+        .Packed(h) => {
+            let (from, to) = bit_range(start, end, unit, s.bitmaps[h.at].len)
+            ones_in(s.bitmaps[h.at], from, to)
+        }
+        .Text(row) => {
+            let v = value_of(s.cache, row)
+            let (from, to) = bit_range(start, end, unit, v.len())
+            ones(v, from, to)
+        }
+    }
+    count(mut out, ones_there)
+}
+
+priv fn bitpos(d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let .Some(bit) = int(arg(d, a, 2)) else { out.push_str(NOT_INT); return }
+    if bit != 0 && bit != 1 { out.push_str("-ERR The bit argument must be 1 or 0.\r\n"); return }
+    if n > 6 { out.push_str(SYNTAX); return }
+    let start: i64 = 0
+    let end: i64 = -1
+    let unit: u64 = 8
+    if n > 3 {
+        let .Some(x) = int(arg(d, a, 3)) else { out.push_str(NOT_INT); return }
+        start = x
+        if n == 6 {
+            let .Some(u) = bit_unit(arg(d, a, 5)) else { out.push_str(SYNTAX); return }
+            unit = u
+        }
+        if n > 4 {
+            let .Some(y) = int(arg(d, a, 4)) else { out.push_str(NOT_INT); return }
+            end = y
+        }
+    }
+    let i = live(mut s, key(d, a, 1), now)
+    let .Some(bits) = bits_in(s, i, mut out) else { return }
+    let (from, to, at) = match bits {
+        .Missing => {
+            integer(mut out, if bit == 1 { -1 } else { 0 })
+            return
+        }
+        .Packed(h) => {
+            let (from, to) = bit_range(start, end, unit, s.bitmaps[h.at].len)
+            (from, to, first_in(s.bitmaps[h.at], from, to, bit == 1))
+        }
+        .Text(row) => {
+            let v = value_of(s.cache, row)
+            let (from, to) = bit_range(start, end, unit, v.len())
+            (from, to, first_bit(v, from, to, bit == 1))
+        }
+    }
+    // Zeros go on without end after a text, unless the range has one.
+    if at < to { count(mut out, at) } else if bit == 0 && n < 5 && from < to { count(mut out, to) } else { integer(mut out, -1) }
+}
+
+// How many of these bits are set.
+priv fn ones(v: [u8], from: u64, to: u64) -> u64 {
+    if from >= to { return 0 }
+    let i=from/8
+    let end=(to+7)/8
+    let n: u64 = 0
+    // What the first and the last byte hold outside the range.
+    if from%8 != 0 { n=n+std.u8.popcount(v[i]&(255-(255u64>>(from%8)).to_u8())).to_u64() }
+    if to%8 != 0 { n=n+std.u8.popcount(v[end-1]&(255u64>>(to%8)).to_u8()).to_u64() }
+    let outside=n
+    n=0
+    let sums=std.simd.u32x4.splat(0)
+    let each=std.simd.u8x16.splat(1)
+    while i+16 <= end { sums=std.simd.u8x16.udot(sums,std.simd.u8x16.popcount(std.simd.u8x16.load_slice(v,i)),each); i += 16 }
+    for k in 0..4 { n += std.simd.u32x4.lane(sums,k).to_u64() }
+    while i < end { n=n+std.u8.popcount(v[i]).to_u64(); i += 1 }
+    n-outside
+}
+// The first of these bits that is set, or clear. `to` when none is.
+priv fn first_bit(v: [u8], from: u64, to: u64, set: bool) -> u64 {
+    if from >= to { return to }
+    let flip: u8 = if set { 0 } else { 255 }
+    let same: u64 = if set { 0 } else { NONE }
+    let i=from/8
+    let end=(to+7)/8
+    let b=(v[i]^flip)&(255u64>>(from%8)).to_u8()
+    if b == 0 {
+        i += 1
+        while i+8 <= end && std.bytes.load_u64_le(v,i) == same { i += 8 }
+        while i < end && v[i] == flip { i += 1 }
+        if i == end { return to }
+        b=v[i]^flip
+    }
+    let at=i*8+std.u8.leading_zeros(b).to_u64()
+    if at < to { at } else { to }
+}
+
+priv enum Mix { And, Or, Xor, AndNot }
+/// Combine equal positions, treating bytes past the source as zero.
+priv fn mix(mut into: std.Vec<u8>, v: [u8], how: Mix) {
+    let i: u64 = 0
+    match how {
+        Mix.And => {
+            while i+16 <= v.len() { std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(into,i)&std.simd.u8x16.load_slice(v,i),mut into,i); i += 16 }
+            while i < v.len() { into[i]=into[i]&v[i]; i += 1 }
+            let len=into.len()
+            std.Vec.resize_u8(mut into,i,0)
+            std.Vec.resize_u8(mut into,len,0)
+        }
+        Mix.Or => {
+            while i+16 <= v.len() { std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(into,i)|std.simd.u8x16.load_slice(v,i),mut into,i); i += 16 }
+            while i < v.len() { into[i]=into[i]|v[i]; i += 1 }
+        }
+        .AndNot => {
+            let ones = std.simd.u8x16.splat(255)
+            while i+16 <= v.len() {
+                let keep = std.simd.u8x16.load_slice(v, i) ^ ones
+                std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(into, i) & keep, mut into, i)
+                i += 16
+            }
+            while i < v.len() { into[i] = into[i] & (v[i] ^ 255); i += 1 }
+        }
+        Mix.Xor => {
+            while i+16 <= v.len() { std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(into,i)^std.simd.u8x16.load_slice(v,i),mut into,i); i += 16 }
+            while i < v.len() { into[i]=into[i]^v[i]; i += 1 }
+        }
+    }
+}
+priv fn invert(mut v: std.Vec<u8>) {
+    let i: u64 = 0
+    let all=std.simd.u8x16.splat(255)
+    while i+16 <= v.len() { std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(v,i)^all,mut v,i); i += 16 }
+    while i < v.len() { v[i]=v[i]^255; i += 1 }
+}
+// A source of BITOP, or nothing for a key that is not there.
+priv fn bits_of(s: Keyspace, k: [u8]) -> [u8] from { s } { let i=seek(s.cache,k); if i == NONE { "" } else { value_of(s.cache,i) } }
+/// The eight BITOP operations share one parser for string and compressed sources.
+@derive(Copy, Eq)
+priv enum BitOp { And, Or, Xor, One, Not, Diff, Diff1, AndOr }
+
+priv fn BitOp.from_word(word: [u8]) -> Option<BitOp> {
+    if eq(word, "and") { return .Some(.And) }
+    if eq(word, "or") { return .Some(.Or) }
+    if eq(word, "xor") { return .Some(.Xor) }
+    if eq(word, "one") { return .Some(.One) }
+    if eq(word, "not") { return .Some(.Not) }
+    if eq(word, "diff") { return .Some(.Diff) }
+    if eq(word, "diff1") { return .Some(.Diff1) }
+    if eq(word, "andor") { return .Some(.AndOr) }
+    .None
+}
+
+/// These operations compare the first source with the union of the rest.
+priv fn stands_apart(op: BitOp) -> bool {
+    op == .Diff || op == .Diff1 || op == .AndOr
+}
+
+/// For ONE, parity alone is insufficient. Remember every bit seen at least twice.
+priv fn fold_bits(op: BitOp, mut sum: std.Vec<u8>, v: [u8], mut twice: std.Vec<u8>, mut both: std.Vec<u8>) {
+    match op {
+        .And => mix(mut sum, v, .And),
+        .Xor => mix(mut sum, v, .Xor),
+        .Or | .AndOr | .Diff | .Diff1 => mix(mut sum, v, .Or),
+        .One => {
+            both.clear()
+            both.push_bytes(sum)
+            mix(mut both, v, .And)
+            mix(mut twice, both, .Or)
+            mix(mut sum, v, .Xor)
+        }
+        .Not => {}
+    }
+}
+
+/// Complete the operation after all other sources have been folded into sum.
+priv fn finish_bits(op: BitOp, mut sum: std.Vec<u8>, mut twice: std.Vec<u8>, first: [u8]) {
+    match op {
+        .Not => invert(mut sum),
+        .One => mix(mut sum, twice, .AndNot),
+        .AndOr => mix(mut sum, first, .And),
+        .Diff => {
+            invert(mut sum)
+            mix(mut sum, first, .And)
+        }
+        .Diff1 => mix(mut sum, first, .AndNot),
+        .And | .Or | .Xor => {}
+    }
+}
+
+/// A leader or a log may require compressed output even when all sources are text.
+priv fn bitop(d: [u8], a: std.Vec<u64>, n: u64, packed: bool, mut z: State, mut out: std.bytes.Bytes, now: u64) {
+    let word = arg(d, a, 1)
+    let .Some(op) = BitOp.from_word(word) else { out.push_str(SYNTAX); return }
+    if op == .Not && n != 4 {
+        out.push_str("-ERR BITOP NOT must be called with a single source key.\r\n")
+        return
+    }
+    if stands_apart(op) && n < 5 {
+        let name = std.text.ascii_upper_str(std.text.from_utf8_lossy(word))
+        out.push_str("-ERR BITOP ${name} must be called with at least two source keys.\r\n")
+        return
+    }
+    let most = 0u64
+    let any = false
+    for j in 3..n {
+        let i = live(mut z.k, key(d, a, j), now)
+        if unbits(z.k, i, mut out) { return }
+        if is_bitmap(z.k, i) { any = true }
+        let len = bits_len(z.k, i)
+        if len > most { most = len }
+    }
+    if most > 0 && (any || packed || packs_bits(z)) {
+        if bits_name_too_long(key(d, a, 2), mut out) { return }
+        if z.fx.on && !any && !packed { z.fx.extra.push_byte(1) }
+        bitop_packed(op, d, a, n, most, mut z.k, mut out, now)
+    } else {
+        bitop_text(op, d, a, n, most, mut z.k, mut out, now)
+    }
+}
+
+/// Preserve the destination row and reject oversized results before replacing its value.
+priv fn bitop_packed(op: BitOp, d: [u8], a: std.Vec<u64>, n: u64, most: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let to = key(d, a, 2)
+    let _ = quietly(mut s, to, now)
+    let rows = std.Vec.with_capacity<u64>(n-3)
+    for j in 3..n { rows.push(seek(s.cache, key(d, a, j))) }
+    if op == .Not && is_bitmap(s, rows[0]) && !s.applying {
+        let parts = (most-1)/B_TEXT+1
+        let present = s.bitmaps[seat_at(s, rows[0])].parts.len()
+        if parts-present > most_missing(s) {
+            out.push_str("-ERR BITOP NOT would materialize more than ${most_missing(s)} missing Roaring chunks\r\n")
+            return
+        }
+    }
+    let result = combined(s, op, rows, most)
+    // The serialized result has to fit into a single log argument.
+    if bitmap_bytes(result) > MAX_VALUE {
+        out.push_str("-ERR BITOP failed allocating the result, out of memory\r\n")
+        return
+    }
+    let i = seek(s.cache, to)
+    let h = if i == NONE { make<Bitmaps>(mut s, to, now) } else { remake<Bitmaps>(mut s, i, now) }
+    hold_bitmap(mut s, h, move result)
+    count(mut out, most)
+}
+
+/// Fold text sources into one result, preserving a separate first operand when needed.
+priv fn bitop_text(op: BitOp, d: [u8], a: std.Vec<u64>, n: u64, most: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+    let to = key(d, a, 2)
+    if most == 0 {
+        // An empty BITOP deletes its destination without reading it.
+        // The normal notification pass sees only keys that were live.
+        let row = seek(s.cache, to)
+        if row != NONE {
+            let due = expiry(s, row)
+            if due != 0 && due <= now && !s.applying { tell(mut s, TELL_GENERIC, "del", to) }
+            drop_at(mut s, row)
+        }
+        count(mut out, 0)
+        return
+    }
+    let first = if stands_apart(op) { 4u64 } else { 3 }
+    let sum = owned(bits_of(s, key(d, a, first)))
+    std.Vec.resize_u8(mut sum, most, 0)
+    let twice = std.Vec.zeroed_u8(if op == .One { most } else { 0 })
+    let both = std.Vec.new<u8>()
+    for j in (first+1)..n {
+        fold_bits(op, mut sum, bits_of(s, key(d, a, j)), mut twice, mut both)
+    }
+    let left: [u8] = if first == 4 { bits_of(s, key(d, a, 3)) } else { "" }
+    finish_bits(op, mut sum, mut twice, left)
+    if s.floor <= now { let _ = quietly(mut s, to, now) }
+    store_text(mut s, to, sum, 0, now, .Raw)
+    count(mut out, most)
+}

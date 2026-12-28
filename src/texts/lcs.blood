@@ -1,0 +1,128 @@
+namespace bcache;
+
+// LCS: the longest text whose letters stand in the same order in two others, though not always side by side.
+
+priv struct LcsOptions { only_len: bool, ranges: bool, lengths: bool, least: u64 }
+
+@inline(always)
+priv fn lcs_options(d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) -> Option<LcsOptions> {
+    let only_len=false
+    let ranges=false
+    let lengths=false
+    let least=0u64
+    let w=3u64
+    while w < n {
+        let o=arg(d,a,w)
+        if eq(o,"idx") { ranges=true } else if eq(o,"len") { only_len=true } else if eq(o,"withmatchlen") { lengths=true }
+        else if eq(o,"minmatchlen") && w+1 < n {
+            let .Some(x) = int(arg(d,a,w+1)) else { out.push_str(NOT_INT); return .None }
+            least=if x < 0 { 0 } else { x.to_u64() }
+            w += 1
+        }
+        else { out.push_str(SYNTAX); return .None }
+        w += 1
+    }
+    if only_len && ranges { out.push_str("-ERR If you want both the length and indexes, please just use IDX.\r\n"); return .None }
+    .Some(LcsOptions { only_len, ranges, lengths, least })
+}
+
+priv struct LcsPath { total: u64, up: std.Vec<u64> }
+
+/// One row stores the best length so far. Unless LEN is requested,
+/// one bit per pair records whether to go up instead of left on a mismatch.
+/// Equal lengths go left to match the sequence Redis chooses.
+@inline(always)
+priv fn lcs_path(x: [u8], y: [u8], only_len: bool) -> LcsPath {
+    let width = y.len()
+    let row = std.Vec.filled<u32>(width + 1, 0)
+    let up = std.Vec.filled<u64>(if only_len { 0 } else { x.len() * width / 64 + 1 }, 0)
+    for i in 0..x.len() {
+        let letter = x[i]
+        let corner = 0u32
+        let left = 0u32
+        let base = i * width
+        for j in 0..width {
+            let above = row[j + 1]
+            if letter == y[j] { left = corner + 1 }
+            else if above > left {
+                left = above
+                if !only_len { up[(base + j) / 64] = up[(base + j) / 64] | (1 << ((base + j) % 64)) }
+            }
+            corner = above
+            row[j + 1] = left
+        }
+    }
+    LcsPath { total: row[width].to_u64(), up: move up }
+}
+
+priv fn lcs_range(mut out: std.bytes.Bytes, start: u64, length: u64) {
+    array(mut out, 2)
+    count(mut out, start)
+    count(mut out, start + length - 1)
+}
+
+/// Trace from the end. IDX reports runs in this order, while a text reply
+/// needs the matched bytes reversed.
+@inline(always)
+priv fn lcs_reply(x: [u8], y: [u8], path: LcsPath, options: LcsOptions, proto: u64, mut out: std.bytes.Bytes) {
+    if options.only_len { count(mut out, path.total); return }
+    let text_bytes = std.Vec.with_capacity<u8>(if options.ranges { 0 } else { path.total })
+    let matches = std.bytes.Bytes.new()
+    let many = 0u64
+    let i = x.len()
+    let j = y.len()
+    let run = 0u64
+    loop {
+        if i > 0 && j > 0 && x[i - 1] == y[j - 1] {
+            i -= 1
+            j -= 1
+            if options.ranges { run += 1 } else { text_bytes.push(x[i]) }
+            continue
+        }
+        if run > 0 && run >= options.least {
+            array(mut matches, if options.lengths { 3 } else { 2 })
+            lcs_range(mut matches, i, run)
+            lcs_range(mut matches, j, run)
+            if options.lengths { count(mut matches, run) }
+            many += 1
+        }
+        run = 0
+        if i == 0 || j == 0 { break }
+        let at = (i - 1) * y.len() + j - 1
+        if (path.up[at / 64] >> (at % 64)) & 1 == 1 { i -= 1 } else { j -= 1 }
+    }
+    if !options.ranges {
+        text_bytes.reverse()
+        bulk(mut out, text_bytes)
+        return
+    }
+    let mark = out.len()
+    pairs(mut out, proto, 2)
+    text(mut out, "matches")
+    array(mut out, many)
+    out.push_bytes(matches.view_of())
+    text(mut out, "len")
+    count(mut out, path.total)
+    let _ = huge(mut out, mark)
+}
+
+priv fn lcs(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+    let i=live(mut s.k,key(d,a,1),now)
+    let j=live(mut s.k,key(d,a,2),now)
+    // Reading the second key can remove it, and so move the first.
+    i=seek_live(s.k,key(d,a,1),i)
+    if (i != NONE && kind(s.k,i) != TEXT) || (j != NONE && kind(s.k,j) != TEXT) { out.push_str("-ERR The specified keys must contain string values\r\n"); return }
+    let .Some(options) = lcs_options(d, a, n, mut out) else { return }
+    let x: [u8] = if i == NONE { d[0..0] } else { value_of(s.k.cache,i) }
+    let y: [u8] = if j == NONE { d[0..0] } else { value_of(s.k.cache,j) }
+    // Match the four-byte table budget even though the stored path is smaller.
+    if x.len()+1 > longest(s.k)/4/(y.len()+1) { out.push_str("-ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len\r\n"); return }
+    if !options.ranges && (x.len() == 0 || y.len() == 0) {
+        if options.only_len { count(mut out, 0) } else { bulk(mut out, d[0..0]) }
+        return
+    }
+    let path = lcs_path(x, y, options.only_len)
+    lcs_reply(x, y, path, options, s.client.proto, mut out)
+}
+// Where a key that was found is now, after another one may have been removed.
+priv fn seek_live(s: Keyspace, k: [u8], was: u64) -> u64 { if was == NONE { NONE } else { seek(s.cache,k) } }

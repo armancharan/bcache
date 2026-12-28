@@ -1,0 +1,48 @@
+namespace bcache;
+
+// maxmemory-clients: when the clients together take that much, the largest of them are disconnected until they do not. What
+// counts is what CLIENT LIST shows as tot-mem: input and replies that wait, names, a command that waits, and the commands of a transaction.
+// Clients that asked with CLIENT NO-EVICT to stay are left alone, though they count. Servers do neither.
+
+priv const LEAST_CROWD: u64 = 131072 // a lower limit counts as this
+// The limit in bytes, or NONE.
+priv fn crowd_limit(s: State) -> u64 {
+    let most=if s.x.share > 0 { if s.k.limit == NONE { NONE } else { s.k.limit/100*s.x.share } } else if s.x.crowd > 0 { s.x.crowd } else { NONE }
+    if most < LEAST_CROWD { LEAST_CROWD } else { most }
+}
+priv fn limits_crowd(s: State) -> bool { s.x.crowd != 0 || s.x.share != 0 }
+// What the server holds for a client besides its buffers.
+priv fn load_beside(s: State, id: u64, parked: u64) -> u64 {
+    let all=if parked != 0 && s.b.waits[parked-1].id == id { s.b.waits[parked-1].held } else { 0u64 }
+    for x in s.tx.sessions { if x.id == id { all=all+x.words.cap()+8*(x.ends.cap()+x.counts.cap()); for w in x.watches { all=all+w.key.len()+32 } } }
+    let at=pub_slot(s,id)
+    if at != NONE { for names in s.p.clients[at].names { for k in names.keys_view() { all=all+k.len()+16 } } }
+    all
+}
+priv fn thin_out(mut s: State, mut net: bcache.net.Net, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    if !limits_crowd(s) { return }
+    let limit=crowd_limit(s)
+    if limit == NONE { return }
+    let all=bcache.net.loads(net)
+    let total=0u64
+    let there=std.Vec.new<(u64,u64,u64)>()
+    for x in all {
+        if leads_to(s,x.id) { continue }
+        let load=x.load+(if s.tx.sessions.len() > 0 || s.p.live > 0 || x.parked != 0 { load_beside(s,x.id,x.parked) } else { 0 })
+        total += load
+        if !x.kept { there.push((load,x.place,x.id)) }
+    }
+    if total < limit { return }
+    there.sort_by(|x: (u64,u64,u64), y: (u64,u64,u64)| -> std.Ordering { if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { .Equal } })
+    for (load,place,id) in there {
+        if total < limit { break }
+        if bcache.net.seen(net,place) is .Some(c) {
+            let line=std.bytes.Bytes.new()
+            client_line(s,c,.None,mut line,now)
+            tell_log(s,NOTICE,"Evicting client: ${std.text.from_utf8_lossy(line.view_of())}\n")
+        }
+        bcache.net.dismiss(mut net,place,id)
+        s.f.crowded += 1
+        total -= load
+    }
+}

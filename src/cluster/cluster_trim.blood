@@ -1,0 +1,124 @@
+namespace bcache;
+
+// Slots that are not served although keys lie in them, and the removal of those keys.
+
+// Slots whose keys are being removed. begun: the followers and the log know of it. first: it was at the head of them. told: INFO counts it, as Redis counts only
+// what it removes key by key: for clients that track, and when DEBUG asks for it.
+priv struct Clearing { priv ranges: std.Vec<Range>, priv begun: bool, priv told: bool, priv first: bool, priv place: u64 }
+
+// ---- what is served
+
+// Whether keys of a slot may be seen here.
+priv fn serves(s: State, slot: u64) -> bool {
+    let o=owner(s,slot)
+    o == 0 || s.c.coming[slot] != NOBODY || (o != NONE && follows_node(s,0,o))
+}
+priv fn importing(s: State) -> bool { s.c.tasks.len() > 0 && s.c.tasks[0].takes }
+priv fn draw_veil(mut s: State) {
+    s.c.veiled=false
+    let had=s.k.veil.len() > 0
+    s.k.veil=std.bytes.Bytes.new()
+    if s.c.on && (!leading(s) || s.c.trims.len() > 0 || importing(s)) { for j in 0..SLOTS { if !serves(s,j) { set_bit(mut s.k.veil,j,true) } } }
+    // What was passed over while it was hidden may have lapsed.
+    if had { s.k.floor=0; s.k.next=NONE; s.k.cursor=0 }
+}
+// How many keys can be seen.
+priv fn shown_rows(s: Keyspace) -> u64 {
+    let n=s.cache.rows.len()
+    if s.veil.len() == 0 { return n }
+    for j in 0..SLOTS { if s.cache.chain.counts[j] != 0 && bit_of(s.veil.view_of(),j) { n -= s.cache.chain.counts[j].to_u64() } }
+    n
+}
+
+// ---- trimming
+
+priv fn trims_slot(s: State, slot: u64) -> bool { for t in s.c.trims { if holds_slot(t.ranges,slot) { return true } }; false }
+priv fn trims_any(s: State, v: std.Vec<Range>) -> bool { for t in s.c.trims { if overlap(t.ranges,v) { return true } }; false }
+priv fn trim_later(mut s: State, v: std.Vec<Range>) { s.c.trims.push(Clearing { ranges: same_ranges(v), begun: false, told: false, first: false, place: 0 }); s.c.veiled=true }
+// The slots among these that hold keys although another server has them.
+priv fn trim_strays(mut s: State, v: std.Vec<Range>) {
+    let used=std.Vec.filled<bool>(SLOTS,false)
+    let any=false
+    for r in v { for j in r.from..r.to+1 { if s.k.cache.chain.counts[j] != 0 && !serves(s,j) && owner(s,j) != NONE && !trims_slot(s,j) { used[j]=true; any=true } } }
+    if any { let w=as_ranges(used); trim_later(mut s,w) }
+}
+priv fn every_slot() -> std.Vec<Range> { let v=std.Vec.new<Range>(); v.push(Range { from: 0, to: SLOTS-1 }); v }
+priv fn drop_trims(mut s: State) {
+    if s.c.trims.len() == 0 { return }
+    for t in s.c.trims { if t.told { s.c.trims_cut += 1 } }
+    s.c.trims.clear()
+    s.c.veiled=true
+}
+priv fn begin_trim(mut s: State, i: u64) {
+    s.c.trims[i].begun=true
+    s.c.trims[i].told=s.dbg.trims == "active" || s.t.on.len() > 0
+    if !s.fx.on { return }
+    pass_on(mut s)
+    aim(mut s)
+    let v=std.mem.replace(mut s.c.trims[i].ranges,std.Vec.new<Range>())
+    array(mut s.fx.out,3+2*v.len()); word(mut s.fx.out,"TRIMSLOTS"); word(mut s.fx.out,"RANGES"); word(mut s.fx.out,"${v.len()}")
+    for r in v { word(mut s.fx.out,"${r.from}"); word(mut s.fx.out,"${r.to}") }
+    s.fx.wrote=true
+    s.c.trims[i].ranges=move v
+}
+// The one at the head is counted once.
+priv fn head_trim(mut s: State) {
+    if s.c.trims.len() == 0 || s.c.trims[0].first || !s.c.trims[0].told { return }
+    s.c.trims[0].first=true
+    s.c.trims_begun += 1
+    s.c.trim_all=keys_within(s,s.c.trims[0].ranges)
+    s.c.trim_done=0
+}
+// Goes on for as long as `limit` allows. True when nothing is left.
+priv fn trim_on(mut s: State, limit: u64) -> bool {
+    if s.dbg.trims == "none" { return true }
+    if s.dbg.trim_wait < 0 { for i in 0..s.c.trims.len() { if !s.c.trims[i].begun { begin_trim(mut s,i) } }; head_trim(mut s); return true }
+    while s.c.trims.len() > 0 {
+        if !s.c.trims[0].begun { begin_trim(mut s,0) }
+        head_trim(mut s)
+        loop {
+            let slot=slot_after(s.c.trims[0].ranges,s.c.trims[0].place)
+            if slot == NONE { break }
+            while s.k.cache.chain.heads[slot] != 0 {
+                let i=s.k.cache.chain.heads[slot].to_u64()-1
+                if s.dbg.trim_wait > 0 { let till=std.perf.now_ns()+s.dbg.trim_wait.to_u64()*1000; while std.perf.now_ns() < till {} }
+                // A copy of the data that is being made must hear of every key. Everyone else was told of the slots.
+                if s.copy.busy { lapse_as(mut s.k,i,0,"del") } else { drop_at(mut s.k,i) }
+                if s.c.trims[0].told { s.c.trim_done += 1 }
+                if s.k.cache.rows.len()%32 == 0 && std.perf.now_ns() > limit { if s.copy.busy { pass_on(mut s) }; return false }
+            }
+            s.c.trims[0].place += 1
+        }
+        if s.copy.busy { pass_on(mut s) }
+        if s.c.trims[0].told { s.c.trims_done += 1 }
+        let _ = s.c.trims.try_remove(0)
+        s.c.veiled=true
+    }
+    true
+}
+priv fn finish_trims(mut s: State) { let _ = trim_on(mut s,NONE) }
+// TRIMSLOTS RANGES count start end ...
+priv fn trimslots(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes) {
+    if !s.c.on && !s.fx.replaying { out.push_str(NO_CLUSTER); return }
+    if !eq(arg(d,a,1),"ranges") { say_fault(mut out,"missing ranges argument"); return }
+    let .Some(c)=int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
+    if c < 1 || c > SLOTS.to_i64() || n != 3+2*c.to_u64() { say_fault(mut out,"invalid number of ranges"); return }
+    let .Some(v)=spans_in(d,a,n,3,mut out) else { return }
+    if s.fx.replaying {
+        if s.c.on { for r in v { for j in r.from..r.to+1 { while s.k.cache.chain.heads[j] != 0 { drop_at(mut s.k,s.k.cache.chain.heads[j].to_u64()-1) } } } }
+        else {
+            // A log from a cluster, read by a server outside of one.
+            let t=new_table(s.k.seed,0)
+            chain_up(mut t)
+            let i=s.k.cache.rows.len()
+            while i > 0 { i -= 1; if holds_slot(v,slot_for(t.chain,name_of(s.k.cache,i))) { drop_at(mut s.k,i) } }
+        }
+        out.push_str("+OK\r\n")
+        return
+    }
+    if leading(s) { for r in v { for j in r.from..r.to+1 { if serves(s,j) { say_fault(mut out,"the slot ${j} is served by this node"); return } } } }
+    if s.dbg.trims == "none" { out.push_str("+OK\r\n"); return }
+    trim_later(mut s,v)
+    begin_trim(mut s,s.c.trims.len()-1)
+    out.push_str("+OK\r\n")
+}

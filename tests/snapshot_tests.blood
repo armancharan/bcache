@@ -1,0 +1,706 @@
+// Snapshots: DUMP and RESTORE, and the files of SAVE, BGSAVE and timed saves, against a real Redis in both directions.
+namespace bcache.snapshot;
+
+fn server(dir: str, settings: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let s = bcache.client.launch("BC_SNAPSHOT=${dir}/dump.rdb ${settings} ${bcache.client.BCACHE} 2>>${dir}/err")?
+    let up = try { bcache.client.ready(s.port)?; loaded(s.port)?; true } catch { _ => false }
+    if !up { bcache.client.stop(move s); fail bcache.client.Lost.NoServer { why: bcache.client.run("tail -1 ${dir}/err") } }
+    s
+}
+// Both servers take connections before they have read their file.
+pub fn loaded(port: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    let c = bcache.client.connect(port)?
+    defer bcache.client.close(c)
+    wait_loaded(mut c)?
+}
+
+pub fn wait_loaded(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock } fails { bcache.client.Lost } {
+    for _ in 0..1000 {
+        let reply = bcache.client.ask(mut c, "DBSIZE")?
+        if std.text.starts_with(reply, ":") { return }
+        if !std.text.starts_with(reply, "-LOADING") { fail bcache.client.Lost.NoServer { why: reply } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail bcache.client.Lost.Slow
+}
+fn redis(dir: str, more: str) -> bcache.client.Server needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let s = bcache.client.launch("${bcache.client.REDIS} \"${dir}\" ${more}")?
+    let up = try { bcache.client.ready(s.port)?; loaded(s.port)?; true } catch { _ => false }
+    if !up { bcache.client.stop(move s); fail bcache.client.Lost.NoServer { why: "redis-server did not start" } }
+    s
+}
+fn all(mut c: bcache.client.Client, commands: [str]) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } {
+    bcache.client.send(c,bcache.client.frames(commands))?
+    for _ in commands { let _ = bcache.client.read(mut c)? }
+}
+// What a reply in bulk holds, as it came.
+fn inside(r: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < r.len && r[at] != '\n' { at += 1 }
+    if r.len > at+3 { out.push_bytes(r[at+1..r.len-2]) }
+    out
+}
+fn escaped(d: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in d { out.push_str("\\x"); out.push_byte(std.text.byte(digits,(b/16).to_u64())); out.push_byte(std.text.byte(digits,(b%16).to_u64())) }
+    out.into_str_lossy()
+}
+
+// Words of every length and number at which the format changes how it writes them.
+fn border_words() -> std.Vec<str> {
+    let v: std.Vec<str> = std.Vec.new()
+    for w in ["''","0","-0","007","+5","-1","12","13","127","128","-4096","-4097","4095","4096","32767","-32768","32768","-32769","8388607","-8388608","8388608","-8388609","2147483647","-2147483648","2147483648","-2147483649","9223372036854775807","-9223372036854775808","9223372036854775808","1.5","\\x00\\xff\\x0d\\x0a"] { v.push(w.clone()) }
+    for n in [62u64,63,64,125,126,127,128,4094,4095,4096,16375,16376,16377,16378,16379,16380,16381,16384] { v.push(std.text.repeat("w",n)) }
+    v
+}
+fn borders() -> std.Vec<str> {
+    let v: std.Vec<str> = std.Vec.new()
+    let all = ""
+    let pairs = ""
+    let scores = ""
+    let seconds = ""
+    let k = 0u64
+    for w in border_words() {
+        k += 1
+        v.push("SET w${k} ${w}")
+        std.text.push(mut all," ${w}")
+        std.text.push(mut pairs," f${k} ${w}")
+        std.text.push(mut scores," ${k}.25 ${w}")
+        if k%3 == 0 { std.text.push(mut seconds," ${w} ${k}") }
+        v.push("XADD wx 5-${k} a ${w} b ${k}")
+    }
+    for name in ["RPUSH wl","SADD ws"] { v.push("${name}${all}") }
+    v.push("HSET wh${pairs}")
+    v.push("ZADD wz${scores} inf top -inf bottom 1e-300 tiny 0.1 tenth 9007199254740993 large")
+    v.push("ARSET wa 0${all}"); v.push("ARMSET wa 70000 1.5 5000000000 -0.25 18446744073709551614 3.0 200 1e300 201 0.1 202 12345678901234567890 203 -9223372036854775808"); v.push("ARSEEK wa 18446744073709551615"); v.push("ARINSERT we 1 2 3"); v.push("ARSET wf 9 x")
+    v.push("SADD wn 1 -5 300"); v.push("SADD wm 1 -5 70000"); v.push("SADD wo 1 -5 5000000000")
+    v.push("SET long ${std.text.repeat("again and ",3000)}")
+    // Another shape of entry, a deleted one, and a second block.
+    v.push("XADD wx 6-0 other 1"); v.push("XADD wx 6-1 a 1 b 2 c 3"); v.push("XDEL wx 5-3 6-0"); v.push("XADD wx 18446744073709551615-7 a z b z")
+    v.push("XGROUP CREATE wx g 0"); v.push("XREADGROUP GROUP g one COUNT 9 STREAMS wx >"); v.push("XREADGROUP GROUP g two COUNT 2 STREAMS wx >"); v.push("XGROUP CREATECONSUMER wx g none"); v.push("XDEL wx 5-4")
+    v
+}
+// Collections too large to be packed.
+fn large() -> std.Vec<str> {
+    let v: std.Vec<str> = std.Vec.new()
+    for i in 0u64..700 {
+        v.push("RPUSH bl ${i*7919} item${i}"); v.push("SADD bs m${i}"); v.push("SADD bn ${i*104729}"); v.push("ZADD bz ${i*31%97}.5 m${i}"); v.push("HSET bh f${i} ${i}"); v.push("XADD bx ${1+i/9}-${i+1} f ${i}"); v.push("ARMSET ba ${i*3} ${i} ${i*100000} item${i}"); if i < 300 { v.push("VADD bv VALUES 4 ${i} ${i*31%97} ${i*7%13} -5 item${i} M 6") }
+        if i%5 == 0 { v.push("HPEXPIREAT bh ${4000000000000+i} FIELDS 1 f${i}"); v.push("SADD bd ${std.text.repeat("d",i%80)}${i} m${i}"); v.push("SPEXPIREAT bd ${4000000000000+i} MEMBERS 1 m${i}") }
+    }
+    v.push("PEXPIREAT bl 4000000000000")
+    v
+}
+fn fill(mut c: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys } fails { bcache.client.Lost } { all(mut c,bcache.save.WRITES)?; all(mut c,borders())?; all(mut c,large())? }
+
+// Ways in which Redis keeps, and so writes, the same values.
+const KEPT: [str; 3] = [
+    "--hash-max-listpack-value 64",
+    "--hash-max-listpack-entries 0 --set-max-listpack-entries 0 --set-max-intset-entries 0 --zset-max-listpack-entries 0 --list-max-listpack-size 1 --stream-node-max-entries 3 --rdbcompression no",
+    "--hash-max-listpack-value 65000 --set-max-listpack-value 65000 --zset-max-listpack-value 65000 --list-max-listpack-size -5 --hash-min-template-entries 1 --hash-max-template-entries 400",
+]
+
+test "every kind of value goes from Redis to bcache and back by DUMP and RESTORE" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for kept in KEPT {
+            let r = redis(bcache.save.folder(),kept)?
+            defer bcache.client.stop(move r)
+            bcache.client.served(|port: u64| -> () {
+                for (from,to) in [(r.port,port),(port,r.port)] {
+                    let a = bcache.client.connect(from)?
+                    let b = bcache.client.connect(to)?
+                    all(mut a,["FLUSHALL"])?; all(mut b,["FLUSHALL"])?
+                    fill(mut a)?
+                    bcache.client.send(a,bcache.client.frame("KEYS *"))?
+                    let names = bcache.compat.sorted(bcache.client.read(mut a)?.view_of(),1)
+                    assert names.len() > 120
+                    for i in 0..names.len()-1 {
+                        let name = inside(names[i].view_of())
+                        bcache.client.send(a,bcache.client.words([bcache.client.text("DUMP"),name.clone()]))?
+                        let held = inside(bcache.client.read(mut a)?.view_of())
+                        bcache.client.send(a,bcache.client.words([bcache.client.text("PEXPIRETIME"),name.clone()]))?
+                        let date = bcache.save.date(bcache.client.show(bcache.client.read(mut a)?.view_of()))
+                        if held.len() == 0 { continue } // it lapsed
+                        bcache.client.send(b,bcache.client.words([bcache.client.text("RESTORE"),name.clone(),bcache.client.text("${if date < 0 { 0 } else { date }}"),move held,bcache.client.text("ABSTTL")]))?
+                        bcache.client.same("RESTORE ${bcache.client.show(name.view_of())}",bcache.client.show(bcache.client.read(mut b)?.view_of()),"+OK\r\n")
+                    }
+                    bcache.save.alike("from ${from} to ${to}, ${kept}",bcache.save.dump(mut b,"")?,bcache.save.dump(mut a,"")?,0)
+                    // When consumers were last there goes along too.
+                    let ask = "XINFO CONSUMERS wx g"
+                    bcache.client.same(ask,without_idle(bcache.client.ask(mut b,ask)?),without_idle(bcache.client.ask(mut a,ask)?))
+                    bcache.client.close(a); bcache.client.close(b)
+                }
+            })?
+        }
+    }
+}
+// Without the times since something happened. They come after their names, and grow while the two servers are asked.
+fn without_idle(told: str) -> str {
+    let out = ""
+    let last = ""
+    for line in std.text.split(told,"\r\n") {
+        std.text.push(mut out,if std.text.starts_with(line,":") && (last == "idle" || last == "inactive") { "(some)" } else { line })
+        last = line.clone()
+        std.text.push(mut out," ")
+    }
+    out
+}
+
+test "files go from Redis to bcache and back" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for kept in KEPT {
+            let dir = bcache.save.folder()
+            let r = redis(dir,kept)?
+            defer bcache.client.stop(move r)
+            let a = bcache.client.connect(r.port)?
+            fill(mut a)?
+            all(mut a,["SET late v PX 40"])?
+            bcache.client.expect(mut a,[("SAVE","+OK\r\n")])?
+            std.sys.Clock.sleep(std.time.millis(60))
+            let s = server(dir,"")?
+            defer bcache.client.stop(move s)
+            let b = bcache.client.connect(s.port)?
+            assert bcache.save.field_of(mut b,"rdb_last_load_keys_expired")? != "0"
+            let first = bcache.save.dump(mut b,"")?
+            assert first.rows.len() > 120
+            bcache.save.alike("loaded, ${kept}",first,bcache.save.dump(mut a,"")?,0)
+            // bcache's own file replaces Redis's, and a new Redis and a new bcache read it.
+            bcache.client.expect(mut b,[("SAVE","+OK\r\n")])?
+            assert std.text.trim_view(bcache.client.run("ls ${dir}")) == "dump.rdb\nerr"
+            let r2 = redis(dir,"")?
+            defer bcache.client.stop(move r2)
+            bcache.save.alike("by Redis, ${kept}",bcache.save.look(r2.port,"")?,first,0)
+            let s2 = server(dir,"")?
+            defer bcache.client.stop(move s2)
+            bcache.save.alike("by bcache, ${kept}",bcache.save.look(s2.port,"")?,first,0)
+        }
+    }
+}
+
+// How versions of Redis before 7 wrote values, made by hand.
+const OLD: [(str,str); 11] = [
+    ("list of packed words","\\x0a\\x40\\xa5\\xa5\\x00\\x00\\x00\\xa2\\x00\\x00\\x00\\x12\\x00\\x00\\x01\\x61\\x03\\xf1\\x02\\xfd\\x02\\xfe\\x0d\\x03\\xfe\\xff\\x03\\xfe\\x7f\\x03\\xfe\\x80\\x03\\xc0\\x80\\x00\\x04\\xc0\\x00\\x80\\x04\\xf0\\x00\\x80\\x00\\x05\\xf0\\x00\\x00\\x80\\x05\\xd0\\x00\\x00\\x80\\x00\\x06\\xd0\\x00\\x00\\x00\\x80\\x06\\xe0\\x00\\x00\\x00\\x80\\x00\\x00\\x00\\x00\\x0a\\xe0\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x80\\x0a\\xe0\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x7f\\x0a\\x40\\x46\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x78\\x49\\x00\\xff\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("packed lists","\\x0e\\x02\\x12\\x12\\x00\\x00\\x00\\x0f\\x00\\x00\\x00\\x02\\x00\\x00\\x03\\x6f\\x6e\\x65\\x05\\xf3\\xff\\x12\\x12\\x00\\x00\\x00\\x0a\\x00\\x00\\x00\\x01\\x00\\x00\\x05\\x74\\x68\\x72\\x65\\x65\\xff\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("zipmap","\\x09\\x0f\\x02\\x01\\x61\\x02\\x00\\x78\\x79\\x01\\x62\\x01\\x02\\x7a\\x2d\\x2d\\xff\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("packed hash","\\x0d\\x17\\x17\\x00\\x00\\x00\\x13\\x00\\x00\\x00\\x04\\x00\\x00\\x01\\x66\\x03\\x01\\x76\\x03\\x01\\x6e\\x03\\xfe\\x4d\\xff\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("packed sorted set","\\x0c\\x21\\x21\\x00\\x00\\x00\\x1b\\x00\\x00\\x00\\x06\\x00\\x00\\x01\\x61\\x03\\xfe\\xfd\\x03\\x01\\x62\\x03\\x03\\x31\\x2e\\x35\\x05\\x01\\x63\\x03\\x03\\x69\\x6e\\x66\\xff\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("numbers of 2 bytes","\\x0b\\x10\\x02\\x00\\x00\\x00\\x04\\x00\\x00\\x00\\x00\\x80\\xff\\xff\\x00\\x00\\xff\\x7f\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("numbers of 4 bytes","\\x0b\\x14\\x04\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x80\\x05\\x00\\x00\\x00\\xff\\xff\\xff\\x7f\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("numbers of 8 bytes","\\x0b\\x20\\x08\\x00\\x00\\x00\\x03\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x80\\x05\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x7f\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("scores as text","\\x03\\x04\\x01\\x61\\x03\\x31\\x2e\\x35\\x01\\x62\\xff\\x01\\x63\\xfe\\x01\\x64\\x02\\x2d\\x37\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("numbers for text","\\x01\\x03\\xc0\\x80\\xc1\\x00\\x80\\xc2\\x00\\x00\\x00\\x80\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+    ("compressed text","\\x00\\xc3\\x06\\x0f\\x01\\x61\\x62\\xe0\\x04\\x01\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"),
+]
+
+test "values as old versions of Redis wrote them are read as Redis reads them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for (what,v) in OLD {
+                bcache.compat.compare(mut p,what,["RESTORE k 0 ${v} REPLACE","TYPE k","GET k","LRANGE k 0 -1","ZRANGE k 0 -1 WITHSCORES","SCARD k","SMISMEMBER k -32768 0 5 32767 -2147483648 9223372036854775807","HLEN k","HMGET k a b f n"])?
+                bcache.client.expect(mut p.ours,[("EXISTS k",":1\r\n")])?
+                // The same, cut short. Redis reads on into the checksum then.
+                let n = v.len()/4
+                for cut in [1u64,2,3] { bcache.client.expect(mut p.ours,[("RESTORE k 0 ${v[0..4*(n-10-cut)]}\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00 REPLACE","-ERR Bad data format\r\n")])? }
+            }
+        })?
+    }
+}
+
+test "RESTORE and DUMP answer as Redis does" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let v = "\\x00\\xc0\\x05\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00"
+            bcache.compat.compare(mut p,"words",[
+                "DUMP none","DUMP","DUMP a b","RESTORE k","RESTORE k 0","RESTORE k 0 ${v}","RESTORE k 0 ${v}","GET k","RESTORE k 0 ${v} REPLACE","RESTORE k x ${v}","RESTORE k x ${v} REPLACE","RESTORE k -1 ${v} REPLACE",
+                "RESTORE l 0 ${v} IDLETIME","RESTORE l 0 ${v} IDLETIME x","RESTORE l 0 ${v} IDLETIME -1","RESTORE l 0 ${v} FREQ 256","RESTORE l 0 ${v} FREQ -1","RESTORE l 0 ${v} FREQ 5 IDLETIME 5","RESTORE l 0 ${v} nonsense","RESTORE l 0 ${v} IDLETIME 900","OBJECT IDLETIME l",
+                "RESTORE m 0 short","RESTORE m 0 ''","RESTORE m 0 \\x00\\xc0\\x05\\x06\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00","RESTORE m 0 \\x00\\xc0\\x05\\xff\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00","RESTORE m 0 \\x63\\xc0\\x05\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00",
+                "RESTORE t 100000 ${v}","TTL t","RESTORE t 9223372036854775807 ${v} REPLACE","RESTORE t 4000000000000 ${v} ABSTTL REPLACE","PEXPIRETIME t","RESTORE t 5 ${v} ABSTTL REPLACE","EXISTS t","RESTORE t 5 ${v} ABSTTL","EXISTS t","DBSIZE",
+                "MULTI","RESTORE q 0 ${v}","DUMP none","EXEC","MULTI","SAVE","EXEC","BGSAVE nonsense","BGSAVE SCHEDULE more",
+                "RESTORE e 0 \\x01\\x00\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00","RESTORE e 0 \\x02\\x02\\x01a\\x01a\\x06\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00","EXISTS e",
+            ])?
+            // Members with dates, packed and as a table.
+            for more in [""," 1 2 3 4 5 6 7 8 9 ${std.text.repeat("x",90)}"] {
+                bcache.client.expect(mut p.theirs,[("DEL arr",":"),("SADD arr one two${more}",":"),("SPEXPIREAT arr 4000000000000 MEMBERS 1 one","*1\r\n:1\r\n")])?
+                bcache.client.send(p.theirs,bcache.client.frame("DUMP arr"))?
+                let held = escaped(inside(bcache.client.read(mut p.theirs)?.view_of()).view_of())
+                bcache.client.expect(mut p.ours,[("RESTORE arr 0 ${held} REPLACE","+OK\r\n"),("SPEXPIRETIME arr MEMBERS 3 one two none","*3\r\n:4000000000000\r\n:-1\r\n:-2\r\n")])?
+            }
+            bcache.client.expect(mut p.ours,[("SAVE","-ERR Snapshots are off."),("BGSAVE","-ERR Snapshots are off."),("CONFIG SET save '5 5'","-ERR")])?
+        })?
+    }
+}
+
+test "damaged values are refused, or taken as Redis takes them" (seed: u64) {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let r = redis(bcache.save.folder(),"--sanitize-dump-payload yes ${KEPT[2]}")?
+        defer bcache.client.stop(move r)
+        bcache.client.served(|port: u64| -> () {
+            let a = bcache.client.connect(r.port)?
+            let b = bcache.client.connect(port)?
+            let dice = std.rand.seeded(seed)
+            all(mut a,["RPUSH l a 1 bb 300 ccc -70000","SADD s x 1 yy","SADD n 1 2 300","SADD u x 1 yy","SPEXPIREAT u 4000000000000 MEMBERS 2 x yy","ZADD z 1 a 2.5 b","HSET h f 1 g two","HPEXPIREAT h 4000000000000 FIELDS 1 f","HSET i f 1 g 2","SET t text","ARSET r 3 a 1 2.5 bb","ARSEEK r 9","VADD v REDUCE 2 VALUES 3 1 2 3 a","VADD v REDUCE 2 VALUES 3 1 -2 3 b SETATTR x","VADD v REDUCE 2 VALUES 3 0 5 3 c","XADD x 1-1 f 1","XADD x 2-1 f 2 g 3","XGROUP CREATE x g 0","XREADGROUP GROUP g c STREAMS x >"])?
+            let taken = 0u64
+            for name in ["l","s","u","n","z","h","i","t","x","r","v"] {
+                bcache.client.send(a,bcache.client.frame("DUMP ${name}"))?
+                let whole = inside(bcache.client.read(mut a)?.view_of())
+                for _ in 0..150 {
+                    let d = whole.view_range(0,whole.len()-8)
+                    let at = dice.below(d.len()-2)
+                    let hurt = std.bytes.Bytes.new()
+                    hurt.push_bytes(d[0..at])
+                    match dice.below(4) {
+                        0 => {}
+                        1 => { hurt.push_byte([0u8,1,127,128,192,224,240,244,254,255][dice.below(10)]); hurt.push_bytes(d[at..at+1]) }
+                        _ => hurt.push_byte([0u8,1,127,128,192,224,240,244,254,255][dice.below(10)]),
+                    }
+                    hurt.push_bytes(d[at+1..d.len()])
+                    for _ in 0..8 { hurt.push_byte(0) }
+                    let ask = bcache.client.words([bcache.client.text("RESTORE"),bcache.client.text("k"),bcache.client.text("0"),move hurt,bcache.client.text("REPLACE")])
+                    bcache.client.send(b,ask)?
+                    let ours = bcache.client.show(bcache.client.read(mut b)?.view_of())
+                    if ours != "+OK\r\n" { assert std.text.starts_with(ours,"-ERR Bad data format") || std.text.starts_with(ours,"-ERR DUMP payload"); continue }
+                    // Links are checked more strictly here, so only that the set works is asked.
+                    if name == "v" { let _ = bcache.client.ask(mut b,"VSIM k VALUES 3 1 2 3 WITHSCORES")?; for e in ["a","b","c"] { let _ = bcache.client.ask(mut b,"VREM k ${e}")? }; continue }
+                    bcache.client.send(a,ask)?
+                    let theirs = bcache.client.show(bcache.client.read(mut a)?.view_of())
+                    // Members out of order and entries that disagree about where they start are put right here and not there.
+                    if theirs != "+OK\r\n" || name == "x" || name == "z" || name == "h" { continue }
+                    taken += 1
+                    for q in ["TYPE k","GET k","LRANGE k 0 -1","SCARD k","HLEN k","HGET k f","SPEXPIRETIME k MEMBERS 3 x 1 yy","ARSCAN k 0 18446744073709551614","ARNEXT k"] { bcache.client.same("seed ${seed}, ${name}, byte ${at}: ${q}",bcache.client.ask(mut b,q)?,bcache.client.ask(mut a,q)?) }
+                }
+            }
+            assert taken > 100
+            bcache.client.expect(mut b,[("PING","+PONG\r\n")])?
+        })?
+    }
+}
+
+// The answer of a server that must not start.
+fn refused(dir: str, settings: str, wanted: str) needs { std.sys.Process, std.test.Asserts } {
+    let said = bcache.save.refusal("BC_SNAPSHOT=${dir}/dump.rdb ${settings}")
+    assert "${std.text.contains(said,wanted) && std.text.ends_with(said,"exit 1\n")} ${said}" == "true ${said}"
+}
+test "a file that cannot be loaded whole keeps the server from starting" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let r = redis(dir,"")?
+        defer bcache.client.stop(move r)
+        let c = bcache.client.connect(r.port)?
+        all(mut c,["SET k ${std.text.repeat("v",300)}","RPUSH l a b c","SAVE"])?
+        let size = bcache.save.size_of("${dir}/dump.rdb")
+        let _ = bcache.client.run("cp ${dir}/dump.rdb ${dir}/good")
+        let _ = bcache.client.run("cd ${dir}; (head -c ${size-1} good; printf 'x') > dump.rdb")
+        refused(dir,"","its checksum does not match")
+        for n in [size-1,size-9,size-12,size/2,9] { let _ = bcache.client.run("cd ${dir}; head -c ${n} good > dump.rdb"); refused(dir,"","it ends too early") }
+        let _ = bcache.client.run("cd ${dir}; (printf 'REDIS0099'; tail -c +10 good) > dump.rdb"); refused(dir,"","format version 99, and the newest known is 17")
+        let _ = bcache.client.run("cd ${dir}; echo hello there > dump.rdb"); refused(dir,"","it is not a Redis snapshot")
+        let _ = bcache.client.run("cd ${dir}; : > dump.rdb"); refused(dir,"","it is empty")
+        for (commands,wanted) in [
+            (["FLUSHALL","SELECT 15","SET k v","SELECT 0"],"keys in database 15, and BC_DATABASES allows 4, counted from 0"),
+        ] { all(mut c,commands)?; bcache.client.expect(mut c,[("SAVE","+OK\r\n")])?; refused(dir,"BC_DATABASES=4",wanted) }
+        let _ = bcache.client.run("cd ${dir}; cp good dump.rdb")
+        for times in ["5","x 1","0 1","1 -1"] { refused(dir,"BC_SNAPSHOT_TIMES='${times}'","BC_SNAPSHOT_TIMES must be pairs") }
+        refused(dir,"BC_SAVE=${dir}/dump.rdb","is not a bcache log")
+        refused("${dir}/good","","cannot open")
+        let s = server(dir,"BC_SNAPSHOT_TIMES=")?
+        defer bcache.client.stop(move s)
+        let b = bcache.client.connect(s.port)?
+        bcache.client.expect(mut b,[("DBSIZE",":2\r\n"),("LRANGE l 0 -1","*3\r\n"),("CONFIG GET save","*2\r\n$$4\r\nsave\r\n$$0\r\n\r\n")])?
+    }
+}
+
+fn finished(mut c: bcache.client.Client, saves: u64) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    for _ in 0..1000 {
+        if (std.text.parse_u64(bcache.save.field_of(mut c,"rdb_saves")?) ?? 0) >= saves && bcache.save.field_of(mut c,"rdb_bgsave_in_progress")? == "0" { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert "save number ${saves}" == "done within ten seconds"
+}
+test "BGSAVE keeps one moment while clients go on writing" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = server(dir,"BC_SNAPSHOT_TIMES=")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        assert bcache.client.fill(mut c,300000)?
+        for round in 1u64..6 {
+            bcache.client.expect(mut c,[("BGSAVE","+Background saving started\r\n")])?
+            // Both change at once or not at all, and rows move about.
+            let i = 0u64
+            while bcache.save.field_of(mut c,"rdb_bgsave_in_progress")? == "1" {
+                i += 1
+                all(mut c,["MULTI","INCR first","INCR second","SET third ${i}","DEL k${i}","EXEC"])?
+            }
+            finished(mut c,round)?
+            let t = server(dir,"")?
+            defer bcache.client.stop(move t)
+            let d = bcache.client.connect(t.port)?
+            let first = bcache.client.ask(mut d,"GET first")?
+            bcache.client.same("round ${round}",bcache.client.ask(mut d,"GET second")?,first)
+            let now = bcache.client.ask(mut c,"GET first")?
+            assert i > 3 && first != now
+        }
+        bcache.client.expect(mut c,[("MULTI","+OK\r\n"),("BGSAVE","+QUEUED\r\n"),("EXEC","*1\r\n+Background saving scheduled\r\n")])?
+        finished(mut c,6)?
+    }
+}
+test "timed saves come after enough changes and time, also when clients never pause" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = server(dir,"BC_SNAPSHOT_TIMES='1 5'")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("CONFIG GET save","*2\r\n$$4\r\nsave\r\n$$3\r\n1 5\r\n")])?
+        for i in 0u64..4 { all(mut c,["SET k${i} v"])? }
+        std.sys.Clock.sleep(std.time.millis(2600))
+        assert bcache.save.field_of(mut c,"rdb_saves")? == "0"
+        assert bcache.save.field_of(mut c,"rdb_changes_since_last_save")? == "4"
+        all(mut c,["RPUSH l v"])?
+        finished(mut c,1)?
+        assert bcache.save.field_of(mut c,"rdb_changes_since_last_save")? == "0"
+        let i = 0u64
+        while i < 2000000 && bcache.save.field_of(mut c,"rdb_saves")? == "1" { i += 1; all(mut c,["INCR n","INCR n","INCR n"])? }
+        assert i < 2000000
+        bcache.client.expect(mut c,[("CONFIG SET save '1 0 x'","-ERR"),("CONFIG SET save ''","+OK\r\n"),("INCR n",":"),("INCR n",":"),("INCR n",":"),("INCR n",":"),("INCR n",":")])?
+        let had = bcache.save.field_of(mut c,"rdb_saves")?
+        std.sys.Clock.sleep(std.time.millis(2600))
+        assert bcache.save.field_of(mut c,"rdb_saves")? == had
+    }
+}
+test "a failed SAVE leaves writes enabled and a failed BGSAVE stops them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let s = server(dir,"BC_SNAPSHOT_TIMES='1 1'")?
+        defer bcache.client.stop(move s)
+        let c = bcache.client.connect(s.port)?
+        bcache.client.expect(mut c,[("SET k 1","+OK\r\n"),("SAVE","+OK\r\n")])?
+        let _ = bcache.client.run("chmod 500 ${dir}")
+        defer { let _ = bcache.client.run("chmod 700 ${dir}") }
+        bcache.client.expect(mut c,[("SET k 2","+OK\r\n"),("SAVE","-ERR\r\n"),("SET k 2","+OK\r\n")])?
+        assert bcache.save.field_of(mut c,"rdb_last_bgsave_status")? == "ok"
+        assert bcache.save.field_of(mut c,"rdb_saves_consecutive_failures")? == "0"
+        bcache.client.expect(mut c,[("BGSAVE","+Background saving started")])?
+        bcache.client.until(mut c,"INFO persistence","rdb_last_bgsave_status:err\r\n")?
+        bcache.client.expect(mut c,[
+            ("SET k 3","-MISCONF"),("PING","-MISCONF"),("RPUSH l 3","-MISCONF"),("GET k","$$1\r\n2\r\n"),("MULTI","+OK\r\n"),("INCR k","-MISCONF"),("EXEC","-EXECABORT"),
+            ("CONFIG SET stop-writes-on-bgsave-error maybe","-ERR"),("CONFIG SET stop-writes-on-bgsave-error no","+OK\r\n"),("SET k 4","+OK\r\n"),("CONFIG SET stop-writes-on-bgsave-error yes","+OK\r\n"),("SET k 5","-MISCONF"),
+        ])?
+        assert bcache.save.field_of(mut c,"rdb_last_bgsave_status")? == "err"
+        let _ = bcache.client.run("chmod 700 ${dir}")
+        // Saves that failed count in rdb_saves too, as in Redis, so it is the status that says when one went well.
+        bcache.client.await_field(mut c,"INFO","rdb_last_bgsave_status","ok",1000,20)?
+        bcache.client.expect(mut c,[("SET k 6","+OK\r\n"),("PING","+PONG\r\n")])?
+        let t = server(dir,"")?
+        defer bcache.client.stop(move t)
+        let d = bcache.client.connect(t.port)?
+        bcache.client.expect(mut d,[("GET k","$$1\r\n4\r\n")])?
+    }
+}
+test "a new log takes in the snapshot, and from then on the log counts" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let r = redis(dir,"")?
+        defer bcache.client.stop(move r)
+        let c = bcache.client.connect(r.port)?
+        fill(mut c)?
+        bcache.client.expect(mut c,[("SAVE","+OK\r\n")])?
+        let wanted = bcache.save.dump(mut c,"")?
+        let s = server(dir,"BC_SAVE=${dir}/log BC_SNAPSHOT_TIMES=")?
+        defer bcache.client.stop(move s)
+        bcache.save.crash(s) // at once: nothing was written since the start
+        let t = server(dir,"BC_SAVE=${dir}/log BC_SNAPSHOT_TIMES=")?
+        defer bcache.client.stop(move t)
+        bcache.save.alike("the log",bcache.save.look(t.port,"")?,wanted,0)
+        let d = bcache.client.connect(t.port)?
+        all(mut d,["FLUSHALL","SET only 1"])?
+        std.sys.Clock.sleep(std.time.millis(50))
+        bcache.save.crash(t)
+        let u = server(dir,"BC_SAVE=${dir}/log BC_SNAPSHOT_TIMES=")?
+        defer bcache.client.stop(move u)
+        let e = bcache.client.connect(u.port)?
+        bcache.client.expect(mut e,[("DBSIZE",":1\r\n"),("GET only","$$1\r\n1\r\n"),("SAVE","+OK\r\n")])?
+    }
+}
+test "RESTORE serves clients that wait, reaches followers, and lands in the log" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            bcache.client.served_with("BC_REPLICAOF=127.0.0.1:${port}",|other: u64| -> () {
+                let c = bcache.client.connect(port)?
+                let w = bcache.client.connect(port)?
+                let f = bcache.client.connect(other)?
+                bcache.client.expect(mut c,[("RPUSH src a b",":2\r\n"),("WAIT 1 5000",":1\r\n")])?
+                bcache.client.send(c,bcache.client.frame("DUMP src"))?
+                let held = escaped(inside(bcache.client.read(mut c)?.view_of()).view_of())
+                bcache.client.send(w,bcache.client.frame("BLPOP dst 10"))?
+                std.sys.Clock.sleep(std.time.millis(50))
+                bcache.client.expect(mut c,[("WATCH dst","+OK\r\n"),("RESTORE dst 0 ${held}","+OK\r\n"),("MULTI","+OK\r\n"),("PING","+QUEUED\r\n"),("EXEC","*-1\r\n"),("RESTORE new 100000 ${held}","+OK\r\n"),("RESTORE src 5 ${held} ABSTTL REPLACE","+OK\r\n"),("WAIT 1 5000",":1\r\n")])?
+                bcache.client.same("BLPOP",bcache.client.show(bcache.client.read(mut w)?.view_of()),"*2\r\n$$3\r\ndst\r\n$$1\r\na\r\n")
+                bcache.client.expect(mut f,[("LRANGE dst 0 -1","*1\r\n$$1\r\nb\r\n"),("LRANGE new 0 -1","*2\r\n$$1\r\na\r\n$$1\r\nb\r\n"),("EXISTS src",":0\r\n"),("DUMP dst","$$")])?
+                assert bcache.client.ask(mut f,"PEXPIRETIME new")? == bcache.client.ask(mut c,"PEXPIRETIME new")?
+            })?
+        })?
+    }
+}
+
+test "saves that go on while the clock reaches the next second leave the server running" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        bcache.client.served_with("BC_SNAPSHOT=${dir}/dump.rdb",|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            let sets: std.Vec<str> = std.Vec.new()
+            let big = std.text.repeat("x",1000)
+            for i in 0u64..30000 { sets.push("SET k${i} ${big}") }
+            bcache.client.send(c,bcache.client.frames(sets).view_of())?
+            bcache.client.skip(mut c,150000)?
+            let start = std.perf.now_ns()
+            let saves = 0u64
+            // One write before each, so that there is something to save when the seconds are counted.
+            while std.perf.now_ns()-start < 6000000000 { bcache.client.expect(mut c,[("INCR n",":${saves+1}\r\n"),("SAVE","+OK\r\n")])?; saves += 1 }
+            assert saves > 20
+        })?
+    }
+}
+
+test "servers that share a folder save beside each other, and end" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let line = "BC_SNAPSHOT=${dir}/one.rdb ${bcache.client.BCACHE} 2>>${dir}/said"
+        let (a,b) = (bcache.client.launch(line)?,bcache.client.launch(line)?)
+        defer bcache.client.stop(move a)
+        defer bcache.client.stop(move b)
+        bcache.client.loaded(a.port)?
+        bcache.client.loaded(b.port)?
+        let (c,d) = (bcache.client.connect(a.port)?,bcache.client.connect(b.port)?)
+        assert bcache.client.fill(mut c,100000)?
+        assert bcache.client.fill(mut d,100000)?
+        for _ in 0..5 {
+            assert std.text.starts_with(bcache.client.ask(mut c,"BGSAVE")?,"+Background saving started")
+            bcache.client.same("both save",bcache.client.ask(mut d,"SAVE")?,"+OK\r\n")
+            bcache.client.until(mut c,"INFO persistence","rdb_bgsave_in_progress:0")?
+            assert std.text.contains(bcache.client.ask(mut c,"INFO persistence")?,"rdb_last_bgsave_status:ok")
+        }
+        // A busy Mac makes servers wait for the processor, which they tell of.
+        assert bcache.client.run("grep -v '^Event loop cycle' ${dir}/said; ls ${dir}") == "one.rdb\nsaid\n"
+    }
+}
+
+// What the server says of its saves, and what stands in its folder, after each step.
+fn emptied(line: str, dir: str) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let said = ""
+    let s = bcache.client.launch(line)?
+    defer bcache.client.stop(move s)
+    bcache.client.ready(s.port)?
+    let c = bcache.client.connect(s.port)?
+    // INFO on the transaction connection would itself be queued.
+    let observer = bcache.client.connect(s.port)?
+    defer bcache.client.close(observer)
+    let queued = false
+    let fill = "EVAL 'for i=1,300 do redis.call(\"set\",\"k\"..i,string.rep(\"v\",50)) end' 0"
+    for x in [fill.clone(),"SAVE","FLUSHALL",fill.clone(),"SAVE","MULTI","SET a 1","FLUSHALL","EXEC",fill.clone(),"SAVE","FLUSHDB",fill.clone(),"SAVE","EVAL 'redis.call(\"set\",\"b\",1) redis.call(\"flushall\")' 0","DEBUG RELOAD","SET c 1","DEBUG RELOAD NOSAVE",
+        fill.clone(),"SAVE","CONFIG SET rdb-key-save-delay 5000","BGSAVE","FLUSHALL ASYNC","CONFIG SET rdb-key-save-delay 0","CONFIG SET save ''",fill.clone(),"SAVE","FLUSHALL"] {
+            // Redis learns a little later that the save it gave up has ended, and refuses another until then.
+            if x == "SAVE" { bcache.client.until(mut observer,"INFO persistence","rdb_bgsave_in_progress:0\r\n")? }
+            let told = bcache.client.ask(mut c,x)?
+            if x == "MULTI" { assert told == "+OK\r\n"; queued = true }
+            else if x == "EXEC" { assert told == "*2\r\n+OK\r\n+OK\r\n"; queued = false }
+            else if queued { assert told == "+QUEUED\r\n" }
+            if std.text.starts_with(told,"-") { said.push("${x}: ${told}") }
+            let large = std.text.trim(bcache.client.run("test $$(wc -c < ${dir}/dump.rdb) -gt 1000 && echo whole || echo little"))
+            std.text.push(mut said,"${x[0..if x.len < 24 { x.len } else { 24 }]}: ${large}")
+            for f in ["rdb_changes_since_last_save","rdb_saves","rdb_last_bgsave_status"] { std.text.push(mut said," ${bcache.save.field_of(mut observer,f)?}") }
+            std.text.push(mut said,"\n")
+        }
+    bcache.client.close(c)
+    said
+}
+test "FLUSHALL writes a snapshot of nothing at once, so that a crash brings nothing back, as in Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (a,b) = (bcache.save.folder(),bcache.save.folder())
+        let more = "--port $$BC_PORT --bind 127.0.0.1 --save '3600 100000' --appendonly no --enable-debug-command yes"
+        let ours = emptied("${bcache.client.BCACHE} ${more} --dir '${a}'",a)?
+        let theirs = emptied("\"$${REDIS_SERVER:-redis-server}\" ${more} --dir '${b}'",b)?
+        bcache.client.same("saves",ours,theirs)
+    }
+}
+
+test "FLUSHALL saves the empty database before the next command in a pipeline, transaction or script" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for exe in [bcache.client.BCACHE.clone(), "\"$${REDIS_SERVER:-redis-server}\""] {
+            let dir = bcache.save.folder()
+            let s = bcache.client.launch("${exe} --bind 127.0.0.1 --port $$BC_PORT --dir '${dir}' --save '3600 100000' --enable-debug-command yes")?
+            defer bcache.client.stop(move s)
+            bcache.client.ready(s.port)?
+            let c = bcache.client.connect(s.port)?
+            defer bcache.client.close(c)
+            for group in ["FLUSHALL|CONFIG SET save ''", "FLUSHALL|SET after 1", "MULTI|FLUSHALL|CONFIG SET save ''|EXEC", "EVAL 'redis.call(\"FLUSHALL\") return redis.call(\"SET\",\"after\",1)' 0"] {
+                bcache.client.expect(mut c, [("CONFIG SET save '3600 100000'", "+OK"), ("SET before old", "+OK"), ("SAVE", "+OK")])?
+                let commands = std.text.split(group, "|")
+                bcache.client.send(c, bcache.client.frames(commands).view_of())?
+                for _ in commands {
+                    let reply = bcache.client.read(mut c)?
+                    assert reply.view_of()[0] != '-'
+                }
+                bcache.client.expect(mut c, [("DEBUG RELOAD NOSAVE", "+OK"), ("DBSIZE", ":0\r\n")])?
+            }
+        }
+    }
+}
+
+test "failed conversion of a snapshot to a new log leaves no pidfile or socket" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = bcache.save.folder()
+        let r = redis(dir, "")?
+        defer bcache.client.stop(move r)
+        let c = bcache.client.connect(r.port)?
+        defer bcache.client.close(c)
+        bcache.client.expect(mut c, [("SET initial value", "+OK"), ("SAVE", "+OK")])?
+        // The directory prevents the first rewrite without making the log itself unwritable.
+        let result = bcache.client.run("b=${bcache.client.BCACHE}; case \"$$b\" in /*) ;; *) b=$$PWD/$$b;; esac; cd '${dir}' && mkdir log.new && BC_SAVE=$$PWD/log \"$$b\" --bind 127.0.0.1 --port 0 --unixsocket test.sock --pidfile \"$$PWD/test.pid\" 2>err; echo $$?; grep -q 'rewriting .*log failed' err && test ! -e test.pid && test ! -S test.sock && echo clean")
+        bcache.client.same("failed log import", result, "1\nclean\n")
+    }
+}
+
+test "RESTORE REPLACE leaves the previous value and TTL on invalid collection data" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c = bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            // A set with the same member twice. Its cardinality can only be checked after decoding.
+            let invalid = "RESTORE k 0 '\\x02\\x02\\x01a\\x01a\\x0a\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' REPLACE"
+            bcache.client.expect(mut c, [("SET k old EX 300", "+OK")])?
+            let until = bcache.client.ask(mut c, "PEXPIRETIME k")?
+            bcache.client.expect(mut c, [(invalid, "-ERR Bad data format"), ("GET k", bcache.client.bulk("old")), ("PEXPIRETIME k", until)])?
+        })?
+    }
+}
+
+test "BGSAVE reports an active replica snapshot and starts after the copy" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for native in [false,true] {
+            let folder=bcache.save.folder()
+            let leader=if native { server(folder,"BC_SNAPSHOT_TIMES=")? } else { redis(folder,"--repl-diskless-sync-delay 0")? }
+            defer bcache.client.stop(move leader)
+            // A Redis replica requests a forked snapshot from either leader.
+            let follower=redis(bcache.save.folder(),"")?
+            defer bcache.client.stop(move follower)
+            let c=bcache.client.connect(leader.port)?
+            defer bcache.client.close(c)
+            let r=bcache.client.connect(follower.port)?
+            defer bcache.client.close(r)
+            let data="MSET"
+            for i in 0..96 { data.push(" key-${i} value") }
+            bcache.client.expect(mut c,[(data,"+OK\r\n"),("CONFIG SET rdb-key-save-delay 36000","+OK\r\n")])?
+            assert bcache.client.told(mut c,"rdb_bgsave_in_progress")? == "0"
+            bcache.client.expect(mut r,[("REPLICAOF 127.0.0.1 ${leader.port}","+OK\r\n")])?
+            bcache.follower_settings.until(mut r,"master_sync_in_progress","1")?
+            let peer=bcache.client.required(bcache.client.ask(mut c,"INFO replication")?,"slave0")?
+            assert std.text.contains(peer,",state=send_bulk")
+            // A replica cannot acknowledge the stream until its snapshot has arrived.
+            std.sys.Clock.sleep(std.time.millis(1300))
+            let copying=bcache.client.required(bcache.client.ask(mut c,"INFO replication")?,"slave0")?
+            assert std.text.contains(copying,",state=send_bulk")
+            assert std.text.contains(copying,",lag=0,io-thread=0")
+            let saving=bcache.client.told(mut c,"rdb_bgsave_in_progress")?
+            let during=bcache.client.ask(mut c,"BGSAVE")?
+            assert bcache.client.required(bcache.client.ask(mut r,"INFO replication")?,"master_sync_in_progress")? == "1"
+            assert saving == "1"
+            assert during == "-ERR Background save already in progress\r\n"
+            bcache.follower_settings.until(mut r,"master_link_status","up")?
+            bcache.client.expect(mut r,[("DBSIZE",":96\r\n"),("GET key-95","$$5\r\nvalue\r\n")])?
+            bcache.follower_settings.until(mut c,"rdb_bgsave_in_progress","0")?
+            bcache.client.expect(mut c,[("CONFIG SET rdb-key-save-delay 0","+OK\r\n"),("BGSAVE","+Background saving started\r\n")])?
+            bcache.follower_settings.until(mut c,"rdb_bgsave_in_progress","0")?
+            assert bcache.client.told(mut c,"rdb_last_bgsave_status")? == "ok"
+        }
+    }
+}
+
+test "SHUTDOWN waits for a first copy even on a cascading replica" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for native in [false, true] {
+            for cascade in [false, true] {
+                let upstream = redis(bcache.save.folder(), "--repl-diskless-sync-delay 0")?
+                defer bcache.client.stop(move upstream)
+                let dir = bcache.save.folder()
+                let middle = if native { server(dir, "BC_SNAPSHOT_TIMES=")? } else { redis(dir, "--repl-diskless-sync-delay 0")? }
+                defer bcache.client.stop(move middle)
+                let downstream = redis(bcache.save.folder(), "")?
+                defer bcache.client.stop(move downstream)
+                let c = bcache.client.connect(middle.port)?
+                defer bcache.client.close(c)
+                if cascade {
+                    bcache.client.expect(mut c, [("REPLICAOF 127.0.0.1 ${upstream.port}", "+OK\r\n")])?
+                    bcache.follower_settings.until(mut c, "master_link_status", "up")?
+                }
+                let writer = bcache.client.connect(if cascade { upstream.port } else { middle.port })?
+                defer bcache.client.close(writer)
+                let data = "MSET"
+                for i in 0..96 { data.push(" key-${i} value") }
+                bcache.client.expect(mut writer, [(data, "+OK\r\n")])?
+                if cascade { bcache.client.expect(mut writer, [("WAIT 1 3000", ":1\r\n")])? }
+                bcache.client.expect(mut c, [("GET key-95", "$$5\r\nvalue\r\n"), ("CONFIG SET rdb-key-save-delay 36000", "+OK\r\n")])?
+                let r = bcache.client.connect(downstream.port)?
+                defer bcache.client.close(r)
+                bcache.client.expect(mut r, [("REPLICAOF 127.0.0.1 ${middle.port}", "+OK\r\n")])?
+                bcache.follower_settings.until(mut r, "master_sync_in_progress", "1")?
+                bcache.client.expect(mut writer, [("SET late 1", "+OK\r\n")])?
+                if cascade { bcache.client.expect(mut writer, [("WAIT 1 3000", ":1\r\n")])? }
+                bcache.client.expect(mut c, [("GET late", "$$1\r\n1\r\n")])?
+                assert std.text.contains(bcache.client.ask(mut c, "INFO replication")?, "state=send_bulk")
+                let x = bcache.client.connect(middle.port)?
+                defer bcache.client.close(x)
+                bcache.client.send(x, bcache.client.frame("SHUTDOWN NOSAVE"))?
+                bcache.client.until(mut c, "INFO server", "shutdown_in_milliseconds:")?
+                bcache.client.expect(mut c, [("SHUTDOWN ABORT", "+OK\r\n")])?
+                assert bcache.client.show(bcache.client.read(mut x)?.view_of()) == "-ERR Errors trying to SHUTDOWN. Check logs.\r\n"
+                bcache.follower_settings.until(mut r, "master_link_status", "up")?
+                bcache.client.expect(mut r, [("GET late", "$$1\r\n1\r\n")])?
+            }
+        }
+    }
+}
+
+test "DUMP matches signed integer widths and preserves noncanonical strings" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for value in [
+                "10", "0", "-1", "-128", "127", "-129", "128", "-32768", "32767", "-32769", "32768",
+                "-2147483648", "2147483647", "-2147483649", "2147483648", "-9223372036854775808",
+                "9223372036854775807", "+10", "-0", "010", "-01", "10.0", "''", "\\x00\\xff0",
+            ] {
+                let command = "SET k ${value}"
+                bcache.client.same(command, bcache.client.ask(mut p.theirs, command)?, "+OK\r\n")
+                bcache.client.same(command, bcache.client.ask(mut p.ours, command)?, "+OK\r\n")
+                let expected = bcache.client.ask(mut p.theirs, "DUMP k")?
+                bcache.client.same(command, bcache.client.ask(mut p.ours, "DUMP k")?, expected)
+                p.compared += 1
+            }
+        })?
+    }
+}
+
+test "DUMP marks collections with format 17 and Redis can restore them" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2, |mut p: bcache.compat.Pair| -> () {
+            for (write, check, reply) in [
+                ("HSET h f 10", "HGET copy f", "$$2\r\n10\r\n"),
+                ("SADD s 1 2 3", "SISMEMBER copy 2", ":1\r\n"),
+                ("RPUSH l a b", "LINDEX copy 1", "$$1\r\nb\r\n"),
+                ("ZADD z 2 x", "ZSCORE copy x", "$$1\r\n2\r\n"),
+            ] {
+                let key = std.text.split(write, " ")[1].clone()
+                let result = bcache.client.ask(mut p.ours, write)?
+                assert std.text.starts_with(result, ":")
+                bcache.client.send(p.ours, bcache.client.frame("DUMP ${key}"))?
+                let payload = inside(bcache.client.read(mut p.ours)?.view_of())
+                assert payload.len() > 10
+                assert payload.byte(payload.len() - 10) == 17 && payload.byte(payload.len() - 9) == 0
+                bcache.client.send(p.theirs, bcache.client.words([bcache.client.text("RESTORE"), bcache.client.text("copy"), bcache.client.text("0"), move payload, bcache.client.text("REPLACE")]))?
+                bcache.client.same(write, bcache.client.show(bcache.client.read(mut p.theirs)?.view_of()), "+OK\r\n")
+                bcache.client.same(check, bcache.client.ask(mut p.theirs, check)?, reply)
+                p.compared += 1
+            }
+        })?
+    }
+}

@@ -1,0 +1,72 @@
+namespace bcache;
+
+// Followers that take writes of their own: replica-read-only no. Nobody else hears of these, and the leader does not know them.
+//
+// The leader says when a key lapses, except when a client of the follower dated it: the leader may not have that key at all. So the
+// follower remembers which keys those are and lapses them itself.
+
+// Whether writes of clients are refused here.
+priv fn only_follows(s: State) -> bool { follows(s) && !s.r.loose }
+priv fn own_writes(s: State) -> bool { s.r.loose && follows(s) && !s.k.applying && !s.fx.replaying }
+priv fn lent_name(db: u64, k: [u8]) -> std.Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(k.len()+8)
+    b.push_u64(db); b.push_str(":"); b.push_bytes(k)
+    owned(b.view_of())
+}
+// Before a write of its own: a key that the leader has not yet called lapsed is gone for this command.
+priv fn clear_lapsed(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, now: u64) {
+    if s.who.places[x.id] == NONE { return }
+    let said=s.who.rules.all[s.who.places[x.id]].2
+    for (i,_) in keys_touched(name,x,said,d,a,n) {
+        let r=seek(s.k.cache,key(d,a,i))
+        if r != NONE && past_due(s.k, r, now) { lapse(mut s.k,r) }
+    }
+}
+// After one: which of its keys have a date now.
+priv fn lend(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State) {
+    if s.who.places[x.id] == NONE { return }
+    let said=s.who.rules.all[s.who.places[x.id]].2
+    for (i,rights) in keys_touched(name,x,said,d,a,n) {
+        if rights&MAY_WRITE == 0 { continue }
+        let home=s.k.db
+        if name == "copy" { let there=database_of(name,d,a,n,s.k); turn_to(mut s.k,there) }
+        let r=seek(s.k.cache,key(d,a,i))
+        if r != NONE && expiry(s.k,r) != 0 {
+            let _ = s.r.lent.put(lent_name(s.k.db,key(d,a,i)),s.k.db)
+            if expiry(s.k,r) < s.r.lent_at { s.r.lent_at=expiry(s.k,r) }
+        }
+        turn_to(mut s.k,home)
+    }
+}
+// Lapses those that are due, and forgets those without a date.
+priv fn lapse_lent(mut s: State, now: u64) {
+    if now < s.r.lent_at { return }
+    s.r.lent_at=NONE
+    if !follows(s) { s.r.lent.clear(); return }
+    let home=s.k.db
+    let gone=std.Vec.new<std.Vec<u8>>()
+    for j in 0..s.r.lent.len() {
+        let db=s.r.lent.values_view()[j]
+        let whole=s.r.lent.keys_view()[j].clone()
+        let from=(whole.view_of().find_byte(0,whole.len(),58))+1
+        turn_to(mut s.k,db)
+        let r=seek(s.k.cache,whole[from..whole.len()])
+        let at=if r == NONE { 0 } else { expiry(s.k,r) }
+        if at != 0 && at >= now { if at < s.r.lent_at { s.r.lent_at=at }; continue }
+        if at != 0 { lapse(mut s.k,r) }
+        gone.push(move whole)
+    }
+    turn_to(mut s.k,home)
+    for k in gone { let _ = s.r.lent.remove(k) }
+    if s.k.hears != 0 { spread_news(mut s,NONE) }
+    // Keys that end one after another are looked for together.
+    if s.r.lent_at != NONE && s.r.lent_at < now+100 { s.r.lent_at=now+100 }
+}
+// The leader sent a command that is refused here, so the two hold different things. Followers that take writes of their own go on, as
+// their clients may have caused it. The others stop or copy everything again.
+priv fn puts_up_with(name: str, said: [u8], mut s: State) -> bool needs { std.os.Libc } {
+    s.r.refusals += 1
+    tell_log(s,WARNING,"== CRITICAL == This replica is sending an error to its master: '${std.text.from_utf8_lossy(said[1..said.len()-2])}' after processing the command '${name}'\n")
+    if s.r.panics && !s.r.loose { tell_log(s,WARNING,"replication: propagation-error-behavior says to stop now\n"); s.r.broken=true }
+    s.r.loose
+}
