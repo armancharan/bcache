@@ -6,6 +6,7 @@ The interpreter that runs `EVAL` and functions: Lua 5.1.5 with the changes that 
 - `lua_cjson.c` leaves out one include, which only Solaris needs, and has `decode_array_with_array_mt`.
 - `lstrlib.c` ends a match that nests more than 200 deep, and lets `SCRIPT KILL` end a long one.
 - `lbaselib.c` does not show where a table or function is in memory.
+- `loslib.c` has only `os.clock`. The rest of `os` would let scripts run programs and change files.
 - The files that only the `lua` and `luac` programs, or `io`, `debug` and `require`, need are not here.
 
 These changes by bcache are marked `bcache:` in the files, and follow the replies of Redis 8.12.2.

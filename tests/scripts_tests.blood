@@ -461,3 +461,25 @@ test "SCRIPT LOAD on an EVAL cache hit keeps its existing eviction order" {
         })?
     }
 }
+
+// The rest of Lua's `os` runs programs, changes files, reads the environment and ends the server.
+test "scripts and functions find only the clock in os, and no other way out" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            let names = "local r={} for k in pairs(os) do r[#r+1]=k end table.sort(r) return r"
+            let checks = std.Vec.new<str>()
+            checks.push("EVAL '${names}' 0")
+            checks.push("FUNCTION LOAD '#!lua name=l\\x0aredis.register_function(\"names\",function() ${names} end)'")
+            checks.push("FCALL names 0")
+            checks.push("EVAL 'return type(os.clock())' 0")
+            for name in ["execute","exit","getenv","remove","rename","tmpname","setlocale","date","time","difftime"] { checks.push("EVAL 'return type(os.${name})' 0") }
+            for name in ["io","package","require","debug","dofile","loadfile"] { checks.push("EVAL 'return ${name}' 0") }
+            bcache.compat.compare(mut p,"os",checks)?
+            for port in [p.ports.0,p.ports.1] {
+                let c=bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("EVAL '${names}' 0","*1\r\n$$5\r\nclock\r\n"),("FCALL names 0","*1\r\n$$5\r\nclock\r\n")])?
+            }
+        })?
+    }
+}
