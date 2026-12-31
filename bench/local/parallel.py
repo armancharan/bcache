@@ -33,10 +33,12 @@ def run(pool, mode, clients, block):
         elapsed, cpu, client_cpu, counts, times, _ = trial(
             a, b, pool, traces, 0, False, True, block
         )
-        time.sleep(0.15)
-        before = usage(a)[0]
-        time.sleep(1)
-        idle = usage(a)[0] - before
+        idle = None
+        if os.getenv("PAUSE", "1") != "0":
+            time.sleep(0.15)
+            before = usage(a)[0]
+            time.sleep(1)
+            idle = usage(a)[0] - before
         for peer in peers:
             peer.socket.close()
         return dict(
@@ -58,9 +60,13 @@ def summary():
     groups = defaultdict(list)
     for line in sys.stdin:
         row = json.loads(line)
-        groups[row["clients"], row["mode"]].append(row)
+        groups[
+            row["clients"],
+            row["mode"],
+            "paused" if row["idle_ns"] is not None else "back-to-back",
+        ].append(row)
     print(
-        "clients mode blocks kops server_ns client_ns block99_us p99_us p999_us max_idle_ns"
+        "clients mode schedule blocks kops server_ns client_ns block99_us p99_us p999_us max_idle_ns"
     )
     for label, rows in sorted(groups.items()):
         samples = sorted(x for row in rows for x in row["total_ns"])
@@ -75,7 +81,9 @@ def summary():
             round(median(p99(r["total_ns"]) for r in rows) / 1000),
             round(samples[-1 - len(samples) // 100] / 1000),
             round(samples[-1 - len(samples) // 1000] / 1000),
-            max(r["idle_ns"] for r in rows),
+            max(r["idle_ns"] for r in rows)
+            if all(r["idle_ns"] is not None for r in rows)
+            else "-",
         )
 
 

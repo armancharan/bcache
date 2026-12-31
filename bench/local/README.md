@@ -1058,3 +1058,65 @@ clients cannot assume a five-byte minimum for every response.
 A separate six-block comparison combined send or write with recv
 (with or without MSG_WAITALL) or read, looping for short replies.
 All six combinations landed between 2571 and 2621 µs pooled p99.
+
+### Overlap TCP replies with command execution on macOS
+
+This experiment tests whether parallel writes help after controlling for
+*when* the server starts replying. Only the benchmark binary uses the
+patch. Use a clean disposable checkout with the release server and client
+library built as above. Keep the patched binary private to this loopback
+test with persistence disabled. It changes reply timing and has not been
+qualified for fork, replication, slow readers, or arbitrary commands.
+
+```sh
+git apply --check bench/local/parallel.patch
+git apply bench/local/parallel.patch
+blood --frozen build --release bcache.main -o bcache-writer
+git apply -R bench/local/parallel.patch
+python3 bench/local/check_independent.py
+python3 bench/local/parallel.py > parallel.jsonl
+PAUSE=0 python3 bench/local/parallel.py > continuous.jsonl
+cat parallel.jsonl continuous.jsonl | python3 bench/local/parallel.py --summary
+```
+
+Each randomized block starts fresh servers for three cases. The release
+server normally waits until the end of a round to send short replies.
+For rounds with at least 32 slots, the patched server copies up to 512
+eligible plain replies of at most 128 bytes each into a fixed array
+(70 KiB). Every 16 replies it either writes inline (serial) or submits
+the same writes to one serial dispatch queue (async). The main thread
+continues executing commands, waits for submitted writes at the end of
+the round and handles incomplete groups itself. Only the main thread
+touches cache state. Each socket still carries one outstanding command.
+The grouping is across connections and saves no socket writes.
+
+Ten blocks per mode, 256 independent clients × 256 alternating GET/SET
+commands, 655,360 measured requests per mode. Each block checks every
+reply and reads back every key. After a 150 ms pause, the driver samples
+one second of server CPU with the connections still open. Latency pools
+all samples. Rates and CPU per operation are medians across blocks.
+PAUSE=0 skips the idle measurement between runs. The two sweeps ran
+sequentially on an M2 Pro. Keep them separate since machine conditions
+and time between trials can affect the result.
+
+| Schedule | Mode | kops/s | Server µs/op | Pooled p99 µs | Pooled p99.9 µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Paused | Release | 148.2 | 6.26 | 4886 | 5639 |
+| Paused | Serial | 150.0 | 6.21 | 4939 | 6883 |
+| Paused | Async | 152.5 | 7.39 | 5131 | 7619 |
+| Back-to-back | Release | 156.3 | 6.17 | 2559 | 3041 |
+| Back-to-back | Serial | 157.2 | 6.16 | 2948 | 4655 |
+| Back-to-back | Async | 159.6 | 7.38 | 2030 | 4671 |
+
+Async beat the release on block p99 in nine of ten back-to-back blocks
+and four of ten paused blocks. All 30 idle samples recorded zero
+additional server CPU time at the measurement resolution. The async
+writer saved about 21% on back-to-back p99, but cost 20% more server
+CPU per operation and regressed p99.9 by 54%. Keep the normal scheduler.
+
+An earlier exploratory build also prefetched input from later sockets
+while the executor processed earlier ones. One reader with two write
+queues delivered 159 kops/s and 2095 µs pooled p99 at 7.91 µs server
+CPU/op over ten back-to-back blocks. The extra reader complicates
+ownership of partial input and disconnected sockets. Only the smaller
+write experiment is retained here.
