@@ -1,5 +1,7 @@
 # Registered reads and TCP controls
 
+For newer single-call results see [scalar session validation](session.md).
+
 ## When a caller already has multiple keys
 
 The experimental client function `registered_read_many(ids, out, count)`
