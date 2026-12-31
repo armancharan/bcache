@@ -42,13 +42,105 @@ static int index_names(void){
     return 1;
 }
 
+// One server-private list in address order. KEYS is the sentinel.
+// A zero word count means the key has no allocation (including empty strings).
+typedef struct { uint16_t start,words,prev,next; } Span;
+static Span spans[KEYS+1];
+static uint64_t serial;
+static unsigned used_words;
+
 static void reset_cells(void){
     for(unsigned i=0;i<count;i++)atomic_store(&registry->cells[i],0);
+    if(pool){
+        memset(spans,0,sizeof spans);
+        spans[KEYS].next=spans[KEYS].prev=KEYS;
+        used_words=0;
+    }
 }
 
-// Only the server allocates. Publish the reservation before reusing words.
-// A reader observing any replacement word must see at least this end.
-static Cell pack_bulk(const unsigned char *bulk,size_t n){
+static void release_span(unsigned id){
+    Span *s=&spans[id];
+    if(!s->words)return;
+    spans[s->prev].next=s->next;
+    spans[s->next].prev=s->prev;
+    used_words-=s->words;
+    s->words=0;
+}
+
+static unsigned span_start(unsigned id){
+    return id==KEYS ? POOL_WORDS : spans[id].start;
+}
+
+// Only move records toward lower addresses. A given publication can
+// therefore never return to an earlier address. Retire before overwriting
+// any words, including when the source and destination overlap.
+static void slide_left(unsigned id,unsigned pos){
+    Span *s=&spans[id];
+    if(s->start==pos)return;
+    Cell old=atomic_exchange(&registry->cells[id],0);
+    atomic_thread_fence(memory_order_release);
+    for(unsigned j=0;j<s->words;j++){
+        Cell word=atomic_load_explicit(&pool->words[s->start+j],memory_order_relaxed);
+        atomic_store_explicit(&pool->words[pos+j],word,memory_order_relaxed);
+    }
+    s->start=pos;
+    Cell mask=(Cell)FIELD_MASK<<(64+FIELD_BITS);
+    atomic_store(&registry->cells[id],(old&~mask)|((Cell)pos<<(64+FIELD_BITS)));
+}
+
+static int reserve_span(unsigned id,unsigned words){
+    Span *s=&spans[id];
+    if(s->words && s->start+words<=span_start(s->next)){
+        used_words=used_words-s->words+words;
+        s->words=words;
+        return s->start;
+    }
+    release_span(id);
+    if(used_words+words>POOL_WORDS)return -1;
+    unsigned pos=0,next=spans[KEYS].next;
+    while(next!=KEYS && pos+words>span_start(next)){
+        pos=spans[next].start+spans[next].words;
+        next=spans[next].next;
+    }
+    if(pos+words>POOL_WORDS){
+        // Find a contiguous run with enough holes and the fewest
+        // live words to move. Both ends of the window advance once.
+        unsigned left=spans[KEYS].next,right=left,live=0,best=POOL_WORDS;
+        unsigned begin=0;
+        for(;;){
+            if(span_start(right)>=begin+live+words){
+                if(live<best){
+                    best=live;
+                    pos=begin;
+                    next=left;
+                }
+                live-=spans[left].words;
+                begin=spans[left].start+spans[left].words;
+                left=spans[left].next;
+            }else{
+                if(right==KEYS)break;
+                live+=spans[right].words;
+                right=spans[right].next;
+            }
+        }
+        while(next!=KEYS && pos+words>span_start(next)){
+            slide_left(next,pos);
+            pos+=spans[next].words;
+            next=spans[next].next;
+        }
+    }
+    *s=(Span){pos,words,spans[next].prev,next};
+    spans[s->prev].next=spans[next].prev=id;
+    used_words+=words;
+    return pos;
+}
+
+static Cell external(unsigned index,unsigned len){
+    uint64_t ref=(++serial<<(2*FIELD_BITS))|((uint64_t)index<<FIELD_BITS)|len;
+    return ((Cell)ref<<64)|EXTERNAL;
+}
+
+static Cell pack_bulk(unsigned id,const unsigned char *bulk,size_t n){
     if(n<6 || n>MAX_BYTES+9 || bulk[0]!='$')return 0;
     unsigned i=1,len=0;
     while(i<n && bulk[i]>='0' && bulk[i]<='9'){
@@ -63,16 +155,13 @@ static Cell pack_bulk(const unsigned char *bulk,size_t n){
         memcpy(&value,p,8);
         return ((Cell)value<<64)|PRESENT;
     }
-    if(!pool)return 0;
-    uint64_t pos=atomic_load(&pool->end);
+    if(!pool || serial==(UINT64_MAX>>(2*FIELD_BITS)))return 0;
+    if(!len)return external(0,0);
     unsigned words=(len+15)/16;
-    unsigned index=pos%POOL_WORDS;
-    if(index+words>POOL_WORDS){
-        pos+=POOL_WORDS-index;
-        index=0;
-    }
-    if(pos>=(UINT64_C(1)<<48))return 0;
-    atomic_store(&pool->end,pos+words);
+    int index=reserve_span(id,words);
+    if(index<0)return 0;
+    // A reader observing a replacement word must see the preceding
+    // retirement when it rechecks the reference after its acquire fence.
     atomic_thread_fence(memory_order_release);
     for(unsigned j=0;j<words;j++){
         Cell value=0;
@@ -80,7 +169,7 @@ static Cell pack_bulk(const unsigned char *bulk,size_t n){
         memcpy(&value,p+16*j,left<16?left:16);
         atomic_store_explicit(&pool->words[index+j],value,memory_order_relaxed);
     }
-    return ((Cell)((pos<<16)|len)<<64)|EXTERNAL;
+    return external(index,len);
 }
 
 // Invoked while grants are closed. An unsupported value retires its image.
@@ -91,14 +180,13 @@ static void update_cell(const unsigned char *key,size_t k,const unsigned char *b
         unsigned id=directory[j]-1;
         Name *name=&registry->names[id];
         if(name->len==k && !memcmp(name->bytes,key,k)){
-            // A TCP GET can fill a cold slot. Repeated reads of a hot
-            // value must not cycle the pool and displace unrelated keys.
-            if(pool && fill){
-                Cell old=atomic_load(&registry->cells[id]);
-                if(old&PRESENT)return;
-                if((old&EXTERNAL) && atomic_load(&pool->end)-(uint64_t)(old>>80)<=POOL_WORDS)return;
+            if(pool){
+                if(fill && (atomic_load(&registry->cells[id])&(PRESENT|EXTERNAL)))return;
+                atomic_store(&registry->cells[id],0);
             }
-            atomic_store(&registry->cells[id],pack_bulk(bulk,n));
+            Cell image=pack_bulk(id,bulk,n);
+            if(pool && (!(image&EXTERNAL) || !((image>>64)&FIELD_MASK)))release_span(id);
+            atomic_store(&registry->cells[id],image);
             return;
         }
         j=(j+1)%(2*KEYS);
@@ -131,6 +219,8 @@ static int close_cells(unsigned char *dst,size_t space){
         uint64_t value=prior>>64;
         atomic_store(&registry->cells[i],((Cell)value<<64)|PRESENT);
         if(!(prior&CHANGED))continue;
+        // A direct eight-byte write can replace a pooled value.
+        if(pool)release_span(i);
         Name *name=&registry->names[i];
         unsigned k=name->len;
         if(k>KEY_BYTES || space-used<PAYLOAD)return -1;
