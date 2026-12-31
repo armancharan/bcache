@@ -545,8 +545,9 @@ hand a live grant to another producer. Direct reads bypass server accounting.
 
 `registered_set_bytes(handle, src, len)` accepts 0–4,096 binary bytes.
 **One means a volatile local commit.** Readers can see it immediately.
-The server takes the last value per changed key in registration order
-before processing the next event. Intermediate writes, cross-key ordering
+The server takes the last value per changed key. Standalone TCP GET and
+SET can bring their key forward before the remaining keys drain in
+registration order. Intermediate writes, cross-key ordering
 and per-command accounting are lost. There is no crash durability or
 immediate server death detection. Discard the mapping if the server dies.
 
@@ -569,8 +570,8 @@ words and checks both the source and the publication reference again.
 Fragmentation can require renewal even when total free space looks sufficient.
 
 The server revokes all grants first. It serializes complete commands in
-the existing 30 KiB buffer, repeating until the snapshot is applied before
-dispatch. A full snapshot can exceed the normal 100 µs slice. Server-side
+the existing 30 KiB buffer. The selective drain below can leave unrelated
+commits in staging until a full barrier. A full snapshot can exceed the normal 100 µs slice. Server-side
 space reuse still applies. After drain, a value that cannot fit the read
 mirror remains authoritative in the server and can require TCP to read.
 
@@ -595,7 +596,7 @@ BLOCKS=12 SIZES="64 mixed 512 1024 4096" python3 bench/local/values.py pending >
 python3 bench/local/values.py report < /tmp/pending.jsonl
 ```
 
-### Results on M2 Pro
+### Results on M2 Pro before selective drain (65e667a)
 
 Twelve randomly ordered pairs per workload, 2,048 synchronous SETs per
 block. Both modes use the same release server, mapping and native client,
@@ -635,3 +636,79 @@ Warm native GETs copying pending values averaged 29.17 ns mixed and
 The corresponding server-published values measured 24.31 and 25.83 ns.
 The slowest pending 512-byte block averaged 30.86 ns. Pending 1 KiB
 and 4 KiB reads measured 42.84 and 129.26 ns at the median.
+
+### Selective drain for competing TCP clients
+
+A complete uppercase RESP GET or SET in plain DB-zero mode needs only its
+own key. Close ownership across all cells, apply that key first if dirty,
+then run the ordinary TCP command. Even a SET applies its predecessor so
+a failed overwrite cannot lose the committed value. Remove the record
+from the pending list before a newer value can be published. Other
+staged values stay readable and their storage stays pinned. Partial
+frames, pipelines, other commands, maintenance, disconnect handling and
+the next grant still require a full drain. A producer must still renew
+after losing the grant. There is no new polling loop or mapping space.
+
+When live spans end at the sum of their lengths, they fill the prefix
+without gaps. Appending directly avoids a quadratic scan while rebuilding
+the read pool. The existing gap search and compaction handle fragmentation.
+
+Use the same native client as above. Point PRIOR at a release executable
+from 65e667a and optionally MID at 63457ce for selective drain alone.
+
+```sh
+PRIOR=/path/to/previous BLOCKS=40 SIZES="mixed 512" python3 bench/local/drain_binary.py > /tmp/drain.txt
+python3 bench/local/drain_binary.py report < /tmp/drain.txt
+python3 bench/local/check_binary.py
+```
+
+M2 Pro, 40 randomized matched blocks per case. Preload 256 keys, warm
+the TCP connection, then directly replace every key once. The clean
+control starts with the same final values and skips direct replacements.
+Time the complete first exchange, a GET of a different key, then DBSIZE
+to force all remaining work. Verify every final value independently over
+TCP. Each column reports its own median in µs, previous → current.
+
+| First request | First | Second GET | DBSIZE | Whole sequence |
+|---|---:|---:|---:|---:|
+| Clean GET, 512 B | 107.75 → 103.96 | 103.52 → 103.40 | 103.56 → 103.33 | 317.46 → 311.17 |
+| GET, 512 B | 211.81 → 109.90 | 104.06 → 108.12 | 103.81 → 188.27 | 424.69 → 409.71 |
+| Miss, 512 B | 211.90 → 109.62 | 104.67 → 106.73 | 103.58 → 187.06 | 423.35 → 404.04 |
+| SET, 512 B | 217.00 → 108.31 | 104.94 → 107.58 | 103.25 → 188.60 | 426.29 → 405.90 |
+| GET, mixed | 209.25 → 122.17 | 108.92 → 110.60 | 104.77 → 182.56 | 425.17 → 415.04 |
+| SET, mixed | 209.56 → 124.29 | 108.69 → 111.17 | 103.73 → 181.25 | 423.83 → 418.65 |
+
+Selective drain alone moved most work to DBSIZE. For the 512-byte GET
+sequence that intermediate build measured 110.69 µs first, 207.54 µs
+at DBSIZE and 424.98 µs overall. The packed append reduced the remaining
+cost. A workload starting with a pipeline still pays the full drain.
+
+In a separate 40-block run (`MODES=eight SIZES=512`), one caller issued
+a GET on each of eight TCP connections before collecting replies. Time
+to all eight fell from 278.48 to 241.15 µs, faster in 39 pairs. Including
+the extra GET and DBSIZE, time **rose from 489.67 to 542.04 µs**. Early
+replies leave less opportunity to overlap the drain with network work.
+A 60-block follow-up confirmed the slowdown through DBSIZE. Replacing
+the bounded name scan with directory lookup and binary search did not
+help (247.00 vs 235.96 µs for the group), so the simpler scan remains.
+
+The current `binary.py` includes session close in combined pair costs and
+interleaved timings. Its next GET column still measures just that exchange.
+In 12 blocks of 2,048 native direct SET/readback pairs per size, the first
+512-byte TCP GET fell from 165.46 to 55.44 µs. Cost per pair through
+close fell from 191.03 to 177.88 ns. The caller and pacing differ from
+the Python loop above. Compare inside each test only.
+
+| Direct operation | Mixed, before → after | 512 B, before → after |
+|---|---:|---:|
+| Pending GET, ns | 30.38 → 30.16 | 31.04 → 31.13 |
+| SET, ns | 41.93 → 41.75 | 47.07 → 47.41 |
+| SET p99, ns | 84 → 84 | 84 → 84 |
+| SET p99.9, ns | 166 → 125 | 125 → 166 |
+
+GET and SET times are medians of block means. Pending GET used 12 blocks
+of 32,768 checked copies per size. No direct SET required fallback in
+the 49,152 writes per build. Timer granularity is about 42 ns. With a
+TCP observer every 1, 16 or 64 writes, median µs per write through close
+changed from 34.30 to 34.29, 3.89 to 3.72 and 1.82 to 1.83 respectively.
+Grant renewal can still pay the outstanding drain.
