@@ -66,7 +66,9 @@ with mapped("writer") as (a, b):
         assert local(h) == b"newer"
     assert not put(h, b"expired")
     print("boundaries, overwrite and expired session passed", flush=True)
-    for size in (512, 4096):
+    # A TCP GET closes the grant. Race local reads against background
+    # migration from staging to the server pool across many handoffs.
+    for size in (512, 4096) * 50:
         count = 131072 // size
         values = [rng.randbytes(size) for _ in range(count)]
         with burst(a, 1, 64):
@@ -83,7 +85,7 @@ with mapped("writer") as (a, b):
             for i, v in enumerate(values):
                 assert local(ids[i]) == v, i
         check(b, names[:count], values)
-        print("multi-buffer drain and reuse passed", size, flush=True)
+    print("100 multi-buffer drains and concurrent readbacks passed", flush=True)
     # Pull records out of registration order. A later barrier must never
     # replay a superseded image or discard a still-pending neighbour.
     observer = conn(b.port)
