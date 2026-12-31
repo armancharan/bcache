@@ -20,11 +20,14 @@ priv fn new_session(id: u64) -> Session {
     Session { id, queueing: false, bad: false, grows: false, writes: false, holds: false, stops: false, early: true, held: 0, words: std.bytes.Bytes.new(), ends: std.Vec.new<u64>(), counts: std.Vec.new<u64>(), watches: std.Vec.new<Watch>() }
 }
 
-// The current connection's session, or NONE.
-priv fn mine(s: State) -> u64 {
-    for i in 0..s.tx.sessions.len() { if s.tx.sessions[i].id == s.client.id { return i } }
-    NONE
+// Client IDs stay fixed when removing a session moves the last one into its slot.
+priv fn session_at(s: State, id: u64) -> u64 {
+    // Slot zero is direct, so a lone transaction needs no map operations.
+    if s.tx.sessions.len() == 0 { return NONE }
+    if s.tx.sessions[0].id == id { return 0 }
+    if s.tx.sessions.len() == 1 { NONE } else { s.tx.places.get_cloned(id) ?? NONE }
 }
+priv fn mine(s: State) -> u64 { session_at(s,s.client.id) }
 
 priv fn waiting(s: State) -> bool {
     let i=mine(s)
@@ -35,6 +38,7 @@ priv fn begin(mut s: State) -> u64 {
     let i=mine(s)
     if i != NONE { return i }
     let id=s.client.id
+    if s.tx.sessions.len() > 0 { let _ = s.tx.places.put(id,s.tx.sessions.len()) }
     s.tx.sessions.push(new_session(id))
     s.tx.sessions.len()-1
 }
@@ -62,6 +66,13 @@ priv fn release(mut s: State, at: u64) {
 priv fn finish(mut s: State, at: u64) -> Session {
     release(mut s,at)
     refund_aside(mut s.k,s.tx.sessions[at].held)
+    if at != 0 { let _ = s.tx.places.remove(s.tx.sessions[at].id) }
+    let last=s.tx.sessions.len()-1
+    if at != last {
+        let moved=s.tx.sessions[last].id
+        if at == 0 { let _ = s.tx.places.remove(moved) }
+        else { let _ = s.tx.places.put(moved,at) }
+    }
     s.tx.sessions.swap_remove(at) ?? new_session(0)
 }
 

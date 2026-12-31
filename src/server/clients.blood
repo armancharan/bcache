@@ -466,8 +466,7 @@ priv fn client_line(s: State, c: bcache.net.Seen, asker: Option<(str, u64)>, mut
     let at = pub_slot(s, c.id)
     let subs = [0u64, 0, 0]
     if at != NONE { for i in 0..3 { subs[i] = s.p.clients[at].names[i].len() } }
-    let turn = NONE
-    for i in 0..s.tx.sessions.len() { if s.tx.sessions[i].id == c.id { turn = i } }
+    let turn = session_at(s,c.id)
     let tracks = tracker_at(s, c.id)
     let inside: u64 = if asker is .Some(own) { own.1 } else { 0 }
     let dirty = turn != NONE && moved_on(s, turn)
