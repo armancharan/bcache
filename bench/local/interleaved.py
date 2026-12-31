@@ -3,6 +3,8 @@
 from harness import *
 
 rng = random.Random(int(sys.argv[1]))
+width = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+assert width >= 8
 with mapped() as (a, b):
     load(b.socket)
     lib.enable(1)
@@ -22,7 +24,10 @@ with mapped() as (a, b):
     warm = trace(range(256))
     for gap, n, stride in [(1000, 80, 1), (0, 4096, 64), (0, 512, 1)]:
         batches = [trace(rng.choices(range(256), k=stride)) for _ in range(n // stride)]
-        writes = [frame(b"SET", b"unrelated", val(j)) for j in range(len(batches))]
+        writes = [
+            frame(b"SET", b"unrelated", val(j).ljust(width, b"x"))
+            for j in range(len(batches))
+        ]
         with burst(a, 1, 64):
             read_many(warm, 0)
             until = time.monotonic() + 0.05
@@ -42,7 +47,7 @@ with mapped() as (a, b):
             used = usage(a)[0] - cpu
             wakes = lib.wake_count() - start_wakes
         assert lib.commands() == 256 + n - hits
-        assert b("GET unrelated") == val(len(writes) - 1)
+        assert b("GET unrelated") == val(len(writes) - 1).ljust(width, b"x")
         print(
             json.dumps(
                 [

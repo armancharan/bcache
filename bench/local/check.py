@@ -117,6 +117,13 @@ with mapped() as (a, b):
             exchange(b, frame(b"SET", target, b"after"), ok)
             hit(target, None)
             call((b"GET", target), bulk(b"after"))
+        # The value exceeds a mailbox, but the short key still needs eviction.
+        hit(target, bulk(b"after"))
+        exchange(b, frame(b"SET", y, b"x" * 1024), ok)
+        hit(y, None)
+        hit(target, bulk(b"after"))
+        exchange(b, frame(b"GET", y), bulk(b"x" * 1024))
+        call((b"SET", y, b"21"), ok)
         exchange(b, frame(b"MSET", x, b"1", y, b"2"), ok)
         hit(y, None)
         hit(target, None)

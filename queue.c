@@ -10,6 +10,9 @@
 static Queue *q;
 static Line *lines;
 static int mirror;
+// A new session starts a new epoch. No socket reclassification is
+// needed until a direct-enabled session can actually publish entries.
+int32_t bc_shm_visible(void){return mirror;}
 void bc_shm_revoke(void){
     if(lines)atomic_fetch_add(&q->epoch,1);
     mirror=0;
