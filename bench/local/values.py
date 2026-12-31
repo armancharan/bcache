@@ -3,6 +3,7 @@
 from handles import *
 
 lib.registered_bytes.argtypes = [word, ct.c_void_p, ct.c_uint]
+lib.registered_set_bytes.argtypes = [word, ct.c_void_p, ct.c_uint]
 
 
 def dataset(label, rng):
@@ -32,7 +33,7 @@ def dataset(label, rng):
     return [rng.randbytes(n) for n in sizes]
 
 
-def run():
+def run(pending=False):
     os.environ["SPIN"] = "0"
     order = random.Random(391)
     samples = int(os.getenv("COUNT", 32768))
@@ -45,14 +46,18 @@ def run():
             sizes = (ct.c_uint * len(values))(*map(len, values))
             stride = (max(1, max(sizes)) + 63) & ~63
             expected = b"".join(v.ljust(stride, b"\0") for v in values)
-            with mapped("pool") as (a, b):
+            with mapped("writer" if pending else "pool") as (a, b):
                 lib.enable(3)
                 ids = bind(names)
                 seq = (word * samples)(*rng.choices(ids, k=samples))
                 with burst(a, 1, 64):
                     ready(ids[-1])
-                    for k, v in zip(names, values):
-                        exchange(b, frame(b"SET", k, v), ok)
+                    if pending:
+                        for h, v in zip(ids, values):
+                            assert lib.registered_set_bytes(h, v, len(v))
+                    else:
+                        for k, v in zip(names, values):
+                            exchange(b, frame(b"SET", k, v), ok)
                     elapsed = word()
                     rc = lib.bytes_trial(
                         samples,
@@ -174,6 +179,8 @@ if __name__ == "__main__":
         raise RuntimeError
     if sys.argv[1:] == ["report"]:
         summary()
+    elif sys.argv[1:] == ["pending"]:
+        run(True)
     elif sys.argv[1:] == ["churn"]:
         churn()
     elif sys.argv[1:] == ["pressure"]:

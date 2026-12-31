@@ -388,7 +388,7 @@ between runs. The dedicated-writer numbers do not predict mixed latency.
 
 Use the same trusted launcher, registration, eligibility and session limits
 as registered cells. Select `mapped("pool")` in the harness. Only eight-byte
-values support direct writes. The server publishes other values from eligible
+values support direct writes in this mapping. The server publishes other values from eligible
 plain SETs and fills cold entries on GET. Direct hits bypass server accounting.
 
 `registered_bytes(handle, dst, capacity)` returns the length including zero
@@ -534,3 +534,104 @@ Both servers missed nine times across 1,120,623 reads, all on dense traces.
 The separate 186,779-read mixed churn check had no misses. Median warm
 block means over 12 blocks of 32,768 native copies were 24.06 ns mixed,
 20.79 ns at 256 bytes, 25.44 ns at 512 bytes and 37.17 ns at 1 KiB.
+
+## Direct variable-length SETs on Apple silicon
+
+Select `mapped("writer")` and `enable(3)` with a matching client and server.
+The registered key rules apply, including the 500 ms service window, one
+trusted live producer, database zero, and no expiry, replication, persistence
+or memory limit. The bulk limit must permit at least 4,096 bytes. Do not
+hand a live grant to another producer. Direct reads bypass server accounting.
+
+`registered_set_bytes(handle, src, len)` accepts 0–4,096 binary bytes.
+**One means a volatile local commit.** Readers can see it immediately.
+The server takes the last value per changed key in registration order
+before processing the next event. Intermediate writes, cross-key ordering
+and per-command accounting are lost. There is no crash durability or
+immediate server death detection. Discard the mapping if the server dies.
+
+Zero means the attempt committed nothing. For a valid live session the
+benchmark can request a new grant via `renew_bytes(handle)`, wait up to
+200 µs and retry once. It uses TCP on a second refusal. Do not retry a
+successful commit or a TCP write with an unknown outcome. Resolve a lost
+session before proceeding. Use `registered_bytes` for reads as above.
+
+### Space and coherence
+
+The 344,464-byte mapping adds 132 KiB of staging to the existing 128 KiB
+read pool, queue and registry. Eight-byte writes remain inline. A private
+bitmap tracks 33 regions of 4 KiB, allocating runs of 64-byte blocks within
+one region. The extra region leaves room for a replacement with 256 live
+512-byte values. The producer stages a complete copy away from the current
+value, then compares and exchanges the exact cell, including its grant.
+It recycles the old allocation only after success. A reader copies atomic
+words and checks both the source and the publication reference again.
+Fragmentation can require renewal even when total free space looks sufficient.
+
+The server revokes all grants first. It serializes complete commands in
+the existing 30 KiB buffer, repeating until the snapshot is applied before
+dispatch. A full snapshot can exceed the normal 100 µs slice. Server-side
+space reuse still applies. After drain, a value that cannot fit the read
+mirror remains authoritative in the server and can require TCP to read.
+
+Staging is touched once at attachment. In 200 alternating fresh mappings per
+variant, median attachment rose from 36.33 to 57.60 µs. An early 512-byte
+trial faulting on demand measured 4.08 µs SET p99.9. A separate capacity
+trial limiting the client to 36 KiB measured 32.58 µs p99, versus 125 ns
+with 132 KiB. Neither smaller capacity nor scheduling changes are exposed
+as settings.
+
+### Reproduce
+
+Build the release server and client above. Run from the repository root.
+
+```sh
+python3 bench/local/check_binary.py
+python3 bench/local/check_values.py
+python3 bench/local/binary.py > /tmp/binary-set.jsonl
+python3 bench/local/binary.py report < /tmp/binary-set.jsonl
+python3 bench/local/binary.py interleave
+BLOCKS=12 SIZES="64 mixed 512 1024 4096" python3 bench/local/values.py pending > /tmp/pending.jsonl
+python3 bench/local/values.py report < /tmp/pending.jsonl
+```
+
+### Results on M2 Pro
+
+Twelve randomly ordered pairs per workload, 2,048 synchronous SETs per
+block. Both modes use the same release server, mapping and native client,
+with commands prepared before timing. TCP waits for a complete +OK.
+Direct waits for the volatile commit and includes any renewal or fallback.
+Every SET is immediately read back and checked outside its timer. A TCP
+GET then forces the final drain. After closing, a separate readback checks
+every final value. The combined columns include SET, immediate verified GET
+and the final TCP GET amortized across the block. They exclude registration,
+session setup, closing and the independent final check.
+
+| Value | Keys | TCP SET p99 | Direct SET p99 | Direct p99.9 | Combined TCP ns/pair | Combined direct ns/pair |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 B | 256 | 23.42 µs | 42 ns | 84 ns | 17,241 | 130 |
+| Mixed 17–1,011 B | 256 | 24.92 µs | 84 ns | 125 ns | 17,711 | 153 |
+| 512 B | 256 | 26.50 µs | 84 ns | 125 ns | 17,504 | 179 |
+| Dense, mixed plus 256 B | 256 | 26.92 µs | 167 ns | 84.42 µs | 18,180 | 346 |
+| 1 KiB | 128 | 60.58 µs | 84 ns | 125 ns | 17,589 | 195 |
+| 4 KiB | 32 | 28.63 µs | 209 ns | 333 ns | 18,235 | 452 |
+
+Percentiles pool individual writes. The clock advances in roughly 42 ns
+steps. Combined costs are medians of block means. Across 147,456 direct
+SETs, none fell back to TCP in this run. Dense resizes required 53 pipe
+wakes. Their p99.9 exceeded TCP's 48.96 µs. A separate trial with this
+capacity did fall back, so a caller must handle refusal.
+
+The first subsequent TCP GET at 512 bytes cost 161.48 µs median after
+direct writes versus 33.48 µs after TCP writes. In a separate Python test
+with 12 paired blocks of 512 writes, including one verified TCP GET every
+1, 16 or 64 writes, median time per write was 32.45, 3.51 and 1.70 µs
+direct versus 44.91, 23.35 and 23.54 µs over TCP. The observer reads
+between groups on the same caller thread. The isolated test gives no
+guarantee about independently scheduled clients.
+
+Warm native GETs copying pending values averaged 29.17 ns mixed and
+29.67 ns at 512 bytes at the median of 12 blocks of 32,768 reads.
+The corresponding server-published values measured 24.31 and 25.83 ns.
+The slowest pending 512-byte block averaged 30.86 ns. Pending 1 KiB
+and 4 KiB reads measured 42.84 and 129.26 ns at the median.

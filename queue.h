@@ -116,5 +116,15 @@ typedef struct {
     Registry base;
     _Atomic Cell words[POOL_WORDS];
 } BytePool;
+// Only the producer writes staging pages. A pending reference is
+// EXTERNAL|CHANGED and uses a 64-byte block index instead of a word index.
+// One extra page permits copy-on-write when 256 x 512 bytes are live.
+enum { PAGE_BLOCKS=64, STAGE_PAGES=33, STAGE_BLOCKS=PAGE_BLOCKS*STAGE_PAGES };
+typedef struct {
+    BytePool base;
+    _Atomic Cell stage[STAGE_BLOCKS*4];
+} WritePool;
+_Static_assert(sizeof(WritePool)!=sizeof(Writable) && sizeof(WritePool)!=sizeof(DoubleLog)
+               && sizeof(WritePool)!=sizeof(Shared),"distinct writable mapping");
 _Static_assert(sizeof(BytePool)<sizeof(Shared),"mapping discrimination");
 #endif
