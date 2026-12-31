@@ -51,3 +51,48 @@ for hint in (0, 1):
                 status = os.waitpid(child, 0)[1]
             assert status == (0 if kill_server else signal.SIGKILL)
     print("generation, stopped server and post-CAS death passed", hint)
+
+
+def observe(h, last, notify):
+    assert read(h) == data(0)
+    os.write(notify, b"1")
+    previous = 0
+    deadline = time.monotonic() + 5
+    while previous < last:
+        got = read(h)
+        assert got is not None
+        i = int.from_bytes(got[4:], "little")
+        assert previous <= i <= last and got == data(i)
+        if previous == 0 and i:
+            os.write(notify, b"2")
+        previous = i
+        assert time.monotonic() < deadline
+
+
+for hint in (0, 1):
+    with session() as (a, b, ids, _):
+        h = ids[0]
+        grant(a, hint)
+        assert put(hint, h, value(0)) == 1
+        rd, wr = os.pipe()
+        child = os.fork()
+        if not child:
+            os.close(rd)
+            try:
+                observe(h, 100000, wr)
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+        os.close(wr)
+        try:
+            assert os.read(rd, 1) == b"1"
+            for i in range(1, 100001):
+                assert put(hint, h, value(i)) == 1
+                if i == 1:
+                    assert os.read(rd, 1) == b"2"
+        finally:
+            os.close(rd)
+            status = os.waitpid(child, 0)[1]
+        assert status == 0
+        assert b("GET key:00000000") == data(100000)
+    print("100000 writes with an independent reader passed", hint)
