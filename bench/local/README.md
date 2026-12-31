@@ -854,3 +854,75 @@ means were 41.51 → 41.23 and 46.53 → 46.42 ns respectively. SET p99 and
 p99.9 stayed at 84 and 125 ns. No fallback in 49,152 direct writes per
 build. Idle CPU after draining measured zero additional server CPU time
 over 200 ms each at 64 and 512 bytes.
+
+### TCP tail latency at fixed application concurrency
+
+Use this only when several independent commands are already ready and can
+share a session. Flush a lone command immediately. Keep transactions,
+authentication, database selection, blocking operations and distinct
+client state on their own connections. The benchmark has pre-encoded
+commands, knows the expected replies and aborts on short writes. It is
+a dispatch experiment, not a general-purpose client. Never blindly retry
+a batch after losing its acknowledgement.
+
+On the registered byte-pool and writer paths a complete pipeline of
+uppercase RESP GET and plain SET frames can keep unrelated entries.
+The server drains the writer before dispatch as before. It checks all
+frame boundaries and retires each SET target before execution. Affected
+reads can miss until a standalone GET refills them. Partial frames,
+unsupported commands and reads exceeding 65,536 input bytes still revoke
+the mirror. TCP can split a send anywhere. Direct writes still require
+renewal after a competing request closes the grant.
+
+Rebuild the native client and server as above. Set PRIOR to a release
+server at f4f0b22. Run from the repository root on Apple silicon.
+
+```sh
+python3 bench/local/check_pipeline.py
+PRIOR=/path/to/previous BLOCKS=20 COUNT=2048 DEPTHS="1 8 16 32" MODES="get mix set" python3 bench/local/window.py > /tmp/window.jsonl
+python3 bench/local/window.py report < /tmp/window.jsonl
+```
+
+Eight native workers each keep 32 logical operations in circulation.
+Depth 1 uses 256 TCP connections, depth 32 uses eight. Each worker
+cycles over its own 32 keys, with changing eight-byte values. Mixed
+traces randomly choose GET or SET with equal probability. Each block
+starts with 256 unrelated pending 512-byte direct writes. The timer
+starts at worker release for the first 32 requests. Thereafter each
+validated reply makes its replacement ready. Time includes waiting
+for other replies in the group, sending the next group and checking
+responses in connection order. Setup, encoding, session close and
+independent final readback are outside timing. No artificial delay
+is added to collect a group.
+
+M2 Pro, 20 randomized matched blocks per case. Each p99 pools 327,680
+operations. Rates use median block time. Depth 32 beat depth 1 on
+per-block p99 in all 60 comparisons on this build.
+
+| Load | Depth 1 p99 | Depth 8 | Depth 16 | Depth 32 | Million ops/s, 1 → 32 |
+|---|---:|---:|---:|---:|---:|
+| GET | 2320 µs | 571 µs | 214 µs | 184 µs | 0.165 → 3.383 |
+| Mixed | 2322 µs | 353 µs | 221 µs | 183 µs | 0.162 → 3.251 |
+| SET | 2306 µs | 356 µs | 213 µs | 186 µs | 0.164 → 3.204 |
+
+The speedup comes from grouping. For mixed depth 32, f4f0b22 already
+delivered 181 µs p99 and 3.456 million ops/s. Its pipeline revoked all
+256 unrelated direct entries. This build retained all 15,360 checked
+entries across the 60 depth-32 blocks. Mixed server CPU rose from 283
+to 301 ns/op and throughput fell about 6% at that depth. At depth 1
+mixed p99 was 2355 → 2322 µs. An eight-block repeat measured 2282 → 189
+µs comparing depths 1 and 32 on this build.
+
+Exploratory server trials on the previous busy workload found no reliable
+win for independent connections. Median block p99 at 256 connections was
+2182 µs with the existing reply queue, 2245 µs sending immediately and
+2181 µs capping groups at 64. Four parallel writers improved the ordered
+reader test by 11% but worsened a readiness-based reader test by 8%.
+Neither trial changed the shipped scheduler.
+
+Separate direct checks used 12 blocks per size. Pending GET median block
+means were 27.69 → 27.77 ns mixed and 29.79 → 29.79 ns for 512 bytes.
+Direct SET means were 42.05 → 41.24 and 46.29 → 46.71 ns respectively.
+SET p99 stayed at 84 ns. These measure an open grant. The pipeline check
+also exercises overlapping reads, binary values, late invalid frames
+and successful direct SET after renewal.
