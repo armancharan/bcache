@@ -15,10 +15,104 @@ static unsigned threshold;
 static int grant;
 static uint64_t generation;
 static int mirror;
+#ifdef HAS_CELLS
+// Mapping-lifetime, immutable name -> slot index. Only the server resolves
+// byte strings. Handles never contain a keyspace row or an arena address.
+static Registry *registry;
+static unsigned count;
+static unsigned short directory[2*KEYS];
+static int opened;
+
+static int index_names(void){
+    count=registry->count;
+    if(!count || count>KEYS)return 0;
+    memset(directory,0,sizeof directory);
+    for(unsigned i=0;i<count;i++){
+        Name *key=&registry->names[i];
+        if(key->len>KEY_BYTES)return 0;
+        unsigned j=bucket(key->bytes,key->len)%(2*KEYS);
+        while(directory[j]){
+            Name *other=&registry->names[directory[j]-1];
+            if(other->len==key->len && !memcmp(other->bytes,key->bytes,key->len))return 0;
+            j=(j+1)%(2*KEYS);
+        }
+        directory[j]=i+1;
+    }
+    return 1;
+}
+
+static void reset_cells(void){
+    for(unsigned i=0;i<count;i++)atomic_store(&registry->cells[i],0);
+}
+
+// Invoked while grants are closed. An unsupported value retires its image.
+static void update_cell(const unsigned char *key,size_t k,const unsigned char *bulk,size_t n){
+    if(k>KEY_BYTES)return;
+    unsigned j=bucket(key,k)%(2*KEYS);
+    while(directory[j]){
+        unsigned id=directory[j]-1;
+        Name *name=&registry->names[id];
+        if(name->len==k && !memcmp(name->bytes,key,k)){
+            Cell image=0;
+            if(n==14 && !memcmp(bulk,"$8\r\n",4)){
+                uint64_t value;
+                memcpy(&value,bulk+4,8);
+                image=((Cell)value<<64)|PRESENT;
+            }
+            atomic_store(&registry->cells[id],image);
+            return;
+        }
+        j=(j+1)%(2*KEYS);
+    }
+}
+
+static void open_cells(void){
+    generation+=8;
+    for(unsigned i=0;i<count;i++){
+        Cell prior=atomic_load(&registry->cells[i]);
+        atomic_store(&registry->cells[i],prior|generation|OWNED);
+    }
+    opened=1;
+}
+
+// Revoke each key before inspecting the final value. A racing producer
+// either wins before exchange, or fails without changing any shared byte.
+// No command is dispatched until every changed key has been folded.
+static int close_cells(unsigned char *dst,size_t space){
+    if(!opened)return 0;
+    opened=0;
+    unsigned used=0;
+    for(unsigned i=0;i<count;i++){
+        Cell prior=atomic_exchange(&registry->cells[i],0);
+        if(!(prior&PRESENT))continue;
+        uint64_t value=prior>>64;
+        atomic_store(&registry->cells[i],((Cell)value<<64)|PRESENT);
+        if(!(prior&CHANGED))continue;
+        Name *name=&registry->names[i];
+        unsigned k=name->len;
+        if(k>KEY_BYTES || space-used<PAYLOAD)return -1;
+        unsigned char *p=dst+used;
+        memcpy(p,"*3\r\n$3\r\nSET\r\n$",14);
+        p+=14;
+        if(k>=10)*p++='0'+k/10;
+        *p++='0'+k%10;
+        memcpy(p,"\r\n",2);p+=2;
+        memcpy(p,name->bytes,k);p+=k;
+        memcpy(p,"\r\n$8\r\n",6);p+=6;
+        memcpy(p,&value,8);p+=8;
+        memcpy(p,"\r\n",2);p+=2;
+        used=p-dst;
+    }
+    return used;
+}
+#endif
 // A new session starts a new epoch. No socket reclassification is
 // needed until a direct-enabled session can actually publish entries.
 int32_t bc_shm_visible(void){return mirror;}
 void bc_shm_revoke(void){
+#ifdef HAS_CELLS
+    if(registry)reset_cells();
+#endif
     if(lines)atomic_fetch_add(&q->epoch,1);
     mirror=0;
 }
@@ -44,11 +138,18 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
         int fd=atoi(v);
         struct stat st;
         if (fd<3 || fstat(fd,&st) || !S_ISREG(st.st_mode) ||
-            st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared)&&st.st_size!=sizeof(Writable)&&st.st_size!=sizeof(DoubleLog))) return 0;
+            st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared)&&st.st_size!=sizeof(Writable)&&st.st_size!=sizeof(DoubleLog)
+#ifdef HAS_CELLS
+            &&st.st_size!=sizeof(Registry)
+#endif
+            )) return 0;
         void *mem=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
         if(mem==MAP_FAILED)return 0;
         close(fd);
         q=mem;
+#ifdef HAS_CELLS
+        if(st.st_size==sizeof(Registry))registry=mem;
+#endif
         if(st.st_size==sizeof(DoubleLog))banks=mem;
         if(st.st_size>=sizeof(Writable))journal=mem;
         if(st.st_size>=sizeof(Shared))lines=((Shared*)mem)->lines;
@@ -57,6 +158,17 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
     if(!status || q->owner!=id)return 0;
     mirror=lines && eligible && q->direct;
     grant=journal && mirror && eligible==2 && q->direct==2 && q->clients==1 && q->wake_version==NOTIFY_VERSION;
+#ifdef HAS_CELLS
+    if(registry){
+        if(status==1){
+            if(!index_names()){count=0;return 0;}
+            reset_cells();
+        }
+        mirror=eligible==2 && q->direct==3 && q->clients==1 && q->wake_version==NOTIFY_VERSION;
+        if(!mirror)reset_cells();
+        grant=mirror;
+    }
+#endif
     if(status==2){
         if(now>=deadline)return 0;
         if(parked_at){
@@ -75,7 +187,7 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
     if(!clients||clients>LIMIT||!cap||cap>GROUP)return 0;
     deadline=now+500;
     if(banks)threshold=banks->threshold>0 && banks->threshold<=LOG_CAP ? banks->threshold : LOG_CAP;
-    if(lines){
+    if(lines || mirror){
         atomic_fetch_add(&q->epoch,1);
         atomic_store(&q->until_ms,deadline);
     }
@@ -160,6 +272,10 @@ int32_t bc_shm_take(unsigned char *dst,size_t space){
     }
     if(use_pipe){
         q->waits++;
+#ifdef HAS_CELLS
+        if(registry && grant)open_cells();
+        else
+#endif
         if(grant){
             if(banks){
                 generation+=UINT64_C(1)<<32;
@@ -196,6 +312,9 @@ static Line *locate(const unsigned char *key,unsigned k,uint64_t epoch,enum Admi
     return NULL;
 }
 void bc_shm_invalidate(const unsigned char *key,size_t k){
+#ifdef HAS_CELLS
+    if(registry){update_cell(key,k,NULL,0);return;}
+#endif
     if(!lines || k>sizeof(((Image*)0)->data))return;
     Line *line=locate(key,(unsigned)k,atomic_load(&q->epoch),MATCH_ONLY);
     if(!line)return;
@@ -222,6 +341,9 @@ static void write_image(Line *line,const unsigned char *key,unsigned k,
 }
 // The last bulk argument of a plain SET already encodes its GET reply.
 void bc_shm_store(const unsigned char *key,size_t k,const unsigned char *bulk,size_t n){
+#ifdef HAS_CELLS
+    if(registry){update_cell(key,k,bulk,n);return;}
+#endif
     if(!mirror || k>sizeof(((Image*)0)->data))return;
     uint64_t epoch=atomic_load(&q->epoch);
     Line *line=locate(key,(unsigned)k,epoch,USE_VACANCY);
@@ -233,13 +355,17 @@ static void publish(const unsigned char *p,unsigned width,const unsigned char *r
     unsigned k,off=key_offset(p,&k);
     if(k>46)return;
     const unsigned char *key=p+off;
-    uint64_t epoch=atomic_load(&q->epoch);
-    Line *line=locate(key,k,epoch,ALLOW_REPLACEMENT);
+
     if(p[8]=='S'){
         if(n!=5||memcmp(response,"+OK\r\n",5))return;
         response=key+k+2;
         n=width-(off+k+2);
     }else if(!n||response[0]!='$'||response[1]=='-')return;
+#ifdef HAS_CELLS
+    if(registry){update_cell(key,k,response,n);return;}
+#endif
+    uint64_t epoch=atomic_load(&q->epoch);
+    Line *line=locate(key,k,epoch,ALLOW_REPLACEMENT);
     write_image(line,key,k,response,n,epoch);
 }
 void bc_shm_reply(const unsigned char *p,size_t n,const unsigned char *input,size_t remaining){
@@ -276,6 +402,9 @@ static unsigned lengths[2*LOG_CAP];
 static int streaming;
 static uint64_t head;
 int32_t bc_shm_drain(unsigned char *dst,size_t space,uint64_t owner){
+#ifdef HAS_CELLS
+    if(registry)return close_cells(dst,space);
+#endif
     if(!journal || !generation)return 0;
     uint64_t t=atomic_load(&journal->token);
     if(banks){
@@ -313,6 +442,9 @@ int32_t bc_shm_drain(unsigned char *dst,size_t space,uint64_t owner){
     return used;
 }
 int32_t bc_shm_applied(const unsigned char *data,size_t n){
+#ifdef HAS_CELLS
+    if(registry)return 0;
+#endif
     for(unsigned i=0;i<draining;i++){
         if(lengths[i]>n)abort();
         publish(data,lengths[i],(const unsigned char*)"+OK\r\n",5);
