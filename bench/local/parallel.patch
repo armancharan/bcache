@@ -1,0 +1,53 @@
+diff --git a/package.blood b/package.blood
+index 09b39f3..feceab5 100644
+--- a/package.blood
++++ b/package.blood
+@@ -6,4 +6,4 @@ Package {
+     ffi: Ffi {
+-        symbols: ["bc_shm_pending", "bc_shm_focus", "bc_shm_drain", "bc_shm_applied", "bc_shm_pipe", "bc_shm_deadline", "bc_shm_flush", "bc_shm_visible", "bc_shm_store", "bc_shm_invalidate", "bc_shm_revoke", "bc_shm_start", "bc_shm_take", "bc_shm_reply", "proc_pid_rusage", "proc_pidinfo", "getpid", "mach_timebase_info", "recv", "poll", "kqueue", "kevent64", "close", "signal", "getrlimit", "getrusage", "uname", "sysconf", "setrlimit", "clock_gettime", "kill", "fork", "waitpid", "_exit", "usleep", "raise", "setsockopt", "ftruncate", "lseek", "fchmod", "realpath", "getcwd", "mkdir", "link", "chdir", "setsid", "dup2", "umask", "chmod", "if_nametoindex", "opendir", "readdir_r", "closedir", "pipe", "socketpair", "getentropy", "getaddrinfo", "freeaddrinfo", "bc_lua_*"]
+-        common: Link { c_sources: ["queue.c", "lua/glue.c", "lua/fpconv.c", "lua/lapi.c", "lua/lauxlib.c", "lua/lbaselib.c", "lua/lcode.c", "lua/ldebug.c", "lua/ldo.c", "lua/ldump.c", "lua/lfunc.c", "lua/lgc.c", "lua/llex.c", "lua/lmathlib.c", "lua/lmem.c", "lua/lobject.c", "lua/lopcodes.c", "lua/loslib.c", "lua/lparser.c", "lua/lstate.c", "lua/lstring.c", "lua/lstrlib.c", "lua/ltable.c", "lua/ltablib.c", "lua/ltm.c", "lua/lua_bit.c", "lua/lua_cjson.c", "lua/lua_cmsgpack.c", "lua/lua_struct.c", "lua/lundump.c", "lua/lvm.c", "lua/lzio.c", "lua/strbuf.c"], include_dirs: ["lua"], c_flags: ["-O2", "-DLUA_ANSI", "-DLUA_USE_ULONGJMP", "-DENABLE_CJSON_GLOBAL", "-DREDIS_STATIC=", "-DLUA_USE_MKSTEMP"] }
++        symbols: ["bc_ship","bc_join","bc_finish","bc_result","bc_shm_pending", "bc_shm_focus", "bc_shm_drain", "bc_shm_applied", "bc_shm_pipe", "bc_shm_deadline", "bc_shm_flush", "bc_shm_visible", "bc_shm_store", "bc_shm_invalidate", "bc_shm_revoke", "bc_shm_start", "bc_shm_take", "bc_shm_reply", "proc_pid_rusage", "proc_pidinfo", "getpid", "mach_timebase_info", "recv", "poll", "kqueue", "kevent64", "close", "signal", "getrlimit", "getrusage", "uname", "sysconf", "setrlimit", "clock_gettime", "kill", "fork", "waitpid", "_exit", "usleep", "raise", "setsockopt", "ftruncate", "lseek", "fchmod", "realpath", "getcwd", "mkdir", "link", "chdir", "setsid", "dup2", "umask", "chmod", "if_nametoindex", "opendir", "readdir_r", "closedir", "pipe", "socketpair", "getentropy", "getaddrinfo", "freeaddrinfo", "bc_lua_*"]
++        common: Link { c_sources: ["bench/local/parallel.c","queue.c", "lua/glue.c", "lua/fpconv.c", "lua/lapi.c", "lua/lauxlib.c", "lua/lbaselib.c", "lua/lcode.c", "lua/ldebug.c", "lua/ldo.c", "lua/ldump.c", "lua/lfunc.c", "lua/lgc.c", "lua/llex.c", "lua/lmathlib.c", "lua/lmem.c", "lua/lobject.c", "lua/lopcodes.c", "lua/loslib.c", "lua/lparser.c", "lua/lstate.c", "lua/lstring.c", "lua/lstrlib.c", "lua/ltable.c", "lua/ltablib.c", "lua/ltm.c", "lua/lua_bit.c", "lua/lua_cjson.c", "lua/lua_cmsgpack.c", "lua/lua_struct.c", "lua/lundump.c", "lua/lvm.c", "lua/lzio.c", "lua/strbuf.c"], include_dirs: ["lua"], c_flags: ["-O2", "-DLUA_ANSI", "-DLUA_USE_ULONGJMP", "-DENABLE_CJSON_GLOBAL", "-DREDIS_STATIC=", "-DLUA_USE_MKSTEMP"] }
+     }
+diff --git a/src/network/net.blood b/src/network/net.blood
+index 0ca53c1..646159c 100644
+--- a/src/network/net.blood
++++ b/src/network/net.blood
+@@ -53,2 +53,6 @@ pub struct Ends { pub from: i32, pub to: i32 }
+ pub extern service Mac {
++    fn ship(fd: i32, p: [u8]) -> i32 = "bc_ship";
++    fn join_io() = "bc_join";
++    fn finish_io() = "bc_finish";
++    fn result_io(k: i32) -> i32 = "bc_result";
+     fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+@@ -440,2 +444,3 @@ priv fn drop(mut t: Net, i: u64) needs { Mac, std.os.Libc } {
+     if t.feeds.len() > 0 { stop_feed(mut t,i) }
++    Mac.join_io()
+     close(t.slots[i].fd)
+@@ -512,3 +517,3 @@ priv fn flush(mut t: Net, i: u64) needs { Mac, std.os.Libc } {
+ @derive(Copy)
+-priv struct Answer { slot: u64, id: u64, from: u64, to: u64 }
++priv struct Answer { job: i32, slot: u64, id: u64, from: u64, to: u64 }
+ priv const READY: u64 = 65536 // the most bytes of replies that wait for the end of a round
+@@ -519,2 +524,3 @@ pub fn send_ready(mut t: Net) needs { Mac, std.os.Libc } {
+     if t.answered.len() == 0 { return }
++    Mac.finish_io()
+     let all=std.mem.replace(mut t.answered,Vec.new<Answer>())
+@@ -524,3 +530,5 @@ pub fn send_ready(mut t: Net) needs { Mac, std.os.Libc } {
+         if t.slots[i].fd < 0 || t.slots[i].id != x.id { continue }
+-        if speak(mut t,i,ready.view_range(x.from,x.to)) is Io.Moved { n } {
++        let sent=if x.job >= 0 { Mac.result_io(x.job) } else { -1 }
++        let progress=if sent < 0 { speak(mut t,i,ready.view_range(x.from,x.to)) } else { Io.Moved { n: sent.to_u64() } }
++        if progress is Io.Moved { n } {
+             went(mut t,i,n)
+@@ -541,3 +549,3 @@ pub fn send_ready(mut t: Net) needs { Mac, std.os.Libc } {
+ // before the others were served. Alone in its round, a client is answered at once.
+-priv fn keep_ready(mut t: Net, i: u64, p: [u8]) -> bool {
++priv fn keep_ready(mut t: Net, i: u64, p: [u8]) -> bool needs { Mac } {
+     if p.len() == 0 || p.len() > KEPT || t.ready.len()+p.len() > READY || t.holding || t.slots[i].muted || pending(t.slots[i]) != 0 { return false }
+@@ -546,3 +554,4 @@ priv fn keep_ready(mut t: Net, i: u64, p: [u8]) -> bool {
+     append_bytes(mut t.ready,p)
+-    t.answered.push(Answer { slot: i, id: t.slots[i].id, from, to: from+p.len() })
++    let job=if t.turn.len() >= 32 && t.slots[i].line == 0 { Mac.ship(t.slots[i].fd,p) } else { -1 }
++    t.answered.push(Answer { job, slot: i, id: t.slots[i].id, from, to: from+p.len() })
+     true
