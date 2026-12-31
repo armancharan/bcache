@@ -42,16 +42,25 @@ int wake_count(void) { return wakes; }
 int failed(void) { return errors; }
 int sleeping(void) { return atomic_load(&q->parked); }
 
-int attach(int fd) {
-  if (ftruncate(fd, sizeof(Shared)))
+static Writable *journal;
+static size_t mapped_size;
+static int map_file(int fd, size_t size) {
+  if (ftruncate(fd, size))
     return -1;
-  q = mmap(NULL, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  q = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (q == MAP_FAILED)
     return -1;
-  memset(q, 0, sizeof(Shared));
-  return sizeof(Shared);
+  memset(q, 0, size);
+  mapped_size = size;
+  journal = size == sizeof(Writable) ? (Writable *)q : NULL;
+  return size;
 }
-void detach(void) { munmap(q, sizeof(Shared)); }
+int attach(int fd) { return map_file(fd, sizeof(Shared)); }
+int attach_log(int fd) { return map_file(fd, sizeof(Writable)); }
+void detach(void) {
+  munmap(q, mapped_size);
+  journal = NULL;
+}
 void begin_run(int n, int cap, uint64_t owner) {
   q->owner = owner;
   wakes = errors = probes = 0;
@@ -164,6 +173,57 @@ int one(const char *wire, int width, char *out) {
 }
 void enable(int on) { q->direct = on; }
 int index_for(const unsigned char *k, unsigned n) { return bucket(k, n); }
+// Only one producer may stage a record. A lost CAS commits nothing.
+static int live(void) {
+  return atomic_load(&q->active) == 2 &&
+         clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000 <
+             atomic_load(&q->until_ms);
+}
+int direct_set(const unsigned char *p, int n) {
+  if (!journal || n < 1 || n > PAYLOAD || !valid(p, n) || p[8] != 'S')
+    return 0;
+  uint64_t t = atomic_load(&journal->token);
+  unsigned j = t & 255;
+  if (!t || j >= LOG_CAP || !live())
+    return 0;
+  unsigned k, off = key_offset(p, &k);
+  Record *r = &journal->log[j];
+  uint64_t words[PAYLOAD / 8] = {0};
+  memcpy(words, p, n);
+  for (unsigned i = 0; i < (n + 7u) / 8; i++)
+    atomic_store(&r->words[i], words[i]);
+  atomic_store(&r->tag, (bucket(p + off, k) << 8) | n);
+  return atomic_compare_exchange_strong(&journal->token, &t, t + 1);
+}
+
+// Search newest first. The token must still match after either a log hit
+// or a mirror hit. Recycled records may be changing during the copy.
+static int overlay(uint64_t t, const unsigned char *key, unsigned k,
+                   char *out) {
+  unsigned hash = bucket(key, k);
+  for (unsigned j = t & 255; j > 0; j--) {
+    Record *r = &journal->log[j - 1];
+    unsigned tag = atomic_load(&r->tag);
+    if ((tag >> 8) != hash)
+      continue;
+    unsigned n = tag & 255;
+    if (n > PAYLOAD)
+      return -1;
+    uint64_t words[PAYLOAD / 8];
+    for (unsigned i = 0; i < (n + 7) / 8; i++)
+      words[i] = atomic_load(&r->words[i]);
+    const unsigned char *p = (const unsigned char *)words;
+    if (atomic_load(&journal->token) != t || !valid(p, n) || p[8] != 'S')
+      return -1;
+    unsigned len, off = key_offset(p, &len);
+    if (k != len || memcmp(key, p + off, k))
+      continue;
+    unsigned start = off + k + 2;
+    memcpy(out, p + start, n - start);
+    return n - start;
+  }
+  return 0;
+}
 // Zero means consult the authoritative queue. One probe, no retry or spin.
 int probe(const unsigned char *p, int n, char *out) {
   if (!q->direct || n < 19 || n > PAYLOAD ||
@@ -179,6 +239,14 @@ int probe(const unsigned char *p, int n, char *out) {
       memcmp(p + i, "\r\n", 2) || memcmp(p + n - 2, "\r\n", 2))
     return 0;
   const unsigned char *key = p + i + 2;
+  uint64_t t = journal ? atomic_load(&journal->token) : 0;
+  if (journal && (t & 255) != CLOSED) {
+    if ((t & 255) > LOG_CAP)
+      return 0;
+    int found = overlay(t, key, k, out);
+    if (found)
+      return found > 0 && live() ? found : 0;
+  }
   Line *first = &((Shared *)q)->lines[bucket(key, k) & ~1u];
   for (int way = 0; way < 2; way++) {
     Line *line = first + way;
@@ -192,6 +260,7 @@ int probe(const unsigned char *p, int n, char *out) {
     memcpy(&img, words, sizeof img);
     if (img.key_len != k || !img.reply_len ||
         k + img.reply_len > sizeof img.data || memcmp(img.data, key, k) ||
+        (journal && atomic_load(&journal->token) != t) ||
         atomic_load(&line->seq) != seq || atomic_load(&q->active) != 2 ||
         atomic_load(&q->epoch) != img.epoch ||
         clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000 >=
@@ -357,4 +426,37 @@ int tcp_sets(const int *fds, int count, int rounds, int strategy,
     }
   }
   return 0;
+}
+
+// Time each operation separately, including any queue fallback.
+int set_trial(int direct, int count, int gap, const unsigned char *sets, int sw,
+              const unsigned char *gets, int gw, const char *want, int rw,
+              uint64_t *times) {
+  char reply[PAYLOAD];
+  int hits = 0;
+  for (int i = 0; i < count; i++, sets += sw, gets += gw, want += rw) {
+    if (gap)
+      usleep(gap);
+    uint64_t start = now();
+    int hit = direct && direct_set(sets, sw);
+    if (!hit && (one((const char *)sets, sw, reply) != 5 ||
+                 memcmp(reply, "+OK\r\n", 5)))
+      return -1;
+    uint64_t done = now();
+    int n = probe(gets, gw, reply);
+    if (!n)
+      n = one((const char *)gets, gw, reply);
+    uint64_t end = now();
+    if (n != rw || memcmp(reply, want, rw))
+      return -2;
+    hits += hit;
+    times[i * 2] = done - start;
+    times[i * 2 + 1] = end - done;
+  }
+  return hits;
+}
+
+int grant_open(void) {
+  uint64_t t = journal ? atomic_load(&journal->token) : 0;
+  return t && (t & 255) < LOG_CAP && live();
 }
