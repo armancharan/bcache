@@ -2,6 +2,7 @@ from harness import *
 import threading
 
 with mapped() as (a, b), cf.ThreadPoolExecutor(8) as pool:
+    lib.enable(1)
     load(b.socket)
     for spin in (0, -2):
         lib.config(a.socket.fileno(), spin)

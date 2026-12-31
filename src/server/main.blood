@@ -415,7 +415,7 @@ priv fn local_burst(mut s: State, mut args: std.Vec<u64>, mut out: std.bytes.Byt
         if plain_strings(s,now) {
             let _=string_run(input[0..n.to_u64()],0,mut args,mut s,mut out,now)
         }
-        Begin.local_reply(out.view_of())
+        Begin.local_reply(out.view_of(),input[0..n.to_u64()])
     }
     0
 }
@@ -432,7 +432,7 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
         if filling && bcache.net.called(mut net) != 0 { s.z.ends_by = .Some(0) }
         if input {
             // What other servers send may take long to carry out.
-            if !(sender(net) is .Client) { bcache.net.send_ready(mut net) }
+            if !(sender(net) is .Client) { Begin.local_revoke(); bcache.net.send_ready(mut net) }
             match sender(net) {
                 .Client => serve_client(mut s, mut net, mut parse, mut out)?,
                 .Leader => hear_leader(mut s, mut net)?,
@@ -640,7 +640,7 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     // A private inherited mapping and one trusted RESP2 control connection.
     if parse.todo == 0 && bcache.net.input(net) == b"PING\r\n" && s.client.proto == 2
         && s.client.db == 0 && s.client.user == DEFAULT_USER && ajar(s.who)
-        && plain_strings(s,now) && Begin.local_start(s.client.id,now) == 1 {
+        && plain_strings(s,now) && Begin.local_start(s.client.id,now,if s.k.cache.dated == 0 && s.k.limit == NONE { 1u64 } else { 0u64 }) == 1 {
         local_result=local_burst(mut s,mut parse.args,mut out)
         // Publish counts once per slice, off the mailbox polling path.
         Begin.local_flush()
@@ -649,6 +649,8 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     }
     // Retain the control frame while the owner is active. Normal event loop
     // turns service sockets and timers between short slices of shared work.
+    // Revoke before any ordinary command can mutate data or access policy.
+    if local_result == -1 { Begin.local_revoke() }
     let used = if local_result == -2 {
         bcache.net.wait_local(mut net,Begin.local_pipe(),Begin.local_deadline())
         // Keep the complete control frame without scheduling an immediate retry.

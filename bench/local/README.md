@@ -16,3 +16,26 @@ The launcher passes a 65,664-byte mapping and a nonblocking pipe to a child. A R
 Use only canonical, plain GET and SET frames of at most 120 bytes, with replies that fit the same limit. An empty response indicates an unsupported operation or oversized reply. Don't assume a timed-out SET failed. Stop the session and resolve the write before retrying. The harness treats timeout as a failed run. Recovery, persistent workloads and general-purpose clients are outside this experiment.
 
 On an M2 Pro with one outstanding request and a million resident keys, replacing a socket exchange with a pipe signal reduced median GET after a 1 ms pause from 20.83 to 16.83 µs across eight matched blocks. Scheduling still dominates some cold requests.
+
+## Optional direct reads
+
+The launcher in this revision allocates an extra 256 KiB for 2,048 pairs of 64-byte entries. The server is the sole writer. A short GET hit or plain SET publishes a key and its full bulk reply before acknowledging the caller. A large replacement clears the entry. Clients check the full key, copy atomic words between matching even sequence numbers and check the epoch and session deadline. The server revokes all entries before ordinary socket commands, including unrelated reads. The old mapping still works without this feature.
+
+The key and encoded reply must fit in 46 bytes together. The server disables publication for a database with expiring keys or a configured memory limit. Misses, collisions and ambiguous snapshots fall back to the queue. Hits skip server counters and access-time updates. Use only with a live, trusted, single server. The launcher must discard the mapping on exit. This experiment has no immediate crash detection or automatic reconnect.
+
+Run the checks above and then
+
+```sh
+python3 bench/local/check.py
+python3 bench/local/trial.py > /tmp/bcache-local.jsonl
+python3 bench/local/report.py /tmp/bcache-local.jsonl
+```
+
+Six shuffled pairs on an M2 Pro used 1,048,576 resident keys, 12-byte keys, 8-byte values and a single synchronous caller. Sleep and session setup are excluded. Both modes warm the requested set inside the same session. Each response is checked. SETs are read back over TCP.
+
+| Warm 256-key set | Queue median | Direct median | Direct wakes |
+|---|---:|---:|---:|
+| 1 ms gaps | 12.749 µs | 0.292 µs | 0 of 480 |
+| 10 ms gaps | 40.875 µs | 1.083 µs | 0 of 96 |
+
+Neither mode consumed measurable median server CPU during six idle 200 ms intervals. Continuous reads from the warm set rose from 4.52 to 23.45 million/s. Uniform reads without replacement fell from 2.13 to 1.37 million/s. This experiment is useful only when keys recur within a session. Real workloads with other connections can lose the entire table frequently.
