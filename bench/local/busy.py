@@ -91,7 +91,7 @@ def report():
     for line in sys.stdin:
         mode, build, r, *stats = json.loads(line)
         rows[mode, build].append(stats)
-    print("mode build blocks staged1 4 8 16 barrier_us total_us p50_us p99_us")
+    print("mode build blocks staged1 4 8 16 empty16 barrier_us total_us p50_us p99_us")
     for k, vs in sorted(rows.items()):
         staged, delay, total, samples = zip(*vs)
         lat = sorted(t for group in samples for t in group)
@@ -99,6 +99,7 @@ def report():
             *k,
             len(vs),
             *(st.median(x) for x in zip(*staged)),
+            sum(x[-1] == 0 for x in staged),
             *(round(st.median(x) / 1000, 1) for x in (delay, total)),
             *(round(lat[math.ceil(len(lat) * p) - 1] / 1000, 1) for p in (0.5, 0.99)),
         )
