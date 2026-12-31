@@ -147,9 +147,46 @@ Separate verified read loops averaged 34.72 ns at 64 bytes, 73.28 at 256,
 116.89 at 512, 202.95 at 1,024 and 763.95 at 4,096 (median of four
 blocks). The last two sizes used 128 and 32 keys respectively.
 
-Known issue in check_values.py near the end of the first length sweep.
-After a 65,000-byte value and GET, replacing with eight bytes sometimes
-leaves the direct lookup unavailable. In 50 isolated sweeps with complete
-TCP reads, two direct misses returned the correct bytes over TCP. Three
-later full runs passed. Investigate publication after oversized values
-before enabling by default. The unmodified Linux build excludes these cells.
+### Recovery after oversized TCP writes
+
+The initial trial sometimes missed an eight-byte replacement after a
+65,000-byte SET and GET. A split TCP frame caused global revocation before
+the server had a command to execute. The server now checks an incomplete
+standalone SET with the RESP parser, retaining the old image until commit.
+It retires an unrepresentable value and publishes the next eligible SET.
+This also applies above the 64 KiB pipeline classification limit. Unknown
+suffixes still revoke the mirror. No additional persistent storage is
+needed. Probing an incomplete SET can allocate temporary argument offsets.
+
+Build c82d3dd and the fixed revision separately with the Linux patch
+above. Place the binaries alongside the patched benchmark client in the
+fixed checkout. Run from its root.
+
+```sh
+BIN=./candidate python3 bench/local/check_oversize.py
+SERVERS="./before ./candidate" BLOCKS=8 COUNT=256 python3 bench/local/oversize.py > pairs
+```
+
+Each JSON row gives block, split offset (zero means one application send),
+server, iterations, direct misses, median ns and p99 ns. One iteration sends
+65,000 bytes by TCP, checks retirement, replaces with eight bytes over TCP,
+then verifies the registered read or falls back to TCP. Split cases add a
+PING round trip on another socket after byte 32,768. TCP_NODELAY is enabled.
+The test rejects blocks approaching session expiry. A single revocation can
+cause subsequent misses in the same block.
+
+| ARM64 Linux, eight blocks | Before | Fixed |
+| --- | ---: | ---: |
+| Original length sweep failures, 100 fresh sessions | 6 | 0 |
+| Single send, misses / 2,048 | 767 | 0 |
+| Single send, median block p99 | 141.60 µs | 139.83 µs |
+| Forced split, misses / 2,048 | 2,048 | 0 |
+| Forced split, median block p99 | 249.21 µs | 194.46 µs |
+| Warm registered GET loop | 21.10 ns | 20.75 ns |
+| Registered SET loop | 25.16 ns | 25.42 ns |
+
+The original sweep runs the first length loop in check_values.py through
+the final zero-length replacement. The warm controls use handles.py with
+WORK="get set", 12 blocks of 65,536 operations per build, alternating
+build order every two blocks. Small differences in these controls do not
+establish a speedup. Testing covered the same ARM64 VM and native macOS.
