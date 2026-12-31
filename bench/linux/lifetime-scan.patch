@@ -1,0 +1,68 @@
+--- a/queue.c
++++ b/queue.c
+@@ -56,5 +56,7 @@
+
+ static void reset_cells(void){
+-    for(unsigned i=0;i<count;i++)atomic_store(&registry->cells[i],0);
++    // Never recreate the pre-close image of a suspended first writer.
++    Cell empty=lifetime && lifetime->sparse ? generation : 0;
++    for(unsigned i=0;i<count;i++)atomic_store(&registry->cells[i],empty);
+     if(pool){
+         memset(at,0,sizeof at);
+@@ -204,4 +206,5 @@
+     Cell image=pack_bulk(id,bulk,n);
+     if(pool && (!(image&EXTERNAL) || !((image>>64)&FIELD_MASK)))release_span(id);
++    if(lifetime && lifetime->sparse)image|=generation;
+     atomic_store(&registry->cells[id],image);
+ }
+@@ -209,4 +212,9 @@
+ static void open_cells(void){
+     generation+=16;
++    if(lifetime && lifetime->sparse){
++        opened=1;
++        atomic_store(&lifetime->gate,generation);
++        return;
++    }
+     for(unsigned i=0;i<count;i++){
+         Cell prior=atomic_load(&registry->cells[i]);
+@@ -278,4 +286,23 @@
+     opened=0;
+     dirty=fold=0;
++    if(lifetime && lifetime->sparse){
++        // SC pairs with announce then validate. Either validation fails
++        // or we collect the bit. Never wait for a stopped producer.
++        atomic_store(&lifetime->gate,0);
++        for(unsigned w=0;w<KEYS/64;w++){
++            uint64_t bits=atomic_exchange(&lifetime->touched[w],0);
++            for(;bits;bits&=bits-1){
++                unsigned i=w*64+__builtin_ctzll(bits);
++                if(i>=count)continue;
++                // The exchange arbitrates even with a late first CAS.
++                // A transient miss during close falls back to TCP.
++                Cell prior=atomic_exchange(&registry->cells[i],generation);
++                if(prior&PRESENT)
++                    atomic_store(&registry->cells[i],((prior>>64)<<64)|generation|PRESENT);
++                if(prior&CHANGED)changed[dirty++]=i;
++            }
++        }
++        return;
++    }
+     unsigned first=total;
+     for(unsigned i=0;i<count;i++){
+@@ -411,4 +438,5 @@
+                pthread_mutex_lock(&p->owner))abort();
+             lifetime=p;
++            p->sparse=getenv("BC_SCAN_CONTROL")==NULL;
+             registry=&p->registry;
+             if(!index_names())abort();
+--- a/bench/linux/lifetime.h
++++ b/bench/linux/lifetime.h
+@@ -11,5 +11,8 @@
+     pthread_mutex_t owner;
+     _Atomic unsigned request;
++    unsigned sparse;
++    _Atomic uint64_t gate;
++    _Atomic uint64_t touched[KEYS/64];
+ } Lifetime;
+
+ static inline unsigned owner_word(const Lifetime *p) {
