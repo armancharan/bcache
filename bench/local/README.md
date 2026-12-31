@@ -404,8 +404,11 @@ publications disables new pooled images until the server restarts.
 
 The 209,296-byte mapping includes 128 KiB of payload touched on demand.
 The previous circular pool used 209,312 bytes. Rebuild both ends together.
-The server keeps 257 eight-byte spans plus a serial and live word count
-(2,068 bytes of static fields on Apple silicon before linker padding).
+The server stores 256 six-byte spans in address order. A two-byte index
+per key maps stable handles to spans. Including counters and a serial,
+that takes 2,064 static bytes on Apple silicon before linker padding.
+Direct writes can retire many records together. The server updates the
+index once after draining the batch.
 The pool holds one aligned copy per resident registered key. Replacements
 reuse the same span when possible. Growing records use the first gap
 that fits. Only if free space is fragmented does the server search for
@@ -428,9 +431,9 @@ python3 bench/local/values.py churn
 python3 bench/local/reuse.py
 ```
 
-### Reuse measurements on M2 Pro
+### Original reuse measurements on M2 Pro (e870ff7)
 
-Compare the circular pool at 5ca8a70 with this version. Use the same
+These runs compared the circular pool at 5ca8a70 with e870ff7. Use the same
 `reuse.py` in both checkouts and each version's own server and client.
 For each SEED_INDEX from 0 to 5, alternate which version runs first.
 Run `reuse.py` then `SIZES="mixed 512 1024 256" BLOCKS=2 python3 bench/local/values.py`
@@ -472,3 +475,62 @@ replay of just the SET sizes and IDs through update_cell (12 repetitions,
 one-byte names, no sockets) measured dense publication p99 of 0.35 µs
 for circular and 3.04 µs for reuse. Hot publication p99 was 0.17 µs
 for both. Expect extra server work when records grow in a fragmented pool.
+
+### Write tails with packed allocation records
+
+On the same M2 Pro, compare e870ff7 with the packed version. Both use the
+same client ABI, 128 KiB pool, admission rule and read path. Only the last
+partial 16-byte word needs padding. Scanning adjacent spans avoids following
+links during allocation. Inserting or removing a span can shift up to 255
+private entries. No extra scheduling priority, worker or spin is used.
+
+Set `BASE` to a checkout of e870ff7 containing a release build. From the
+candidate checkout, with the client built as above, run
+
+```sh
+clang -O3 -I"$BASE" bench/local/publish.c -o /tmp/publish-base
+clang -O3 -I. bench/local/publish.c -o /tmp/publish-new
+python3 bench/local/reuse.py sizes dense > /tmp/bcache-sizes
+/tmp/publish-base < /tmp/bcache-sizes > /tmp/base.ns
+/tmp/publish-new < /tmp/bcache-sizes > /tmp/new.ns
+BLOCKS=36 python3 bench/local/reuse.py compare "$BASE/bcache" ./bcache > /tmp/tails.jsonl
+python3 bench/local/reuse.py report < /tmp/tails.jsonl
+```
+
+The native replay uses one-byte keys and the SET sizes from six seeds of
+each trace. It times update_cell only, excluding preload, parsing the input
+file, client work and sockets. Median p99 over 12 alternating runs, in ns.
+The clock steps by about 42 ns, so small values have limited resolution.
+
+| Trace | SETs per run | e870ff7 | Packed |
+|---|---:|---:|---:|
+| Mixed | 2,515 | 938 | 292 |
+| Dense | 2,436 | 3,000 | 1,750 |
+| Full | 2,517 | 208 | 84 |
+| Hot | 2,517 | 188 | 42 |
+
+The TCP comparison alternates release builds on the same seeded traces,
+times each Python send through the complete acknowledgement, checks every
+GET and reads all final values back from the server after the session.
+Each row pools 36 blocks. Wins count paired blocks with lower candidate
+p99. The final column estimates uncertainty in candidate minus baseline
+p99 by resampling the 36 matched seed indices with replacement 3,000
+times (seed 447, percentile interval). Times are µs.
+
+| Trace | SETs/build | Base p99 | Packed p99 | Wins | Approx. 95% interval for change |
+|---|---:|---:|---:|---:|---:|
+| Mixed | 14,833 | 73.08 | 78.33 | 17 | −10.46 to +21.83 |
+| Dense | 14,710 | 91.21 | 83.13 | 14 | −32.63 to +22.21 |
+| Full | 14,741 | 134.79 | 93.38 | 21 | −107.42 to +14.33 |
+| Hot | 14,741 | 87.58 | 57.50 | 21 | −45.50 to −4.21 |
+| Combined | 59,025 | 98.25 | 79.58 | — | −42.21 to +0.21 |
+
+These exploratory intervals describe the sampled blocks on one machine.
+The hot trace showed the clearest TCP gain. Overall recovery remains
+uncertain. For dense writes the median of individual block p99s actually
+rose from 48.12 to 55.98 µs. Scheduling and socket costs are included.
+
+Both servers missed nine times across 1,120,623 reads, all on dense traces.
+The separate 186,779-read mixed churn check had no misses. Median warm
+block means over 12 blocks of 32,768 native copies were 24.06 ns mixed,
+20.79 ns at 256 bytes, 25.44 ns at 512 bytes and 37.17 ns at 1 KiB.
