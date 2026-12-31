@@ -60,6 +60,20 @@ typedef struct {
     _Atomic uint64_t token;
     Record log[LOG_CAP];
 } Writable;
+
+// Optional second bank. The producer advances token, the server advances
+// head only after applying the writes and publishing their mirror images.
+#define FROZEN UINT64_MAX
+typedef struct {
+    Writable base;
+    Record second[LOG_CAP];
+    _Atomic uint64_t head;
+    uint64_t threshold;
+} DoubleLog;
+static inline Record *record_at(DoubleLog *d,uint64_t pos){
+    unsigned j=pos%(2*LOG_CAP);
+    return j<LOG_CAP ? &d->base.log[j] : &d->second[j-LOG_CAP];
+}
 // A request must be one complete plain GET or SET, never a pipeline.
 static inline int valid(const unsigned char *p,unsigned n){
     if(n<19)return 0;

@@ -187,3 +187,71 @@ with mapped(True) as (a, b):
             b, frame(b"GET", k) + frame(b"GET", other), bulk(b"new") + bulk(b"other")
         )
     print("same bucket keys remained distinct")
+
+if os.getenv("BANK_MARK"):
+    import signal
+
+    # Freeze only our test child. A slow consumer must never let a producer
+    # overwrite an acknowledged record or hide a newer value in bank two.
+    with mapped(True) as (a, b):
+        lib.enable(2)
+        with burst(a, 1, 64):
+            park()
+            try:
+                os.kill(a.pid, signal.SIGSTOP)
+                assert os.WIFSTOPPED(os.waitpid(a.pid, os.WUNTRACED)[1])
+                for j in range(256):
+                    p = frame(b"SET", key(j % 255), val(j))
+                    assert lib.direct_set(p, len(p))
+                p = frame(b"SET", key(1), b"rejected")
+                assert not lib.direct_set(p, len(p))
+                for j in range(255):
+                    p = frame(b"GET", key(j))
+                    n = lib.probe(p, len(p), buf)
+                    assert n and buf.raw[:n] == bulk(val(j or 255))
+            finally:
+                os.kill(a.pid, signal.SIGCONT)
+            exchange(
+                b,
+                b"".join(frame(b"GET", key(i)) for i in range(255)),
+                b"".join(bulk(val(i or 255)) for i in range(255)),
+            )
+        print("full banks, exact values, refusal and resume passed")
+
+    with mapped(True) as (a, b):
+        lib.enable(2)
+        with burst(a, 1, 64):
+            park()
+            for j in range(2048):
+                put(b"burst", val(j))
+            park()
+            before = usage(a)[0]
+            start = time.monotonic_ns()
+            time.sleep(0.2)
+            print(
+                "post-stream idle CPU %",
+                100 * (usage(a)[0] - before) / (time.monotonic_ns() - start),
+            )
+            assert b("GET burst") == val(2047)
+
+    # Two lost grants, separated by a successful commit, should suppress
+    # proactive wakes until the next session.
+    with mapped(True) as (a, b):
+        lib.enable(2)
+        with burst(a, 1, 64):
+            for _ in range(2):
+                park()
+                assert put(b"hot", b"1")
+                assert b("GET hot") == b"1"
+                assert not put(b"hot", b"2")
+            assert lib.backed_off()
+            park()
+            before = lib.wake_count()
+            for i in range(128):
+                assert put(b"hot", val(i))
+            assert lib.wake_count() == before
+            assert b("GET hot") == val(127)
+        with burst(a, 1, 64):
+            park()
+            assert not lib.backed_off()
+        print("interruption backoff and reset passed")

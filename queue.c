@@ -10,6 +10,8 @@
 static Queue *q;
 static Line *lines;
 static Writable *journal;
+static DoubleLog *banks;
+static unsigned threshold;
 static int grant;
 static uint64_t generation;
 static int mirror;
@@ -42,12 +44,13 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
         int fd=atoi(v);
         struct stat st;
         if (fd<3 || fstat(fd,&st) || !S_ISREG(st.st_mode) ||
-            st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared)&&st.st_size!=sizeof(Writable))) return 0;
+            st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared)&&st.st_size!=sizeof(Writable)&&st.st_size!=sizeof(DoubleLog))) return 0;
         void *mem=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
         if(mem==MAP_FAILED)return 0;
         close(fd);
         q=mem;
-        if(st.st_size==sizeof(Writable))journal=mem;
+        if(st.st_size==sizeof(DoubleLog))banks=mem;
+        if(st.st_size>=sizeof(Writable))journal=mem;
         if(st.st_size>=sizeof(Shared))lines=((Shared*)mem)->lines;
     }
     unsigned status=atomic_load_explicit(&q->active,memory_order_acquire);
@@ -71,6 +74,7 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
     clients=q->clients;cap=q->cap;
     if(!clients||clients>LIMIT||!cap||cap>GROUP)return 0;
     deadline=now+500;
+    if(banks)threshold=banks->threshold>0 && banks->threshold<=LOG_CAP ? banks->threshold : LOG_CAP;
     if(lines){
         atomic_fetch_add(&q->epoch,1);
         atomic_store(&q->until_ms,deadline);
@@ -157,7 +161,10 @@ int32_t bc_shm_take(unsigned char *dst,size_t space){
     if(use_pipe){
         q->waits++;
         if(grant){
-            generation+=256;
+            if(banks){
+                generation+=UINT64_C(1)<<32;
+                atomic_store(&banks->head,generation);
+            }else generation+=256;
             atomic_store(&journal->token,generation);
         }
         return -2;
@@ -265,17 +272,35 @@ void bc_shm_reply(const unsigned char *p,size_t n,const unsigned char *input,siz
 // The exchange races only the producer's commit CAS. Uncommitted records
 // are never consulted, even if the producer is suspended or dies mid-copy.
 static unsigned draining;
-static unsigned lengths[LOG_CAP];
-int32_t bc_shm_drain(unsigned char *dst,size_t space){
+static unsigned lengths[2*LOG_CAP];
+static int streaming;
+static uint64_t head;
+int32_t bc_shm_drain(unsigned char *dst,size_t space,uint64_t owner){
     if(!journal || !generation)return 0;
     uint64_t t=atomic_load(&journal->token);
-    if((t&255)==CLOSED)return 0;
-    draining=atomic_exchange(&journal->token,generation|DRAINING)&255;
-    if(!draining){atomic_store(&journal->token,generation|CLOSED);return 0;}
-    if(draining>LOG_CAP || space<LOG_CAP*PAYLOAD)return -1;
+    if(banks){
+        if(!t)return 0;
+        head=atomic_load(&banks->head);
+        // Only the retained control PING may overlap the next bank.
+        // Close before any unrelated event, queue command or session end.
+        streaming=owner && owner==q->owner && atomic_load(&q->active)==2 &&
+            !atomic_load(&q->slots[0].state) && t>head &&
+            clock_gettime_nsec_np(CLOCK_MONOTONIC)/1000000<deadline;
+        if(!streaming)t=atomic_exchange(&journal->token,FROZEN);
+        if(t-head>2*LOG_CAP)return -1;
+        draining=t-head;
+        if(streaming && draining>threshold)draining=threshold;
+        if(!draining){atomic_store(&journal->token,0);return 0;}
+    }else{
+        if((t&255)==CLOSED)return 0;
+        draining=atomic_exchange(&journal->token,generation|DRAINING)&255;
+        if(!draining){atomic_store(&journal->token,generation|CLOSED);return 0;}
+        if(draining>LOG_CAP)return -1;
+    }
+    if(space<draining*PAYLOAD)return -1;
     unsigned used=0;
     for(unsigned j=0;j<draining;j++){
-        Record *r=&journal->log[j];
+        Record *r=banks?record_at(banks,head+j):&journal->log[j];
         unsigned n=atomic_load(&r->tag)&255;
         if(n>PAYLOAD)return -1;
         uint64_t words[PAYLOAD/8];
@@ -287,11 +312,26 @@ int32_t bc_shm_drain(unsigned char *dst,size_t space){
     }
     return used;
 }
-void bc_shm_applied(const unsigned char *data,size_t n){
+int32_t bc_shm_applied(const unsigned char *data,size_t n){
     for(unsigned i=0;i<draining;i++){
         if(lengths[i]>n)abort();
         publish(data,lengths[i],(const unsigned char*)"+OK\r\n",5);
         data+=lengths[i];n-=lengths[i];
+        if(streaming && (i&15)==15)atomic_store(&banks->head,head+i+1);
     }
-    atomic_store(&journal->token,generation|CLOSED);
+    if(!banks || !streaming){
+        atomic_store(&journal->token,banks?0:generation|CLOSED);
+        return 0;
+    }
+    head+=draining;
+    atomic_store(&banks->head,head);
+    if(atomic_load(&journal->token)>head)return 1;
+    // Pair with the producer's publish then park check. Whoever claims
+    // the park owes the next turn, either immediately or through the pipe.
+    atomic_store(&q->parked,1);
+    if(atomic_load(&q->active)!=2 || atomic_load(&q->slots[0].state) ||
+       atomic_load(&journal->token)-head>=threshold){
+        if(atomic_exchange(&q->parked,0))return 1;
+    }
+    return 2;
 }
