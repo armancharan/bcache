@@ -12,7 +12,7 @@ static uint64_t now(void) {
 
 int point(int fd, unsigned count, const char *requests, unsigned width,
           const char *expected, unsigned size, uint64_t *ns) {
-  char response[32];
+  char response[16384];
   if (size > sizeof response) return -1;
   uint64_t start = now();
   for (unsigned i = 0; i < count; ++i) {
