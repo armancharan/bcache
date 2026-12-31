@@ -347,7 +347,16 @@ static inline int set8(uint64_t id, uint64_t value) {
   if (!registry || index >= registry->count || !live())
     return 0;
   _Atomic Cell *slot = &registry->cells[index];
+#if defined(BC_SET_GUESS) && defined(__x86_64__) && defined(__linux__)
+  // Only the full CAS below can authorize a write. Even a torn guess
+  // cannot commit against a different cell or release its staging area.
+  uint64_t low, high;
+  __asm__ volatile("movq (%2), %0; movq 8(%2), %1"
+                   : "=&r"(low), "=&r"(high) : "r"(slot) : "memory");
+  Cell prior = ((Cell)high << 64) | low;
+#else
   Cell prior = snapshot(slot);
+#endif
   if (!(prior & OWNED))
     return 0;
   Cell next = ((Cell)value << 64) | ((uint64_t)prior & ~(uint64_t)EXTERNAL) |
