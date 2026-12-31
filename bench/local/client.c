@@ -1,7 +1,9 @@
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -44,6 +46,7 @@ int sleeping(void) { return atomic_load(&q->parked); }
 
 #ifdef HAS_CELLS
 static Registry *registry;
+static BytePool *pool;
 static uint64_t base_id;
 static int sealed;
 static unsigned short by_name[2 * KEYS];
@@ -62,7 +65,14 @@ static int map_file(int fd, size_t size) {
   q = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (q == MAP_FAILED)
     return -1;
-  memset(q, 0, size);
+  // The server fills each payload word before publishing its location.
+  // Leave unused pages untouched in a fresh mapping.
+  size_t header = size;
+#ifdef HAS_CELLS
+  if (size == sizeof(BytePool))
+    header = offsetof(BytePool, words);
+#endif
+  memset(q, 0, header);
   mapped_size = size;
   banks = size == sizeof(DoubleLog) ? (DoubleLog *)q : NULL;
   journal = size >= sizeof(Writable) ? (Writable *)q : NULL;
@@ -81,18 +91,21 @@ int attach_double(int fd, unsigned mark, unsigned wait) {
   return n;
 }
 #ifdef HAS_CELLS
-int attach_cells(int fd) {
+static int map_cells(int fd, size_t size) {
   if (base_id > UINT64_MAX - 2 * KEYS)
     return -1;
-  int n = map_file(fd, sizeof(Registry));
+  int n = map_file(fd, size);
   if (n > 0) {
     registry = (Registry *)q;
+    pool = size == sizeof(BytePool) ? (BytePool *)q : NULL;
     base_id += KEYS;
     sealed = 0;
     memset(by_name, 0, sizeof by_name);
   }
   return n;
 }
+int attach_cells(int fd) { return map_cells(fd, sizeof(Registry)); }
+int attach_pool(int fd) { return map_cells(fd, sizeof(BytePool)); }
 uint64_t register_name(const unsigned char *key, unsigned k) {
   if (!registry || sealed || k > KEY_BYTES)
     return 0;
@@ -128,6 +141,7 @@ int register_batch(const unsigned char *keys, unsigned count, unsigned width,
 void detach(void) {
 #ifdef HAS_CELLS
   registry = NULL;
+  pool = NULL;
 #endif
   banks = NULL;
   munmap(q, mapped_size);
@@ -275,7 +289,8 @@ static inline int set8(uint64_t id, uint64_t value) {
   Cell prior = atomic_load(slot);
   if (!(prior & OWNED))
     return 0;
-  Cell next = ((Cell)value << 64) | (uint64_t)prior | CHANGED | PRESENT;
+  Cell next = ((Cell)value << 64) | ((uint64_t)prior & ~(uint64_t)EXTERNAL) |
+              CHANGED | PRESENT;
   return atomic_compare_exchange_strong(slot, &prior, next);
 }
 int registered_read(uint64_t id, uint64_t *out) { return get8(id, out); }
@@ -661,5 +676,109 @@ int handle_trial(int mode, unsigned n, const uint64_t *ids,
   }
   *elapsed = now() - start;
   return falls;
+}
+#endif
+
+#ifdef HAS_CELLS
+// On a miss (-1), discard the output. Zero is a valid empty string.
+// The cell snapshot linearizes the read. Reuse after the snapshot is
+// detected even if the writer is already publishing a different key.
+int registered_bytes(uint64_t id, unsigned char *dst, unsigned cap) {
+  uint64_t index = id - base_id;
+  if (!pool || index >= registry->count || !live())
+    return -1;
+  Cell image = atomic_load(&registry->cells[index]);
+  uint64_t ref = image >> 64;
+  if (image & PRESENT) {
+    if (cap < 8)
+      return -1;
+    memcpy(dst, &ref, 8);
+    return 8;
+  }
+  if (!(image & EXTERNAL))
+    return -1;
+  uint64_t pos = ref >> 16;
+  unsigned len = ref & 65535, offset = pos % POOL_WORDS;
+  if (len > cap || len > MAX_BYTES || offset + (len + 15) / 16 > POOL_WORDS)
+    return -1;
+  const _Atomic Cell *src = pool->words + offset;
+  unsigned i = 0;
+  // The server zero-fills its last word. Copy that padding only when
+  // the caller has room. Never touch another record, even on wrap.
+  unsigned rounded = (len + 15) & ~15u;
+  unsigned full = rounded <= cap ? rounded : len & ~15u;
+  for (; i < full; i += 16) {
+    Cell v = atomic_load_explicit(src + i / 16, memory_order_relaxed);
+    memcpy(dst + i, &v, 16);
+  }
+  if (i < len) {
+    Cell v = atomic_load_explicit(src + i / 16, memory_order_relaxed);
+    memcpy(dst + i, &v, len - i);
+  }
+  atomic_thread_fence(memory_order_acquire);
+  if (atomic_load(&pool->end) - pos > POOL_WORDS)
+    return -1;
+  return len;
+}
+// Copy to independent destinations, then verify every byte outside the timer.
+int bytes_trial(unsigned n, const uint64_t *ids, const unsigned *sizes,
+                const unsigned char *expected, unsigned stride,
+                uint64_t *elapsed) {
+  unsigned char *buf = malloc(128 * stride);
+  if (!buf)
+    return -1;
+  int lens[128], rc = 0;
+  *elapsed = 0;
+  for (unsigned base = 0; base < n; base += 128) {
+    unsigned width = n - base < 128 ? n - base : 128;
+    uint64_t start = now();
+    for (unsigned j = 0; j < width; j++)
+      lens[j] = registered_bytes(ids[base + j], buf + j * stride, stride);
+    *elapsed += now() - start;
+    for (unsigned j = 0; j < width; j++) {
+      unsigned ix = ids[base + j] - base_id;
+      if (lens[j] < 0) {
+        rc = -2;
+        goto done;
+      }
+      if ((unsigned)lens[j] != sizes[ix] ||
+          memcmp(buf + j * stride, expected + ix * stride, lens[j])) {
+        rc = -3;
+        goto done;
+      }
+    }
+  }
+done:
+  free(buf);
+  return rc;
+}
+
+// A steady-state control with all 256 names. On a miss, read and verify
+// the entire reply on a persistent TCP connection, repopulating the pool.
+int pool_pressure(int fd, unsigned n, const uint64_t *ids, const char *gets,
+                  int width, const char *bulk, int reply_size, int value_size,
+                  uint64_t *elapsed) {
+  unsigned char out[MAX_BYTES + 16];
+  int misses = 0;
+  if (value_size < 0 || value_size > MAX_BYTES || reply_size > sizeof out ||
+      reply_size < value_size + 6)
+    return -1;
+  uint64_t start = now();
+  for (unsigned i = 0; i < n; i++) {
+    unsigned ix = ids[i] - base_id;
+    const char *expected = bulk + ix * reply_size;
+    int len = registered_bytes(ids[i], out, MAX_BYTES);
+    if (len < 0) {
+      misses++;
+      if (send(fd, gets + ix * width, width, 0) != width ||
+          recv(fd, out, reply_size, MSG_WAITALL) != reply_size ||
+          memcmp(out, expected, reply_size))
+        return -2;
+    } else if (len != value_size ||
+               memcmp(out, expected + reply_size - value_size - 2, len))
+      return -3;
+  }
+  *elapsed = now() - start;
+  return misses;
 }
 #endif

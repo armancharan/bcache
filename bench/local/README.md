@@ -383,3 +383,66 @@ including registration and opening and closing the session, SET averaged
 accesses. A second TCP reader repeatedly interrupting the producer reduced
 handle writes to 6.0 million/s in the mixed run. TCP tail latency varied
 between runs. The dedicated-writer numbers do not predict mixed latency.
+
+## Variable-length registered reads on Apple silicon
+
+Use the same trusted launcher, registration, eligibility and session limits
+as registered cells. Select `mapped("pool")` in the harness. Only eight-byte
+values support direct writes. The server publishes other values from eligible
+plain SETs and fills cold entries on GET. Direct hits bypass server accounting.
+
+`registered_bytes(handle, dst, capacity)` returns the length including zero
+for an empty string. Only consume that many bytes. The copy can zero up to
+15 additional bytes within capacity. On -1 discard the buffer and GET over TCP.
+This covers expired or missing entries, short destinations and values over
+4,096 bytes. The server reserves space before replacing atomic words. The
+reader snapshots the location, copies the words and checks the absolute
+write position to reject reuse during a copy.
+
+The mapping grows from 78,224 to 209,312 bytes per launcher. The extra
+128 KiB plus 16 bytes is fixed. Payload pages are touched on demand.
+A 4 KiB slot per name would reserve 1 MiB for payload alone. The circular
+pool trades retention for space. Repeated writes can displace unchanged
+keys. Repeated GETs of resident values leave the pool alone.
+
+After building the client above, run
+
+```sh
+python3 bench/local/check_values.py
+BLOCKS=12 python3 bench/local/values.py > /tmp/bcache-values.jsonl
+python3 bench/local/values.py report < /tmp/bcache-values.jsonl
+python3 bench/local/values.py pressure
+python3 bench/local/values.py churn
+```
+
+Apple M2 Pro, random warm handles, 12 blocks of 32,768 reads per row.
+Each native call copies a complete value. Time groups of 128, checking
+every result afterwards. Figures exclude setup, misses and application
+processing. Ranges describe block means. Individual tails are unmeasured.
+
+| Bytes | Keys | Median ns/read | Range ns |
+|---|---:|---:|---:|
+| 8 | 256 | 16.77 | 16.30–17.47 |
+| 64 | 256 | 17.76 | 17.26–20.06 |
+| 128 | 256 | 18.78 | 18.01–20.21 |
+| Mixed 17–1,011 | 256 | 23.68 | 22.98–24.46 |
+| 256 | 256 | 20.21 | 19.94–21.30 |
+| 512 | 256 | 24.88 | 24.32–26.84 |
+| 1,024 | 128 | 37.04 | 36.52–42.41 |
+| 2,048 | 64 | 66.67 | 66.06–68.78 |
+| 4,096 | 32 | 116.74 | 114.90–119.71 |
+
+The synthetic mix uses 55,072 bytes plus 1,760 bytes of alignment.
+An overlapping 64-byte copy loop tied the simple 16-byte loop in a paired
+mixed trial (25.00 vs 25.04 ns). We kept the simpler loop.
+
+Pressure holds all 256 names constant and includes byte verification and
+persistent TCP fallback in the timer. Across six blocks of 4,096 reads,
+512-byte values gave 100% hits and 39.76 ns/read at the median. An earlier
+64 KiB prototype hit 50.18% and took 10.43 µs/read. With 1 KiB values even
+the larger pool hit only 50.28% and took 9.17 µs/read.
+
+Churn runs six seeded blocks of 32,768 operations with approximately 5%
+TCP SETs changing lengths. Of 186,779 GETs, 1,252 needed TCP (99.33%
+local hits). This measures hit rate only. Warm timing does not predict
+latency with churn.

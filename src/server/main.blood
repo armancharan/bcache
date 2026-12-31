@@ -686,10 +686,11 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     // Retain the control frame while the owner is active. Normal event loop
     // turns service sockets and timers between short slices of shared work.
     // Partial commands, pipelines and any stateful mode still invalidate.
-    let (write_from,write_to)=if local_result == -1 && Begin.local_visible() == 1 {
+    let visibility=if local_result == -1 { Begin.local_visible() } else { 0i32 }
+    let (publish_from,publish_to)=if visibility != 0 {
         if parse.todo == 0 && s.client.db == 0 && s.k.cache.dated == 0
             && s.k.limit == NONE && plain_strings(s,now) {
-            local_frame(bcache.net.input(net))
+            local_frame(bcache.net.input(net),visibility == 2)
         } else { Begin.local_revoke(); (0u64,0u64) }
     } else { (0u64,0u64) }
     let used = if local_result == -2 {
@@ -700,10 +701,12 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     } else if local_result == 0 { parse.need=0; 0u64 } else { run_input(mut s, mut net, mut parse, mut out, now) }
     // The server processes one request at a time. Leave the old image
     // readable until commit, then replace it before the client can see OK.
-    if write_from != 0 {
+    if publish_from != 0 {
         let d=bcache.net.input(net)
-        if used == d.len() && out.view_of() == b"+OK\r\n" {
-            Begin.local_store(d[write_from..write_to],d[write_to+2..d.len()])
+        if used == d.len() && d[8] == 'G' {
+            Begin.local_store(d[publish_from..publish_to],out.view_of(),1)
+        } else if used == d.len() && out.view_of() == b"+OK\r\n" {
+            Begin.local_store(d[publish_from..publish_to],d[publish_to+2..d.len()],0)
         } else { Begin.local_revoke() }
     }
     if pub_is_cut(s, s.client.id) {
@@ -1209,9 +1212,9 @@ priv fn look_soon(mut net: bcache.net.Net) {
 }
 
 // Keep unrelated local entries only for one complete, bounded command.
-// Return a pending SET key range, or zeroes when no publication is due.
+// Return a pending GET or SET key range, or zeroes when no publication is due.
 // Extra bytes could start another write, so never accept just a prefix.
-priv fn local_frame(d: [u8]) -> (u64,u64) needs { Begin } {
+priv fn local_frame(d: [u8],fill: bool) -> (u64,u64) needs { Begin } {
     if d == b"*1\r\n\x244\r\nPING\r\n" { return (0,0) }
     // Only the key needs to fit the mirror. Validate the value boundary
     // in place, without copying the payload into a queue slot.
@@ -1226,7 +1229,7 @@ priv fn local_frame(d: [u8]) -> (u64,u64) needs { Begin } {
     if k1 == 0 { Begin.local_revoke(); return (0,0) }
     let (_,end)=if set { string_bulk(d,k1+2,limit) } else { (0u64,k1) }
     if end+2 != d.len() { Begin.local_revoke(); return (0,0) }
-    if set { return (k0,k1) }
+    if set || (read && fill) { return (k0,k1) }
     if !read { Begin.local_invalidate(d[k0..k1]) }
     (0,0)
 }
