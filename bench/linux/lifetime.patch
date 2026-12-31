@@ -1,0 +1,88 @@
+--- a/queue.c
++++ b/queue.c
+@@ -1,5 +1,8 @@
+ // Opt-in benchmark transport. One trusted owner, one server, one producer per slot.
+ #include "queue.h"
++#include "bench/linux/lifetime.h"
++static Lifetime *lifetime;
++static int rejected;
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
+@@ -338,7 +341,7 @@
+ // needed until a direct-enabled session can actually publish entries.
+ int32_t bc_shm_visible(void){
+ #ifdef HAS_CELLS
+-    if(pool && mirror)return 2; // populate on ordinary TCP GET too
++    if((pool || lifetime) && mirror)return 2; // populate on ordinary TCP GET too
+ #endif
+     return mirror;
+ }
+@@ -375,6 +378,7 @@
+ static uint64_t ticks(void){return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);}
+ #endif
+ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
++    if(rejected)return 0;
+     if (!q) {
+         const char *v=getenv("BC_TRIAL_FD");
+         if (!v) return 0;
+@@ -383,12 +387,34 @@
+         if (fd<3 || fstat(fd,&st) || !S_ISREG(st.st_mode) ||
+             st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared)&&st.st_size!=sizeof(Writable)&&st.st_size!=sizeof(DoubleLog)
+ #ifdef HAS_CELLS
+-            &&st.st_size!=sizeof(Registry)&&st.st_size!=sizeof(BytePool)&&st.st_size!=sizeof(WritePool)
++            &&st.st_size!=sizeof(Lifetime)&&st.st_size!=sizeof(Registry)&&st.st_size!=sizeof(BytePool)&&st.st_size!=sizeof(WritePool)
+ #endif
+             )) return 0;
+         void *mem=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+         if(mem==MAP_FAILED)return 0;
+         close(fd);
++        if(st.st_size==sizeof(Lifetime)){
++            Lifetime *p=mem;
++            // Claim once, even across a crash before initial publication.
++            unsigned expected=0;
++            if(!atomic_compare_exchange_strong(&p->registry.queue.active,&expected,1)){
++                rejected=1;
++                munmap(mem,st.st_size);
++                return 0;
++            }
++            pthread_mutexattr_t attr;
++            if(pthread_mutexattr_init(&attr) ||
++               pthread_mutexattr_setpshared(&attr,PTHREAD_PROCESS_SHARED) ||
++               pthread_mutexattr_setrobust(&attr,PTHREAD_MUTEX_ROBUST) ||
++               pthread_mutex_init(&p->owner,&attr) ||
++               pthread_mutexattr_destroy(&attr) ||
++               pthread_mutex_lock(&p->owner))abort();
++            lifetime=p;
++            registry=&p->registry;
++            if(!index_names())abort();
++            reset_cells();
++            atomic_store(&p->registry.queue.active,2);
++        }
+         q=mem;
+ #ifdef HAS_CELLS
+         if(st.st_size==sizeof(Registry))registry=mem;
+@@ -398,6 +424,12 @@
+         if(st.st_size==sizeof(DoubleLog))banks=mem;
+         if(st.st_size==sizeof(Writable)||banks)journal=mem;
+         if(st.st_size==sizeof(Shared)||journal)lines=((Shared*)mem)->lines;
++    }
++    if(lifetime){
++        // An eligible PING enables TCP fills. No retained frame or write grant.
++        if(!eligible)bc_shm_revoke();
++        else mirror=1;
++        return 0;
+     }
+     unsigned status=atomic_load_explicit(&q->active,memory_order_acquire);
+     if(!status || q->owner!=id)return 0;
+--- a/src/server/main.blood
++++ b/src/server/main.blood
+@@ -1274,7 +1274,7 @@
+ // Return a pending GET or SET key range, or zeroes when no publication is due.
+ // Extra bytes could start another write, so never accept just a prefix.
+ priv fn local_frame(d: [u8],fill: bool,s: State) -> (u64,u64) needs { Begin } {
+-    if d == b"*1\r\n\x244\r\nPING\r\n" { return (0,0) }
++    if d == b"PING\r\n" || d == b"*1\r\n\x244\r\nPING\r\n" { return (0,0) }
+     // Only the key needs to fit the mirror. Validate the value boundary
+     // in place, without copying the payload into a queue slot.
+     let limit=65536u64
