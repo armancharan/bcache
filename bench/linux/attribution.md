@@ -197,7 +197,7 @@ From a clean committed checkout on a trusted Linux x86-64 host with CX16,
 Blood 0.0.19, Clang 19, GNU libatomic, Python 3, Git and binutils, run
 
 ```sh
-CC=clang-19 bash bench/linux/x86.sh
+VARIANT=inline CC=clang-19 bash bench/linux/x86.sh
 ```
 
 The script builds HEAD in an isolated directory. The local-arm64.patch
@@ -210,7 +210,7 @@ Clang's inline 16-byte atomic load used a locked CMPXCHG16B on x86-64 in
 the inspected build. That instruction also requests write access to the
 cache line. The dispatch client asks GNU libatomic to select the load
 implementation for the CPU. See [GCC's x86 feature selection](https://github.com/gcc-mirror/gcc/blob/master/libatomic/config/x86/init.c).
-Both clients use sequentially consistent loads, the same monotonic clock
+The inline and dispatch clients use sequentially consistent loads, the same monotonic clock
 and the same 16-byte compare-exchange to commit a SET. Neither caches a
 grant across requests. Both rely on the existing wake pipe to park.
 
@@ -246,3 +246,71 @@ pair within attempt by command and block. CI placement was uncontrolled.
 Dispatch won all 24 matched blocks per workload. All registered blocks
 had zero fallbacks. The 200 ms and 250 ms idle observations recorded zero
 main-thread CPU time. All correctness checks passed on both machines.
+
+### One validated write per registered SET
+
+On the Xeon the dispatched SET was still above 30 ns. For a fixed-width
+write, the initial load is only an expected value for the final CAS. The
+x86-64 experiment reads its two halves separately. A mismatch fails before
+any staging space is released. Success requires the entire 128-bit image,
+including ownership and generation, to match. GETs still take an atomic
+snapshot. The deadline, grant check, server and shared layout are unchanged.
+
+[The matched Xeon run](https://github.com/armancharan/bcache/actions/runs/52954275105)
+at 68035f8 measured 31.08 to 28.45 ns per SET and 56.02 to 53.66 ns
+per verified SET/GET pair. All 12 SET block means were below 30 ns
+(28.25–29.01 ns). GET moved from 25.60 to 25.49 ns. Including registration
+and session costs, GET and SET were 39.44 and 36.58 ns. This is the
+default comparison in the x86 experiment. The public server still requires
+the experimental patch and matching launcher to use this path.
+
+### Same-run Redis controls
+
+Place a release build of Redis 8.12.2 on PATH. From the repository root run
+
+```sh
+COMPARE_REDIS=1 CC=clang-19 bash bench/linux/x86.sh
+```
+
+The loopback TCP comparison uses six randomized blocks per server and
+operation. The native TCP driver sends a single command and verifies
+the entire reply before the next send, with TCP_NODELAY and persistence
+off. It times each round trip. Both servers use the same pre-encoded trace,
+16,384 populated keys and 256 active keys as the registered test. Server
+setup, loading, warmup and final verification are outside the TCP timer.
+Timing includes client and server work, transport and scheduling. The
+registered client uses one timer per block. A direct SET can acknowledge
+before the server folds the write into its ordinary keyspace. The inclusive
+cost accounts for the final drain.
+
+The saturation control uses five blocks of 65,536 alternating SET/GET
+requests, one outstanding request per connection with a distinct key per
+client. Throughput is the median across blocks and tail latencies pool all
+samples in that mode. No run uses pipelining in the measured loop.
+
+[Run 1](https://github.com/armancharan/bcache/actions/runs/52954624332/attempts/1)
+and [run 2](https://github.com/armancharan/bcache/actions/runs/52954624332/attempts/2)
+used revision 2d395e6 on two different four-vCPU Azure runners. Each
+row compares servers on the same VM. [TCP blocks](x86-tcp.csv) and
+[registered blocks](x86.csv) use run ID 52954624332. Mode guess is the
+speculative SET client. Main-thread idle CPU samples were zero. Registered
+readback, expiry, revocation and concurrency checks passed.
+
+| CPU | Command | Redis TCP µs | bcache TCP µs | Registered loop ns | Registered inclusive ns |
+| --- | --- | ---: | ---: | ---: | ---: |
+| EPYC 9V45 | GET | 22.660 | 21.735 | 21.19 | 29.58 |
+| EPYC 9V45 | SET | 22.566 | 22.049 | 26.70 | 28.93 |
+| EPYC 9V74 | GET | 26.603 | 25.664 | 26.38 | 38.20 |
+| EPYC 9V74 | SET | 26.834 | 25.295 | 31.75 | 35.38 |
+
+| CPU | Clients | kops/s bcache / Redis | p99 µs bcache / Redis | p99.9 µs bcache / Redis |
+| --- | ---: | ---: | ---: | ---: |
+| 9V45 | 64 | 114.1 / 110.8 | 749 / 732 | 1,136 / 1,160 |
+| 9V45 | 256 | 110.8 / 108.3 | 2,621 / 2,863 | 3,825 / 4,731 |
+| 9V74 | 64 | 91.7 / 89.9 | 767 / 1,275 | 1,398 / 1,439 |
+| 9V74 | 256 | 90.0 / 88.2 | 2,975 / 4,766 | 5,064 / 5,909 |
+
+Throughput differences over TCP were small. Switching to direct registered
+access removes the per-command socket round trip. The resulting ratio
+includes that change of API, communication and accounting. A sub-30 ns
+write took compatible hardware even in this small working set.
