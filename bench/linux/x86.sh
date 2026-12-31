@@ -58,3 +58,4 @@ for mode in inline dispatch; do
     python3 bench/local/handles.py report < "$work/$mode.jsonl"
     cat "$work/$mode.jsonl"
 done
+if [[ ${COMPARE_REDIS:-0} == 1 ]]; then bash bench/linux/compare.sh; fi
