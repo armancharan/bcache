@@ -302,3 +302,84 @@ CPU per SET fell from 308/186 ns to 141/125 ns. Paired GET p99 increased from
 84 to 125 ns. Five 250 ms idle checks and a 200 ms pause after streaming
 showed no measured server CPU increment. The stopped-server test checks both
 banks, refusal at capacity, exact readback and recovery.
+
+## Registered eight-byte values on Apple silicon
+
+This optional mapping is for a trusted local cache with a small, recurring
+set of names. A native caller holds an ID and an eight-byte value. One
+16-byte atomic cell stores the value, a grant generation and the visibility
+and ownership flags. The full mapping is 78,224 bytes including the queue.
+It replaces the read mirror and both logs for this launcher.
+
+Register up to 256 distinct binary names of 0–32 bytes before the first
+session. Repeated names share an ID. IDs belong to one launcher mapping,
+survive deletion of the named key and cannot be rebound to a different name.
+Never persist IDs across processes. Use one producer, the inherited pipe and
+a live server with the same restrictions as the volatile SET log. The test
+uses mapped("cells"), enable(3) and one queue slot. The client can register
+fixed-width names together or call register_name individually.
+
+A successful registered_write atomically commits an eight-byte value to the
+cell. A registered_read hit returns that snapshot. Zero from either operation
+means use the ordinary queue for a supported command in a live session.
+An unknown or expired session must be resolved first. The server exchanges
+each cell to take back ownership before serving another command. It applies
+the final changed values through the existing string path. TCP writes update
+or retire matching cells, and ambiguous commands clear the table.
+
+**This mode combines repeated SETs.** Intermediate values can be read locally
+while the server sleeps. Only the last value per changed key reaches the
+keyspace on each drain, in registration order. Per-command statistics,
+access times and cross-key write history differ from the ordered log.
+Use the ordered path when those matter. There is no persistence, automatic
+reconnect or immediate detection of server failure.
+
+### Measurement
+
+Build the client above and run from the repository root. Set PRIOR to an
+absolute path for the previous double-log binary (1d8765a), or omit it to
+use both modes of the current server.
+
+```sh
+python3 bench/local/check_handles.py
+SEED=844 BLOCKS=12 python3 bench/local/handles.py > /tmp/bcache-handles.jsonl
+python3 bench/local/handles.py report < /tmp/bcache-handles.jsonl
+SEED=844 BLOCKS=6 COUNT=1024 python3 bench/local/handles.py > /tmp/bcache-short.jsonl
+python3 bench/local/handles.py report < /tmp/bcache-short.jsonl
+python3 bench/local/handles.py mixed
+```
+
+One timer surrounds the entire synchronous native loop. Results are medians
+of block means. This measures amortized cost, with no individual latency
+percentiles. Both methods start with prepared input sequences, including
+encoded commands for fallback. GETs verify the value on every iteration.
+A separate TCP connection checks the final values after each block.
+The inclusive column adds registration, opening, any explicit warmup and
+closing the session, including the final server drain. It excludes server
+startup, dataset loading, preparation of input sequences and final TCP
+verification. Cold GETs start with an empty local table and resident server
+keys. Read-only trials use adaptive queue polling. Write trials park immediately.
+
+M2 Pro, 12 randomized blocks of 65,536 iterations per method. The server
+starts with 16,384 resident keys. Each block selects random keys from 256
+registered twelve-byte names and uses eight-byte values. Both methods use
+the same native timing loop. All figures below are ns per iteration.
+
+| Workload | Double log loop | Handle loop | Double log inclusive | Handles inclusive |
+|---|---:|---:|---:|---:|
+| Warm GET | 36.23 | 16.74 | 46.87 | 28.28 |
+| Cold start GET | 38.68 | 18.51 | 40.70 | 21.71 |
+| SET | 132.82 | 20.92 | 134.79 | 24.31 |
+| SET then verified GET | 142.68 | 35.41 | 144.25 | 38.65 |
+
+Every warm GET and SET block averaged below 30 ns inside the native loop.
+Including setup, 9 of 12 warm GET blocks and 11 of 12 SET blocks did so.
+Explicitly warming the table requires 256 separate queue operations in
+Python. Cold start issues those misses from the native loop as needed.
+
+Batch registration cost about 51–64 µs for 256 names. At 1,024 iterations,
+including registration and opening and closing the session, SET averaged
+247 ns and cold-start GET 320 ns. Keep names registered across repeated
+accesses. A second TCP reader repeatedly interrupting the producer reduced
+handle writes to 6.0 million/s in the mixed run. TCP tail latency varied
+between runs. The dedicated-writer numbers do not predict mixed latency.
