@@ -191,3 +191,16 @@ test "an empty key and value survive page compaction" {
         })?
     }
 }
+
+test "plain GET and SET runs preserve changing values and stop at other commands" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for proto in [2u64,3u64] {
+            both(proto,|mut p: Pair| -> () {
+                compare(mut p,"repeats",["SET k 11","SET k 22","SET k 33","SET k 44","GET k","GET k","GET k","GET k","GET j","SET k short","SET k longer","SET k new NX","GET k"])?
+                compare(mut p,"switch",["SELECT 1","SET k 1","GET k","GET k","GET k","MULTI","SET k 2","GET k","EXEC","SELECT 0","GET k","DEL k","RPUSH k x","GET k","GET k","SET k 0","GET k"])?
+                let v=std.text.repeat("t",1024)
+                compare(mut p,"wide",["SET k ${v}","SET k ${v}","SET k ${v}","GET k","GET k","GET k","SET k ''","GET k"])?
+            })?
+        }
+    }
+}
