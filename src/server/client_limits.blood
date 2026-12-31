@@ -14,7 +14,11 @@ priv fn limits_crowd(s: State) -> bool { s.x.crowd != 0 || s.x.share != 0 }
 // What the server holds for a client besides its buffers.
 priv fn load_beside(s: State, id: u64, parked: u64) -> u64 {
     let all=if parked != 0 && s.b.waits[parked-1].id == id { s.b.waits[parked-1].held } else { 0u64 }
-    for x in s.tx.sessions { if x.id == id { all=all+x.words.cap()+8*(x.ends.cap()+x.counts.cap()); for w in x.watches { all=all+w.key.len()+32 } } }
+    let i=session_at(s,id)
+    if i != NONE {
+        all += s.tx.sessions[i].words.cap()+8*(s.tx.sessions[i].ends.cap()+s.tx.sessions[i].counts.cap())
+        for w in s.tx.sessions[i].watches { all += w.key.len()+32 }
+    }
     let at=pub_slot(s,id)
     if at != NONE { for names in s.p.clients[at].names { for k in names.keys_view() { all=all+k.len()+16 } } }
     all

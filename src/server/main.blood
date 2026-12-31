@@ -94,7 +94,7 @@ priv struct Client {
 }
 // MULTI and WATCH: each open transaction, who watches each key, whether EXEC is running now, and the room left in its reply.
 priv struct Transactions {
-    priv sessions: std.Vec<Session>, priv whole: bool, priv room: u64, priv part: u64, // of how many commands the transaction that runs has
+    priv places: std.SecureMap<u64,u64>, priv sessions: std.Vec<Session>, priv whole: bool, priv room: u64, priv part: u64, // of how many commands the transaction that runs has
     priv forms: Forms, // what HIMPORT PREPARE named
 }
 priv struct State {
@@ -183,7 +183,7 @@ priv fn new_state(seed: std.crypto.SipKey, limit: u64, evicts: bool, move secret
         doors: bcache.net.no_doors(), dbg: new_debugging(seed), x: new_knobs(), g: not_given(), f: new_figures(seed),
         k: move k, commands: move table, z: new_rest(), l: new_scripts(seed), who: move who,
         tx: Transactions {
-            sessions: std.Vec.new<Session>(), whole: false, room: MAX_REPLY, part: 0, forms: no_forms(seed)
+            places: std.SecureMap.with_key<u64,u64>(seed), sessions: std.Vec.new<Session>(), whole: false, room: MAX_REPLY, part: 0, forms: no_forms(seed)
         },
         client: Client {
             db: 0, entered: false, user: DEFAULT_USER, free: false, proto: 2, id: 0,
@@ -435,11 +435,8 @@ priv fn forget_departed(mut s: State, mut net: bcache.net.Net) {
     while bcache.net.departed(mut net) is .Some(gone) {
         pub_gone(mut s, gone.id)
         if s.t.known.len() > 0 { forget_client(mut s, gone.id) }
-        let at = s.tx.sessions.len()
-        while at > 0 {
-            at -= 1
-            if s.tx.sessions[at].id == gone.id { let _ = finish(mut s, at) }
-        }
+        let at = session_at(s,gone.id)
+        if at != NONE { let _ = finish(mut s,at) }
         let _ = forget_forms(mut s, gone.id)
         if s.dbg.watched.len() > 0 { forget_debugger(mut s, gone.id) }
         if s.c.on { lost_call(mut s, gone.id) }

@@ -196,3 +196,18 @@ test "a queued FUNCTION write aborts when the server becomes a replica" {
         })?
     }
 }
+
+test "moving a queued session to slot zero keeps its watch and commands" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let a=bcache.client.connect(port)?
+            let b=bcache.client.connect(port)?
+            defer bcache.client.close(a)
+            defer bcache.client.close(b)
+            bcache.client.expect(mut a,[("MULTI","+OK\r\n")])?
+            bcache.client.expect(mut b,[("WATCH k","+OK\r\n"),("MULTI","+OK\r\n"),("SET out 1","+QUEUED\r\n")])?
+            bcache.client.expect(mut a,[("DISCARD","+OK\r\n"),("SET k 2","+OK\r\n")])?
+            bcache.client.expect(mut b,[("EXEC","*-1\r\n"),("GET out","$$-1\r\n"),("MULTI","+OK\r\n"),("PING","+QUEUED\r\n"),("EXEC","*1\r\n+PONG\r\n")])?
+        })?
+    }
+}
