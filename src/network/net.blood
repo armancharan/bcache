@@ -116,6 +116,7 @@ priv struct Slot {
     stirred: u64, // the eighth of a second in which it last sent something, for `stir`
     load: u64, // the same with `out`, as it was last counted in `flow`
     room: u64, // what `out` had room for then
+    checked: bool, // buffered pipeline has no known reason to close
     more: bool, // whole commands may remain in `held`
     withheld: bool, // what comes next waits until the net is no longer hushed
     out: std.bytes.Bytes, // unsent replies from `off`. One command can exceed the reply budget.
@@ -630,7 +631,7 @@ pub fn clients() -> u64 needs { std.sys.Env } {
     if v > 50000 { 0 } else { v }
 }
 priv fn fresh(fd: i32) -> Slot {
-    Slot { line: 0, owed: 0, held: std.bytes.Bytes.new(), withheld: false, need: 0, parse: parse(), weight: 0, stirred: 0, load: 0, room: 0, more: false, out: std.bytes.Bytes.new(), off: 0, phase: Phase.Open, until: 0, left: 0, proto: 2, db: 0, id: 0, name: std.bytes.Bytes.new(), addr: ANYWHERE, door: 0, over: false, muted: false, role: Role.Client, marks: 0, library: std.bytes.Bytes.new(), version: std.bytes.Bytes.new(), kept: false, still: false, quiet: 0, slow: 0, got: 0, sent: 0, reads: 0, runs: 0, batches: 0, piped: 0, born: 0, used: 0, last: 0, user: 0, entered: false, fd: fd, revents: 0, watched: 0, listed: false, owes: false, closing: false, doubt: false, parked: 0 }
+    Slot { line: 0, owed: 0, held: std.bytes.Bytes.new(), withheld: false, need: 0, parse: parse(), weight: 0, stirred: 0, load: 0, room: 0, checked: false, more: false, out: std.bytes.Bytes.new(), off: 0, phase: Phase.Open, until: 0, left: 0, proto: 2, db: 0, id: 0, name: std.bytes.Bytes.new(), addr: ANYWHERE, door: 0, over: false, muted: false, role: Role.Client, marks: 0, library: std.bytes.Bytes.new(), version: std.bytes.Bytes.new(), kept: false, still: false, quiet: 0, slow: 0, got: 0, sent: 0, reads: 0, runs: 0, batches: 0, piped: 0, born: 0, used: 0, last: 0, user: 0, entered: false, fd: fd, revents: 0, watched: 0, listed: false, owes: false, closing: false, doubt: false, parked: 0 }
 }
 // Starts listening, or says why it cannot.
 pub fn start(o: Opening) -> Option<Net> needs { Mac, std.os.Libc, std.sys.Dns } {
@@ -719,7 +720,7 @@ priv fn seat(mut t: Net) needs { Mac, std.os.Libc } {
                 t.revisit=true
                 t.retry_after=now+GRACE
                 for i in 1..t.slots.len() {
-                    if t.slots[i].fd >= 0 && t.slots[i].phase == Phase.Open && t.slots[i].more && pending(t.slots[i]) >= REPLY_BUDGET { list(mut t,i) }
+                    if t.slots[i].fd >= 0 && t.slots[i].phase == Phase.Open && t.slots[i].more && pending(t.slots[i]) >= REPLY_BUDGET && !choked(t,i) { list(mut t,i) }
                 }
             }
             break
@@ -976,7 +977,9 @@ priv fn settle_interest(mut t: Net, delay: i64) -> i64 {
         let parked = stopped(t,i)
         let choked = choked(t,i)
         // A parked client is still read, to notice when it leaves, until much of its input waits.
-        let take = if !t.slots[i].role.client() { phase == Phase.Open } else if phase == Phase.Open { if choked { !t.slots[i].over && t.slots[i].held.len() < BACKLOG && t.held < t.room/2 } else { !parked || t.slots[i].held.len() < HIGH } } else { phase != Phase.EofSeen }
+        // Once the buffered commands finish, observe EOF again so the
+        // normal closing timer also starts with a large outstanding reply.
+        let take = if !t.slots[i].role.client() { phase == Phase.Open } else if phase == Phase.Open { if choked { (!t.slots[i].over || !t.slots[i].more) && t.slots[i].held.len() < BACKLOG && t.held < t.room/2 } else { !parked || t.slots[i].held.len() < HIGH } } else { phase != Phase.EofSeen }
         let events: i16 = 0
         if take && t.slots[i].more && !parked && !choked {
             events=t.slots[i].watched&std.os.POLLIN
@@ -1008,7 +1011,7 @@ priv fn time_round(mut t: Net, wait: i64) needs { Mac } {
 // Whether a client left so many replies unread that no more of its commands run for now.
 priv fn choked(t: Net, i: u64) -> bool {
     let n=pending(t.slots[i])
-    n >= REPLY_BUDGET && t.slots[i].role.client() && (!t.revisit || n >= LOOKAHEAD-REPLY_BUDGET)
+    n >= REPLY_BUDGET && t.slots[i].role.client() && (!t.revisit || n >= LOOKAHEAD-REPLY_BUDGET || (t.slots[i].checked && !t.slots[i].over))
 }
 // Attends to one connection. True when it has input to run.
 priv fn attend(mut t: Net, i: u64) -> bool needs { Mac, std.os.Libc } {
@@ -1050,6 +1053,7 @@ priv fn attend(mut t: Net, i: u64) -> bool needs { Mac, std.os.Libc } {
                 t.big=parked || choked || t.slots[i].held.len() > 0
                 t.size=n
                 if !t.big { return true }
+                t.slots[i].checked=false
                 append_bytes(mut t.slots[i].held,t.buf.view_range(0,n))
                 weigh(mut t,i)
                 // As Redis, without a word.
@@ -1666,6 +1670,14 @@ pub fn set_name(mut t: Net, v: [u8]) {
     t.slots[i].name=std.bytes.Bytes.with_capacity(v.len())
     t.slots[i].name.push_bytes(v)
 }
+// Only an admission retry can skip execution. New input or EOF cancels
+// the hint. Ordinary writes that free space always resume the pipeline.
+pub fn rechecking(t: Net) -> bool {
+    let i=t.cur
+    t.revisit && t.big && t.slots[i].more && !t.slots[i].over && t.slots[i].parse.todo == 0 && pending(t.slots[i]) >= REPLY_BUDGET
+}
+pub fn checked_pipeline(mut t: Net) { let i=t.cur; t.slots[i].checked=true }
+
 // Sends the replies in p and forgets the `used` bytes of input that they answer. CLOSE means a protocol error.
 pub fn reply(mut t: Net, used: u64, mut x: Parse, mut p: std.bytes.Bytes) needs { Mac, std.os.Libc } {
     let i = t.cur
@@ -1674,6 +1686,7 @@ pub fn reply(mut t: Net, used: u64, mut x: Parse, mut p: std.bytes.Bytes) needs 
     // Commands before a protocol error already ran, so their replies go out before the close.
     if used == CLOSE { give_up(mut t,i); return }
     let len = if t.big { t.slots[i].held.len() } else { t.size }
+    t.slots[i].checked=false
     t.slots[i].more=used < len && x.need == 0
     t.slots[i].need=x.need
     if t.big { t.slots[i].held.consume(used) } else if used < len { t.slots[i].held.push_bytes(t.buf.view_range(used,len)) }

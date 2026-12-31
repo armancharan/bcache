@@ -693,8 +693,12 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     if out.cap() > 8388608 { out = std.bytes.Bytes.with_capacity(65536) }
     if parse.args.cap() > 4096 { parse = bcache.net.parse() }
     out.clear()
-    bcache.net.resume(mut net, mut parse)
     if !prepared { take_client(mut s, net) }
+    if focused == 0 && bcache.net.rechecking(net) && open_pipeline(bcache.net.input(net),s) {
+        bcache.net.checked_pipeline(mut net)
+        return
+    }
+    bcache.net.resume(mut net, mut parse)
     let now = tell_time(mut s.k)
     if s.c.on { take_marks(mut s, net, now) }
     if s.p.live > 0 { pub_before(mut s, mut out) }
