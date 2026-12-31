@@ -115,3 +115,5 @@ for n in 64 256; do
 done
 PYTHONPATH=bench/local python3 bench/linux/mget.py
 ```
+
+See [bulk TCP comparisons](bulk.md) for the follow-up on MSET, MGET and pipelines.
