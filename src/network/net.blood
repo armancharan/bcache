@@ -1122,6 +1122,8 @@ pub fn resume(mut t: Net, mut x: Parse) {
     x.todo=0
     if t.slots[t.cur].parse.todo > 0 { std.mem.swap(mut x,mut t.slots[t.cur].parse) }
 }
+// No client cleanup or saved parser state may precede a single-key turn.
+pub fn standalone(t: Net) -> bool { t.departed.len() == 0 && t.slots[t.cur].parse.todo == 0 }
 pub fn proto(t: Net) -> u64 { t.slots[t.cur].proto }
 pub fn db(t: Net) -> u64 { t.slots[t.cur].db }
 pub fn set_db(mut t: Net, v: u64) { let i = t.cur; t.slots[i].db=v }
