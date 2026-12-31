@@ -926,3 +926,68 @@ Direct SET means were 42.05 → 41.24 and 46.29 → 46.71 ns respectively.
 SET p99 stayed at 84 ns. These measure an open grant. The pipeline check
 also exercises overlapping reads, binary values, late invalid frames
 and successful direct SET after renewal.
+
+### Independent TCP clients
+
+Run from the repository root after building the release server and the
+macOS client library above. Allow at least 520 open descriptors for 256
+sockets plus timers and control connections.
+
+```sh
+python3 bench/local/check_independent.py
+BLOCKS=10 python3 bench/local/independent.py > independent.jsonl
+python3 bench/local/independent.py --summary < independent.jsonl
+RATES=250 COMPARE_TIMERS=1 BLOCKS=5 python3 bench/local/independent.py > timers.jsonl
+python3 bench/local/independent.py --summary < timers.jsonl
+```
+
+Each of 256 blocking threads owns a persistent loopback connection and
+one distinct 12-byte key. It alternates GET and SET with changing 8-byte
+values, checking each reply before sending again. A control connection
+initializes and verifies every key individually outside timing. The
+server runs without a shared mapping. Each randomized block replays
+the same 128 requests per client under each schedule.
+
+- Closed loop starts all clients together. Each validated reply releases
+  the next operation immediately.
+- Periodic clients start together or choose one independent uniform
+  offset within the first period. Subsequent deadlines stay fixed.
+  Choose offsets only for jobs free to select their phase. Delaying an
+  already due request would add queueing.
+- Total latency starts at release and includes missed deadlines, wake-up,
+  dispatch and reply validation. Dispatch measures the portion before
+  send. No warm-up samples or overdue operations are removed. Throughput
+  uses the longer of the scheduled window and time to final completion.
+- The default uses one-shot kqueue timers with NOTE_CRITICAL to minimize
+  coalescing. COMPARE_TIMERS=1 also runs mach_wait_until. Precise wake-ups
+  can cost energy. CPU per operation includes thread coordination in the
+  client. Idle clients do not spin.
+
+Local M2 Pro results at 97c3d51, 10 blocks, 327,680 operations per
+schedule. Arrows compare aligned to randomized starts with the same
+precise timer. CPU columns give median block CPU time per operation.
+
+| Offered ops/s | Median block p99 µs | Pooled p99 µs | Server µs/op | Client µs/op |
+| ---: | ---: | ---: | ---: | ---: |
+| 25,600 | 6655 → 122 | 6737 → 122 | 10.02 → 8.17 | 40.51 → 21.54 |
+| 64,000 | 3543 → 177 | 3670 → 220 | 6.41 → 8.49 | 33.03 → 27.79 |
+| 102,400 | 2272 → 380 | 4497 → 4939 | 6.35 → 7.92 | 33.88 → 34.70 |
+| 128,000 | 2475 → 6820 | 9207 → 16009 | 6.34 → 7.17 | 32.85 → 32.67 |
+
+Median delivered rates matched offered rates to 0.1 kops/s through
+102,400. At 128,000 they were 127.9 and 127.7 kops/s. Closed loop
+reached 155.4 kops/s with pooled p99 of 2598 µs. That workload has
+no periodic releases to spread. At 256 active clients the throughput
+alone implies roughly 1.65 ms per cycle in steady state.
+
+At 64,000 ops/s the separate five-block timer comparison gave pooled
+p99 of 7747 → 6550 µs with mach_wait_until and 3931 → 2007 µs with
+precise timers. Client scheduling and occasional stalls matter even
+on loopback. Use the pooled results when assessing a latency target.
+
+A longer repeat with `RATES="100 250" ROUNDS=256 BLOCKS=5` gave
+6862 → 134 µs pooled p99 at 25,600 ops/s and 3586 → 1124 µs at
+64,000. The lower rate reproduced most reliably. These are schedule
+effects for periodic clients. Keep already-ready work immediate.
+Exploratory limits on kqueue batch size and changes to reply order
+did not consistently improve saturated clients, so the server is unchanged.

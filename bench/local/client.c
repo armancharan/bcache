@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -1116,5 +1117,61 @@ int window_trial(unsigned threads, const int *fds, unsigned depth,
   }
   times[count + 1] = now();
   return 0;
+}
+
+uint64_t independent_now(void) { return now(); }
+
+// One blocking caller per socket. Zero period means closed loop.
+// Fixed deadlines charge timer overshoot and previous requests' backlog.
+int independent_trial(int fd, unsigned count, const Boundary *ops,
+                      const char *commands, const char *expected, uint64_t due,
+                      uint64_t period, int precise, uint64_t *times) {
+  int timer = precise ? kqueue() : -1;
+  if (precise && timer < 0)
+    return -4;
+  int rc = 0;
+  mach_timebase_info_data_t tb;
+  mach_timebase_info(&tb);
+  char buf[64];
+  unsigned offset = 0, base = 0;
+  for (unsigned i = 0; i < count; i++) {
+    if (now() < due) {
+      uint64_t ticks = ((__uint128_t)due * tb.denom + tb.numer - 1) / tb.numer;
+      if (!precise) {
+        if (mach_wait_until(ticks) != KERN_SUCCESS || now() < due)
+          return -1;
+      } else {
+        struct kevent change, event;
+        EV_SET(&change, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
+               NOTE_CRITICAL | NOTE_ABSOLUTE | NOTE_MACHTIME, ticks, NULL);
+        if (kevent(timer, &change, 1, &event, 1, NULL) != 1 ||
+            (event.flags & EV_ERROR) || now() < due) {
+          rc = -1;
+          break;
+        }
+      }
+    }
+    times[count + i] = now() - due;
+    unsigned len = ops[i].end - offset;
+    unsigned bytes = ops[i].reply - base;
+    if (bytes > sizeof buf || send(fd, commands + offset, len, 0) != len) {
+      rc = -2;
+      break;
+    }
+    if (recv(fd, buf, bytes, MSG_WAITALL) != bytes ||
+        memcmp(buf, expected + base, bytes)) {
+      rc = -3;
+      break;
+    }
+    uint64_t done = now();
+    times[i] = done - due;
+    due = period ? due + period : done;
+    offset += len;
+    base += bytes;
+    times[2 * count] = done;
+  }
+  if (precise)
+    close(timer);
+  return rc;
 }
 #endif
