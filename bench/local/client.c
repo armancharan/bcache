@@ -42,6 +42,12 @@ int wake_count(void) { return wakes; }
 int failed(void) { return errors; }
 int sleeping(void) { return atomic_load(&q->parked); }
 
+#ifdef HAS_CELLS
+static Registry *registry;
+static uint64_t base_id;
+static int sealed;
+static unsigned short by_name[2 * KEYS];
+#endif
 static Writable *journal;
 static DoubleLog *banks;
 static unsigned threshold, budget;
@@ -74,12 +80,63 @@ int attach_double(int fd, unsigned mark, unsigned wait) {
   }
   return n;
 }
+#ifdef HAS_CELLS
+int attach_cells(int fd) {
+  if (base_id > UINT64_MAX - 2 * KEYS)
+    return -1;
+  int n = map_file(fd, sizeof(Registry));
+  if (n > 0) {
+    registry = (Registry *)q;
+    base_id += KEYS;
+    sealed = 0;
+    memset(by_name, 0, sizeof by_name);
+  }
+  return n;
+}
+uint64_t register_name(const unsigned char *key, unsigned k) {
+  if (!registry || sealed || k > KEY_BYTES)
+    return 0;
+  unsigned slot = bucket(key, k) % (2 * KEYS);
+  while (by_name[slot]) {
+    unsigned i = by_name[slot] - 1;
+    Name *name = &registry->names[i];
+    if (name->len == k && !memcmp(name->bytes, key, k))
+      return base_id + i;
+    slot = (slot + 1) % (2 * KEYS);
+  }
+  unsigned i = registry->count;
+  if (i == KEYS)
+    return 0;
+  by_name[slot] = i + 1;
+  registry->names[i].len = k;
+  memcpy(registry->names[i].bytes, key, k);
+  registry->count++;
+  return base_id + i;
+}
+// A fresh mapping can bind fixed-width names with a single FFI call.
+// Duplicate names return the same ID, including exact hash collisions.
+int register_batch(const unsigned char *keys, unsigned count, unsigned width,
+                   uint64_t *ids) {
+  if (!registry || sealed || registry->count || !count || count > KEYS ||
+      width > KEY_BYTES)
+    return -1;
+  for (unsigned i = 0; i < count; i++)
+    ids[i] = register_name(keys + i * width, width);
+  return 0;
+}
+#endif
 void detach(void) {
+#ifdef HAS_CELLS
+  registry = NULL;
+#endif
   banks = NULL;
   munmap(q, mapped_size);
   journal = NULL;
 }
 void begin_run(int n, int cap, uint64_t owner) {
+#ifdef HAS_CELLS
+  sealed = 1;
+#endif
   interruptions = committed = 0;
   q->owner = owner;
   wakes = errors = probes = 0;
@@ -198,6 +255,37 @@ static int live(void) {
          clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000 <
              atomic_load(&q->until_ms);
 }
+#ifdef HAS_CELLS
+// IDs are scoped to this launcher and mapping. No slot reuse.
+static inline int get8(uint64_t id, uint64_t *value) {
+  unsigned long index = id - base_id;
+  if (!registry || index >= registry->count || !live())
+    return 0;
+  Cell image = atomic_load(&registry->cells[index]);
+  if (!(image & PRESENT))
+    return 0;
+  *value = image >> 64;
+  return 1;
+}
+static inline int set8(uint64_t id, uint64_t value) {
+  unsigned long index = id - base_id;
+  if (!registry || index >= registry->count || !live())
+    return 0;
+  _Atomic Cell *slot = &registry->cells[index];
+  Cell prior = atomic_load(slot);
+  if (!(prior & OWNED))
+    return 0;
+  Cell next = ((Cell)value << 64) | (uint64_t)prior | CHANGED | PRESENT;
+  return atomic_compare_exchange_strong(slot, &prior, next);
+}
+int registered_read(uint64_t id, uint64_t *out) { return get8(id, out); }
+int registered_write(uint64_t id, uint64_t value) { return set8(id, value); }
+int ready8(uint64_t id) {
+  return registry && id - base_id < registry->count && live() &&
+         (atomic_load(&registry->cells[id - base_id]) & OWNED);
+}
+#endif
+
 static int interrupted_grant(void) {
   if (banks && committed && interruptions < 2)
     interruptions++;
@@ -286,6 +374,10 @@ static int overlay(uint64_t t, const unsigned char *key, unsigned k,
 }
 // Zero means consult the authoritative queue. One probe, no retry or spin.
 int probe(const unsigned char *p, int n, char *out) {
+#ifdef HAS_CELLS
+  if (registry)
+    return 0; // byte-oriented callers must consult the queue
+#endif
   if (!q->direct || n < 19 || n > PAYLOAD ||
       memcmp(p, "*2\r\n$3\r\nGET\r\n$", 14))
     return 0;
@@ -531,3 +623,43 @@ int grant_open(void) {
                 : (t & 255) < LOG_CAP) &&
          live();
 }
+
+#ifdef HAS_CELLS
+// Untimed encoding, one timer per native loop. mode 0 GET, 1 SET, 2 pair.
+// Include queue fallback on any unavailable grant or missing read image.
+int handle_trial(int mode, unsigned n, const uint64_t *ids,
+                 const uint64_t *values, const unsigned char *sets, int sw,
+                 const unsigned char *gets, int gw, uint64_t *elapsed) {
+  int falls = 0;
+  char out[PAYLOAD];
+  uint64_t start = now();
+  for (unsigned i = 0; i < n; i++) {
+    const unsigned char *set = sets + i * sw, *get = gets + i * gw;
+    if (mode != 0) {
+      if (!(ids ? set8(ids[i], values[i]) : direct_set(set, sw))) {
+        if (one((const char *)set, sw, out) != 5 || memcmp(out, "+OK\r\n", 5))
+          return -1;
+        falls++;
+      }
+    }
+    if (mode != 1) {
+      uint64_t value;
+      if (!ids || !get8(ids[i], &value)) {
+        int len = ids ? 0 : probe(get, gw, out);
+        if (!len) {
+          len = one((const char *)get, gw, out);
+          falls++;
+        }
+        if (len != 14 || memcmp(out, "$8\r\n", 4) ||
+            memcmp(out + 12, "\r\n", 2))
+          return -2;
+        memcpy(&value, out + 4, 8);
+      }
+      if (value != values[i])
+        return -3;
+    }
+  }
+  *elapsed = now() - start;
+  return falls;
+}
+#endif

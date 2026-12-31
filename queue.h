@@ -93,3 +93,19 @@ static inline int valid(const unsigned char *p,unsigned n){
     }
     return i==n;
 }
+
+// Independent layout for a fixed set of names. Each cell is one atomic
+// snapshot: low word = grant generation and flags, high word = eight bytes.
+#if defined(__aarch64__) && defined(__APPLE__)
+#define HAS_CELLS 1
+typedef unsigned __int128 Cell;
+_Static_assert(__atomic_always_lock_free(16,0),"atomic cell ABI");
+enum { KEYS=256, KEY_BYTES=32, OWNED=1, PRESENT=2, CHANGED=4 };
+typedef struct { unsigned char len,bytes[KEY_BYTES]; } Name;
+typedef struct {
+    Queue queue;
+    unsigned count;
+    Name names[KEYS];
+    _Atomic Cell cells[KEYS];
+} Registry;
+#endif
