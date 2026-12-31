@@ -65,10 +65,15 @@ int lifetime_put(int hint, uint64_t id, uint64_t value) {
 
 uint64_t write_cost(int kind, const uint64_t *ids, const uint64_t *values,
                     unsigned n) {
-    if (!((Lifetime *)registry)->sparse || kind != HINT)
+    if (!((Lifetime *)registry)->sparse || (kind != HINT && kind != FRESH))
         return scan_cost(kind, ids, values, n);
     uint64_t start = now();
-    for (unsigned i = 0; i < n; ++i)
-        assert(sparse_put(1, ids[i], values[i]) == COMMITTED);
+    if (kind == HINT) {
+        for (unsigned i = 0; i < n; ++i)
+            assert(sparse_put(1, ids[i], values[i]) == COMMITTED);
+    } else {
+        for (unsigned i = 0; i < n; ++i)
+            assert(sparse_put(0, ids[i], values[i]) == COMMITTED);
+    }
     return now() - start;
 }

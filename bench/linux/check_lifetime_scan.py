@@ -2,6 +2,7 @@
 import os
 import signal
 
+from lifetime import enable
 from lifetime_set import data, grant, put, read, lib, session, value
 
 for hint in (0, 1):
@@ -9,6 +10,7 @@ for hint in (0, 1):
         for kill in (False, True):
             with session() as (a, b, ids, _):
                 assert b("SET key:00000000 original") == b"+OK"
+                assert read(ids[0]) == b"original"
                 grant(a, hint)
                 child = os.fork()
                 if not child:
@@ -19,6 +21,11 @@ for hint in (0, 1):
                     assert b("GET key:00000000") == b"original"
                     assert b("FLUSHDB") == b"+OK"
                     assert b("SET key:00000000 original") == b"+OK"
+                    # FLUSHDB invalidates the mirror. Explicitly refill it
+                    # to recreate the same bytes before the new grant.
+                    enable(a)
+                    assert b("GET key:00000000") == b"original"
+                    assert read(ids[0]) == b"original"
                     grant(a, hint)
                 finally:
                     os.kill(child, signal.SIGKILL if kill else signal.SIGCONT)
