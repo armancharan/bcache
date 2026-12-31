@@ -34,9 +34,19 @@ int prime_grant(void) {
     return 1;
 }
 
+#ifdef TEST_COMMIT_DEATH
+#include <signal.h>
+static int pause_after;
+void stop_after_commit(void) { pause_after = 1; }
+#endif
+
 static inline int commit(_Atomic Cell *slot, Cell prior, Cell next) {
     if (!atomic_compare_exchange_strong(slot, &prior, next))
         return REFUSED;
+#ifdef TEST_COMMIT_DEATH
+    if (pause_after)
+        raise(SIGSTOP);
+#endif
     // Death racing publication leaves an unknown result. Don't retry.
     return owner_word((Lifetime *)registry) == owner_tid ? COMMITTED : UNKNOWN;
 }
