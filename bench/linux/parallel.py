@@ -100,6 +100,10 @@ if __name__ == "__main__":
         )
     cases = [(n, w, c, False) for n in [1, 2, 4] for w in [1, 16] for c in [64, 256]]
     cases += [(4, 1, c, True) for c in [64, 256]]
+    if os.getenv("SCALE") == "1":
+        cases = [(n, 1, 256, True) for n in [1, 2, 4, 8, 10]]
+    if len(os.sched_getaffinity(0)) < max(case[0] for case in cases):
+        raise RuntimeError("need at least one logical CPU per worker")
     rng = random.Random(79)
     results = defaultdict(list)
     blocks = int(os.getenv("BLOCKS", "5"))
