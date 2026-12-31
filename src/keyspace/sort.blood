@@ -294,9 +294,25 @@ priv fn sort_command(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, 
         words.alpha = true
         words.by = .None
     }
+    // With no weights or projections, the collection already has the requested order.
+    if words.as_is && words.to is .None && words.gets.len() == 0 && what != SET {
+        let h=seat_at(s.k,row)
+        if what == LIST {
+            let list=At<Lists> { at: h }
+            write_list_range(s.k,list,sort_span(words,length(s.k,list)),words.down,mut out)
+        } else {
+            let z=At<Zsets> { at: h }
+            let size=ranked_count(s.k,z)
+            let part=sort_span(words,size)
+            let at=if words.down { size-part.from } else { part.from }
+            let _ = write_ranks(s,z,at,part.len,words.down,false,false,mut out)
+        }
+        return
+    }
     let v = if row == NONE { no_values() } else { all_members(s.k, what, seat_at(s.k, row), words.as_is && words.down) }
-    let from = if words.skip < 0 { 0u64 } else if words.skip.to_u64() > v.ends.len() { v.ends.len() } else { words.skip.to_u64() }
-    let end = if words.most < 0 || words.most.to_u64() > v.ends.len() - from { v.ends.len() } else { from + words.most.to_u64() }
+    let part=sort_span(words,v.ends.len())
+    let from=part.from
+    let end=from+part.len
     // all_members already traverses in the requested direction for BY nosort.
     if words.as_is && words.to is .None && words.gets.len() == 0 {
         let mark = out.len()
@@ -318,3 +334,9 @@ priv fn sort_command(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, 
     }
 }
 
+
+priv fn sort_span(words: SortWords, size: u64) -> Span {
+    let from = if words.skip < 0 { 0u64 } else if words.skip.to_u64() > size { size } else { words.skip.to_u64() }
+    let end = if words.most < 0 || words.most.to_u64() > size - from { size } else { from + words.most.to_u64() }
+    Span { from, len: end-from }
+}

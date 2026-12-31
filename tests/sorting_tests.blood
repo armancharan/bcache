@@ -259,3 +259,14 @@ test "SORT ALPHA counts each lookup of a repeated weight key" {
         })?
     }
 }
+
+test "SORT nosort reads limited ranges in both directions" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            compare(mut p,"ranges",["RPUSH l a b c d","ZADD z 4 d 2 b 3 c 1 a"])?
+            for k in ["l","z"] {
+                compare(mut p,"limits",["SORT ${k} BY nosort LIMIT 1 2","SORT_RO ${k} BY nosort DESC LIMIT 1 2","SORT ${k} BY nosort DESC LIMIT 4 1","SORT ${k} BY nosort LIMIT -1 0","SORT ${k} BY nosort DESC LIMIT 2 -1"])?
+            }
+        })?
+    }
+}
