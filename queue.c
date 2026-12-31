@@ -9,6 +9,9 @@
 #include <fcntl.h>
 static Queue *q;
 static Line *lines;
+static Writable *journal;
+static int grant;
+static uint64_t generation;
 static int mirror;
 // A new session starts a new epoch. No socket reclassification is
 // needed until a direct-enabled session can actually publish entries.
@@ -39,16 +42,18 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
         int fd=atoi(v);
         struct stat st;
         if (fd<3 || fstat(fd,&st) || !S_ISREG(st.st_mode) ||
-            st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared))) return 0;
+            st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared)&&st.st_size!=sizeof(Writable))) return 0;
         void *mem=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
         if(mem==MAP_FAILED)return 0;
         close(fd);
         q=mem;
-        if(st.st_size==sizeof(Shared))lines=((Shared*)mem)->lines;
+        if(st.st_size==sizeof(Writable))journal=mem;
+        if(st.st_size>=sizeof(Shared))lines=((Shared*)mem)->lines;
     }
     unsigned status=atomic_load_explicit(&q->active,memory_order_acquire);
     if(!status || q->owner!=id)return 0;
     mirror=lines && eligible && q->direct;
+    grant=journal && mirror && eligible==2 && q->direct==2 && q->clients==1 && q->wake_version==NOTIFY_VERSION;
     if(status==2){
         if(now>=deadline)return 0;
         if(parked_at){
@@ -91,25 +96,6 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
     grace=NORMAL;
     cursor=0;
     return 1;
-}
-// A request must be one complete plain GET or SET, never a pipeline.
-static int valid(const unsigned char *p,unsigned n){
-    if(n<19)return 0;
-    int args=!memcmp(p,"*2\r\n$3\r\nGET\r\n",13)?1:!memcmp(p,"*3\r\n$3\r\nSET\r\n",13)?2:0;
-    unsigned i=13;
-    while(args-->0){
-        if(i+6>n||p[i++]!='$')return 0;
-        unsigned k=0,start=i;
-        while(i<n&&p[i]>='0'&&p[i]<='9'){
-            k=k*10+p[i++]-'0';
-            if(k>PAYLOAD)return 0;
-        }
-        if(i==start||(i>start+1&&p[start]=='0')||i+4+k>n||memcmp(p+i,"\r\n",2))return 0;
-        i+=2+k;
-        if(memcmp(p+i,"\r\n",2))return 0;
-        i+=2;
-    }
-    return i==n;
 }
 static void finish(unsigned id,const unsigned char *p,unsigned size){
     Mailbox *m=&q->slots[id];
@@ -168,7 +154,14 @@ int32_t bc_shm_take(unsigned char *dst,size_t space){
         parked_at=0;
         return 0;
     }
-    if(use_pipe){q->waits++;return -2;}
+    if(use_pipe){
+        q->waits++;
+        if(grant){
+            generation+=256;
+            atomic_store(&journal->token,generation);
+        }
+        return -2;
+    }
     return -1; // release control PING and return to normal event loop
 }
 // Only the server searches for a write target. A socket invalidation must
@@ -267,4 +260,38 @@ void bc_shm_reply(const unsigned char *p,size_t n,const unsigned char *input,siz
         finish(ids[j],p,w);
         p+=w;n-=w;
     }
+}
+
+// The exchange races only the producer's commit CAS. Uncommitted records
+// are never consulted, even if the producer is suspended or dies mid-copy.
+static unsigned draining;
+static unsigned lengths[LOG_CAP];
+int32_t bc_shm_drain(unsigned char *dst,size_t space){
+    if(!journal || !generation)return 0;
+    uint64_t t=atomic_load(&journal->token);
+    if((t&255)==CLOSED)return 0;
+    draining=atomic_exchange(&journal->token,generation|DRAINING)&255;
+    if(!draining){atomic_store(&journal->token,generation|CLOSED);return 0;}
+    if(draining>LOG_CAP || space<LOG_CAP*PAYLOAD)return -1;
+    unsigned used=0;
+    for(unsigned j=0;j<draining;j++){
+        Record *r=&journal->log[j];
+        unsigned n=atomic_load(&r->tag)&255;
+        if(n>PAYLOAD)return -1;
+        uint64_t words[PAYLOAD/8];
+        for(unsigned i=0;i<(n+7)/8;i++)words[i]=atomic_load(&r->words[i]);
+        memcpy(dst+used,words,n);
+        if(!valid(dst+used,n)||dst[used+8]!='S')return -1;
+        lengths[j]=n;
+        used+=n;
+    }
+    return used;
+}
+void bc_shm_applied(const unsigned char *data,size_t n){
+    for(unsigned i=0;i<draining;i++){
+        if(lengths[i]>n)abort();
+        publish(data,lengths[i],(const unsigned char*)"+OK\r\n",5);
+        data+=lengths[i];n-=lengths[i];
+    }
+    atomic_store(&journal->token,generation|CLOSED);
 }

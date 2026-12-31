@@ -47,3 +47,35 @@ static inline unsigned key_offset(const unsigned char *p,unsigned *len){
     *len=n;
     return i+2;
 }
+
+#include <string.h>
+// An opt-in extension for one SET producer. The low byte is a committed
+// prefix length or a closed state. Never reuse a generation across grants.
+enum { LOG_CAP=128, DRAINING=254, CLOSED=255 };
+typedef struct {
+    _Atomic uint64_t tag, words[PAYLOAD/8];
+} Record;
+typedef struct {
+    Shared shared;
+    _Atomic uint64_t token;
+    Record log[LOG_CAP];
+} Writable;
+// A request must be one complete plain GET or SET, never a pipeline.
+static inline int valid(const unsigned char *p,unsigned n){
+    if(n<19)return 0;
+    int args=!memcmp(p,"*2\r\n$3\r\nGET\r\n",13)?1:!memcmp(p,"*3\r\n$3\r\nSET\r\n",13)?2:0;
+    unsigned i=13;
+    while(args-->0){
+        if(i+6>n||p[i++]!='$')return 0;
+        unsigned k=0,start=i;
+        while(i<n&&p[i]>='0'&&p[i]<='9'){
+            k=k*10+p[i++]-'0';
+            if(k>PAYLOAD)return 0;
+        }
+        if(i==start||(i>start+1&&p[start]=='0')||i+4+k>n||memcmp(p+i,"\r\n",2))return 0;
+        i+=2+k;
+        if(memcmp(p+i,"\r\n",2))return 0;
+        i+=2;
+    }
+    return i==n;
+}

@@ -426,8 +426,21 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
     let parse = bcache.net.parse()
     let out = std.bytes.Bytes.with_capacity(65536)
     let turned = false
+    let pending=[0u8;15360]
     loop {
         let input = bcache.net.next(mut net)
+        // A grant exists only after parking the eligible DB-zero owner.
+        // Fold its committed prefix before any command, disconnect or timer.
+        let n=Begin.local_drain(mut pending)
+        if n < 0 { fail Stop.Broken }
+        if n > 0 {
+            let frames=pending[0..n.to_u64()]
+            out.clear()
+            let now=tell_time(mut s.k)
+            if s.k.db != 0 || string_run(frames,0,mut parse.args,mut s,mut out,now) != frames.len() { fail Stop.Broken }
+            Begin.local_applied(frames)
+            out.clear()
+        }
         forget_departed(mut s, mut net)
         if filling && bcache.net.called(mut net) != 0 { s.z.ends_by = .Some(0) }
         if input {
@@ -640,7 +653,9 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     // A private inherited mapping and one trusted RESP2 control connection.
     if parse.todo == 0 && bcache.net.input(net) == b"PING\r\n" && s.client.proto == 2
         && s.client.db == 0 && s.client.user == DEFAULT_USER && ajar(s.who)
-        && plain_strings(s,now) && Begin.local_start(s.client.id,now,if s.k.cache.dated == 0 && s.k.limit == NONE { 1u64 } else { 0u64 }) == 1 {
+        && plain_strings(s,now) && Begin.local_start(s.client.id,now,if s.k.cache.dated == 0 && s.k.limit == NONE {
+            if s.snap.times.len() == 0 && longest(s.k) >= 120 && !replicating(s) { 2u64 } else { 1u64 }
+        } else { 0u64 }) == 1 {
         local_result=local_burst(mut s,mut parse.args,mut out)
         // Publish counts once per slice, off the mailbox polling path.
         Begin.local_flush()
