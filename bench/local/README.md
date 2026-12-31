@@ -571,7 +571,7 @@ Fragmentation can require renewal even when total free space looks sufficient.
 
 The server revokes all grants first. It serializes complete commands in
 the existing 30 KiB buffer. The selective drain below can leave unrelated
-commits in staging until a quiet network turn or a full barrier. A full
+commits in staging for later requests, idle turns or a full barrier. A full
 snapshot can exceed the normal 100 µs slice. Server-side space reuse
 still applies. After drain, a value that cannot fit the read
 mirror remains authoritative in the server and can require TCP to read.
@@ -718,6 +718,8 @@ Grant renewal can still pay the outstanding drain.
 
 ### Incremental drain between requests
 
+This section describes 4b9e14d, before adding progress on busy turns.
+
 Only a closed writer snapshot with pending commits enables this path.
 The event loop flushes ready replies and checks sockets without blocking.
 An empty round applies up to 64 whole SETs within the existing 30 KiB
@@ -788,3 +790,67 @@ The parent retained 255 staged values 5 ms after one TCP GET. This build
 retained zero and reported zero additional server CPU time over each of
 ten 200 ms idle windows at 64 and 512 bytes. This measures sleep after
 the drain and excludes CPU consumed doing the work.
+
+### Draining under continuous TCP traffic
+
+Once an eligible standalone GET or SET closes the writer grant, apply
+one pending record per eligible request until the snapshot empties. Use
+the name directory and binary search the remaining sorted handles. If
+the target is pending, move it to the front while preserving the order
+of the others. Otherwise apply the oldest remaining registration. Every
+request reduces the backlog, even for an unregistered or oversized name.
+With N committed keys this takes at most N eligible requests (N ≤ 256).
+The bound counts requests across all clients. It gives no wall-clock
+deadline. Quiet turns still take larger slices and barriers still finish
+whatever remains. No additional mapping, thread or runtime setting.
+
+One record limits the extra synchronous work for an unrelated request.
+In a preliminary 24-block mixed trial, a directory-only change still
+left work in 15 blocks at the observer's 16th reply. One record left
+work in one block and two or four left none. Larger batches did not
+consistently improve latency. This trial used a synchronous observer
+that delayed other replies on its worker. The final benchmark below
+gives the probe its own socket and receiver.
+
+On Apple silicon, rebuild the native client and release server as above.
+Set PRIOR to a release executable from 4b9e14d. The C check calls frame
+selection directly to exclude idle and timer help. It checks dependency
+order, one complete record per turn, no repeats and an empty final drain.
+
+```sh
+clang -O2 -Wall -Werror -I. bench/local/check_busy.c -o /tmp/check_busy
+/tmp/check_busy
+PRIOR=/path/to/previous MODES="get mix set" python3 bench/local/busy.py > /tmp/busy-a
+PRIOR=/path/to/previous MODES="set get mix" python3 bench/local/busy.py > /tmp/busy-b
+cat /tmp/busy-a /tmp/busy-b | python3 bench/local/busy.py report
+```
+
+M2 Pro, two runs of 40 matched blocks per workload, randomized build
+order. Each block starts with 256 direct 512-byte replacements. Eight
+native workers each issue 128 standalone commands across 32 dedicated TCP
+connections, one outstanding per connection, on one unrelated key per
+worker. Mixed uses four GET and four SET workers. Workers collect replies
+in socket order. These are client-observed timings including scheduling.
+The first worker samples external staging references after its own 1st,
+4th, 8th and 16th replies, then sends DBSIZE on the probe connection.
+The counts can change during sampling. They measure migration out of
+staging, not completion of server accounting. Every response and all final
+values are checked. Gaps between requests can still allow idle turns.
+
+| TCP load | Median remaining at 16 | Empty at 16, blocks | DBSIZE µs | Whole block µs | TCP p99 µs |
+|---|---:|---:|---:|---:|---:|
+| GET | 193 → 0 | 15 → 77 of 80 | 1769 → 1774 | 7294 → 7310 | 2224 → 2147 |
+| Mixed | 146 → 0 | 13 → 78 of 80 | 1763 → 1728 | 7331 → 7319 | 2525 → 2427 |
+| SET | 201 → 0 | 10 → 80 of 80 | 1785 → 1755 | 7308 → 7298 | 2336 → 2333 |
+
+DBSIZE and whole-block times are medians. TCP p99 pools 81,920 operations
+per workload per build. Mixed p99 improved in the first run and worsened
+in the second. Whole-block medians moved less than 0.3%. The repeatable
+gain is bounded backlog. A reliable tail or throughput gain remains unproven.
+
+In separate 12-block checks, pending direct GET means at the median block
+were 27.77 → 27.70 ns mixed and 29.67 → 30.32 ns at 512 bytes. Direct SET
+means were 41.51 → 41.23 and 46.53 → 46.42 ns respectively. SET p99 and
+p99.9 stayed at 84 and 125 ns. No fallback in 49,152 direct writes per
+build. Idle CPU after draining measured zero additional server CPU time
+over 200 ms each at 64 and 512 bytes.

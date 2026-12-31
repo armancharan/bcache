@@ -178,25 +178,29 @@ static Cell pack_bulk(unsigned id,const unsigned char *bulk,size_t n){
     return external(index,len);
 }
 
-// Invoked while grants are closed. An unsupported value retires its image.
-static void update_cell(const unsigned char *key,size_t k,const unsigned char *bulk,size_t n,int fill){
-    if(k>KEY_BYTES)return;
+static unsigned find_cell(const unsigned char *key,size_t k){
+    if(k>KEY_BYTES)return KEYS;
     unsigned j=bucket(key,k)%(2*KEYS);
     while(directory[j]){
         unsigned id=directory[j]-1;
         Name *name=&registry->names[id];
-        if(name->len==k && !memcmp(name->bytes,key,k)){
-            if(pool){
-                if(fill && (atomic_load(&registry->cells[id])&(PRESENT|EXTERNAL)))return;
-                atomic_store(&registry->cells[id],0);
-            }
-            Cell image=pack_bulk(id,bulk,n);
-            if(pool && (!(image&EXTERNAL) || !((image>>64)&FIELD_MASK)))release_span(id);
-            atomic_store(&registry->cells[id],image);
-            return;
-        }
+        if(name->len==k && !memcmp(name->bytes,key,k))return id;
         j=(j+1)%(2*KEYS);
     }
+    return KEYS;
+}
+
+// Invoked while grants are closed. An unsupported value retires its image.
+static void update_cell(const unsigned char *key,size_t k,const unsigned char *bulk,size_t n,int fill){
+    unsigned id=find_cell(key,k);
+    if(id==KEYS)return;
+    if(pool){
+        if(fill && (atomic_load(&registry->cells[id])&(PRESENT|EXTERNAL)))return;
+        atomic_store(&registry->cells[id],0);
+    }
+    Cell image=pack_bulk(id,bulk,n);
+    if(pool && (!(image&EXTERNAL) || !((image>>64)&FIELD_MASK)))release_span(id);
+    atomic_store(&registry->cells[id],image);
 }
 
 static void open_cells(void){
@@ -308,16 +312,25 @@ int32_t bc_shm_pending(void){
 int32_t bc_shm_focus(unsigned char *dst,size_t space,const unsigned char *key,size_t k){
 #ifdef HAS_CELLS
     close_cells();
-    if(k>KEY_BYTES)return 0;
-    for(unsigned j=fold;j<dirty;j++){
-        unsigned id=changed[j];
-        Name *name=&registry->names[id];
-        if(name->len!=k || memcmp(name->bytes,key,k))continue;
-        // Pull the dependency forward, preserving the order of all others.
-        memmove(changed+fold+1,changed+fold,(j-fold)*sizeof(*changed));
-        changed[fold]=id;
-        return drain_cells(dst,space,fold+1);
+    if(fold==dirty)return 0;
+    // Resolve the name once. Only registered keys can have a dependency,
+    // and the unconsumed suffix is still in increasing handle order.
+    unsigned id=find_cell(key,k);
+    if(id!=KEYS){
+        unsigned lo=fold,hi=dirty;
+        while(lo<hi){
+            unsigned mid=(lo+hi)/2;
+            if(changed[mid]<id)lo=mid+1;
+            else hi=mid;
+        }
+        if(lo<dirty && changed[lo]==id){
+            memmove(changed+fold+1,changed+fold,(lo-fold)*sizeof(*changed));
+            changed[fold]=id;
+        }
     }
+    // Even an unrelated request retires one record. A required write
+    // consumes that same budget. Never wait for an empty socket round.
+    return drain_cells(dst,space,fold+1);
 #endif
     return 0;
 }

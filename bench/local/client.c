@@ -1004,3 +1004,57 @@ int binary_trial(int fd, int direct, unsigned count, const BinaryOp *ops,
   return falls;
 }
 #endif
+
+#ifdef HAS_CELLS
+// The probe has its own receiver so it never delays the workload sockets.
+uint64_t busy_observe(int fd, const char *size, unsigned n) {
+  char buf[64];
+  if (n > sizeof buf || recv(fd, buf, n, MSG_WAITALL) != n ||
+      memcmp(buf, size, n))
+    return 0;
+  return now();
+}
+
+// Independent client threads. Fill each socket once, then replace each
+// verified reply with another request until the trace runs out.
+static _Atomic unsigned waiting;
+void busy_reset(void) { atomic_store(&waiting, 0); }
+int busy_trial(unsigned threads, int *fds, unsigned width, const char *cmd,
+               unsigned len, const char *want, unsigned need, uint64_t *lat,
+               int *remaining, const char *barrier, unsigned end, int probe) {
+  uint64_t sent[64];
+  char buf[64];
+  if (!width || width > 64 || need > sizeof buf)
+    return -1;
+  uint64_t until = now() + 200000000;
+  atomic_fetch_add(&waiting, 1);
+  while (atomic_load(&waiting) < threads)
+    if (now() > until)
+      return -2;
+  lat[128] = now();
+  for (unsigned j = 0; j < 128 + width; j++) {
+    unsigned i = j % width;
+    if (j >= width) {
+      unsigned k = j - width;
+      if (recv(fds[i], buf, need, MSG_WAITALL) != need ||
+          memcmp(buf, want, need))
+        return -3;
+      lat[k] = now() - sent[i];
+      if (remaining && (k == 0 || k == 3 || k == 7 || k == 15))
+        *remaining++ = staged_count();
+      if (remaining && k == 15) {
+        lat[130] = now();
+        if (send(probe, barrier, end, 0) != end)
+          return -5;
+      }
+    }
+    if (j < 128) {
+      sent[i] = now();
+      if (send(fds[i], cmd, len, 0) != len)
+        return -4;
+    }
+  }
+  lat[129] = now();
+  return 0;
+}
+#endif
