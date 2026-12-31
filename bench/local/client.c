@@ -3,6 +3,7 @@
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -26,10 +27,10 @@ int usage(int pid, uint64_t *out) {
 #include <unistd.h>
 static Queue *q;
 #include <errno.h>
-static int control, writer, mode;
+static int control, wake_fd, mode;
 static _Atomic unsigned probes;
 void transport(int fd, int method) {
-  writer = fd;
+  wake_fd = fd;
   mode = method;
 }
 unsigned waits(void) { return q->waits; }
@@ -47,6 +48,9 @@ int sleeping(void) { return atomic_load(&q->parked); }
 #ifdef HAS_CELLS
 static Registry *registry;
 static BytePool *pool;
+static WritePool *writer;
+static uint64_t stage_generation, revision, occupied[STAGE_PAGES];
+static unsigned cursor;
 static uint64_t base_id;
 static int sealed;
 static unsigned short by_name[2 * KEYS];
@@ -69,13 +73,13 @@ static int map_file(int fd, size_t size) {
   // Leave unused pages untouched in a fresh mapping.
   size_t header = size;
 #ifdef HAS_CELLS
-  if (size == sizeof(BytePool))
+  if (size == sizeof(BytePool) || size == sizeof(WritePool))
     header = offsetof(BytePool, words);
 #endif
   memset(q, 0, header);
   mapped_size = size;
   banks = size == sizeof(DoubleLog) ? (DoubleLog *)q : NULL;
-  journal = size >= sizeof(Writable) ? (Writable *)q : NULL;
+  journal = (size == sizeof(Writable) || banks) ? (Writable *)q : NULL;
   return size;
 }
 int attach(int fd) { return map_file(fd, sizeof(Shared)); }
@@ -97,7 +101,13 @@ static int map_cells(int fd, size_t size) {
   int n = map_file(fd, size);
   if (n > 0) {
     registry = (Registry *)q;
-    pool = size == sizeof(BytePool) ? (BytePool *)q : NULL;
+    writer = size == sizeof(WritePool) ? (WritePool *)q : NULL;
+    // Fault the bounded producer workspace in at attachment. The read
+    // mirror remains demand-paged. Only this optional mapping pays for it.
+    if (writer)
+      memset(writer->stage, 0, sizeof writer->stage);
+    stage_generation = revision = 0;
+    pool = (size == sizeof(BytePool) || writer) ? (BytePool *)q : NULL;
     base_id += KEYS;
     sealed = 0;
     memset(by_name, 0, sizeof by_name);
@@ -105,6 +115,7 @@ static int map_cells(int fd, size_t size) {
   return n;
 }
 int attach_cells(int fd) { return map_cells(fd, sizeof(Registry)); }
+int attach_writer(int fd) { return map_cells(fd, sizeof(WritePool)); }
 int attach_pool(int fd) { return map_cells(fd, sizeof(BytePool)); }
 uint64_t register_name(const unsigned char *key, unsigned k) {
   if (!registry || sealed || k > KEY_BYTES)
@@ -142,6 +153,7 @@ void detach(void) {
 #ifdef HAS_CELLS
   registry = NULL;
   pool = NULL;
+  writer = NULL;
 #endif
   banks = NULL;
   munmap(q, mapped_size);
@@ -166,7 +178,7 @@ void begin_run(int n, int cap, uint64_t owner) {
 static void ring(void) {
   ssize_t n;
   do {
-    n = write(writer, "!", 1);
+    n = write(wake_fd, "!", 1);
   } while (n < 0 && errno == EINTR);
   // A full pipe already contains a pending event.
   if (n != 1 && errno != EAGAIN)
@@ -281,6 +293,44 @@ static inline int get8(uint64_t id, uint64_t *value) {
   *value = image >> 64;
   return 1;
 }
+// One producer owns the bitmap for a whole grant. Neither readers nor
+// the server wait for an allocation. Never overwrite the current image.
+static uint64_t run_mask(unsigned len) {
+  return UINT64_MAX >> (63 - (len - 1) / 64);
+}
+static void release_stage(Cell image) {
+  if ((image & (EXTERNAL | CHANGED)) != (EXTERNAL | CHANGED))
+    return;
+  uint64_t ref = image >> 64;
+  unsigned len = ref & FIELD_MASK, block = (ref >> FIELD_BITS) & FIELD_MASK;
+  if (len)
+    occupied[block / 64] &= ~(run_mask(len) << (block % 64));
+}
+
+static int reserve_stage(unsigned len) {
+  if (!len)
+    return 0;
+  uint64_t mask = run_mask(len);
+  unsigned n = (len + 63) / 64;
+  for (unsigned j = 0; j < STAGE_PAGES; j++) {
+    unsigned page = (cursor + j) % STAGE_PAGES;
+    uint64_t used = occupied[page];
+    if (used == UINT64_MAX)
+      continue;
+    unsigned bit = __builtin_ctzll(~used);
+    while (bit + n <= 64) {
+      uint64_t overlap = used & (mask << bit);
+      if (!overlap) {
+        occupied[page] = used | (mask << bit);
+        cursor = page;
+        return page * 64 + bit;
+      }
+      bit = 64 - __builtin_clzll(overlap);
+    }
+  }
+  return -1;
+}
+
 static inline int set8(uint64_t id, uint64_t value) {
   unsigned long index = id - base_id;
   if (!registry || index >= registry->count || !live())
@@ -291,7 +341,60 @@ static inline int set8(uint64_t id, uint64_t value) {
     return 0;
   Cell next = ((Cell)value << 64) | ((uint64_t)prior & ~(uint64_t)EXTERNAL) |
               CHANGED | PRESENT;
-  return atomic_compare_exchange_strong(slot, &prior, next);
+  if (!atomic_compare_exchange_strong(slot, &prior, next))
+    return 0;
+  release_stage(prior);
+  return 1;
+}
+// One atomic compare-exchange publishes a complete, volatile replacement. A
+// failed CAS means nothing committed, even if the next grant is open.
+int registered_set_bytes(uint64_t id, const unsigned char *p, unsigned len) {
+  uint64_t index = id - base_id;
+  if (!writer || index >= registry->count || len > MAX_BYTES)
+    return 0;
+  if (len == 8) {
+    uint64_t value;
+    memcpy(&value, p, 8);
+    return set8(id, value);
+  }
+  if (!live() || revision == (UINT64_MAX >> (2 * FIELD_BITS)))
+    return 0;
+  _Atomic Cell *slot = &registry->cells[index];
+  Cell prior = atomic_load(slot);
+  if (!(prior & OWNED))
+    return 0;
+  uint64_t grant = (uint64_t)prior & ~UINT64_C(15);
+  if (grant != stage_generation) {
+    memset(occupied, 0, sizeof occupied);
+    cursor = 0;
+    stage_generation = grant;
+  }
+  int block = reserve_stage(len);
+  if (block < 0)
+    return 0;
+  _Atomic Cell *dst = writer->stage + block * 4;
+  // Pair with the reader fence. Anyone observing reused bytes must
+  // observe retirement of the old reference on the final check.
+  atomic_thread_fence(memory_order_release);
+  for (unsigned j = 0; j < len / 16; j++) {
+    Cell v;
+    memcpy(&v, p + 16 * j, 16);
+    atomic_store_explicit(dst + j, v, memory_order_relaxed);
+  }
+  if (len % 16) {
+    Cell v = 0;
+    memcpy(&v, p + (len & ~15u), len % 16);
+    atomic_store_explicit(dst + len / 16, v, memory_order_relaxed);
+  }
+  uint64_t ref =
+      (++revision << (2 * FIELD_BITS)) | ((uint64_t)block << FIELD_BITS) | len;
+  Cell next = ((Cell)ref << 64) | grant | OWNED | CHANGED | EXTERNAL;
+  if (!atomic_compare_exchange_strong(slot, &prior, next)) {
+    release_stage(next);
+    return 0;
+  }
+  release_stage(prior);
+  return 1;
 }
 int registered_read(uint64_t id, uint64_t *out) { return get8(id, out); }
 int registered_write(uint64_t id, uint64_t value) { return set8(id, value); }
@@ -698,11 +801,21 @@ int registered_bytes(uint64_t id, unsigned char *dst, unsigned cap) {
   if (!(image & EXTERNAL))
     return -1;
   unsigned len = ref & FIELD_MASK, offset = (ref >> FIELD_BITS) & FIELD_MASK;
-  if (len > cap || len > MAX_BYTES || offset + (len + 15) / 16 > POOL_WORDS)
+  if (len > cap || len > MAX_BYTES)
     return -1;
-  const _Atomic Cell *src = pool->words + offset;
+  const _Atomic Cell *src;
+  if (image & CHANGED) {
+    if (!writer || offset >= STAGE_BLOCKS ||
+        offset * 64 + len > sizeof writer->stage)
+      return -1;
+    src = writer->stage + offset * 4;
+  } else {
+    if (offset + (len + 15) / 16 > POOL_WORDS)
+      return -1;
+    src = pool->words + offset;
+  }
   unsigned i = 0;
-  // The server zero-fills its last word. Copy that padding only when
+  // Both writers zero-fill the last word. Copy that padding only when
   // the caller has room. Never touch another record, even on wrap.
   unsigned rounded = (len + 15) & ~15u;
   unsigned full = rounded <= cap ? rounded : len & ~15u;
@@ -716,7 +829,8 @@ int registered_bytes(uint64_t id, unsigned char *dst, unsigned cap) {
   }
   atomic_thread_fence(memory_order_acquire);
   Cell after = atomic_load(&registry->cells[index]);
-  if (!(after & EXTERNAL) || (uint64_t)(after >> 64) != ref)
+  if (((after ^ image) & (EXTERNAL | CHANGED)) ||
+      (uint64_t)(after >> 64) != ref)
     return -1;
   return len;
 }
@@ -780,5 +894,91 @@ int pool_pressure(int fd, unsigned n, const uint64_t *ids, const char *gets,
   }
   *elapsed = now() - start;
   return misses;
+}
+
+// A TCP turn revokes a grant. On refusal only, ask the parked owner to
+// drain and open a new grant. Never retry an acknowledged write.
+int renew_bytes(uint64_t id) {
+  unsigned long i = id - base_id;
+  if (!writer || i >= registry->count || !live())
+    return 0;
+  uint64_t old = (uint64_t)atomic_load(&registry->cells[i]) & ~UINT64_C(15);
+  if (atomic_exchange(&q->parked, 0)) {
+    ring();
+    wakes++;
+  }
+  uint64_t end = now() + 200000;
+  do {
+    // Wait for the last slot. Using the first published slot could cause
+    // a second wake when a subsequent key has not yet received its grant.
+    uint64_t state =
+        (uint64_t)atomic_load(&registry->cells[registry->count - 1]);
+    if ((state & OWNED) && (state & ~UINT64_C(15)) != old)
+      return live();
+  } while (now() < end);
+  return 0;
+}
+
+// Both methods start with the same pre-encoded commands. The native
+// caller already knows the value bounds and holds a registered handle.
+typedef struct {
+  uint64_t id;
+  unsigned end, len;
+} BinaryOp;
+int binary_trial(int fd, int direct, unsigned count, const BinaryOp *ops,
+                 const unsigned char *frames, uint64_t *times,
+                 unsigned *retries, unsigned *misses) {
+  unsigned pos = 0;
+  unsigned char buf[MAX_BYTES];
+  int falls = 0;
+  for (unsigned j = 0; j < count; j++) {
+    uint64_t id = ops[j].id;
+    unsigned len = ops[j].len, end = ops[j].end;
+    if (len > MAX_BYTES || end <= pos || len + 2 > end - pos)
+      return -1;
+    const unsigned char *v = frames + end - 2 - len;
+    uint64_t t = now();
+    int done = direct && registered_set_bytes(id, v, len);
+    if (direct && !done) {
+      (*retries)++;
+      done = renew_bytes(id) && registered_set_bytes(id, v, len);
+    }
+    if (!done) {
+      char ack[5];
+      if (send(fd, frames + pos, end - pos, 0) != end - pos ||
+          recv(fd, ack, sizeof ack, MSG_WAITALL) != sizeof ack ||
+          memcmp(ack, "+OK\r\n", 5))
+        return -2;
+      falls++;
+    }
+    times[j] = now() - t;
+    int got = registered_bytes(id, buf, sizeof buf);
+    if (got < 0) {
+      // A TCP SET can exceed the server mirror's available space.
+      // Verify the authoritative reply even when no local image fits.
+      if (done)
+        return -5;
+      if (id - base_id >= registry->count)
+        return -3;
+      (*misses)++;
+      Name *name = &registry->names[id - base_id];
+      char req[64], hdr[16], reply[MAX_BYTES + 16];
+      int width = snprintf(req, sizeof req, "*2\r\n$3\r\nGET\r\n$%u\r\n",
+                           (unsigned)name->len);
+      memcpy(req + width, name->bytes, name->len);
+      width += name->len;
+      memcpy(req + width, "\r\n", 2);
+      width += 2;
+      int h = snprintf(hdr, sizeof hdr, "$%u\r\n", len);
+      int need = h + len + 2;
+      if (send(fd, req, width, 0) != width ||
+          recv(fd, reply, need, MSG_WAITALL) != need || memcmp(reply, hdr, h) ||
+          memcmp(reply + h, v, len) || memcmp(reply + h + len, "\r\n", 2))
+        return -4;
+    } else if (got != (int)len || memcmp(buf, v, len))
+      return -3;
+    pos = end;
+  }
+  return falls;
 }
 #endif
