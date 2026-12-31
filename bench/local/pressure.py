@@ -4,7 +4,7 @@ Build client.dylib as in bench/local/README.md. From the repo root run
 SERVERS="/path/to/baseline ./bcache" BLOCKS=10 python3 bench/local/pressure.py
 Set CLIENTS=0 for a control without stalled readers. Set FULL=1 to fill every
 slot and attempt one more connection. FULL=10 tracks memory across ten
-refusals instead of measuring latency. Each row is one fresh server.
+refusal waves during continuous GETs. Set FANOUT for connections per wave. Each row is one fresh server.
 """
 
 import concurrent.futures as cf
@@ -13,6 +13,7 @@ import os
 import random
 import socket
 import time
+from threading import Event
 
 from harness import bulk, conn, exchange, frame, ok, server, usage
 from independent import Boundary, blocking, lib, word
@@ -64,12 +65,32 @@ def run(binary, clients, full):
                 c.socket.sendall(request)
             time.sleep(0.1)
             growth = [usage(a)[1] - before]
-            for _ in range(full):
-                newcomer = conn(b.port)
-                with newcomer.socket:
-                    assert newcomer("PING").startswith(b"-ERR max number of clients")
-                exchange(b, frame(b"PING"), b"+PONG\r\n")
-                growth.append(usage(a)[1] - before)
+            fanout = int(os.getenv("FANOUT", "1"))
+            stop = Event()
+
+            def continuous():
+                samples = []
+                while not stop.is_set():
+                    assert probe() == 0
+                    samples.extend(times[:count])
+                return sorted(samples)
+
+            with cf.ThreadPoolExecutor(1) as pool:
+                job = pool.submit(continuous)
+                try:
+                    time.sleep(0.01)
+                    for _ in range(full):
+                        waiting = [conn(b.port) for _ in range(fanout)]
+                        for c in waiting:
+                            with c.socket as sock, sock.makefile("rb") as stream:
+                                assert stream.readline().startswith(
+                                    b"-ERR max number of clients"
+                                )
+                        growth.append(usage(a)[1] - before)
+                finally:
+                    stop.set()
+                samples = job.result()
+            n = len(samples)
             cpu = usage(a)[0]
             time.sleep(0.5)
             idle = usage(a)[0] - cpu
@@ -78,6 +99,12 @@ def run(binary, clients, full):
             return {
                 "clients": clients,
                 "full": full,
+                "fanout": fanout,
+                "gets": n,
+                "mean_ns": sum(samples) / n,
+                "p99_ns": samples[n * 99 // 100 - 1],
+                "p999_ns": samples[n * 999 // 1000 - 1],
+                "max_ns": samples[-1],
                 "extra_bytes": growth,
                 "idle_cpu_ns": idle,
             }
