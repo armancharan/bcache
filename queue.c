@@ -102,6 +102,12 @@ static int reserve_span(unsigned id,unsigned words){
     // Take the first gap large enough. Only a fragmented pool needs
     // the second pass to minimize the number of live words moved.
     unsigned pos=0,next=0;
+    // A packed prefix has no gaps. Rebuilding it after a full batch
+    // should visit each span once, not rescan all predecessors per SET.
+    if(total && spans[total-1].end==used_words){
+        pos=used_words;
+        next=total;
+    }
     while(next<total && pos+words>spans[next].start)pos=spans[next++].end;
     if(pos+words>POOL_WORDS){
         unsigned best=POOL_WORDS,left=0,live=0,begin=0;
