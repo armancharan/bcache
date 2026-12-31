@@ -19,7 +19,7 @@ On an M2 Pro with one outstanding request and a million resident keys, replacing
 
 ## Optional direct reads
 
-The launcher in this revision allocates an extra 256 KiB for 2,048 pairs of 64-byte entries. The server is the sole writer. A short GET hit or plain SET publishes a key and its full bulk reply before acknowledging the caller. A large replacement clears the entry. Clients check the full key, copy atomic words between matching even sequence numbers and check the epoch and session deadline. The server revokes all entries before ordinary socket commands except an exact, standalone RESP PING or small GET in the eligible mode. Pipelines and partial frames revoke conservatively. The old mapping still works without this feature.
+The launcher in this revision allocates an extra 256 KiB for 2,048 pairs of 64-byte entries. The server is the sole writer. A short GET hit or plain SET publishes a key and its full bulk reply before acknowledging the caller. A large replacement clears the entry. Clients check the full key, copy atomic words between matching even sequence numbers and check the epoch and session deadline. In eligible mode, standalone RESP PING and GET preserve entries. Single-key DEL and INCR invalidate the matching entry before dispatch. A standalone plain SET updates the table as described below. These exceptions require a complete uppercase frame of at most 65,536 bytes. Other commands, pipelines and partial frames revoke the table conservatively. The old mapping still works without this feature.
 
 The key and encoded reply must fit in 46 bytes together. The server disables publication for a database with expiring keys or a configured memory limit. Misses, collisions and ambiguous snapshots fall back to the queue. Hits skip server counters and access-time updates. Use only with a live, trusted, single server. The launcher must discard the mapping on exit. This experiment has no immediate crash detection or automatic reconnect.
 
@@ -41,6 +41,33 @@ Six shuffled pairs on an M2 Pro used 1,048,576 resident keys, 12-byte keys, 8-by
 
 Neither mode consumed measurable median server CPU during six idle 200 ms intervals. Continuous reads from the warm set rose from 4.52 to 23.45 million/s. Uniform reads without replacement fell from 2.13 to 1.37 million/s. This experiment is useful only when keys recur within a session. Real workloads with other connections can lose the entire table frequently.
 
+## Read your TCP write
+
+The server records the key range of one eligible SET and executes the ordinary command. Only complete consumption and an exact `+OK` reply allow publication. The server copies the last bulk argument, including its RESP framing, into the matching or vacant line before the TCP reply goes out. Readers racing the write may see the prior value until publication. A reader starting after acknowledgement must see the new value or fall back. A full pair of unrelated keys stays intact. An oversized replacement invalidates the previous value. SET options such as NX and EX take the conservative path.
+
+Build the previous server at 2417347 separately and pass its path as the argument. Compile the native client as above.
+
+```sh
+BLOCKS=30 python3 bench/local/after_set.py /path/to/prior/bcache > /tmp/bcache-pairs.jsonl
+python3 bench/local/after_set_report.py /tmp/bcache-pairs.jsonl
+```
+
+Each pair changes an 8-byte value via TCP, waits for the real acknowledgement and reads the same 12-byte key locally. The client checks every read and verifies final values independently over TCP. It picks from 256 keys among 16,384 resident entries. Each matched block uses fresh processes and randomized build order. Timers exclude setup and sleep. Positive gaps precede SET and negative gaps precede GET. Percentiles pool individual operations. CPU columns give median process CPU µs per pair across blocks.
+
+On an M2 Pro over 30 matched blocks per case, all 34,560 GETs hit directly, with no queue signals. TCP writes still wake the server. The table shows microseconds, previous build → write-through.
+
+| Pause | Pairs per build | GET median | GET p99 | SET p99 | Pair p99 |
+|---|---:|---:|---:|---:|---:|
+| None | 30,720 | 5.625 → 0.084 | 54.875 → 0.417 | 84.542 → 67.333 | 119.541 → 67.875 |
+| 1 ms before SET | 1,920 | 14.542 → 0.292 | 80.084 → 1.208 | 164.708 → 160.542 | 212.792 → 162.042 |
+| 1 ms before GET | 1,920 | 11.438 → 0.250 | 82.416 → 1.875 | 145.666 → 176.458 | 187.292 → 176.708 |
+
+Continuous SET p99 improved in 27 of 30 blocks. With a pause before GET, it improved in only seven. In a separate control without the GET, continuous SET p99 improved in 11 of 24 blocks. There is no demonstrated general write-only improvement.
+
+A second run with 24 new seeds per case returned all 27,648 values directly. Continuous SET p99 fell from 81.7 to 54.5 µs, improving in 20 of 24 blocks. With a pause before GET it rose from 158.9 to 163.1 µs. In a separate 8-byte unrelated-write control all 46,880 GETs still hit, but TCP SET p99 rose from 178 to 239 µs for 800 paced requests. Results depend on scheduling and the surrounding traffic.
+
+Setting `WAITS="0 8 24 48"` adds bounded client receive polling in microseconds to the benchmark. An initial eight-block screen found that polling for 48 µs increased continuous client CPU time per pair from 6.1 to 20.6 µs. The default remains a blocking receive. This is a trusted local experiment with the same session and accounting limits as above.
+
 ## Other connections
 
 The traffic test starts each session cold and issues one unrelated command per 64 local reads. Each row uses 4,096 local GETs across 256 keys. These percentages measure local hits, independent of CPU scheduling.
@@ -57,7 +84,7 @@ The lookup still compares the full key. A read prefix followed by a write must i
 
 ### Interleaved TCP writes
 
-Compare a build of 842fa21 with this branch. From the repository root, pass a server path, seed and TCP value size. For example, run
+The key-specific invalidation trial below compared 842fa21 with 2417347 before write-through. From the repository root, pass a server path, seed and TCP value size. For example, run
 
 ```sh
 BIN=./bcache python3 bench/local/interleaved.py 1 1024
