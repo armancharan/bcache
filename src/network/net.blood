@@ -319,6 +319,9 @@ priv fn gone(fd: i32) -> bool needs { Mac } {
 // A zero interval leaves keepalive disabled for client connections.
 priv fn tune_socket(fd: i32, probe: i32) needs { std.os.Libc } {
     option(fd, 6, std.os.TCP_NODELAY, 1)
+    // Linux TCP_NOTSENT_LOWAT caps unsent data without capping bytes in flight.
+    // Otherwise megabytes can move into TCP before backpressure reaches us.
+    if LINUX { option(fd, 6, 25, REPLY_BUDGET.to_i32()) }
     if probe > 0 {
         option(fd, std.os.SOL_SOCKET, SO_KEEPALIVE, 1)
         option(fd, 6, TCP_KEEPALIVE, probe)
