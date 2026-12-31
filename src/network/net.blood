@@ -201,6 +201,7 @@ pub struct Net {
     priv holding: bool, priv over: bool, priv bound: i64,
     // woke: when this round began, in ns. tops, second: see `crest`.
     priv woke: u64, priv tops: Vec<(u64,u64)>, priv second: u64,
+    priv swept_at: u64, // millisecond of the last full waiting list check
     priv revisit: bool, priv retry_after: u64, // one extra turn per admission grace period
     priv polled: u64, // when the last poll began; closes after this may not be known yet
     priv flow: Flow,
@@ -668,7 +669,7 @@ pub fn start(o: Opening) -> Option<Net> needs { Mac, std.os.Libc, std.sys.Dns } 
     }
     let slots = Vec.new<Slot>()
     slots.push(fresh(-1))
-    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, revisit: false, retry_after: 0, polled: 0, holding: false, over: false, bound: -1 }
+    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, swept_at: 0, revisit: false, retry_after: 0, polled: 0, holding: false, over: false, bound: -1 }
     want(mut net,0,std.os.POLLIN)
     Option.Some { value: net }
 }
@@ -677,12 +678,13 @@ pub fn start(o: Opening) -> Option<Net> needs { Mac, std.os.Libc, std.sys.Dns } 
 pub fn end(move t: Net) { let Net { wall, .. } = t; bcache.secure.close(move wall) }
 
 
+priv fn server_count(t: Net) -> u64 { t.flow.inner+if t.link != 0 { 1 } else { 0 } }
+priv fn room_for_client(t: Net) -> bool { t.slots.len()-1-t.free.len() < t.cap+server_count(t) }
 // A slot for a new client, or 0. When every slot is in use, the longest-lingering finished client gives way.
 priv fn vacant(mut t: Net) -> u64 needs { Mac, std.os.Libc } {
     // The servers of the cluster do not count.
-    let servers=t.flow.inner+if t.link != 0 { 1 } else { 0 }
-    let here=t.slots.len()-1-t.free.len()-servers
-    if here < t.cap {
+    if room_for_client(t) {
+        let servers=server_count(t)
         let i: u64 = 0
         if t.free.len() > 0 { i=t.free.pop() ?? 0 } else if t.slots.len() <= t.most+servers { t.slots.push(fresh(-1)); i=t.slots.len()-1 }
         if i > 0 { return i }
@@ -708,7 +710,9 @@ priv fn seat(mut t: Net) needs { Mac, std.os.Libc } {
     let k: u64 = 0
     while k < t.waiting.len() {
         let fd = t.waiting[k].fd
-        if gone(fd) { close(fd); k+=1; continue }
+        // Recheck the head only when a place may be available. A full
+        // waiting list is swept separately before refusing new arrivals.
+        if (t.closing.len() > 0 || room_for_client(t)) && gone(fd) { close(fd); k+=1; continue }
         let j = vacant(mut t)
         if j == 0 {
             // A paused pipeline can hide a protocol error or EOF. While newcomers
@@ -725,6 +729,7 @@ priv fn seat(mut t: Net) needs { Mac, std.os.Libc } {
             }
             break
         }
+        tune_socket(fd, t.probe)
         t.slots[j].fd=fd
         t.slots[j].addr=t.waiting[k].addr
         t.slots[j].door=t.waiting[k].door
@@ -765,9 +770,7 @@ priv fn admit(mut t: Net, x: Arrival, now: u64) needs { Mac, std.os.Libc } {
     nonblocking(s)
     let no = unwelcome(t.guarded,x.at)
     if no != "" { turn_away(s,x.sealed,no); t.flow.refused += 1; return }
-    tune_socket(s, t.probe)
     if gone(s) { close(s); return }
-    if t.waiting.len() >= t.line { sweep(mut t) }
     if t.waiting.len() >= t.line { turn_away(s,x.sealed,crowded(t)); t.flow.refused += 1; return }
     t.waiting.push(Waiter { fd: s, by: now+GRACE, addr: x.at, door: x.port, sealed: x.sealed })
     seat(mut t)
@@ -787,8 +790,14 @@ priv fn join(mut t: Net) needs { Mac, std.os.Libc } {
             let s = accept(t.doors[d].fd,mut a)
             if s == -2 { t.deaf=now+DEAF; want(mut t,0,0) }
             if s < 0 { break }
+            // One snapshot of abandoned waiters per millisecond. Rechecking
+            // every waiting socket for every excess arrival starves active clients.
+            if t.swept_at != now && t.waiting.len() >= t.line { sweep(mut t); t.swept_at=now }
             let (at,from) = read_address(a)
             admit(mut t,Arrival { fd: s, at, port: from, sealed },now)
+            // Once clients start waiting, return to established sockets
+            // before accepting more. The listener stays readable.
+            if t.waiting.len() > 0 { break }
         }
     }
     // A close may be waiting to be seen, so only a poll that began after the deadline settles it.
