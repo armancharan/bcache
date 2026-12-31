@@ -113,3 +113,5 @@ grants, stop the server beyond 500 ms, pause the writer between commit
 and acknowledgement, kill each party separately and check 100,000
 writes per variant against an independent reader. No timing data used
 the instrumented client.
+
+See [selective TCP handoff](lifetime-drain.md) for the follow-up experiment.
