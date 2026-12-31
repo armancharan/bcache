@@ -362,7 +362,7 @@ Both:
 
 ## Known weak spots
 
-- Requests sent one at a time are no faster than in Redis. See [Speed in detail](#speed-in-detail).
+- Single-request performance varies with client count, command and operating system. See [Speed in detail](#speed-in-detail).
 - Some data takes more memory than in Redis: dates of fields in hashes of five fields take about 1.5 times as much. A sorted set that grew large and shrank keeps the larger form.
 - When the cache is full, `XGROUP CREATE` and `CREATECONSUMER` are refused with `-OOM`, while `SETID`, `DESTROY`, and `DELCONSUMER` work.
 - After `SUBSCRIBE` in RESP2, the error for a refused `HIMPORT` or `XGROUP` names the command without its subcommand.
@@ -384,7 +384,15 @@ Both:
 
 ## Speed in detail
 
-The [README](README.md#speed) gives results measured with one key, 3-byte values and 50 connections. Each figure is the median of five alternating runs, each on a fresh server. Redis was 8.12.2 with persistence off. The commands were `redis-benchmark -p <port> --csv -t set,get,incr,lpush,sadd,hset,zadd -n 100000 -P 1` and `-n 1000000 -P 16`. macOS was analysing photos and indexing files meanwhile, on up to about three processor cores. The runs of bcache differed by up to 12%, and those of Redis by up to 13%. Separate machines and values above 1 KB have not been compared.
+On 31 December 2026 the [README](README.md#speed) speed runs used one M2 Pro, first through Docker Desktop (LinuxKit 6.5.11 arm64, 10 vCPUs, Debian trixie), then natively on macOS. Both used Blood 0.0.19 and Redis 8.12.2. Redis used jemalloc on Linux and libc on macOS. These are local comparisons on a shared machine. The Linux runs do not qualify a Linux release.
+
+Each command's throughput and p99 are separate medians over five blocks with rotating server order. [The driver](bench/speed.py) starts a fresh server for each pipeline depth and runs SET first, followed by GET, INCR, LPUSH, SADD, HSET and ZADD. SET can include startup effects. It uses 50 TCP connections, one key, 3-byte values, 100,000 requests per command at depth 1 and 1,000,000 at depth 16. Persistence is disabled. The README memory measurements are unchanged from the earlier macOS tests.
+
+Use Redis 8.12.2’s server and benchmark on PATH. On macOS run `python3 bench/speed.py bcache redis` with the normal binary. For Linux follow the [build steps](bench/linux/README.md), then run `python3 bench/speed.py base redis bcache`. In the Linux CSV, `base` is standard bcache and `bcache` is the separate mode 3 io_uring binary. The patch is limited to isolated benchmarks. Neither the optional shared-memory transport nor the macOS parallel writer is active here.
+
+The [independent-client comparison](bench/linux/README.md#linux-measurements) uses a different client, key distribution, value size and latency aggregation. Its percentiles include every measured request across ten randomized blocks. The README tables use redis-benchmark's per-run percentiles.
+
+### Earlier macOS observations
 
 With 20,000 random keys and values of 100 and 1,024 bytes (`-t set,get -r 20000 -d 100` or `-d 1024`, with `-n 150000 -P 1` and `-n 800000 -P 16`; also the median of five alternating runs), bcache handled as many requests as Redis one at a time, within 2%, and 1.16 to 1.42 times as many in batches of 16.
 

@@ -2,30 +2,54 @@
 
 A Redis-compatible server, written in [Blood](https://blood-lang.org). Programs in any language can use it through a Redis client, and Blood programs can also [embed it](GUIDE.md#inside-a-blood-program). It keeps strings, hashes, lists, sets, sorted sets, streams and vectors in memory, and answers the same 316 commands as Redis 8.12.2, [with some differences](LIMITS.md). It can save to disk, replicate and run as a cluster, also together with Redis.
 
-**Early release, macOS only.** Not tested on Linux, across machines, for longer than 20 minutes at a time, or through a real power cut. Nobody outside the project has audited the TLS code.
+**Early release for macOS.** Linux has been benchmarked in an ARM64 VM. Testing across machines, beyond 20 minutes of continuous load and through a real power cut remains open. Nobody outside the project has audited the TLS code.
 
 [Speed](#speed) · [Memory](#memory) · [Run it](#run-it) · [Settings](#settings) · [Features](#features) · [Commands](#commands)
 
 ## Speed
 
+At 50 connections, the standard Linux build handled **215,000 GETs/s** against Redis 8.12.2’s **197,000**. For SET with a pipeline of 16, it handled **2.99 million/s** against **2.38 million/s**. Results vary with client count and workload.
+
+Both tables show medians of five runs per server with `redis-benchmark`, one key, 3-byte values and persistence off. Throughput is in thousands of requests per second. Lower p99 means faster responses at the 99th percentile. **Bold** marks a result at least 5% better than every other result in its cell.
+
+### macOS · Apple M2 Pro
+
+Each cell shows **bcache / Redis 8.12.2**.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/speed-dark.svg">
-  <img alt="Bar charts of requests per second and of the slowest 1% for seven commands. The table below has the same figures." src="charts/speed-light.svg">
+  <img alt="macOS throughput and p99 for seven commands. Exact figures follow." src="charts/speed-light.svg">
 </picture>
 
-bcache / Redis 8.12.2, **bold** when at least 5% better.
+| Command | Pipeline 16, k req/s | One at a time, k req/s | One at a time, p99 ms |
+|---|---:|---:|---:|
+| `SET` | **2,119** / 1,488 | 156 / 161 | **0.407** / 0.471 |
+| `GET` | **2,110** / 1,869 | 159 / 157 | **0.399** / 0.463 |
+| `INCR` | **2,155** / 1,825 | 166 / 165 | **0.415** / 0.455 |
+| `LPUSH` | **1,996** / 1,490 | 163 / 160 | **0.423** / 0.455 |
+| `SADD` | **2,217** / 1,704 | 160 / 163 | **0.415** / 0.463 |
+| `HSET` | **2,347** / 1,431 | 161 / 165 | **0.415** / 0.463 |
+| `ZADD` | **2,283** / 1,330 | 159 / 160 | **0.415** / 0.471 |
 
-| | Batches of 16, thousand/s | One at a time, thousand/s | Slowest 1%, one at a time, ms |
-|---|---|---|---|
-| `SET` | **1,792** / 1,389 | 129 / 128 | 0.94 / **0.61** |
-| `GET` | **1,873** / 1,692 | 133 / 134 | **0.41** / 0.47 |
-| `INCR` | **1,835** / 1,595 | 130 / **138** | **0.42** / 0.47 |
-| `LPUSH` | **1,764** / 1,397 | 135 / 135 | **0.42** / 0.49 |
-| `SADD` | **1,961** / 1,582 | 132 / 131 | **0.41** / 0.47 |
-| `HSET` | **1,789** / 1,397 | 136 / 130 | **0.42** / 0.49 |
-| `ZADD` | **1,880** / 1,330 | 130 / 132 | **0.42** / 0.48 |
+### Linux · ARM64 VM on the same Mac
 
-`SET` ran first on each fresh server, and its slowest 1% varied a lot from run to run. [How it was measured](LIMITS.md#speed-in-detail): `redis-benchmark` on 28 December 2026, 50 connections, one key, 3-byte values, nothing saved to disk, on one Apple M2 Pro that was also doing other work.
+Each cell shows **bcache / experimental io_uring / Redis 8.12.2**. The VM had 10 vCPUs. Compare servers within each platform. The VM and native runs differ in kernel, scheduling and build environment.
+
+| Command | Pipeline 16, k req/s | One at a time, k req/s | One at a time, p99 ms |
+|---|---:|---:|---:|
+| `SET` | **2,985** / 1,342 / 2,381 | 204 / 208 / 195 | 0.223 / 0.215 / 0.231 |
+| `GET` | 3,003 / 1,639 / 2,950 | 215 / 205 / 197 | **0.207** / 0.223 / 0.223 |
+| `INCR` | **3,030** / 1,139 / 2,874 | 212 / 215 / 198 | 0.215 / 0.207 / 0.223 |
+| `LPUSH` | **2,421** / 1,156 / 2,179 | 210 / 207 / 196 | 0.207 / 0.215 / 0.223 |
+| `SADD` | **3,135** / 988 / 2,825 | 211 / 209 / 196 | 0.207 / 0.207 / 0.223 |
+| `HSET` | **3,058** / 890 / 2,242 | 211 / 212 / 198 | 0.207 / 0.207 / 0.223 |
+| `ZADD` | **2,985** / 881 / 2,364 | 212 / 211 / 195 | 0.207 / 0.207 / 0.223 |
+
+The standard Linux build led all seven pipelined tests. The [io_uring experiment](bench/linux/README.md) batches work across sockets and caps each receive at 128 bytes. A pipeline can span several such reads.
+
+With **256 independent clients** alternating GET and SET on distinct keys, one outstanding request each, io_uring reached **120,600 requests/s at 2.53 ms p99**. Standard bcache reached 110,000 at 2.92 ms and Redis 110,600 at 2.77 ms. At 64 clients Redis had lower p99 than io_uring (0.76 vs 0.94 ms). The experimental patch is separate from the normal build.
+
+[Method and limits](LIMITS.md#speed-in-detail) · [Mac runs](bench/mac.csv) · [Linux runs](bench/linux.csv) · [Mixed traffic](bench/linux/redis.csv)
 
 ## Memory
 
