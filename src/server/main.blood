@@ -400,6 +400,26 @@ priv fn sender(net: bcache.net.Net) -> Sender {
     if bcache.net.on_bus(net) { .Bus } else { .Client }
 }
 
+// Bounded experimental service window. Poll only while the owner is active.
+priv fn local_burst(mut s: State, mut args: std.Vec<u64>, mut out: std.bytes.Bytes) -> i32 needs { Begin, bcache.net.Mac } {
+    let input=[0u8;7680]
+    let until=std.perf.now_ns()+100000
+    while std.perf.now_ns() < until {
+        let n=Begin.local_take(mut input)
+        if n < 0 { return n }
+        if n == 0 { continue }
+        // Expiry and usage tracking use monotonic milliseconds. The caller
+        // refreshes the wall clock on each side of this short slice.
+        let now=bcache.net.ms()
+        out.clear()
+        if plain_strings(s,now) {
+            let _=string_run(input[0..n.to_u64()],0,mut args,mut s,mut out,now)
+        }
+        Begin.local_reply(out.view_of())
+    }
+    0
+}
+
 /// Serves clients until the server is to stop. With `filling` only those who sent something by now.
 priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
     bcache.net.heed_limits(mut net, s.x.most_input)
@@ -616,7 +636,25 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     let now = tell_time(mut s.k)
     if s.c.on { take_marks(mut s, net, now) }
     if s.p.live > 0 { pub_before(mut s, mut out) }
-    let used = run_input(mut s, mut net, mut parse, mut out, now)
+    let local_result= -1i32
+    // A private inherited mapping and one trusted RESP2 control connection.
+    if parse.todo == 0 && bcache.net.input(net) == b"PING\r\n" && s.client.proto == 2
+        && s.client.db == 0 && s.client.user == DEFAULT_USER && ajar(s.who)
+        && plain_strings(s,now) && Begin.local_start(s.client.id,now) == 1 {
+        local_result=local_burst(mut s,mut parse.args,mut out)
+        // Publish counts once per slice, off the mailbox polling path.
+        Begin.local_flush()
+        out.clear()
+        now=tell_time(mut s.k)
+    }
+    // Retain the control frame while the owner is active. Normal event loop
+    // turns service sockets and timers between short slices of shared work.
+    let used = if local_result == -2 {
+        bcache.net.wait_local(mut net,Begin.local_pipe(),Begin.local_deadline())
+        // Keep the complete control frame without scheduling an immediate retry.
+        parse.need=bcache.net.input(net).len()+1
+        0u64
+    } else if local_result == 0 { parse.need=0; 0u64 } else { run_input(mut s, mut net, mut parse, mut out, now) }
     if pub_is_cut(s, s.client.id) {
         bcache.net.dismiss(mut net, s.b.place, s.client.id)
         pub_deliver(mut s, mut net, now)
