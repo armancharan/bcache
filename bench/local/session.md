@@ -68,3 +68,5 @@ compile without NDEBUG. The Mac used Apple clang and the ARM LinuxKit VM
 used Clang 19 on the same M2 Pro. The [native x86-64 run](https://github.com/armancharan/bcache/actions/runs/53048167619)
 uses the same inline and dispatched load configurations as the grouped
 experiment. Compare each variant against its own baseline.
+
+See also [independent expiry enforcement](expiry.md) for the worker and kernel timer controls.
