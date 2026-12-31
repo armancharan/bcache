@@ -190,3 +190,24 @@ with mapped("pool") as (a, b):
                 verify_all()
         verify_all()
     print("fragmentation, saturation, refill, random resize passed")
+    # Several direct writes can retire interleaved spans in a single drain.
+    # Check both the survivors and re-admission up to exact capacity.
+    out = ct.create_string_buffer(120)
+    for step in (2, 1):
+        with burst(a, 1, 64):
+            ready(ids[-1])
+            for i in reversed(range(256)):
+                put(i, rng.randbytes(512))
+            p = frame(b"GET", b"unused")
+            assert lib.one(p, len(p), out) == 5 and out.raw[:5] == b"$-1\r\n"
+            ready(ids[-1])
+            for i in range(0, 256, step):
+                assert lib.registered_write(ids[i], i)
+                values[i] = i.to_bytes(8, "little")
+            exchange(b, frame(b"GET", names[0]), bulk(values[0]))
+            verify_all()
+            for i in range(0, 256, step):
+                exchange(b, frame(b"GET", names[i]), bulk(values[i]))
+                put(i, rng.randbytes(512))
+            verify_all()
+    print("partial and full direct write drains, exact refill passed")

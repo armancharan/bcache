@@ -42,95 +42,89 @@ static int index_names(void){
     return 1;
 }
 
-// One server-private list in address order. KEYS is the sentinel.
-// A zero word count means the key has no allocation (including empty strings).
-typedef struct { uint16_t start,words,prev,next; } Span;
-static Span spans[KEYS+1];
+// Server-private, sorted by word offset. Scan adjacent spans in memory
+// order. Stable handles index the reverse map, never this moving array.
+typedef struct { uint16_t start,end,id; } Span;
+static Span spans[KEYS];
+static uint16_t at[KEYS]; // one based
 static uint64_t serial;
-static unsigned used_words;
+static unsigned used_words,total;
 
 static void reset_cells(void){
     for(unsigned i=0;i<count;i++)atomic_store(&registry->cells[i],0);
     if(pool){
-        memset(spans,0,sizeof spans);
-        spans[KEYS].next=spans[KEYS].prev=KEYS;
-        used_words=0;
+        memset(at,0,sizeof at);
+        used_words=total=0;
     }
 }
 
 static void release_span(unsigned id){
-    Span *s=&spans[id];
-    if(!s->words)return;
-    spans[s->prev].next=s->next;
-    spans[s->next].prev=s->prev;
-    used_words-=s->words;
-    s->words=0;
+    if(!at[id])return;
+    unsigned i=at[id]-1;
+    at[id]=0;
+    used_words-=spans[i].end-spans[i].start;
+    total--;
+    memmove(spans+i,spans+i+1,(total-i)*sizeof(Span));
+    for(;i<total;i++)at[spans[i].id]=i+1;
 }
 
-static unsigned span_start(unsigned id){
-    return id==KEYS ? POOL_WORDS : spans[id].start;
-}
+static unsigned span_start(unsigned i){return i==total ? POOL_WORDS : spans[i].start;}
 
-// Only move records toward lower addresses. A given publication can
-// therefore never return to an earlier address. Retire before overwriting
-// any words, including when the source and destination overlap.
-static void slide_left(unsigned id,unsigned pos){
-    Span *s=&spans[id];
+// Moves only go left, so no reference can recur during one publication.
+// Retire before overwriting any shared word, including overlapping moves.
+static void slide_left(unsigned i,unsigned pos){
+    Span *s=&spans[i];
     if(s->start==pos)return;
-    Cell old=atomic_exchange(&registry->cells[id],0);
+    Cell old=atomic_exchange(&registry->cells[s->id],0);
     atomic_thread_fence(memory_order_release);
-    for(unsigned j=0;j<s->words;j++){
-        Cell word=atomic_load_explicit(&pool->words[s->start+j],memory_order_relaxed);
-        atomic_store_explicit(&pool->words[pos+j],word,memory_order_relaxed);
+    for(unsigned j=s->start;j<s->end;j++){
+        Cell word=atomic_load_explicit(&pool->words[j],memory_order_relaxed);
+        atomic_store_explicit(&pool->words[pos+j-s->start],word,memory_order_relaxed);
     }
+    s->end-=s->start-pos;
     s->start=pos;
     Cell mask=(Cell)FIELD_MASK<<(64+FIELD_BITS);
-    atomic_store(&registry->cells[id],(old&~mask)|((Cell)pos<<(64+FIELD_BITS)));
+    atomic_store(&registry->cells[s->id],(old&~mask)|((Cell)pos<<(64+FIELD_BITS)));
 }
 
 static int reserve_span(unsigned id,unsigned words){
-    Span *s=&spans[id];
-    if(s->words && s->start+words<=span_start(s->next)){
-        used_words=used_words-s->words+words;
-        s->words=words;
-        return s->start;
+    if(at[id]){
+        Span *s=&spans[at[id]-1];
+        if(s->start+words<=span_start(at[id])){
+            used_words=used_words-(s->end-s->start)+words;
+            s->end=s->start+words;
+            return s->start;
+        }
+        release_span(id);
     }
-    release_span(id);
     if(used_words+words>POOL_WORDS)return -1;
-    unsigned pos=0,next=spans[KEYS].next;
-    while(next!=KEYS && pos+words>span_start(next)){
-        pos=spans[next].start+spans[next].words;
-        next=spans[next].next;
-    }
+    // Take the first gap large enough. Only a fragmented pool needs
+    // the second pass to minimize the number of live words moved.
+    unsigned pos=0,next=0;
+    while(next<total && pos+words>spans[next].start)pos=spans[next++].end;
     if(pos+words>POOL_WORDS){
-        // Find a contiguous run with enough holes and the fewest
-        // live words to move. Both ends of the window advance once.
-        unsigned left=spans[KEYS].next,right=left,live=0,best=POOL_WORDS;
-        unsigned begin=0;
-        for(;;){
-            if(span_start(right)>=begin+live+words){
+        unsigned best=POOL_WORDS,left=0,live=0,begin=0;
+        for(unsigned right=0;right<=total;right++){
+            while(span_start(right)>=begin+live+words){
                 if(live<best){
                     best=live;
-                    pos=begin;
                     next=left;
+                    pos=begin;
                 }
-                live-=spans[left].words;
-                begin=spans[left].start+spans[left].words;
-                left=spans[left].next;
-            }else{
-                if(right==KEYS)break;
-                live+=spans[right].words;
-                right=spans[right].next;
+                live-=spans[left].end-spans[left].start;
+                begin=spans[left++].end;
             }
+            if(right<total)live+=spans[right].end-spans[right].start;
         }
-        while(next!=KEYS && pos+words>span_start(next)){
+        while(pos+words>span_start(next)){
             slide_left(next,pos);
-            pos+=spans[next].words;
-            next=spans[next].next;
+            pos=spans[next++].end;
         }
     }
-    *s=(Span){pos,words,spans[next].prev,next};
-    spans[s->prev].next=spans[next].prev=id;
+    memmove(spans+next+1,spans+next,(total-next)*sizeof(Span));
+    spans[next]=(Span){pos,pos+words,id};
+    total++;
+    for(unsigned i=next;i<total;i++)at[spans[i].id]=i+1;
     used_words+=words;
     return pos;
 }
@@ -163,11 +157,16 @@ static Cell pack_bulk(unsigned id,const unsigned char *bulk,size_t n){
     // A reader observing a replacement word must see the preceding
     // retirement when it rechecks the reference after its acquire fence.
     atomic_thread_fence(memory_order_release);
-    for(unsigned j=0;j<words;j++){
-        Cell value=0;
-        unsigned left=len-16*j;
-        memcpy(&value,p+16*j,left<16?left:16);
+    // Only the tail can be short. Full words need no variable-size copy.
+    for(unsigned j=0;j<len/16;j++){
+        Cell value;
+        memcpy(&value,p+16*j,16);
         atomic_store_explicit(&pool->words[index+j],value,memory_order_relaxed);
+    }
+    if(len%16){
+        Cell value=0;
+        memcpy(&value,p+(len&~15u),len%16);
+        atomic_store_explicit(&pool->words[index+words-1],value,memory_order_relaxed);
     }
     return external(index,len);
 }
@@ -208,7 +207,7 @@ static void open_cells(void){
 static int close_cells(unsigned char *dst,size_t space){
     if(!opened)return 0;
     opened=0;
-    unsigned used=0;
+    unsigned used=0,first=total;
     for(unsigned i=0;i<count;i++){
         Cell prior=atomic_exchange(&registry->cells[i],0);
         if(prior&EXTERNAL){
@@ -220,7 +219,12 @@ static int close_cells(unsigned char *dst,size_t space){
         atomic_store(&registry->cells[i],((Cell)value<<64)|PRESENT);
         if(!(prior&CHANGED))continue;
         // A direct eight-byte write can replace a pooled value.
-        if(pool)release_span(i);
+        if(pool && at[i]){
+            unsigned index=at[i]-1;
+            if(index<first)first=index;
+            used_words-=spans[index].end-spans[index].start;
+            at[i]=0;
+        }
         Name *name=&registry->names[i];
         unsigned k=name->len;
         if(k>KEY_BYTES || space-used<PAYLOAD)return -1;
@@ -236,6 +240,14 @@ static int close_cells(unsigned char *dst,size_t space){
         memcpy(p,"\r\n",2);p+=2;
         used=p-dst;
     }
+    // Compact the private index once even if every key was overwritten.
+    unsigned keep=first;
+    for(unsigned i=first;i<total;i++){
+        if(!at[spans[i].id])continue;
+        spans[keep]=spans[i];
+        at[spans[i].id]=++keep;
+    }
+    total=keep;
     return used;
 }
 #endif
