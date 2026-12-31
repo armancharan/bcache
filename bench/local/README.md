@@ -395,15 +395,27 @@ plain SETs and fills cold entries on GET. Direct hits bypass server accounting.
 for an empty string. Only consume that many bytes. The copy can zero up to
 15 additional bytes within capacity. On -1 discard the buffer and GET over TCP.
 This covers expired or missing entries, short destinations and values over
-4,096 bytes. The server reserves space before replacing atomic words. The
-reader snapshots the location, copies the words and checks the absolute
-write position to reject reuse during a copy.
+4,096 bytes. Each record has a publication serial, location and length.
+Readers snapshot the reference, copy atomic words, then check the reference
+again. The server retires a reference before reusing its storage. Moves
+only go left so an address cannot recur during a single publication.
+A reader racing a change can miss. Serial exhaustion after 2^38 − 1
+publications disables new pooled images until the server restarts.
 
-The mapping grows from 78,224 to 209,312 bytes per launcher. The extra
-128 KiB plus 16 bytes is fixed. Payload pages are touched on demand.
-A 4 KiB slot per name would reserve 1 MiB for payload alone. The circular
-pool trades retention for space. Repeated writes can displace unchanged
-keys. Repeated GETs of resident values leave the pool alone.
+The 209,296-byte mapping includes 128 KiB of payload touched on demand.
+The previous circular pool used 209,312 bytes. Rebuild both ends together.
+The server keeps 257 eight-byte spans plus a serial and live word count
+(2,068 bytes of static fields on Apple silicon before linker padding).
+The pool holds one aligned copy per resident registered key. Replacements
+reuse the same span when possible. Growing records use the first gap
+that fits. Only if free space is fragmented does the server search for
+a run with enough gaps and the fewest live bytes to shift. It scans at
+most 256 entries per pass and moves at most 128 KiB. There is no background work.
+
+If the aligned live values would exceed capacity, the incoming record stays
+on the server and its old image is removed. GET can refill it when space
+returns. This protects unrelated keys but can leave a late hot key uncached
+while earlier cold keys remain resident. No access tracking is required.
 
 After building the client above, run
 
@@ -413,36 +425,50 @@ BLOCKS=12 python3 bench/local/values.py > /tmp/bcache-values.jsonl
 python3 bench/local/values.py report < /tmp/bcache-values.jsonl
 python3 bench/local/values.py pressure
 python3 bench/local/values.py churn
+python3 bench/local/reuse.py
 ```
 
-Apple M2 Pro, random warm handles, 12 blocks of 32,768 reads per row.
-Each native call copies a complete value. Time groups of 128, checking
-every result afterwards. Figures exclude setup, misses and application
-processing. Ranges describe block means. Individual tails are unmeasured.
+### Reuse measurements on M2 Pro
 
-| Bytes | Keys | Median ns/read | Range ns |
-|---|---:|---:|---:|
-| 8 | 256 | 16.77 | 16.30–17.47 |
-| 64 | 256 | 17.76 | 17.26–20.06 |
-| 128 | 256 | 18.78 | 18.01–20.21 |
-| Mixed 17–1,011 | 256 | 23.68 | 22.98–24.46 |
-| 256 | 256 | 20.21 | 19.94–21.30 |
-| 512 | 256 | 24.88 | 24.32–26.84 |
-| 1,024 | 128 | 37.04 | 36.52–42.41 |
-| 2,048 | 64 | 66.67 | 66.06–68.78 |
-| 4,096 | 32 | 116.74 | 114.90–119.71 |
+Compare the circular pool at 5ca8a70 with this version. Use the same
+`reuse.py` in both checkouts and each version's own server and client.
+For each SEED_INDEX from 0 to 5, alternate which version runs first.
+Run `reuse.py` then `SIZES="mixed 512 1024 256" BLOCKS=2 python3 bench/local/values.py`
+in each checkout. Warm results use the same two seeds in six repetitions.
+Each block times 32,768 random native reads in groups of 128, copies full
+values and verifies bytes outside the timer. These are medians of block
+means, excluding setup and fallback. The mixed dataset spans 17–1,011 bytes.
 
-The synthetic mix uses 55,072 bytes plus 1,760 bytes of alignment.
-An overlapping 64-byte copy loop tied the simple 16-byte loop in a paired
-mixed trial (25.00 vs 25.04 ns). We kept the simpler loop.
+| Bytes | Keys | Circular ns | Reuse ns | Reuse block range ns |
+|---|---:|---:|---:|---:|
+| Mixed | 256 | 25.81 | 25.18 | 23.77–57.36 |
+| 256 | 256 | 21.05 | 21.25 | 20.62–23.06 |
+| 512 | 256 | 26.15 | 25.64 | 25.15–26.84 |
+| 1,024 | 128 | 37.85 | 37.89 | 36.78–43.75 |
 
-Pressure holds all 256 names constant and includes byte verification and
-persistent TCP fallback in the timer. Across six blocks of 4,096 reads,
-512-byte values gave 100% hits and 39.76 ns/read at the median. An earlier
-64 KiB prototype hit 50.18% and took 10.43 µs/read. With 1 KiB values even
-the larger pool hit only 50.28% and took 9.17 µs/read.
+Each reuse trace has 8,192 operations on 256 names, about 95% random
+reads and 5% TCP SETs. Output columns are workload, seed index, reads,
+misses, ns/operation, median and p99 TCP SET ns, peak aligned live bytes.
+The table sums misses across seeds and reports median block means for
+the entire Python loop including validation, writes and TCP fallback.
 
-Churn runs six seeded blocks of 32,768 operations with approximately 5%
-TCP SETs changing lengths. Of 186,779 GETs, 1,252 needed TCP (99.33%
-local hits). This measures hit rate only. Warm timing does not predict
-latency with churn.
+| Workload | GETs | Circular misses | Reuse misses | Circular µs/op | Reuse µs/op |
+|---|---:|---:|---:|---:|---:|
+| Mixed lengths | 46,637 | 114 | 0 | 2.94 | 2.73 |
+| Dense (mixed plus 256 bytes each) | 46,716 | 4,565 | 5 | 4.57 | 2.30 |
+| Full (512 bytes, random writes) | 46,635 | 5,894 | 0 | 5.30 | 2.30 |
+| Hot (512 bytes, writes to one key) | 46,635 | 8,984 | 0 | 6.72 | 2.51 |
+
+All five dense misses occurred in the seed peaking at 132,288 bytes.
+Using only first-fit gaps without compaction missed 1,992 dense reads.
+The longer mixed churn check served all 186,779 GETs locally. At 256
+keys of 1 KiB, pressure still exceeded capacity. Verified reads with TCP
+fallback hit locally 49.79% of the time and averaged 9.09 µs at the median.
+
+Write tails varied. Median block p99 TCP SET rose from 44 to 64 µs for
+dense and 44 to 84 µs for hot, while full fell from 81 to 54 µs. The
+number of TCP GETs also changes between versions. An isolated native
+replay of just the SET sizes and IDs through update_cell (12 repetitions,
+one-byte names, no sockets) measured dense publication p99 of 0.35 µs
+for circular and 3.04 µs for reuse. Hot publication p99 was 0.17 µs
+for both. Expect extra server work when records grow in a fragmented pool.
