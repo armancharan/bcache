@@ -32,7 +32,7 @@ int point(int fd, unsigned count, const char *requests, unsigned width,
 // no parsing, key lookup, mutation or readiness polling.
 int replay(int fd, unsigned count, unsigned width, const char *replies,
            unsigned size) {
-  char request[96];
+  char request[65536];  // Includes pipelines of up to 1024 small SETs.
   if (width > sizeof request) return -1;
   for (unsigned i = 0; i < count; ++i) {
     if (recv(fd, request, width, MSG_WAITALL) != width ||

@@ -1,5 +1,6 @@
 """One outstanding bulk operation, identical verified traces for every server."""
 import ctypes as ct
+from concurrent.futures import ThreadPoolExecutor
 import os
 import random
 import shutil
@@ -12,6 +13,8 @@ if not __debug__:
     raise RuntimeError("requires assertions")
 lib = ct.CDLL("./point.so")
 servers = {"base": "./base", "candidate": "./bcache", "redis": shutil.which("redis-server")}
+if os.getenv("BULK_FLOOR"):
+    servers = {"redis": servers["redis"], "replay": None}
 size = int(os.getenv("KEYSPACE", "262144"))
 assert size >= 1024 and size % 256 == 0
 names = list(map(key, range(size)))
@@ -93,11 +96,39 @@ def traces(block):
         yield (op, w, domain, count, b"".join(req), b"".join(rep), checks)
 
 
+def replay(block, cases):
+    # An optimistic transport reference. No parsing, storage or scheduling
+    # via the server event loop. The responding thread already knows every byte.
+    with socket.socket() as listener, ThreadPoolExecutor(1) as pool:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with socket.create_connection(listener.getsockname()) as client, listener.accept()[0] as peer:
+            for sock in (client, peer):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for op, w, domain, count, req, rep, _ in cases:
+                width, reply = len(req)//(count+16), len(rep)//(count+16)
+                assert width <= 65536 and reply <= 16384
+                ns = (ct.c_uint64 * (count+16))()
+                pending = pool.submit(lib.replay, peer.fileno(), count+16, width, rep, reply)
+                try:
+                    assert lib.point(client.fileno(), count+16, req, width, rep, reply, ns) == 0
+                except BaseException:
+                    client.close()
+                    raise
+                assert pending.result() == 0
+                samples = ns[16:]
+                print("bulk", block, "replay", op, w, domain, count, sum(samples)/count,
+                      sorted(samples)[count*99//100], 0, flush=True)
+
+
 for block in range(int(os.getenv("BLOCKS", "7"))):
     cases = list(traces(block))
     modes = list(servers)
     random.Random(109 + block).shuffle(modes)
     for mode in modes:
+        if mode == "replay":
+            replay(block, cases)
+            continue
         with server(servers[mode]) as (a, b):
             s = a.socket
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
