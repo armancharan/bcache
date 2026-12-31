@@ -13,40 +13,40 @@ A Redis-compatible server, written in [Blood](https://blood-lang.org). Programs 
   <img alt="Bar charts of requests per second and of the slowest 1% for seven commands. The table below has the same figures." src="charts/speed-light.svg">
 </picture>
 
-bcache / Redis 8.12.2, **bold** when at least 5% better.
+bcache / Redis 8.12.2, **bold** when at least 5% better before rounding.
 
 | | Batches of 16, thousand/s | One at a time, thousand/s | Slowest 1%, one at a time, ms |
 |---|---|---|---|
-| `SET` | **1,792** / 1,389 | 129 / 128 | 0.94 / **0.61** |
-| `GET` | **1,873** / 1,692 | 133 / 134 | **0.41** / 0.47 |
-| `INCR` | **1,835** / 1,595 | 130 / **138** | **0.42** / 0.47 |
-| `LPUSH` | **1,764** / 1,397 | 135 / 135 | **0.42** / 0.49 |
-| `SADD` | **1,961** / 1,582 | 132 / 131 | **0.41** / 0.47 |
-| `HSET` | **1,789** / 1,397 | 136 / 130 | **0.42** / 0.49 |
-| `ZADD` | **1,880** / 1,330 | 130 / 132 | **0.42** / 0.48 |
+| `SET` | **1,548** / 1,183 | **119** / 112 | **0.49** / 0.56 |
+| `GET` | **1,575** / 1,435 | **119** / 113 | **0.59** / 0.66 |
+| `INCR` | **1,637** / 1,406 | 118 / 117 | **0.52** / 0.57 |
+| `LPUSH` | **1,536** / 1,239 | **122** / 114 | **0.44** / 0.76 |
+| `SADD` | **1,650** / 1,404 | 115 / 110 | **0.66** / 0.78 |
+| `HSET` | **1,686** / 1,253 | **120** / 113 | **0.44** / 0.77 |
+| `ZADD` | **1,658** / 1,167 | **122** / 116 | **0.49** / 0.52 |
 
-`SET` ran first on each fresh server, and its slowest 1% varied a lot from run to run. [How it was measured](LIMITS.md#speed-in-detail): `redis-benchmark` on 28 December 2026, 50 connections, one key, 3-byte values, nothing saved to disk, on one Apple M2 Pro that was also doing other work.
+[Measured on 31 December 2026](LIMITS.md#speed-in-detail) with `redis-benchmark`, 50 connections, one key, 3-byte values and persistence off on an Apple M2 Pro. Each figure is the median of five runs. The machine was also doing other work.
 
 ## Memory
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/memory-dark.svg">
-  <img alt="Bar chart of the memory of bcache as a share of that of Redis, from 49% when empty to 99.6% with 10,000-byte values. The table below has the figures." src="charts/memory-light.svg">
+  <img alt="Bar chart of the memory of bcache as a share of that of Redis, across nine workloads. The table below has the figures." src="charts/memory-light.svg">
 </picture>
 
 | Memory | bcache | Redis 8.12.2 |
 |---|---|---|
-| Empty | **1.5 MB** | 3.0 MB |
-| 32,768 keys, 100-byte values | **6.7 MB** | 9.7 MB |
-| 32,768 keys, 10,000-byte values | 364 MB | 365 MB |
-| 10,000 hashes of 10 fields, 6-byte values | **4.4 MB** | 5.9 MB |
-| 32,768 keys, 1,000-byte values | **37 MB** | 40 MB |
-| 1,000,000 keys, 3-byte values | **68 MB** | 74 MB |
-| 10,000 hashes of 10 fields, 100-byte values | **14 MB** | 18 MB |
-| A sorted set of 300,000 members | **11.1 MB** | 13.4 MB |
-| A list of 1,000,000 numbers | **7.1 MB** | 8.5 MB |
+| Empty | **1.6 MiB** | 3.1 MiB |
+| 32,768 keys, 100-byte values | **6.8 MiB** | 9.4 MiB |
+| 32,768 keys, 10,000-byte values | 347 MiB | 349 MiB |
+| 10,000 hashes of 10 fields, 6-byte values | **4.9 MiB** | 5.8 MiB |
+| 32,768 keys, 1,000-byte values | **35 MiB** | 38 MiB |
+| 1,000,000 keys, 3-byte values | **65 MiB** | 71 MiB |
+| 10,000 hashes of 10 fields, 100-byte values | **14 MiB** | 18 MiB |
+| A sorted set of 300,000 members | **14 MiB** | 21 MiB |
+| A list of 1,000,000 numbers | **6.7 MiB** | 8.3 MiB |
 
-The footprint that macOS reports, with 16-byte keys. Bold is at least 5% less.
+One fresh process per case, measured with macOS `footprint` after loading. String and hash keys are 16 bytes. Bold means at least 5% less before rounding.
 
 ## Run it
 
