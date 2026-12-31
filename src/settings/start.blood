@@ -7,6 +7,8 @@ namespace bcache;
 // command line only the environment counts, and what it leaves out is as bcache has it on its own.
 
 extern service Begin {
+    fn local_pending() -> i32 = "bc_shm_pending";
+    fn local_focus(mut data: [u8], key: [u8]) -> i32 = "bc_shm_focus";
     fn local_drain(mut data: [u8], owner: u64) -> i32 = "bc_shm_drain";
     fn local_applied(data: [u8]) -> i32 = "bc_shm_applied";
     fn local_pipe() -> i32 = "bc_shm_pipe";

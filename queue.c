@@ -102,6 +102,12 @@ static int reserve_span(unsigned id,unsigned words){
     // Take the first gap large enough. Only a fragmented pool needs
     // the second pass to minimize the number of live words moved.
     unsigned pos=0,next=0;
+    // A packed prefix has no gaps. Rebuilding it after a full batch
+    // should visit each span once, not rescan all predecessors per SET.
+    if(total && spans[total-1].end==used_words){
+        pos=used_words;
+        next=total;
+    }
     while(next<total && pos+words>spans[next].start)pos=spans[next++].end;
     if(pos+words>POOL_WORDS){
         unsigned best=POOL_WORDS,left=0,live=0,begin=0;
@@ -216,9 +222,9 @@ static unsigned char *decimal(unsigned char *p,unsigned n){
     return p;
 }
 
-static int drain_cells(unsigned char *dst,size_t space){
+static int drain_cells(unsigned char *dst,size_t space,unsigned stop){
     unsigned used=0;
-    while(fold<dirty){
+    while(fold<stop){
         unsigned id=changed[fold];
         Cell cell=atomic_load(&registry->cells[id]);
         uint64_t ref=cell>>64;
@@ -260,9 +266,8 @@ static int drain_cells(unsigned char *dst,size_t space){
 
 // Revoke every grant before moving any records. Only a completed CAS
 // can make a producer's bytes visible to the server.
-static int close_cells(unsigned char *dst,size_t space){
-    if(fold<dirty)return drain_cells(dst,space);
-    if(!opened)return 0;
+static void close_cells(void){
+    if(!opened)return;
     opened=0;
     dirty=fold=0;
     unsigned first=total;
@@ -288,9 +293,34 @@ static int close_cells(unsigned char *dst,size_t space){
         at[spans[i].id]=++keep;
     }
     total=keep;
-    return drain_cells(dst,space);
 }
 #endif
+
+// Pending bytes remain pinned until a full drain precedes the next grant.
+int32_t bc_shm_pending(void){
+#ifdef HAS_CELLS
+    return writer && mirror && (opened || fold<dirty);
+#else
+    return 0;
+#endif
+}
+
+int32_t bc_shm_focus(unsigned char *dst,size_t space,const unsigned char *key,size_t k){
+#ifdef HAS_CELLS
+    close_cells();
+    if(k>KEY_BYTES)return 0;
+    for(unsigned j=fold;j<dirty;j++){
+        unsigned id=changed[j];
+        Name *name=&registry->names[id];
+        if(name->len!=k || memcmp(name->bytes,key,k))continue;
+        // Pull the dependency forward, preserving the order of all others.
+        memmove(changed+fold+1,changed+fold,(j-fold)*sizeof(*changed));
+        changed[fold]=id;
+        return drain_cells(dst,space,fold+1);
+    }
+#endif
+    return 0;
+}
 // A new session starts a new epoch. No socket reclassification is
 // needed until a direct-enabled session can actually publish entries.
 int32_t bc_shm_visible(void){
@@ -595,7 +625,7 @@ static int streaming;
 static uint64_t head;
 int32_t bc_shm_drain(unsigned char *dst,size_t space,uint64_t owner){
 #ifdef HAS_CELLS
-    if(registry)return close_cells(dst,space);
+    if(registry){close_cells();return drain_cells(dst,space,dirty);}
 #endif
     if(!journal || !generation)return 0;
     uint64_t t=atomic_load(&journal->token);
