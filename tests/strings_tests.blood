@@ -182,3 +182,12 @@ test "LCS carries across words and follows Redis on ties" {
         })?
     }
 }
+
+test "an empty key and value survive page compaction" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let pad=std.text.repeat("x",400)
+            compare(mut p,"empty row",["SET '' ''","SET pad ${pad}","SET other value","DEL pad","GET ''","SET '' v","GET ''","GET other","DEL ''"])?
+        })?
+    }
+}
