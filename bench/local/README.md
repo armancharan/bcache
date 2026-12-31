@@ -39,3 +39,25 @@ Six shuffled pairs on an M2 Pro used 1,048,576 resident keys, 12-byte keys, 8-by
 | 10 ms gaps | 40.875 µs | 1.083 µs | 0 of 96 |
 
 Neither mode consumed measurable median server CPU during six idle 200 ms intervals. Continuous reads from the warm set rose from 4.52 to 23.45 million/s. Uniform reads without replacement fell from 2.13 to 1.37 million/s. This experiment is useful only when keys recur within a session. Real workloads with other connections can lose the entire table frequently.
+
+## Choosing a mode
+
+Use the queue directly for a known one-pass scan. To measure how risky automatic selection is, try
+
+```sh
+python3 bench/local/policy.py > /tmp/bcache-mixed.jsonl
+python3 bench/local/policy.py --shift > /tmp/bcache-shift.jsonl
+python3 bench/local/policy_report.py /tmp/bcache-mixed.jsonl
+python3 bench/local/policy_report.py /tmp/bcache-shift.jsonl
+```
+
+Each 8,192-request block starts cold. The benchmark-only policy disables direct reads for the remainder of the block if fewer than 64 of its first 512 GETs hit. The switch closes the session and reopens it without the table. Times include session control and the cost of the switch. Six repetitions on an M2 Pro gave these median rates in millions of GETs per second.
+
+| Workload | Queue | Direct | Automatic |
+|---|---:|---:|---:|
+| 256 recurring keys | 2.72 | 14.85 | 14.84 |
+| Random without replacement | 2.05 | 1.33 | 1.75 |
+| Alternating runs of both | 2.39 | 2.82 | 3.31 |
+| 512 cold reads followed by recurring keys | 4.05 | 9.76 | 3.77 |
+
+The last case deliberately breaks the prediction. Keep selection explicit until it can detect changes within a session cheaply.
