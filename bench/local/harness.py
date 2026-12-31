@@ -131,12 +131,12 @@ def exchange(a, data, reply):
 
 
 @contextlib.contextmanager
-def mapped():
+def mapped(writable=False):
     rd, wr = os.pipe()
     try:
         for fd in (rd, wr):
             os.set_blocking(fd, False)
-        with start_with_pipe(rd, wr) as pair:
+        with start_with_pipe(rd, wr, writable) as pair:
             yield pair
     finally:
         os.close(rd)
@@ -149,9 +149,12 @@ def choose(wr, name):
 
 
 @contextlib.contextmanager
-def start_with_pipe(rd, wr):
+def start_with_pipe(rd, wr, writable=False):
     with tempfile.TemporaryFile() as f, tempfile.TemporaryDirectory() as td:
-        assert lib.attach(f.fileno()) == 327808
+        if writable:
+            assert lib.attach_log(f.fileno()) == 344200
+        else:
+            assert lib.attach(f.fileno()) == 327808
         try:
             path = td + "/ctrl"
             with server(
