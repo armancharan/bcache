@@ -172,3 +172,69 @@ Gather beat pipeline on p99 in all 16 blocks at both 16 and 64 ready writes.
 At one ready write it won only nine blocks. This measures dispatch within one
 application. It excludes waiting for a batch to form, independent client threads
 and callback scheduling. Commands in a burst share scheduling delays.
+
+## Optional direct SETs
+
+This experiment changes the acknowledgement boundary. A successful direct SET
+commits to a volatile shared log while the server sleeps. The main keyspace
+catches up before the next server command or event-loop maintenance. There is
+no server round trip or durability guarantee at commit. Use only with one live
+server, one trusted producer and a fresh private mapping. Discard the mapping
+if the server exits. The client cannot immediately detect a server crash.
+Never retry a write whose outcome is unknown.
+
+Use mapped(True), enable(2), the pipe transport and one producer in the existing
+500 ms session. The extension adds 16,392 bytes to the direct-read mapping.
+The server grants ownership only while parking an eligible DB-zero session
+without expiry, memory limits, replication or persistence. The ordinary queue
+and read-only mapping sizes still work. Keep the launcher and server matched.
+
+* The producer stages one canonical SET of at most 120 bytes, then atomically
+  advances the committed count in a generation-tagged word. A rejected attempt
+  commits nothing. Use the queue for a supported command when the log fills
+  or the grant closes. Stop on session expiry.
+* Local GETs search at most 128 pending records newest first, compare exact keys
+  and validate the generation and count. A miss can use the existing read table.
+  An unstable snapshot falls back to the queue. Only the producer may use its
+  mailbox. Concurrent observers in the test use read probes only.
+* Before dispatch the server exchanges that same word for a draining marker.
+  It validates the committed prefix, applies it in order through string_run,
+  republishes the read table and closes the grant. An interrupted producer
+  cannot hold a lock. The next eligible park creates a new generation.
+
+Build the client as above. Optionally set PRIOR to the absolute path of an
+08e8e4f server to compare against the previous binary. Otherwise all modes
+use the current binary.
+
+```sh
+python3 bench/local/check_set.py
+python3 bench/local/drain_set.py
+SEED=831 python3 bench/local/direct_set.py > /tmp/bcache-direct-set.jsonl
+python3 bench/local/direct_set.py report < /tmp/bcache-direct-set.jsonl
+```
+
+M2 Pro, eight randomized blocks against 08e8e4f, 16,384 resident keys and
+changing eight-byte values over 256 recurring keys. Each SET is followed by a
+verified same-key GET. The native timer excludes the requested sleep and frame
+encoding, includes queue fallback and has roughly 42 ns resolution. Rates and
+server CPU include session open, drain and close. Final values are checked
+over TCP after timing. The baseline uses adaptive polling and direct reads.
+
+| Workload | Mode | SET p50 | SET p99 | SET p99.9 | GET p99 |
+|---|---|---:|---:|---:|---:|
+| 4,096 pairs per block | Queue | 292 ns | 1,333 ns | 21,875 ns | 84 ns |
+| 4,096 pairs per block | Direct | 83 ns | 209 ns | 49,959 ns | 125 ns |
+| 224 pairs, 1 ms pause | Queue | 15.46 µs | 85.25 µs | 1,231 µs | 1.08 µs |
+| 224 pairs, 1 ms pause | Direct | 0.46 µs | 2.04 µs | 246 µs | 1.00 µs |
+
+Continuous throughput rose from 1.64 to 2.84 million verified pairs/s.
+The 128-slot log moves infrequent refill stalls beyond p99. A 64-slot trial
+had 14.96 µs continuous SET p99. Sparse p99.9 has only 1,792 samples per mode
+and is sensitive to scheduling. Five 250 ms idle windows after a commit had
+no measured server CPU increment.
+
+The next TCP reader pays for pending writes. In 256 randomized rounds per
+depth, a Python loopback GET took 51 µs median with an empty log and 74 µs
+with 128 pending SETs. Unrelated local GETs can also scan the full log.
+Keep this opt-in for sparse local writers. Mixed traffic, longer sessions and
+server crash recovery need further work.
