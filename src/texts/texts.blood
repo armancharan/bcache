@@ -372,8 +372,30 @@ priv fn getdel(key: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) {
 priv fn mget(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
     let mark = out.len()
     array(mut out, n - 1)
-    for j in 1..n {
-        let row = live(mut s.k, key(d, a, j), now)
+    let j=1u64
+    // A batch can reuse the GET pipeline probes only for equally spaced
+    // keys. Expiry may move rows, so keep it on the scalar path.
+    if n >= 33 && s.k.cache.rows.len() >= 1024 && s.k.cache.dated == 0 {
+        let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
+        while j+32 <= n {
+            let first=a[2*j]
+            if a[2*j+2] < first { break }
+            let width=a[2*j+2]-first
+            let size=a[2*j+1]-first
+            let k=1u64
+            while k < 32 && a[2*(j+k)] == first+k*width && a[2*(j+k)+1] == first+k*width+size { k+=1 }
+            if k != 32 { break }
+            probe_rows(s.k.cache,d,first,0,size,width,mut hints)
+            for idx in 0..32 {
+                let row=live_row(mut s.k,hints.rows[idx],now)
+                if row != NONE && kind(s.k,row) != TEXT { nil(mut out,s.client.proto) } else { value(mut out,s,row) }
+                if huge(mut out,mark) { return }
+            }
+            j+=32
+        }
+    }
+    for at in j..n {
+        let row = live(mut s.k, key(d, a, at), now)
         if row != NONE && kind(s.k, row) != TEXT { nil(mut out, s.client.proto) } else { value(mut out, s, row) }
         if huge(mut out, mark) { return }
     }
