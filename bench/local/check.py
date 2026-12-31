@@ -27,11 +27,17 @@ with mapped() as (a, b):
             hit(k, None)
             call((b"GET", k), bulk(b"x" * 60))
             hit(k, None)
+        # Publication also works on a vacant line without a previous GET.
+        exchange(b, frame(b"SET", b"cold", b"a\x00b\r\n"), ok)
+        hit(b"cold", bulk(b"a\x00b\r\n"))
+        exchange(b, frame(b"SET", b"cold", b"ignored", b"NX"), b"$-1\r\n")
+        hit(b"cold", None)
+        call((b"GET", b"cold"), bulk(b"a\x00b\r\n"))
         k = b"x"
         call((b"SET", k, b"first"), ok)
         hit(k, bulk(b"first"))
         assert b("SET x second") == b"+OK"
-        hit(k, None)
+        hit(k, bulk(b"second"))
         call((b"GET", k), bulk(b"second"))
         hit(k, bulk(b"second"))
         assert b("DEL x") == b":1"
@@ -97,10 +103,11 @@ with mapped() as (a, b):
         call((b"SET", x, b"10"), ok)
         call((b"SET", y, b"20"), ok)
         exchange(b, frame(b"SET", z, b"30"), ok)
+        hit(z, None)  # A TCP fill must not evict either colliding key.
         hit(x, bulk(b"10"))
         hit(y, bulk(b"20"))
         exchange(b, frame(b"SET", x, b"99"), ok)
-        hit(x, None)
+        hit(x, bulk(b"99"))
         hit(y, bulk(b"20"))
         call((b"GET", x), bulk(b"99"))
         exchange(b, frame(b"INCR", y), b":21\r\n")
@@ -115,7 +122,7 @@ with mapped() as (a, b):
             call((b"SET", target, b"before"), ok)
             hit(target, bulk(b"before"))
             exchange(b, frame(b"SET", target, b"after"), ok)
-            hit(target, None)
+            hit(target, bulk(b"after"))
             call((b"GET", target), bulk(b"after"))
         # The value exceeds a mailbox, but the short key still needs eviction.
         hit(target, bulk(b"after"))
@@ -157,9 +164,14 @@ with mapped() as (a, b):
         time.sleep(0.005)
         call((b"GET", b"counter"), bulk(b"3"))
         exchange(b, wire[-len(payload) - 2 :], ok)
-        hit(b"counter", None)
+        # TCP can coalesce the sends or the server may reassemble the frame.
+        # A direct response must contain the new bytes, never the old value.
+        req = frame(b"GET", b"counter")
+        n = lib.probe(req, len(req), out)
+        assert n == 0 or out.raw[:n] == bulk(payload)
+        exchange(b, req, bulk(payload))
         call((b"GET", b"counter"), bulk(payload))
-    print("standalone PING and GET retained, INCR, pipelined and split SET revoked")
+    print("standalone PING and GET retained, INCR, pipelined and split SET checked")
     with cf.ThreadPoolExecutor(3) as pool:
         req = frame(b"GET", b"race")
         hits = 0
@@ -177,7 +189,7 @@ with mapped() as (a, b):
                     hits += count
         print("8000 acknowledged updates, concurrent complete reads", hits)
         # Race direct readers with TCP changes. Check each acknowledged
-        # mutation before allowing the server to refill the affected line.
+        # mutation before performing an authoritative read of the affected line.
         hits = 0
         for r in range(8):
             with burst(a, 1, 64):
@@ -187,7 +199,7 @@ with mapped() as (a, b):
                 for i in range(128):
                     v = bytes([i]) * 32
                     exchange(b, frame(b"SET", b"race", v), ok)
-                    hit(b"race", None)
+                    hit(b"race", bulk(v))
                     hit(b"safe", bulk(b"keep"))
                     call((b"GET", b"race"), bulk(v))
                     hit(b"race", bulk(v))
