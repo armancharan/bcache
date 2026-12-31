@@ -266,6 +266,19 @@ priv fn store_text_at(mut s: Keyspace, row: u64, key: [u8], value: [u8], expiry:
         mark(mut s,key)
         i=insert(mut s.cache,key,value,expiry,first_use(s,now),TEXT)
     } else {
+        // An equal-length overwrite can keep the same allocation, tag and
+        // memory charge. Preserve the normal change and eviction signals.
+        if kind(s,i) == TEXT && expiry == 0 && date_of(s.cache,i) == 0
+            && s.cache.rows[i].len.to_u64() == key.len()+value.len()
+            && s.cache.rows[i].spot.room.to_u64() <= 2*(key.len()+value.len())+16 {
+            mark_at(mut s,i)
+            advance_table(mut s.cache)
+            let spot=s.cache.rows[i].spot
+            write_entry(mut s.cache.pages,spot,key.len(),value)
+            set_form(mut s.cache,i,form)
+            replaced_now(mut s,i,now)
+            return
+        }
         gone(mut s,i)
         refill(mut s.cache,i,value)
         date_row(mut s.cache,i,expiry)

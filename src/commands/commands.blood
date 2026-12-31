@@ -357,14 +357,18 @@ priv struct Spec {
 }
 // COMMANDS, read once at the start. A name's place comes from its length and four of its letters.
 // renamed: the names that `rename-command` gave, in small letters, and whose they are. touched: there was such a line.
-priv struct Commands { priv specs: std.Vec<Spec>, priv places: std.Vec<u16>, priv listed: u64, priv renamed: std.Vec<(std.Vec<u8>,u64)>, priv touched: bool }
+priv struct Commands { priv get_id: u64, priv set_id: u64, priv specs: std.Vec<Spec>, priv places: std.Vec<u16>, priv listed: u64, priv renamed: std.Vec<(std.Vec<u8>,u64)>, priv touched: bool }
 priv const COMMAND_PLACES: u64 = 1024
 priv fn new_commands() -> Commands {
     let specs=std.Vec.with_capacity<Spec>(COMMANDS.len)
     let places=std.Vec.with_capacity<u16>(COMMAND_PLACES)
     for _ in 0..COMMAND_PLACES { places.push(0) }
+    let get_id=NONE
+    let set_id=NONE
     for (name,min,max,step,flags,own) in COMMANDS {
         let id=specs.len()
+        if name == "get" { get_id=id }
+        if name == "set" { set_id=id }
         specs.push(Spec {
             id, min, max, keys: step != NO_KEYS, step: if step == NO_KEYS { 0 } else { step },
             writes: has_word(flags,"write") || has_word(own,"writes"), grows: has_word(flags,"denyoom"),
@@ -381,7 +385,7 @@ priv fn new_commands() -> Commands {
     }
     let listed=0u64
     for x in specs { if !x.hidden { listed += 1 } }
-    Commands { specs: move specs, places: move places, listed, renamed: std.Vec.new<(std.Vec<u8>,u64)>(), touched: false }
+    Commands { get_id, set_id, specs: move specs, places: move places, listed, renamed: std.Vec.new<(std.Vec<u8>,u64)>(), touched: false }
 }
 priv const BRIEF_WORDS: u64 = 64
 priv fn is_brief(name: str) -> bool {

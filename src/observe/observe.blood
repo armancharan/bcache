@@ -96,13 +96,24 @@ priv fn ran(x: Spec, name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, 
     if waits && s.b.parked != 0 && !s.b.again { s.b.waits[s.b.parked-1].spent=took; return }
     count_run(x,name,at,d,a,n,mut s,took,said)
 }
-// Counts a command that is over.
-priv fn count_run(x: Spec, name: str, at: u64, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, took: u64, said: u64) {
+@inline(always)
+priv fn record_time(mut s: State, at: u64, took: u64) {
     add_run(mut s,at,took)
     if s.o.timed {
         let i=at*EDGES+bucket(took)
         s.o.tally[i] += 1
     }
+}
+
+@inline
+priv fn needs_details(s: State, took: u64) -> bool {
+    s.o.hot.on || (s.o.slower >= 0 && took/1000 >= s.o.slower.to_u64() && s.o.most > 0)
+        || (s.o.least > 0 && took/1000000 >= s.o.least)
+}
+
+// Counts a command that is over.
+priv fn count_run(x: Spec, name: str, at: u64, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, took: u64, said: u64) {
+    record_time(mut s,at,took)
     let us=took/1000
     if s.o.slower >= 0 && us >= s.o.slower.to_u64() && s.o.most > 0 && name != "exec" { add_slow(mut s,at,us); keep_slow(name,d,a,n,mut s,us) }
     if s.o.least > 0 && us/1000 >= s.o.least { spike(mut s,if in_group(s,at,GROUP_FAST) { "fast-command" } else { "command" },us/1000) }
@@ -260,11 +271,7 @@ priv fn pinged(mut s: State) {
     let end=std.perf.now_ns()
     s.o.clock=end
     let took=if end > start { end-start } else { 0 }
-    let at=s.o.ping
-    add_run(mut s,at,took)
-    if !s.o.timed { return }
-    let i=at*EDGES+bucket(took)
-    s.o.tally[i] += 1
+    record_time(mut s,s.o.ping,took)
 }
 // Says at most once a second that the server ran out of processor time.
 priv fn tell_starved(mut s: State, what: str) needs { std.os.Libc } {

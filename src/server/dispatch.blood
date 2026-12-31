@@ -542,11 +542,159 @@ priv fn batch(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes
     } }
 }
 
+/// Ordinary client batches only. Leave routing, propagation, notifications and
+/// delayed replies to serve whenever any of those can be needed.
+priv fn plain_strings(s: State, now: u64) -> bool {
+    s.client.entered && s.client.free && s.client.quiet == 0 && s.client.subscribed == 0
+        && !s.commands.touched && s.client.db == s.k.db && !s.c.on && s.c.loads == 0
+        && !s.z.paused && !s.z.filling.on && !s.l.busy && !s.l.inside && !s.o.inside
+        && !s.tx.whole && s.tx.sessions.len() == 0 && !s.k.applying && !s.fx.replaying
+        && !s.fx.on && !s.save.on && s.save.error == 0 && !s.snap.failed
+        && !follows(s) && s.r.quorum == 0 && !s.r.strict && s.r.filled
+        && s.p.live == 0 && s.p.cuts.len() == 0 && s.p.held == 0 && s.p.own.len() == 0 && s.p.lines[PUB_MONITOR].len() == 0
+        && s.t.on.len() == 0 && s.t.own.bodies.len() == 0 && !s.k.traced
+        && !s.b.again && s.b.live == 0 && !s.b.ask.on && !must_pause(s)
+        && s.k.hears == 0 && s.k.dates.soonest > now && !by_change(s.k.policy)
+}
+
+/// The short decimal lengths are common. For longer ones use the same
+/// count reader as read_words. A miss leaves partial input and errors to it.
+@inline(always)
+priv fn string_bulk(d: [u8], pos: u64, limit: u64) -> (u64,u64) {
+    if pos+6 > d.len() || d[pos] != '$' { return (0,0) }
+    let c=d[pos+1]
+    if c < '0' || c > '9' { return (0,0) }
+    let size=(c-'0').to_u64()
+    let at=pos+2
+    if d[at] != '\r' {
+        if size == 0 || d[at] < '0' || d[at] > '9' { return (0,0) }
+        size=size*10+(d[at]-'0').to_u64()
+        at += 1
+        if d[at] != '\r' {
+            let (end,number)=frame_count(d,pos)
+            let .Some(n)=number else { return (0,0) }
+            if n < 0 { return (0,0) }
+            size=n.to_u64()
+            at=end
+        }
+    }
+    if size > limit { return (0,0) }
+    let end=at+2+size
+    if end+2 > d.len() || d[at] != '\r' || d[at+1] != '\n' || d[end] != '\r' || d[end+1] != '\n' { return (0,0) }
+    (at+2,end)
+}
+
+/// Record every command. Materialize boundaries only for consumers of the arguments.
+@inline(always)
+priv fn string_time(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, read: bool, id: u64,
+    mut a: Vec<u64>, mut s: State, took: u64, reply: u64, failed: bool) {
+    let at=s.who.places[id]
+    if !failed && !needs_details(s,took) { record_time(mut s,at,took); return }
+    a.clear()
+    a.push(pos+8); a.push(pos+11); a.push(k0); a.push(k1)
+    if !read { a.push(v0); a.push(v1) }
+    count_run(s.commands.specs[id],if read { "get" } else { "set" },at,d,a,a.len()/2,mut s,took,reply)
+}
+
+/// Handle a run of complete plain GET and SET frames. Recheck the memory
+/// budget after every operation. Any other command ends the run.
+priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 {
+    let pos=start
+    let last=NONE
+    let prev=0u64
+    let prev_end=0u64
+    let limit=longest(s.k)
+    if limit < 3 { return pos }
+    while pos+19 <= d.len() && out.len() < PAUSE && !full(s.k) {
+        let head=d[pos..pos+13]
+        let read=head == b"*2\r\n\x243\r\nGET\r\n" || head == b"*2\r\n\x243\r\nget\r\n"
+        if !read && head != b"*3\r\n\x243\r\nSET\r\n" && head != b"*3\r\n\x243\r\nset\r\n" { break }
+        let (k0,k1)=string_bulk(d,pos+13,limit)
+        if k1 == 0 { break }
+        let (v0,v1)=if read { (0u64,k1) } else { string_bulk(d,k1+2,limit) }
+        if v1 == 0 { break }
+        let id=if read { s.commands.get_id } else { s.commands.set_id }
+        let mark=out.len()
+        let ended=s.f.ended
+        s.client.last=id+1
+        s.f.piped += 1
+        s.k.old=false
+        let start_time=begins(s)
+        let k=d[k0..k1]
+        // No other command can move a row in this run. A hit stays live at
+        // the batch clock, and SET replaces it in place. Never cache misses.
+        let i=last
+        let again=last != NONE && d[prev..prev_end] == k
+        if again {
+            s.k.tallies.found += 1
+            if !s.k.still { used_now(mut s.k,i,now) }
+        } else { i=live(mut s.k,k,now) }
+        last=i
+        prev=k0
+        prev_end=k1
+        if read {
+            if i == NONE { s.f.misses += 1 } else { s.f.hits += 1 }
+            if !untext(s.k,i,mut out) { value(mut out,s,i) }
+        } else {
+            store_text_at(mut s.k,i,k,d[v0..v1],0,now,.Automatic)
+            out.push_str("+OK\r\n")
+        }
+        pass_on(mut s)
+        let end=std.perf.now_ns()
+        s.o.clock=end
+        let took=if end > start_time { end-start_time } else { 0 }
+        let failed=out.view_of()[mark] == 45
+        let reply=out.len()-mark
+        string_time(d,pos,k0,k1,v0,v1,read,id,mut a,mut s,took,reply,failed)
+        if failed { add_fault(mut s,out.view_range(mark,out.len()),d,a,2,ended) }
+        if s.k.used > s.f.peak { new_peak(mut s) }
+        let frame=pos
+        pos=v1+2
+        // At the same batch clock, the same live row has the same LRU tick.
+        // A repeat may change the value but must match the complete header,
+        // key, value length and delimiters. Never collapse LFU accesses.
+        if !again || failed || counts_uses(s.k.policy) || full(s.k) { continue }
+        let width=pos-frame
+        let prefix=if read { width } else { v0-frame }
+        // Keep a small reply off the output buffer as it may grow and move.
+        // Large reads use the regular value writer on the next iteration.
+        if reply > 128 || pos+width > d.len() { continue }
+        let saved=[0u8;128]
+        if read { let _ = std.slice.copy_bytes(mut saved[0..reply],out.view_range(mark,out.len())) }
+        while pos+width <= d.len() && out.len() < PAUSE && d[pos..pos+prefix] == d[frame..frame+prefix] {
+            if read {
+                out.push_bytes(saved[0..reply])
+                s.f.hits += 1
+            } else {
+                let to=pos+width-2
+                if d[to] != '\r' || d[to+1] != '\n' { break }
+                mark_at(mut s.k,i)
+                advance_table(mut s.k.cache)
+                let spot=s.k.cache.rows[i].spot
+                write_entry(mut s.k.cache.pages,spot,k.len(),d[pos+prefix..to])
+                out.push_str("+OK\r\n")
+            }
+            s.f.piped += 1
+            s.k.tallies.found += 1
+            let clock=std.perf.now_ns()
+            let ns=if clock > s.o.clock { clock-s.o.clock } else { 0 }
+            s.o.clock=clock
+            string_time(d,pos,pos+(k0-frame),pos+(k1-frame),pos+prefix,pos+width-2,read,id,mut a,mut s,ns,reply,false)
+            pos += width
+        }
+    }
+    pos
+}
+
 /// Consume complete commands until the client pauses or needs more input.
 priv fn run_all(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 needs { Lua, Outside } fails { Garbled } {
     let pos: u64 = 0
     let typed = std.bytes.Bytes.new() // the words of a line that somebody typed
     while pos < d.len() && out.len() < PAUSE {
+        if x.todo == 0 && pos+19 <= d.len() && d[pos] == '*' && ((d[pos+8] | 32) == 'g' || (d[pos+8] | 32) == 's') && plain_strings(s,now) {
+            pos=string_run(d,pos,mut x.args,mut s,mut out,now)
+            if pos == d.len() || out.len() >= PAUSE { break }
+        }
         let start = pos
         let framed = x.todo > 0 || d[start] == '*'
         let read = if framed { read_framed(d, start, mut x, s)? } else { read_typed(d, start, mut typed, mut x)? }
