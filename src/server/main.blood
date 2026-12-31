@@ -650,15 +650,26 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     // Retain the control frame while the owner is active. Normal event loop
     // turns service sockets and timers between short slices of shared work.
     // Partial commands, pipelines and any stateful mode still invalidate.
-    if local_result == -1 && Begin.local_visible() == 1 && !(parse.todo == 0
-        && s.client.db == 0 && s.k.cache.dated == 0 && s.k.limit == NONE
-        && plain_strings(s,now) && local_frame(bcache.net.input(net))) { Begin.local_revoke() }
+    let (write_from,write_to)=if local_result == -1 && Begin.local_visible() == 1 {
+        if parse.todo == 0 && s.client.db == 0 && s.k.cache.dated == 0
+            && s.k.limit == NONE && plain_strings(s,now) {
+            local_frame(bcache.net.input(net))
+        } else { Begin.local_revoke(); (0u64,0u64) }
+    } else { (0u64,0u64) }
     let used = if local_result == -2 {
         bcache.net.wait_local(mut net,Begin.local_pipe(),Begin.local_deadline())
         // Keep the complete control frame without scheduling an immediate retry.
         parse.need=bcache.net.input(net).len()+1
         0u64
     } else if local_result == 0 { parse.need=0; 0u64 } else { run_input(mut s, mut net, mut parse, mut out, now) }
+    // The server processes one request at a time. Leave the old image
+    // readable until commit, then replace it before the client can see OK.
+    if write_from != 0 {
+        let d=bcache.net.input(net)
+        if used == d.len() && out.view_of() == b"+OK\r\n" {
+            Begin.local_store(d[write_from..write_to],d[write_to+2..d.len()])
+        } else { Begin.local_revoke() }
+    }
     if pub_is_cut(s, s.client.id) {
         bcache.net.dismiss(mut net, s.b.place, s.client.id)
         pub_deliver(mut s, mut net, now)
@@ -1162,23 +1173,24 @@ priv fn look_soon(mut net: bcache.net.Net) {
 }
 
 // Keep unrelated local entries only for one complete, bounded command.
-// Invalidate before dispatch. Even a rejected write can only cause a miss.
+// Return a pending SET key range, or zeroes when no publication is due.
 // Extra bytes could start another write, so never accept just a prefix.
-priv fn local_frame(d: [u8]) -> bool needs { Begin } {
-    if d == b"*1\r\n\x244\r\nPING\r\n" { return true }
+priv fn local_frame(d: [u8]) -> (u64,u64) needs { Begin } {
+    if d == b"*1\r\n\x244\r\nPING\r\n" { return (0,0) }
     // Only the key needs to fit the mirror. Validate the value boundary
     // in place, without copying the payload into a queue slot.
     let limit=65536u64
-    if d.len() < 19 || d.len() > limit { return false }
+    if d.len() < 19 || d.len() > limit { Begin.local_revoke(); return (0,0) }
     let head=d[0..13]
     let read=head == b"*2\r\n\x243\r\nGET\r\n"
     let set=head == b"*3\r\n\x243\r\nSET\r\n"
     let incr=d[0..14] == b"*2\r\n\x244\r\nINCR\r\n"
-    if !read && !set && !incr && head != b"*2\r\n\x243\r\nDEL\r\n" { return false }
+    if !read && !set && !incr && head != b"*2\r\n\x243\r\nDEL\r\n" { Begin.local_revoke(); return (0,0) }
     let (k0,k1)=string_bulk(d,if incr { 14u64 } else { 13u64 },limit)
-    if k1 == 0 { return false }
+    if k1 == 0 { Begin.local_revoke(); return (0,0) }
     let (_,end)=if set { string_bulk(d,k1+2,limit) } else { (0u64,k1) }
-    if end+2 != d.len() { return false }
+    if end+2 != d.len() { Begin.local_revoke(); return (0,0) }
+    if set { return (k0,k1) }
     if !read { Begin.local_invalidate(d[k0..k1]) }
-    true
+    (0,0)
 }

@@ -173,7 +173,8 @@ int32_t bc_shm_take(unsigned char *dst,size_t space){
 }
 // Only the server searches for a write target. A socket invalidation must
 // never evict a different key, even when both ways of the set are occupied.
-static Line *locate(const unsigned char *key,unsigned k,uint64_t epoch,int insert){
+enum Admission { MATCH_ONLY, USE_VACANCY, ALLOW_REPLACEMENT };
+static Line *locate(const unsigned char *key,unsigned k,uint64_t epoch,enum Admission mode){
     // Two lines per set. Always replace an exact match before reusing
     // an empty slot, so an older copy cannot reappear after eviction.
     Line *first=&lines[bucket(key,k)&~1u], *line=first;
@@ -190,11 +191,13 @@ static Line *locate(const unsigned char *key,unsigned k,uint64_t epoch,int inser
         memcpy(&prior,old,sizeof prior);
         if(prior.key_len==k&&!memcmp(prior.data,key,k)){return candidate;}
     }
-    return insert ? line : NULL;
+    // TCP fills may use a vacant way but must preserve unrelated hits.
+    if(mode==ALLOW_REPLACEMENT || (mode==USE_VACANCY && atomic_load(&line->words[0])!=epoch))return line;
+    return NULL;
 }
 void bc_shm_invalidate(const unsigned char *key,size_t k){
     if(!lines || k>sizeof(((Image*)0)->data))return;
-    Line *line=locate(key,(unsigned)k,atomic_load(&q->epoch),0);
+    Line *line=locate(key,(unsigned)k,atomic_load(&q->epoch),MATCH_ONLY);
     if(!line)return;
     // Retire this image before running the write. Keep the sequence
     // monotonic across reuse so an overlapping reader detects replacement.
@@ -202,19 +205,8 @@ void bc_shm_invalidate(const unsigned char *key,size_t k){
     atomic_store(&line->words[0],0);
     atomic_fetch_add(&line->seq,1);
 }
-// Publish in command order before making the corresponding response visible.
-// SET without options returns exactly the bytes in its value argument on GET.
-static void publish(const unsigned char *p,unsigned width,const unsigned char *response,size_t n){
-    unsigned k,off=key_offset(p,&k);
-    if(k>46)return;
-    const unsigned char *key=p+off;
-    uint64_t epoch=atomic_load(&q->epoch);
-    Line *line=locate(key,k,epoch,1);
-    if(p[8]=='S'){
-        if(n!=5||memcmp(response,"+OK\r\n",5))return;
-        response=key+k+2;
-        n=width-(off+k+2);
-    }else if(!n||response[0]!='$'||response[1]=='-')return;
+static void write_image(Line *line,const unsigned char *key,unsigned k,
+                        const unsigned char *response,size_t n,uint64_t epoch){
     Image img={0};
     if(k+n<=sizeof img.data){
         img.epoch=epoch;
@@ -227,6 +219,28 @@ static void publish(const unsigned char *p,unsigned width,const unsigned char *r
     atomic_fetch_add(&line->seq,1);
     for(int i=0;i<7;i++)atomic_store(&line->words[i],words[i]);
     atomic_fetch_add(&line->seq,1);
+}
+// The last bulk argument of a plain SET already encodes its GET reply.
+void bc_shm_store(const unsigned char *key,size_t k,const unsigned char *bulk,size_t n){
+    if(!mirror || k>sizeof(((Image*)0)->data))return;
+    uint64_t epoch=atomic_load(&q->epoch);
+    Line *line=locate(key,(unsigned)k,epoch,USE_VACANCY);
+    if(line)write_image(line,key,(unsigned)k,bulk,n,epoch);
+}
+// Publish in command order before making the corresponding response visible.
+// SET without options returns exactly the bytes in its value argument on GET.
+static void publish(const unsigned char *p,unsigned width,const unsigned char *response,size_t n){
+    unsigned k,off=key_offset(p,&k);
+    if(k>46)return;
+    const unsigned char *key=p+off;
+    uint64_t epoch=atomic_load(&q->epoch);
+    Line *line=locate(key,k,epoch,ALLOW_REPLACEMENT);
+    if(p[8]=='S'){
+        if(n!=5||memcmp(response,"+OK\r\n",5))return;
+        response=key+k+2;
+        n=width-(off+k+2);
+    }else if(!n||response[0]!='$'||response[1]=='-')return;
+    write_image(line,key,k,response,n,epoch);
 }
 void bc_shm_reply(const unsigned char *p,size_t n,const unsigned char *input,size_t remaining){
     groups++;commands+=used;

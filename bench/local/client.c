@@ -239,3 +239,52 @@ int race(const unsigned char *p, int n, int iters) {
   }
   return hits;
 }
+
+// TCP acknowledgement is authoritative. A bounded nonblocking receive is
+// tested only while a command is in flight, never while the client is idle.
+int write_read(int fd, int n, const char *sets, int sw, const char *gets,
+               int gw, const char *expected, int ew, int gap, int wait_ns,
+               uint64_t *times) {
+  int hits = 0;
+  for (int i = 0; i < n; i++) {
+    if (gap > 0)
+      usleep(gap);
+    char ack[5], out[PAYLOAD];
+    uint64_t t = now();
+    if (send(fd, sets + i * sw, sw, 0) != sw)
+      return -1;
+    int got = 0;
+    if (wait_ns) {
+      uint64_t until = now() + wait_ns;
+      do {
+        int r = recv(fd, ack, 5, MSG_DONTWAIT);
+        if (r > 0) {
+          got = r;
+          break;
+        }
+        if (!r || (errno != EAGAIN && errno != EINTR))
+          return -2;
+      } while (now() < until);
+    }
+    if (got < 5 && recv(fd, ack + got, 5 - got, MSG_WAITALL) != 5 - got)
+      return -3;
+    if (memcmp(ack, "+OK\r\n", 5))
+      return -4;
+    uint64_t w = now();
+    if (gap < 0)
+      usleep(-gap);
+    uint64_t read_start = gap < 0 ? now() : w;
+    const char *req = gets + i * gw;
+    int k = probe((const unsigned char *)req, gw, out);
+    if (k)
+      hits++;
+    else
+      k = one(req, gw, out);
+    uint64_t end = now();
+    if (k != ew || memcmp(out, expected + i * ew, ew))
+      return -5;
+    times[2 * i] = w - t;
+    times[2 * i + 1] = end - read_start;
+  }
+  return hits;
+}
