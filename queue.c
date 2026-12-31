@@ -363,7 +363,17 @@ void bc_shm_flush(void){
     q->groups=groups;
 }
 static uint64_t parked_at;
+#ifdef __linux__
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+static uint64_t ticks(void){return monotonic_ns();}
+#else
+static uint64_t monotonic_ns(void){return clock_gettime_nsec_np(CLOCK_MONOTONIC);}
 static uint64_t ticks(void){return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);}
+#endif
 int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
     if (!q) {
         const char *v=getenv("BC_TRIAL_FD");
@@ -655,7 +665,7 @@ int32_t bc_shm_drain(unsigned char *dst,size_t space,uint64_t owner,uint64_t idl
         // Close before any unrelated event, queue command or session end.
         streaming=owner && owner==q->owner && atomic_load(&q->active)==2 &&
             !atomic_load(&q->slots[0].state) && t>head &&
-            clock_gettime_nsec_np(CLOCK_MONOTONIC)/1000000<deadline;
+            monotonic_ns()/1000000<deadline;
         if(!streaming)t=atomic_exchange(&journal->token,FROZEN);
         if(t-head>2*LOG_CAP)return -1;
         draining=t-head;
