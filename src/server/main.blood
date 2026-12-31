@@ -720,12 +720,13 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     }
     // Retain the control frame while the owner is active. Normal event loop
     // turns service sockets and timers between short slices of shared work.
-    // Partial commands, unsupported pipelines and stateful modes invalidate.
+    // A resumed frame still has its entire prefix in the input buffer.
+    // Unsupported pipelines and stateful modes invalidate.
     let visibility=if local_result == -1 { Begin.local_visible() } else { 0i32 }
     let (publish_from,publish_to)=if focused != 0 { (focused,end) } else if visibility != 0 {
-        if parse.todo == 0 && s.client.db == 0 && s.k.cache.dated == 0
+        if (parse.todo == 0 || visibility == 2) && s.client.db == 0 && s.k.cache.dated == 0
             && s.k.limit == NONE && plain_strings(s,now) {
-            local_frame(bcache.net.input(net),visibility == 2)
+            local_frame(bcache.net.input(net),visibility == 2,s)
         } else { Begin.local_revoke(); (0u64,0u64) }
     } else { (0u64,0u64) }
     let used = if local_result == -2 {
@@ -1251,7 +1252,7 @@ priv fn look_soon(mut net: bcache.net.Net) {
 }
 
 priv fn string_prefix(d: [u8], limit: u64) -> (u64,u64,u64) {
-    if d.len() < 19 || d.len() > 65536 { return (0,0,0) }
+    if d.len() < 19 { return (0,0,0) }
     let set=d[0..13] == b"*3\r\n\x243\r\nSET\r\n"
     if !set && d[0..13] != b"*2\r\n\x243\r\nGET\r\n" { return (0,0,0) }
     let (k0,k1)=string_bulk(d,13,limit)
@@ -1262,6 +1263,7 @@ priv fn string_prefix(d: [u8], limit: u64) -> (u64,u64,u64) {
 }
 
 priv fn single_string(d: [u8], limit: u64) -> (u64,u64) {
+    if d.len() > 65536 { return (0,0) }
     let (from,to,end)=string_prefix(d,limit)
     if end == d.len() { return (from,to) }
     (0,0)
@@ -1271,13 +1273,30 @@ priv fn single_string(d: [u8], limit: u64) -> (u64,u64) {
 // only retires SET targets. Any unclassified suffix revokes the mirror.
 // Return a pending GET or SET key range, or zeroes when no publication is due.
 // Extra bytes could start another write, so never accept just a prefix.
-priv fn local_frame(d: [u8],fill: bool) -> (u64,u64) needs { Begin } {
+priv fn local_frame(d: [u8],fill: bool,s: State) -> (u64,u64) needs { Begin } {
     if d == b"*1\r\n\x244\r\nPING\r\n" { return (0,0) }
     // Only the key needs to fit the mirror. Validate the value boundary
     // in place, without copying the payload into a queue slot.
     let limit=65536u64
-    if d.len() < 19 || d.len() > limit { Begin.local_revoke(); return (0,0) }
-    let (from,to,end)=string_prefix(d,limit)
+    // Keep pipeline classification bounded. A single large SET needs
+    // only two bulk headers and their terminators, independent of size.
+    let large=d.len() > limit
+    if large && (!fill || d[8] != 'S') { Begin.local_revoke(); return (0,0) }
+    let (from,to,end)=string_prefix(d,if large { longest(s.k) } else { limit })
+    if large && end != 0 && end != d.len() { Begin.local_revoke(); return (0,0) }
+    // TCP may split a standalone write anywhere. Until the normal parser
+    // can execute it, the old committed image is still correct. Probe only
+    // unclassified prefixes, never a suffix after a complete command.
+    if fill && end == 0 && d.len() > 0 {
+        let n=std.num.min(d.len(),13u64)
+        let set=b"*3\r\n\x243\r\nSET\r\n"
+        if d[0..n] == set[0..n] {
+            let probe=bcache.net.parse()
+            let partial=try { read_framed(d,0,mut probe,s)? is .None } catch { _ => false }
+            if partial { return (0,0) }
+        }
+    }
+    if d.len() < 19 { Begin.local_revoke(); return (0,0) }
     if fill && end != 0 && end < d.len() {
         // The full drain preceded dispatch. Retire before running the
         // batch so even repeated writes cannot expose an older image.
