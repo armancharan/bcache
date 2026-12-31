@@ -20,6 +20,7 @@ static int mirror;
 // byte strings. Handles never contain a keyspace row or an arena address.
 static Registry *registry;
 static BytePool *pool;
+static WritePool *writer;
 static unsigned count;
 static unsigned short directory[2*KEYS];
 static int opened;
@@ -201,44 +202,83 @@ static void open_cells(void){
     opened=1;
 }
 
-// Revoke each key before inspecting the final value. A racing producer
-// either wins before exchange, or fails without changing any shared byte.
-// No command is dispatched until every changed key has been folded.
+// A revoked cell holds the last committed image. No producer can reuse
+// its staging bytes until the server grants ownership again. Serialize in
+// registration order, in whole frames that fit the existing drain buffer.
+static uint16_t changed[KEYS];
+static unsigned fold,dirty;
+
+static unsigned char *decimal(unsigned char *p,unsigned n){
+    if(n>=1000)*p++='0'+n/1000;
+    if(n>=100)*p++='0'+n/100%10;
+    if(n>=10)*p++='0'+n/10%10;
+    *p++='0'+n%10;
+    return p;
+}
+
+static int drain_cells(unsigned char *dst,size_t space){
+    unsigned used=0;
+    while(fold<dirty){
+        unsigned id=changed[fold];
+        Cell cell=atomic_load(&registry->cells[id]);
+        uint64_t ref=cell>>64;
+        unsigned len=(cell&EXTERNAL)?ref&FIELD_MASK:8;
+        Name *name=&registry->names[id];
+        unsigned k=name->len;
+        if(k>KEY_BYTES || len>MAX_BYTES)return -1;
+        if(space-used<32+k+len)return used?(int)used:-1;
+        unsigned char *p=dst+used;
+        memcpy(p,"*3\r\n$3\r\nSET\r\n$",14);
+        p=decimal(p+14,k);
+        memcpy(p,"\r\n",2);p+=2;
+        memcpy(p,name->bytes,k);p+=k;
+        memcpy(p,"\r\n$",3);p+=3;
+        unsigned char *bulk=p-1;
+        p=decimal(p,len);
+        memcpy(p,"\r\n",2);p+=2;
+        if(cell&EXTERNAL){
+            unsigned block=(ref>>FIELD_BITS)&FIELD_MASK;
+            if(!writer || block>=STAGE_BLOCKS || block*64+len>sizeof writer->stage)return -1;
+            const _Atomic Cell *src=writer->stage+block*4;
+            for(unsigned j=0;j<len/16;j++){
+                Cell word=atomic_load_explicit(src+j,memory_order_relaxed);
+                memcpy(p+j*16,&word,16);
+            }
+            if(len%16){
+                Cell word=atomic_load_explicit(src+len/16,memory_order_relaxed);
+                memcpy(p+(len&~15u),&word,len%16);
+            }
+        }else memcpy(p,&ref,8);
+        p+=len;
+        memcpy(p,"\r\n",2);p+=2;
+        if(cell&EXTERNAL)atomic_store(&registry->cells[id],pack_bulk(id,bulk,p-bulk));
+        used=p-dst;
+        fold++;
+    }
+    return used;
+}
+
+// Revoke every grant before moving any records. Only a completed CAS
+// can make a producer's bytes visible to the server.
 static int close_cells(unsigned char *dst,size_t space){
+    if(fold<dirty)return drain_cells(dst,space);
     if(!opened)return 0;
     opened=0;
-    unsigned used=0,first=total;
+    dirty=fold=0;
+    unsigned first=total;
     for(unsigned i=0;i<count;i++){
         Cell prior=atomic_exchange(&registry->cells[i],0);
-        if(prior&EXTERNAL){
-            atomic_store(&registry->cells[i],((prior>>64)<<64)|EXTERNAL);
-            continue;
-        }
-        if(!(prior&PRESENT))continue;
-        uint64_t value=prior>>64;
-        atomic_store(&registry->cells[i],((Cell)value<<64)|PRESENT);
+        if(!(prior&(PRESENT|EXTERNAL)))continue;
+        Cell flags=(prior&EXTERNAL)?(prior&(EXTERNAL|CHANGED)):PRESENT;
+        atomic_store(&registry->cells[i],((prior>>64)<<64)|flags);
         if(!(prior&CHANGED))continue;
-        // A direct eight-byte write can replace a pooled value.
+        changed[dirty++]=i;
         if(pool && at[i]){
             unsigned index=at[i]-1;
             if(index<first)first=index;
             used_words-=spans[index].end-spans[index].start;
             at[i]=0;
         }
-        Name *name=&registry->names[i];
-        unsigned k=name->len;
-        if(k>KEY_BYTES || space-used<PAYLOAD)return -1;
-        unsigned char *p=dst+used;
-        memcpy(p,"*3\r\n$3\r\nSET\r\n$",14);
-        p+=14;
-        if(k>=10)*p++='0'+k/10;
-        *p++='0'+k%10;
-        memcpy(p,"\r\n",2);p+=2;
-        memcpy(p,name->bytes,k);p+=k;
-        memcpy(p,"\r\n$8\r\n",6);p+=6;
-        memcpy(p,&value,8);p+=8;
-        memcpy(p,"\r\n",2);p+=2;
-        used=p-dst;
     }
     // Compact the private index once even if every key was overwritten.
     unsigned keep=first;
@@ -248,7 +288,7 @@ static int close_cells(unsigned char *dst,size_t space){
         at[spans[i].id]=++keep;
     }
     total=keep;
-    return used;
+    return drain_cells(dst,space);
 }
 #endif
 // A new session starts a new epoch. No socket reclassification is
@@ -290,7 +330,7 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
         if (fd<3 || fstat(fd,&st) || !S_ISREG(st.st_mode) ||
             st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared)&&st.st_size!=sizeof(Writable)&&st.st_size!=sizeof(DoubleLog)
 #ifdef HAS_CELLS
-            &&st.st_size!=sizeof(Registry)&&st.st_size!=sizeof(BytePool)
+            &&st.st_size!=sizeof(Registry)&&st.st_size!=sizeof(BytePool)&&st.st_size!=sizeof(WritePool)
 #endif
             )) return 0;
         void *mem=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
@@ -299,23 +339,24 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
         q=mem;
 #ifdef HAS_CELLS
         if(st.st_size==sizeof(Registry))registry=mem;
-        if(st.st_size==sizeof(BytePool)){pool=mem;registry=&pool->base;}
+        if(st.st_size==sizeof(WritePool))writer=mem;
+        if(st.st_size==sizeof(BytePool)||writer){pool=mem;registry=&pool->base;}
 #endif
         if(st.st_size==sizeof(DoubleLog))banks=mem;
-        if(st.st_size>=sizeof(Writable))journal=mem;
-        if(st.st_size>=sizeof(Shared))lines=((Shared*)mem)->lines;
+        if(st.st_size==sizeof(Writable)||banks)journal=mem;
+        if(st.st_size==sizeof(Shared)||journal)lines=((Shared*)mem)->lines;
     }
     unsigned status=atomic_load_explicit(&q->active,memory_order_acquire);
     if(!status || q->owner!=id)return 0;
     mirror=lines && eligible && q->direct;
-    grant=journal && mirror && eligible==2 && q->direct==2 && q->clients==1 && q->wake_version==NOTIFY_VERSION;
+    grant=journal && mirror && eligible>=2 && q->direct==2 && q->clients==1 && q->wake_version==NOTIFY_VERSION;
 #ifdef HAS_CELLS
     if(registry){
         if(status==1){
             if(!index_names()){count=0;return 0;}
             reset_cells();
         }
-        mirror=eligible==2 && q->direct==3 && q->clients==1 && q->wake_version==NOTIFY_VERSION;
+        mirror=eligible>=(writer?3:2) && q->direct==3 && q->clients==1 && q->wake_version==NOTIFY_VERSION;
         if(!mirror)reset_cells();
         grant=mirror;
     }
@@ -594,7 +635,7 @@ int32_t bc_shm_drain(unsigned char *dst,size_t space,uint64_t owner){
 }
 int32_t bc_shm_applied(const unsigned char *data,size_t n){
 #ifdef HAS_CELLS
-    if(registry)return 0;
+    if(registry)return fold<dirty?3:0;
 #endif
     for(unsigned i=0;i<draining;i++){
         if(lengths[i]>n)abort();

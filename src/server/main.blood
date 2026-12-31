@@ -444,7 +444,9 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
                 if s.k.db != 0 || string_run(frames,0,mut parse.args,mut s,mut out,now) != frames.len() { fail Stop.Broken }
                 resume=Begin.local_applied(frames)
                 out.clear()
-                if resume != 1 || std.perf.now_ns() >= until { break }
+                // A closed registered grant may span multiple buffers.
+                // Finish its bounded snapshot before dispatching this event.
+                if resume != 3 && (resume != 1 || std.perf.now_ns() >= until) { break }
                 n=Begin.local_drain(mut pending,owner)
                 if n < 0 { fail Stop.Broken }
                 if n == 0 { resume=0; break }
@@ -675,7 +677,10 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     if parse.todo == 0 && bcache.net.input(net) == b"PING\r\n" && s.client.proto == 2
         && s.client.db == 0 && s.client.user == DEFAULT_USER && ajar(s.who)
         && plain_strings(s,now) && Begin.local_start(s.client.id,now,if s.k.cache.dated == 0 && s.k.limit == NONE {
-            if s.snap.times.len() == 0 && longest(s.k) >= 120 && !replicating(s) { 2u64 } else { 1u64 }
+            // A direct grant must not accept a value the normal SET path rejects.
+            if s.snap.times.len() == 0 && longest(s.k) >= 120 && !replicating(s) {
+                if longest(s.k) >= 4096 { 3u64 } else { 2u64 }
+            } else { 1u64 }
         } else { 0u64 }) == 1 {
         local_result=local_burst(mut s,mut parse.args,mut out)
         // Publish counts once per slice, off the mailbox polling path.
