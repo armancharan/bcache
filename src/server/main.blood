@@ -649,8 +649,10 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     }
     // Retain the control frame while the owner is active. Normal event loop
     // turns service sockets and timers between short slices of shared work.
-    // Revoke before any ordinary command can mutate data or access policy.
-    if local_result == -1 { Begin.local_revoke() }
+    // Partial commands, pipelines and any stateful mode still invalidate.
+    if local_result == -1 && !(parse.todo == 0 && local_read_only(bcache.net.input(net))
+        && s.client.db == 0 && s.k.cache.dated == 0 && s.k.limit == NONE
+        && plain_strings(s,now)) { Begin.local_revoke() }
     let used = if local_result == -2 {
         bcache.net.wait_local(mut net,Begin.local_pipe(),Begin.local_deadline())
         // Keep the complete control frame without scheduling an immediate retry.
@@ -1157,4 +1159,13 @@ priv fn start_clock(mut k: Keyspace) -> u64 needs { bcache.net.Mac } {
 priv fn look_soon(mut net: bcache.net.Net) {
     bcache.net.rounds(mut net, true)
     bcache.net.alarm(mut net, 1)
+}
+
+// Permit only one complete, bounded RESP command. An extra byte might
+// start a write, so a matching prefix alone is never sufficient.
+priv fn local_read_only(d: [u8]) -> bool {
+    if d == b"*1\r\n\x244\r\nPING\r\n" { return true }
+    if d.len() < 19 || d.len() > 120 || d[0..13] != b"*2\r\n\x243\r\nGET\r\n" { return false }
+    let (_,end)=string_bulk(d,13,120)
+    end != 0 && end+2 == d.len()
 }

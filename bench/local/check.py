@@ -101,8 +101,29 @@ with mapped() as (a, b):
         call((b"GET", b"counter"), bulk(b"2"))
         hit(b"counter", bulk(b"2"))
         assert b("PING") == b"+PONG"
+        hit(b"counter", bulk(b"2"))
+        assert b("GET counter") == b"2"
+        hit(b"counter", bulk(b"2"))
+        # A read-only prefix cannot mask a write in the same read.
+        exchange(
+            b,
+            frame(b"GET", b"counter") + frame(b"SET", b"counter", b"3"),
+            bulk(b"2") + ok,
+        )
         hit(b"counter", None)
-    print("TCP INCR and unrelated PING both revoke")
+        call((b"GET", b"counter"), bulk(b"3"))
+        hit(b"counter", bulk(b"3"))
+        # The final bulk argument is itself a complete GET frame.
+        # A resumed SET must invalidate even when that payload looks safe.
+        payload = frame(b"GET", b"counter")
+        wire = frame(b"SET", b"counter", payload)
+        b.socket.sendall(wire[: -len(payload) - 2])
+        time.sleep(0.005)
+        call((b"GET", b"counter"), bulk(b"3"))
+        exchange(b, wire[-len(payload) - 2 :], ok)
+        hit(b"counter", None)
+        call((b"GET", b"counter"), bulk(payload))
+    print("standalone PING and GET retained, INCR, pipelined and split SET revoked")
     with cf.ThreadPoolExecutor(3) as pool:
         req = frame(b"GET", b"race")
         hits = 0

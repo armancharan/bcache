@@ -19,7 +19,7 @@ On an M2 Pro with one outstanding request and a million resident keys, replacing
 
 ## Optional direct reads
 
-The launcher in this revision allocates an extra 256 KiB for 2,048 pairs of 64-byte entries. The server is the sole writer. A short GET hit or plain SET publishes a key and its full bulk reply before acknowledging the caller. A large replacement clears the entry. Clients check the full key, copy atomic words between matching even sequence numbers and check the epoch and session deadline. The server revokes all entries before ordinary socket commands, including unrelated reads. The old mapping still works without this feature.
+The launcher in this revision allocates an extra 256 KiB for 2,048 pairs of 64-byte entries. The server is the sole writer. A short GET hit or plain SET publishes a key and its full bulk reply before acknowledging the caller. A large replacement clears the entry. Clients check the full key, copy atomic words between matching even sequence numbers and check the epoch and session deadline. The server revokes all entries before ordinary socket commands except an exact, standalone RESP PING or small GET in the eligible mode. Pipelines and partial frames revoke conservatively. The old mapping still works without this feature.
 
 The key and encoded reply must fit in 46 bytes together. The server disables publication for a database with expiring keys or a configured memory limit. Misses, collisions and ambiguous snapshots fall back to the queue. Hits skip server counters and access-time updates. Use only with a live, trusted, single server. The launcher must discard the mapping on exit. This experiment has no immediate crash detection or automatic reconnect.
 
@@ -27,6 +27,7 @@ Run the checks above and then
 
 ```sh
 python3 bench/local/check.py
+python3 bench/local/traffic.py
 python3 bench/local/trial.py > /tmp/bcache-local.jsonl
 python3 bench/local/report.py /tmp/bcache-local.jsonl
 ```
@@ -39,6 +40,20 @@ Six shuffled pairs on an M2 Pro used 1,048,576 resident keys, 12-byte keys, 8-by
 | 10 ms gaps | 40.875 µs | 1.083 µs | 0 of 96 |
 
 Neither mode consumed measurable median server CPU during six idle 200 ms intervals. Continuous reads from the warm set rose from 4.52 to 23.45 million/s. Uniform reads without replacement fell from 2.13 to 1.37 million/s. This experiment is useful only when keys recur within a session. Real workloads with other connections can lose the entire table frequently.
+
+## Other connections
+
+The traffic test starts each session cold and issues one unrelated command per 64 local reads. Each row uses 4,096 local GETs across 256 keys. These percentages measure local hits, independent of CPU scheduling.
+
+| Interleaved command | Revoke on every socket command | Preserve standalone reads |
+|---|---:|---:|
+| None | 75.46% | 75.46% |
+| TCP PING | 11.47% | 75.54% |
+| TCP GET | 11.30% | 75.54% |
+| TCP SET | 11.23% | 11.23% |
+| Queued SET | 75.42% | 75.42% |
+
+The lookup still compares the full key. A read prefix followed by a write must invalidate before acknowledging that write. The tests include a pipelined SET and a split SET with a RESP frame for its value.
 
 ## Choosing a mode
 
