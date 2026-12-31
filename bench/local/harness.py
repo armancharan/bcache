@@ -151,7 +151,9 @@ def choose(wr, name):
 @contextlib.contextmanager
 def start_with_pipe(rd, wr, writable=False):
     with tempfile.TemporaryFile() as f, tempfile.TemporaryDirectory() as td:
-        if writable == "cells":
+        if writable == "pool":
+            assert lib.attach_pool(f.fileno()) == 209312
+        elif writable == "cells":
             assert lib.attach_cells(f.fileno()) == 78224
         elif writable and os.getenv("BANK_MARK"):
             assert (
