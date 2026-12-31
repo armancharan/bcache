@@ -1,0 +1,118 @@
+--- a/src/network/net.blood
++++ b/src/network/net.blood
+@@ -840,4 +840,5 @@
+ // Watch masks are authoritative even if epoll cannot allocate a watch.
+ priv fn use_poll(mut t: Net) needs { Mac } { close(t.queue); t.queue= -1 }
++priv const LOCAL_PIPE: u64 = 4294967294
+ priv const TLS_DOOR: u64 = 4294967295 // outside the slot range
+ priv fn want(mut t: Net, i: u64, events: i16) needs { Mac } {
+@@ -888,5 +889,5 @@
+                     let v=t.linux_events[k]
+                     let i=v>>16
+-                    if i == TLS_DOOR { t.knock=true } else { report(mut t,i,(v&65535).to_i16()) }
++                    if i == LOCAL_PIPE { t.notified=true } else if i == TLS_DOOR { t.knock=true } else { report(mut t,i,(v&65535).to_i16()) }
+                 }
+                 return
+@@ -899,4 +900,5 @@
+             for d in t.buses { t.polls.push(std.os.PollFd { fd: d, events: std.os.POLLIN, revents: 0 }) }
+             for f in t.feeds { t.polls.push(std.os.PollFd { fd: if t.slots[f.place].owed > 0 { -1 } else { f.end }, events: std.os.POLLIN, revents: 0 }) }
++            if t.notify_fd >= 0 { t.polls.push(std.os.PollFd { fd: t.notify_fd, events: std.os.POLLIN, revents: 0 }) }
+             let n = try { Mac.poll(mut t.polls,wait.to_i32())? } catch { std.os.Errno { code: _ } => 0 }
+             if n <= 0 { return }
+@@ -904,4 +906,5 @@
+                 let bits = t.polls[i].revents
+                 if bits == 0 { continue }
++                if t.notify_fd >= 0 && i+1 == t.polls.len() { t.notified=true; continue }
+                 let k = if i < t.slots.len() { 0 } else { i-t.slots.len() }
+                 if i < t.slots.len() { report(mut t,i,bits) } else if k < t.doors.len() { if t.doors[k].sealed { t.knock=true } else { report(mut t,0,bits) } } else if k < t.doors.len()+t.buses.len() { t.rung=true }
+@@ -931,8 +934,10 @@
+ // EV_ADD | EV_CLEAR. A byte arriving before registration remains readable.
+ // Bind the wake to both the slot and its connection ID to handle reuse.
+-pub fn wait_local(mut t: Net, fd: i32, deadline: u64) {
+-    if t.notify_fd != fd {
++pub fn wait_local(mut t: Net, fd: i32, deadline: u64) needs { Mac } {
++    if t.notify_fd == -1 {
+         t.notify_fd=fd
+-        t.changes.push(std.os.Kevent64 { ident: fd.to_u64(), filter: -1, flags: 33, udata: NOTIFY })
++        if LINUX {
++            if t.queue >= 0 && Mac.ready_watch(t.queue,fd,LOCAL_PIPE.to_u32(),std.os.POLLIN.to_i32(),0) < 0 { use_poll(mut t) }
++        } else { t.changes.push(std.os.Kevent64 { ident: fd.to_u64(), filter: -1, flags: 33, udata: NOTIFY }) }
+     }
+     t.notify_slot=t.cur
+@@ -962,5 +967,11 @@
+         let buf=[0u8;128]
+         // Retry a transient read interruption without losing the edge.
+-        if take(t.notify_fd,mut buf) is Io.Later { t.changes.push(std.os.Kevent64 { ident: t.notify_fd.to_u64(), filter: -1, flags: 33, udata: NOTIFY }) }
++        let got=take(t.notify_fd,mut buf)
++        if LINUX {
++            if match got { Io.Moved { n } => n == 0, Io.Later => false, Io.Failed => true } {
++                if t.queue >= 0 && Mac.ready_watch(t.queue,t.notify_fd,0,-1,0) < 0 { use_poll(mut t) }
++                t.notify_fd= -2
++            }
++        } else if got is Io.Later { t.changes.push(std.os.Kevent64 { ident: t.notify_fd.to_u64(), filter: -1, flags: 33, udata: NOTIFY }) }
+     }
+     if t.notify_deadline != 0 && (notified || ms() >= t.notify_deadline) {
+--- a/queue.h
++++ b/queue.h
+@@ -97,5 +97,5 @@
+ // Independent layout for a fixed set of names. Each cell is one atomic
+ // snapshot: low word = grant generation and flags, high word = eight bytes.
+-#if defined(__aarch64__) && defined(__APPLE__)
++#if defined(__aarch64__) && defined(__linux__)
+ #define HAS_CELLS 1
+ typedef unsigned __int128 Cell;
+--- a/bench/local/client.c
++++ b/bench/local/client.c
+@@ -1,4 +1,2 @@
+-#include <libproc.h>
+-#include <mach/mach_time.h>
+ #include <poll.h>
+ #include <stddef.h>
+@@ -7,20 +5,28 @@
+ #include <stdlib.h>
+ #include <string.h>
+-#include <sys/event.h>
++
+ #include <sys/resource.h>
+ #include <sys/socket.h>
+ #include <sys/uio.h>
+ #include <time.h>
+-static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++#include <inttypes.h>
++
++static uint64_t clock_gettime_nsec_np(clockid_t c) {
++  struct timespec ts;
++  if (clock_gettime(c, &ts)) abort();
++  return ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
++
++// Only the main thread CPU field is used by handles.py.
+ int usage(int pid, uint64_t *out) {
+-  struct rusage_info_v2 r;
+-  if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r))
+-    return -1;
+-  mach_timebase_info_data_t tb;
+-  mach_timebase_info(&tb);
+-  out[0] = (r.ri_user_time + r.ri_system_time) * tb.numer / tb.denom;
+-  out[1] = r.ri_phys_footprint;
+-  out[2] = r.ri_resident_size;
+-  return 0;
++  char path[80];
++  snprintf(path, sizeof path, "/proc/%d/schedstat", pid);
++  FILE *f = fopen(path, "r");
++  if (!f) return -1;
++  int n = fscanf(f, "%" SCNu64, out);
++  fclose(f);
++  return n - 1;
+ }
+ #include "queue.h"
+@@ -1122,2 +1128,3 @@
++#ifdef __APPLE__
+ // Snapshot the server from the driver, outside the request loop.
+ int server_activity(int pid, uint32_t *out) {
+@@ -1187,2 +1194,3 @@
+ }
+ #endif
++#endif

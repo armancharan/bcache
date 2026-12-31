@@ -105,3 +105,51 @@ python3 bench/linux/run.py --summary < mixed.jsonl
 Throughput was flat under saturation. An earlier nine-block epoll-only
 trial also showed a higher pooled p99.9 than poll (3,204 vs 3,008 µs).
 These VM results leave physical Linux hosts and real NICs unqualified.
+
+## Separate ARM64 shared-memory trial
+
+Use a disposable ARM64 Linux checkout and a trusted launcher. The patch
+targets Linux only. It enables the 16-byte lock-free cell ABI, registers the
+inherited wake pipe with epoll or poll and adapts the macOS benchmark client.
+It uses the existing library filename for the Linux ELF build. Only the
+main thread CPU field of usage() is populated. Use the existing restrictions
+in [the local experiment](../local/README.md). Never share these descriptors
+with an untrusted client. Direct reads bypass normal server read accounting.
+
+```sh
+git apply bench/linux/local-arm64.patch
+blood --frozen build --release bcache.main -o cells
+clang-19 -O3 -Wall -shared -fPIC -I. bench/local/client.c -o bench/local/client.dylib
+export BIN=./cells
+python3 bench/local/check_handles.py
+python3 bench/local/check_values.py
+python3 bench/local/check_binary.py
+BLOCKS=6 COUNT=65536 python3 bench/local/handles.py > handles.jsonl
+python3 bench/local/handles.py report < handles.jsonl
+BLOCKS=4 SIZES="64 256 512 1024 4096" python3 bench/local/values.py > values.jsonl
+python3 bench/local/values.py report < values.jsonl
+```
+
+Same VM, 256 random pre-registered keys, eight-byte values, 16,384 resident
+keys. Median block means in ns per iteration with prebuilt inputs, one
+producer and TCP verification after each block. Inclusive adds registration
+and session setup through final drain. These are amortized costs. They do
+not establish individual request percentiles or a speedup over Redis TCP.
+
+| Operation | Double log loop | Registered loop | Registered inclusive |
+| --- | ---: | ---: | ---: |
+| Warm GET | 52.69 | 20.44 | 31.28 |
+| Cold start GET | 55.32 | 22.15 | 25.73 |
+| SET | 120.46 | 25.39 | 29.41 |
+| SET then verified GET | 151.89 | 45.53 | 49.73 |
+
+Separate verified read loops averaged 34.72 ns at 64 bytes, 73.28 at 256,
+116.89 at 512, 202.95 at 1,024 and 763.95 at 4,096 (median of four
+blocks). The last two sizes used 128 and 32 keys respectively.
+
+Known issue in check_values.py near the end of the first length sweep.
+After a 65,000-byte value and GET, replacing with eight bytes sometimes
+leaves the direct lookup unavailable. In 50 isolated sweeps with complete
+TCP reads, two direct misses returned the correct bytes over TCP. Three
+later full runs passed. Investigate publication after oversized values
+before enabling by default. The unmodified Linux build excludes these cells.
