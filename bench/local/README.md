@@ -1120,3 +1120,72 @@ queues delivered 159 kops/s and 2095 µs pooled p99 at 7.91 µs server
 CPU/op over ten back-to-back blocks. The extra reader complicates
 ownership of partial input and disconnected sockets. Only the smaller
 write experiment is retained here.
+
+### Removing the end-of-round write barrier
+
+The macOS loopback experiment below is an alternative to parallel.patch.
+Start with the same release server, client library and bcache-writer
+binary as above, with parallel.patch reversed. Keep this binary isolated
+from real clients and persistence.
+
+```sh
+git apply --check bench/local/barrier.patch
+git apply bench/local/barrier.patch
+blood --frozen build --release bcache.main -o bcache-barrier
+git apply -R bench/local/barrier.patch
+clang -O2 -Wall -Werror bench/local/check_barrier.c -o /tmp/bcache-check-barrier
+/tmp/bcache-check-barrier
+python3 bench/local/check_reuse.py
+BLOCKS=12 PAUSE=0 python3 bench/local/parallel.py --barrier > active.jsonl
+BLOCKS=4 python3 bench/local/parallel.py --barrier > paused.jsonl
+BLOCKS=12 PAUSE=0 python3 bench/local/parallel.py --repeat > repeat.jsonl
+python3 bench/local/parallel.py --summary < repeat.jsonl
+cat active.jsonl paused.jsonl | python3 bench/local/parallel.py --summary
+```
+
+Each connection slot owns one copied short reply. The executor submits
+a group without waiting for the entire group to finish. It takes back
+an individual slot before processing another request on it, sending
+other output, or closing the descriptor. A worker copies its next link
+before publishing completion, allowing immediate reuse of that record.
+Only a worker that sees a waiting executor signals the semaphore.
+Short writes post a one-shot kqueue event tagged with the connection
+ID. The executor returns just the remaining suffix to ordinary output
+handling. Successful writes need no completion wake-up.
+
+The normal release is base. Async is the previous round barrier.
+Slot16 and slot32 use one writer queue with groups of 16 or 32 distinct
+connections. Assist32 delegates at most one full group at a time and
+writes other groups inline. Each connection has at most one outstanding
+command. All cases validate replies and read back the final values.
+
+M2 Pro loopback, 256 clients, one outstanding request each. The active
+sweep used 12 randomized blocks per mode (786,432 operations each).
+Medians for throughput and CPU, pooled percentiles for latency.
+
+| Mode | kops/s | Server µs/op | p99 µs | p99.9 µs |
+| --- | ---: | ---: | ---: | ---: |
+| Base | 155.0 | 6.17 | 2609 | 4017 |
+| Async | 159.9 | 7.47 | 1976 | 4626 |
+| Slot16 | 156.2 | 7.40 | 1999 | 5616 |
+| Slot32 | 155.0 | 7.45 | 1996 | 4370 |
+| Assist32 | 155.5 | 7.62 | 1980 | 3645 |
+
+During four paused blocks per mode all 20 one-second idle samples
+recorded zero additional server CPU time at measurement resolution.
+Pooled p99.9 was 6726 µs for base, 7074 for async and 7223 for assist32.
+
+A second active sweep used fresh traces and a new order for the three
+finalists. Assist32 reached 155.8 kops/s against 159.7 for async and
+156.6 for base. Pooled p99.9 was 3845, 4001 and 3332 µs respectively.
+Assist32 beat async on block p99.9 in just 13 of 24 paired blocks across
+both sweeps. The global wait was removable, but removing it did not
+reliably improve the throughput and tail together.
+
+The prototype reserves 160 KiB for 1024 reply records on arm64, plus
+dispatch resources. Larger slot indices and replies over 128 bytes
+use ordinary output. Successful write accounting can lag until the next
+slot access. A busy slot can still stall the executor. The experiment
+aborts on broken ownership invariants or failed wake registration.
+Use only with the test workload. Full backpressure, process shutdown,
+fork, replication, TLS and persistence remain unqualified.
