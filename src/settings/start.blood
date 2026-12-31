@@ -10,6 +10,7 @@ extern service Begin {
     fn local_pipe() -> i32 = "bc_shm_pipe";
     fn local_deadline() -> u64 = "bc_shm_deadline";
     fn local_flush() = "bc_shm_flush";
+    fn local_invalidate(key: [u8]) = "bc_shm_invalidate";
     fn local_revoke() = "bc_shm_revoke";
     fn local_start(id: u64, now: u64, eligible: u64) -> i32 = "bc_shm_start";
     fn local_take(mut data: [u8]) -> i32 = "bc_shm_take";
