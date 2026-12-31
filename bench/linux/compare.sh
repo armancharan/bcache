@@ -11,3 +11,10 @@ for n in 64 256; do
         python3 bench/linux/run.py > mixed.jsonl
     python3 bench/linux/run.py --summary < mixed.jsonl
 done
+if [[ ${PLACEMENT_TRIAL:-0} == 1 ]]; then
+    for placement in default same separate; do
+        echo "Control $placement"
+        PLACEMENT=$placement BLOCKS=5 POINT_COUNT=16384 PYTHONPATH=bench/local \
+            timeout 180 python3 bench/linux/point.py
+    done
+fi

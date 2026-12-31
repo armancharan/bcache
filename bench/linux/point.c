@@ -27,3 +27,17 @@ int point(int fd, unsigned count, const char *requests, unsigned width,
   }
   return 0;
 }
+
+// Replay control only. The reply is known in advance, so the server does
+// no parsing, key lookup, mutation or readiness polling.
+int replay(int fd, unsigned count, unsigned width, const char *replies,
+           unsigned size) {
+  char request[96];
+  if (width > sizeof request) return -1;
+  for (unsigned i = 0; i < count; ++i) {
+    if (recv(fd, request, width, MSG_WAITALL) != width ||
+        send(fd, replies + i * size, size, MSG_NOSIGNAL) != size)
+      return -1;
+  }
+  return 0;
+}
