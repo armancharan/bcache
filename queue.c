@@ -623,8 +623,14 @@ static unsigned draining;
 static unsigned lengths[2*LOG_CAP];
 static int streaming;
 static uint64_t head;
-int32_t bc_shm_drain(unsigned char *dst,size_t space,uint64_t owner){
+int32_t bc_shm_drain(unsigned char *dst,size_t space,uint64_t owner,uint64_t idle){
 #ifdef HAS_CELLS
+    if(idle){
+        // Never take an open grant away just because the network is quiet.
+        if(!writer || opened)return -1;
+        // Bound both tiny-record work and bytes before checking sockets.
+        return drain_cells(dst,space,dirty-fold>64 ? fold+64 : dirty);
+    }
     if(registry){close_cells();return drain_cells(dst,space,dirty);}
 #endif
     if(!journal || !generation)return 0;

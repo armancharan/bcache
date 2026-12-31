@@ -431,8 +431,12 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
     let out = std.bytes.Bytes.with_capacity(65536)
     let turned = false
     let pending=[0u8;30720]
+    let backlog=false
     loop {
-        let input = bcache.net.next(mut net)
+        let turn=bcache.net.next(mut net,backlog)
+        let input=turn is .Input
+        let idle=turn is .Idle
+        backlog=false
         // A grant exists only after parking the eligible DB-zero owner.
         // Only a complete plain GET/SET may observe a partial fold. Every
         // other event, including the owner's next grant, is a full barrier.
@@ -449,7 +453,7 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
             if !plain_strings(s,now) || s.k.cache.dated != 0 || s.k.limit != NONE { from=0 }
         }
         let n=if from != 0 { Begin.local_focus(mut pending,bcache.net.input(net)[from..to]) }
-            else { Begin.local_drain(mut pending,owner) }
+            else { Begin.local_drain(mut pending,owner,if idle { 1u64 } else { 0u64 }) }
         if n < 0 { fail Stop.Broken }
         if n > 0 {
             let until=std.perf.now_ns()+100000
@@ -461,14 +465,16 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
                 if s.k.db != 0 || string_run(frames,0,mut parse.args,mut s,mut out,now) != frames.len() { fail Stop.Broken }
                 resume=if from != 0 { 0i32 } else { Begin.local_applied(frames) }
                 out.clear()
+                // With no waiting socket, apply one slice, then check again.
+                if idle { backlog=resume == 3; break }
                 // A closed registered grant may span multiple buffers.
                 // Finish its bounded snapshot before dispatching this event.
                 if resume != 3 && (resume != 1 || std.perf.now_ns() >= until) { break }
-                n=Begin.local_drain(mut pending,owner)
+                n=Begin.local_drain(mut pending,owner,0)
                 if n < 0 { fail Stop.Broken }
                 if n == 0 { resume=0; break }
             }
-            if resume != 0 {
+            if !idle && resume != 0 {
                 // Retain the control PING across bounded slices. A fresh
                 // event loop turn lets other sockets reclaim the grant.
                 bcache.net.resume(mut net,mut parse)
@@ -481,6 +487,9 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
                 continue
             }
         }
+        if idle { continue }
+        // Only local_focus closes the writer while leaving a partial snapshot.
+        backlog=from != 0 && Begin.local_pending() != 0
         forget_departed(mut s, mut net)
         if filling && bcache.net.called(mut net) != 0 { s.z.ends_by = .Some(0) }
         if input {

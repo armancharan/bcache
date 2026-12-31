@@ -398,6 +398,17 @@ int registered_set_bytes(uint64_t id, const unsigned char *p, unsigned len) {
 }
 int registered_read(uint64_t id, uint64_t *out) { return get8(id, out); }
 int registered_write(uint64_t id, uint64_t value) { return set8(id, value); }
+// Observe staging without sending a command that would force a drain.
+// Sample only during a quiescent test of external values.
+int staged_count(void) {
+  if (!writer)
+    return -1;
+  int n = 0;
+  for (unsigned i = 0; i < registry->count; ++i)
+    n += (atomic_load(&registry->cells[i]) & (EXTERNAL | CHANGED)) ==
+         (EXTERNAL | CHANGED);
+  return n;
+}
 int ready8(uint64_t id) {
   return registry && id - base_id < registry->count && live() &&
          (atomic_load(&registry->cells[id - base_id]) & OWNED);
@@ -791,48 +802,59 @@ int registered_bytes(uint64_t id, unsigned char *dst, unsigned cap) {
   if (!pool || index >= registry->count || !live())
     return -1;
   Cell image = atomic_load(&registry->cells[index]);
-  uint64_t ref = image >> 64;
-  if (image & PRESENT) {
-    if (cap < 8)
+  for (;;) {
+    uint64_t ref = image >> 64;
+    if (image & PRESENT) {
+      if (cap < 8)
+        return -1;
+      memcpy(dst, &ref, 8);
+      return 8;
+    }
+    if (!(image & EXTERNAL))
       return -1;
-    memcpy(dst, &ref, 8);
-    return 8;
-  }
-  if (!(image & EXTERNAL))
-    return -1;
-  unsigned len = ref & FIELD_MASK, offset = (ref >> FIELD_BITS) & FIELD_MASK;
-  if (len > cap || len > MAX_BYTES)
-    return -1;
-  const _Atomic Cell *src;
-  if (image & CHANGED) {
-    if (!writer || offset >= STAGE_BLOCKS ||
-        offset * 64 + len > sizeof writer->stage)
+    unsigned len = ref & FIELD_MASK, offset = (ref >> FIELD_BITS) & FIELD_MASK;
+    if (len > cap || len > MAX_BYTES)
       return -1;
-    src = writer->stage + offset * 4;
-  } else {
-    if (offset + (len + 15) / 16 > POOL_WORDS)
+    const _Atomic Cell *src;
+    if (image & CHANGED) {
+      if (!writer || offset >= STAGE_BLOCKS ||
+          offset * 64 + len > sizeof writer->stage)
+        return -1;
+      src = writer->stage + offset * 4;
+    } else {
+      if (offset + (len + 15) / 16 > POOL_WORDS)
+        return -1;
+      src = pool->words + offset;
+    }
+    unsigned i = 0;
+    // Both writers zero-fill the last word. Copy that padding only when
+    // the caller has room. Never touch another record, even on wrap.
+    unsigned rounded = (len + 15) & ~15u;
+    unsigned full = rounded <= cap ? rounded : len & ~15u;
+    for (; i < full; i += 16) {
+      Cell v = atomic_load_explicit(src + i / 16, memory_order_relaxed);
+      memcpy(dst + i, &v, 16);
+    }
+    if (i < len) {
+      Cell v = atomic_load_explicit(src + i / 16, memory_order_relaxed);
+      memcpy(dst + i, &v, len - i);
+    }
+    atomic_thread_fence(memory_order_acquire);
+    Cell after = atomic_load(&registry->cells[index]);
+    if (((after ^ image) & (EXTERNAL | CHANGED)) ||
+        (uint64_t)(after >> 64) != ref) {
+      // An idle drain can move an unchanged value during the copy.
+      // Start over from the validated server reference. This happens at
+      // most once: the new image has CHANGED clear and is rechecked too.
+      if ((image & CHANGED) && (after & (EXTERNAL | CHANGED)) == EXTERNAL &&
+          live()) {
+        image = after;
+        continue;
+      }
       return -1;
-    src = pool->words + offset;
+    }
+    return len;
   }
-  unsigned i = 0;
-  // Both writers zero-fill the last word. Copy that padding only when
-  // the caller has room. Never touch another record, even on wrap.
-  unsigned rounded = (len + 15) & ~15u;
-  unsigned full = rounded <= cap ? rounded : len & ~15u;
-  for (; i < full; i += 16) {
-    Cell v = atomic_load_explicit(src + i / 16, memory_order_relaxed);
-    memcpy(dst + i, &v, 16);
-  }
-  if (i < len) {
-    Cell v = atomic_load_explicit(src + i / 16, memory_order_relaxed);
-    memcpy(dst + i, &v, len - i);
-  }
-  atomic_thread_fence(memory_order_acquire);
-  Cell after = atomic_load(&registry->cells[index]);
-  if (((after ^ image) & (EXTERNAL | CHANGED)) ||
-      (uint64_t)(after >> 64) != ref)
-    return -1;
-  return len;
 }
 // Copy to independent destinations, then verify every byte outside the timer.
 int bytes_trial(unsigned n, const uint64_t *ids, const unsigned *sizes,

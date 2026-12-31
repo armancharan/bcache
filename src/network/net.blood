@@ -849,7 +849,7 @@ pub fn wait_local(mut t: Net, fd: i32, deadline: u64) {
     t.notify_deadline=deadline
 }
 // Starts a round: takes new clients, drops overdue ones, and waits until a connection needs attention.
-priv fn round(mut t: Net) needs { Mac, std.os.Libc } {
+priv fn round(mut t: Net, work: bool) needs { Mac, std.os.Libc } {
     let wait = take_new(mut t)
     wait = expire_closing(mut t, wait)
     wait = expire_handshakes(mut t, wait)
@@ -864,7 +864,7 @@ priv fn round(mut t: Net) needs { Mac, std.os.Libc } {
         let stamp=ms()
         wait=sooner(wait,if stamp >= t.notify_deadline { 0 } else { (t.notify_deadline-stamp).to_i64() })
     }
-    time_round(mut t, wait)
+    time_round(mut t, if work { 0i64 } else { wait })
     let notified=t.notified
     if notified {
         t.notified=false
@@ -1069,22 +1069,25 @@ priv fn give_up(mut t: Net, i: u64) needs { Mac, std.os.Libc } {
     extend(mut t,i)
     finish(mut t,i)
 }
-// Waits for a connection with input to run, and makes it the current one.
-// Between rounds it returns false when the alarm is due, and after hold it always does.
-pub fn next(mut t: Net) -> bool needs { Mac, std.os.Libc } {
+pub enum Turn { Input, Maintenance, Idle }
+
+// Flush replies and check ready sockets before yielding an idle turn.
+// Without outstanding work, keep the normal blocking wait.
+pub fn next(mut t: Net, work: bool) -> Turn needs { Mac, std.os.Libc } {
     loop {
         if t.at >= t.turn.len() {
             send_ready(mut t)
-            if !t.over && (t.holding || t.rounds || t.called != 0 || (t.alarm > 0 && ms() >= t.alarm)) { t.over=true; return false }
+            if !t.over && (t.holding || t.rounds || t.called != 0 || (t.alarm > 0 && ms() >= t.alarm)) { t.over=true; return Turn.Maintenance }
             t.over=false
             t.flow.rounds += 1
-            round(mut t)
+            round(mut t,work)
+            if work && t.turn.len() == 0 && !t.knock && !t.rung && t.called == 0 && t.slots[0].revents == 0 { return Turn.Idle }
             continue
         }
         let i = t.turn[t.at]
         t.at+=1
         t.cur=i
-        if attend(mut t,i) { return true }
+        if attend(mut t,i) { return Turn.Input }
     }
 }
 // From here on replies wait for settle.

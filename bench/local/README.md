@@ -571,8 +571,9 @@ Fragmentation can require renewal even when total free space looks sufficient.
 
 The server revokes all grants first. It serializes complete commands in
 the existing 30 KiB buffer. The selective drain below can leave unrelated
-commits in staging until a full barrier. A full snapshot can exceed the normal 100 µs slice. Server-side
-space reuse still applies. After drain, a value that cannot fit the read
+commits in staging until a quiet network turn or a full barrier. A full
+snapshot can exceed the normal 100 µs slice. Server-side space reuse
+still applies. After drain, a value that cannot fit the read
 mirror remains authoritative in the server and can require TCP to read.
 
 Staging is touched once at attachment. In 200 alternating fresh mappings per
@@ -638,6 +639,8 @@ The slowest pending 512-byte block averaged 30.86 ns. Pending 1 KiB
 and 4 KiB reads measured 42.84 and 129.26 ns at the median.
 
 ### Selective drain for competing TCP clients
+
+Results in this section use 5f94a16, before incremental draining.
 
 A complete uppercase RESP GET or SET in plain DB-zero mode needs only its
 own key. Close ownership across all cells, apply that key first if dirty,
@@ -712,3 +715,76 @@ the 49,152 writes per build. Timer granularity is about 42 ns. With a
 TCP observer every 1, 16 or 64 writes, median µs per write through close
 changed from 34.30 to 34.29, 3.89 to 3.72 and 1.82 to 1.83 respectively.
 Grant renewal can still pay the outstanding drain.
+
+### Incremental drain between requests
+
+Only a closed writer snapshot with pending commits enables this path.
+The event loop flushes ready replies and checks sockets without blocking.
+An empty round applies up to 64 whole SETs within the existing 30 KiB
+buffer, then checks sockets again. When the list empties the server
+returns to its usual blocking wait. A quiet open grant stays open.
+The shared layout is unchanged. There is no background thread or timer.
+
+A client copying a staged value can race its migration. On seeing a
+server reference replace a staged reference, the client checks that the
+session is live and copies again from the new reference, including the
+usual bounds and revision checks. This retry cannot repeat because the
+second source is already in the server pool. Other conflicts can still
+return a miss. Rebuild the benchmark client to get this behavior.
+
+Batch size matters. In exploratory M2 Pro runs with 256 pending keys,
+8 records per slice left the median 512-byte GET → GET → DBSIZE sequence
+at 346 µs versus 282 µs with the byte limit alone. For 64-byte values,
+the byte limit alone allowed all keys in one slice and took 344 µs versus
+288 µs with a 32-record cap. A follow-up comparing 48, 64 and 96 records
+favored 64 for mixed values (310, 290 and 305 µs respectively). The cap
+is internal. A socket becoming ready during one slice can still wait
+for that slice. Continuous traffic can defer work to a full barrier.
+
+Build a release server and native client as above. Use the release
+server at 5f94a16 as PRIOR. For direct operation comparisons run the
+last three commands on each revision with its own client and server.
+
+```sh
+python3 bench/local/check_idle.py
+python3 bench/local/check_binary.py
+PRIOR=/path/to/previous BLOCKS=40 SIZES="512 mixed" python3 bench/local/drain_binary.py > /tmp/incremental.txt
+python3 bench/local/drain_binary.py report < /tmp/incremental.txt
+BLOCKS=12 SIZES="mixed 512" python3 bench/local/values.py pending | python3 bench/local/values.py report
+BLOCKS=12 SIZES="mixed 512" python3 bench/local/binary.py | python3 bench/local/binary.py report
+python3 bench/local/binary.py interleave
+```
+
+Final M2 Pro comparison, 40 randomized matched blocks per case, same
+workload as the selective drain section. Each column is a separate median
+in µs, 5f94a16 → incremental. The eight-connection case sends all eight
+GETs before collecting any replies. Each sequence ends with a different
+GET and DBSIZE, then checks all values outside timing.
+
+| First exchange | First or group | Next GET | DBSIZE | Whole sequence |
+|---|---:|---:|---:|---:|
+| Clean GET, 512 B | 105.29 → 105.29 | 101.67 → 101.94 | 101.88 → 101.42 | 310.33 → 309.29 |
+| GET, 512 B | 108.71 → 103.21 | 105.94 → 90.83 | 184.33 → 91.10 | 398.65 → 285.35 |
+| SET, 512 B | 105.56 → 108.15 | 103.38 → 83.73 | 182.27 → 93.31 | 392.15 → 285.65 |
+| Eight GETs, 512 B | 231.23 → 235.58 | 115.48 → 110.04 | 178.98 → 102.17 | 529.31 → 448.19 |
+| GET, mixed | 117.25 → 110.02 | 108.29 → 88.12 | 178.98 → 92.98 | 403.52 → 292.56 |
+| Eight GETs, mixed | 228.85 → 230.67 | 114.23 → 112.23 | 173.31 → 105.62 | 518.23 → 449.83 |
+
+The 512-byte eight-reply group slowed slightly, including p95 from 254
+to 260 µs. The whole sequence improved in 39 of 40 pairs. The server
+still applies every pending record. Network and scheduling overlap vary
+with the host, so timings below the clean control are workload specific.
+
+Four alternating 12-block runs per build, with 32,768 checked pending
+reads per block, gave median block means of 30.31 → 29.18 ns mixed and
+30.93 → 31.30 ns for 512 bytes. Twelve blocks of 2,048 direct writes
+per size gave 41.32 → 41.04 ns mixed and 46.93 → 47.58 ns at 512 bytes.
+SET p99 and p99.9 stayed at 84 and 125 ns with no fallback. With a TCP
+observer every 1, 16 or 64 writes, median µs per write through close
+changed from 32.54 to 32.91, 3.32 to 3.22 and 1.71 to 1.55.
+
+The idle check inspects external references without issuing more commands.
+The parent retained 255 staged values 5 ms after one TCP GET. This build
+retained zero and reported zero additional server CPU time over each of
+ten 200 ms idle windows at 64 and 512 bytes. This measures sleep after
+the drain and excludes CPU consumed doing the work.
