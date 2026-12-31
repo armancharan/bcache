@@ -20,6 +20,7 @@ priv const DEAF: u64 = 100 // milliseconds without accepting once the system is 
 // Event tags outside the slot range identify the cluster bus, TLS listeners and feeds.
 priv const BUS: u64 = 18446744073709551615
 priv const GATE: u64 = 9223372036854775807
+priv const NOTIFY: u64 = 9223372036854775805
 priv const FEED: u64 = 9223372036854775806
 priv const LINUX: bool = std.os.linux()
 // Values that the standard library does not name.
@@ -158,6 +159,8 @@ priv struct Feed { end: i32, place: u64, id: u64 }
 @derive(Copy)
 pub struct Gone { pub id: u64, pub parked: u64 }
 pub struct Net {
+    priv notify_fd: i32, priv notify_slot: u64, priv notify_id: u64,
+    priv notify_deadline: u64, priv notified: bool,
     priv slots: Vec<Slot>, // slot 0 stands for all that listens; the rest are added as clients come
     priv doors: Vec<Door>, priv path: str, // what listens, and where the socket in the file system is
     priv guarded: bool, priv source: Option<At>, // see guard and leave_from
@@ -654,7 +657,7 @@ pub fn start(o: Opening) -> Option<Net> needs { Mac, std.os.Libc, std.sys.Dns } 
     }
     let slots = Vec.new<Slot>()
     slots.push(fresh(-1))
-    let net = Net { line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, polled: 0, holding: false, over: false, bound: -1 }
+    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, polled: 0, holding: false, over: false, bound: -1 }
     want(mut net,0,std.os.POLLIN)
     Option.Some { value: net }
 }
@@ -814,7 +817,7 @@ priv fn attention(mut t: Net, wait: i64) needs { Mac } {
             }
         return
     }
-    while t.events.len() < 2*t.slots.len()+2+t.doors.len()+t.buses.len()+t.feeds.len() { t.events.push(std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }) }
+    while t.events.len() < 2*t.slots.len()+3+t.doors.len()+t.buses.len()+t.feeds.len() { t.events.push(std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }) }
     let ts = if wait < 0 { std.os.Timespec { sec: 86400, nsec: 0 } } else { std.os.Timespec { sec: wait/1000, nsec: wait%1000*1000000 } }
     // An interrupted wait has already made its changes.
     let n = try { Mac.kevent64(t.queue,t.changes,mut t.events,0,mut ts)? } catch { std.os.Errno { code: _ } => 0 }
@@ -827,12 +830,24 @@ priv fn attention(mut t: Net, wait: i64) needs { Mac } {
         let i = t.events[k].udata
         if i == BUS { t.rung=true; continue }
         if i == GATE { t.knock=true; continue }
+        if i == NOTIFY { t.notified=true; continue }
         if i == FEED { continue } // it is looked at in every round
         let bits = if t.events[k].filter == -1 { std.os.POLLIN } else { std.os.POLLOUT }
         report(mut t,i,bits)
     }
 }
 priv fn sooner(wait: i64, rest: i64) -> i64 { if wait < 0 || rest < wait { rest } else { wait } }
+// EV_ADD | EV_CLEAR. A byte arriving before registration remains readable.
+// Bind the wake to both the slot and its connection ID to handle reuse.
+pub fn wait_local(mut t: Net, fd: i32, deadline: u64) {
+    if t.notify_fd != fd {
+        t.notify_fd=fd
+        t.changes.push(std.os.Kevent64 { ident: fd.to_u64(), filter: -1, flags: 33, udata: NOTIFY })
+    }
+    t.notify_slot=t.cur
+    t.notify_id=t.slots[t.cur].id
+    t.notify_deadline=deadline
+}
 // Starts a round: takes new clients, drops overdue ones, and waits until a connection needs attention.
 priv fn round(mut t: Net) needs { Mac, std.os.Libc } {
     let wait = take_new(mut t)
@@ -845,7 +860,26 @@ priv fn round(mut t: Net) needs { Mac, std.os.Libc } {
         let now = ms()
         wait=sooner(wait,if t.alarm > now { (t.alarm-now).to_i64() } else { 0 })
     }
+    if t.notify_deadline > 0 {
+        let stamp=ms()
+        wait=sooner(wait,if stamp >= t.notify_deadline { 0 } else { (t.notify_deadline-stamp).to_i64() })
+    }
     time_round(mut t, wait)
+    let notified=t.notified
+    if notified {
+        t.notified=false
+        let buf=[0u8;128]
+        // Retry a transient read interruption without losing the edge.
+        if take(t.notify_fd,mut buf) is Io.Later { t.changes.push(std.os.Kevent64 { ident: t.notify_fd.to_u64(), filter: -1, flags: 33, udata: NOTIFY }) }
+    }
+    if t.notify_deadline != 0 && (notified || ms() >= t.notify_deadline) {
+        t.notify_deadline=0
+        let i=t.notify_slot
+        if i < t.slots.len() && t.slots[i].fd >= 0 && t.slots[i].id == t.notify_id && t.slots[i].held.len() > 0 {
+            t.slots[i].more=true
+            list(mut t,i)
+        }
+    }
 }
 
 priv fn take_new(mut t: Net) -> i64 needs { Mac, std.os.Libc } {

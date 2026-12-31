@@ -7,6 +7,12 @@ namespace bcache;
 // command line only the environment counts, and what it leaves out is as bcache has it on its own.
 
 extern service Begin {
+    fn local_pipe() -> i32 = "bc_shm_pipe";
+    fn local_deadline() -> u64 = "bc_shm_deadline";
+    fn local_flush() = "bc_shm_flush";
+    fn local_start(id: u64, now: u64) -> i32 = "bc_shm_start";
+    fn local_take(mut data: [u8]) -> i32 = "bc_shm_take";
+    fn local_reply(data: [u8]) = "bc_shm_reply";
     fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
     fn setsid() -> i32 = "setsid";
     fn dup2(from: i32, to: i32) -> i32 = "dup2";
