@@ -23,7 +23,8 @@ binaries = {"bcache": os.environ["BIN"], "redis": shutil.which("redis-server")}
 assert binaries["redis"]
 if "PLACEMENT" in os.environ:
     binaries["replay"] = None
-for block in range(int(os.getenv("BLOCKS", "6"))):
+blocks = int(os.getenv("BLOCKS", "6"))
+for block in range(blocks):
     indices = random.Random(600 + block % 2).choices(range(256), k=count)
     names = [key(i) for i in indices]
     for command in rng.sample(["GET", "SET"], 2):
@@ -35,7 +36,7 @@ for block in range(int(os.getenv("BLOCKS", "6"))):
         )
         expected = ok * count if write else b"".join(map(bulk, values))
         final = dict(zip(names, values))
-        for mode in rng.sample(list(binaries), 2):
+        for mode in rng.sample(list(binaries), len(binaries)):
             with instance(
                 binaries[mode], cpu, lib, count, len(requests) // count, expected
             ) as (a, b, s):
@@ -74,6 +75,7 @@ for block in range(int(os.getenv("BLOCKS", "6"))):
                 ]
                 rows[mode, command].append(data)
                 print("point", json.dumps([block, mode, command, *data]), flush=True)
+assert len(rows) == len(binaries) * 2 and all(len(v) == blocks for v in rows.values())
 for key_, data in sorted(rows.items()):
     print(
         "TCP ns mean/p50/p99/p999", *key_, *(round(st.median(x), 2) for x in zip(*data))
