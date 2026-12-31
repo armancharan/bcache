@@ -23,11 +23,6 @@ int session_modes(void) {
   return DIRECT;
 }
 
-// Equivalent to floor(t / 1e6) < deadline, including UINT64_MAX.
-static inline int before(uint64_t t, uint64_t deadline) {
-  return deadline > UINT64_MAX / 1000000 || t < deadline * 1000000;
-}
-
 static inline int validate(int variant) {
   if (atomic_load(&q->active) != 2)
     return 0;
@@ -37,24 +32,24 @@ static inline int validate(int variant) {
     struct timespec ts;
     if (vdso(CLOCK_MONOTONIC, &ts))
       return 0;
-    return before((uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec, deadline);
+    return before_ms_deadline((uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec, deadline);
   }
 #endif
-  return before(clock_gettime_nsec_np(CLOCK_MONOTONIC), deadline);
+  return before_ms_deadline(clock_gettime_nsec_np(CLOCK_MONOTONIC), deadline);
 }
 
 static inline __attribute__((always_inline)) int read_one(int variant, uint64_t id, uint64_t *out) {
-  if (variant == BASE)
+  if (variant == LATE)
     return get8(id, out);
   uint64_t index = id - base_id;
   if (!registry || index >= registry->count)
     return 0;
-  if (variant != RAW && variant != LATE && !validate(variant))
+  if (variant == BASE && !live())
     return 0;
-  if (variant == LATE && atomic_load(&q->active) != 2)
+  if ((variant == NS || variant == DIRECT) && !validate(variant))
     return 0;
   Cell image = snapshot(&registry->cells[index]);
-  if (!(image & PRESENT) || (variant == LATE && !validate(variant)))
+  if (!(image & PRESENT))
     return 0;
   *out = image >> 64;
   return 1;
@@ -106,5 +101,22 @@ void check_boundary(void) {
   uint64_t deadlines[] = {0, 1, 2, limit, limit + 1, UINT64_MAX};
   for (unsigned i = 0; i < sizeof times / sizeof *times; ++i)
     for (unsigned j = 0; j < sizeof deadlines / sizeof *deadlines; ++j)
-      assert(before(times[i], deadlines[j]) == (times[i] / 1000000 < deadlines[j]));
+      assert(before_ms_deadline(times[i], deadlines[j]) == (times[i] / 1000000 < deadlines[j]));
+}
+
+// The caller has invalidated this registered key. Time only detection,
+// excluding any queue or TCP request that would resolve the miss.
+uint64_t miss_cost(int late, uint64_t id, unsigned n) {
+  assert(n && live() && id - base_id < registry->count);
+  uint64_t value, start = now();
+  if (late) {
+    for (unsigned i = 0; i < n; i++)
+      assert(!get8(id, &value));
+  } else {
+    for (unsigned i = 0; i < n; i++)
+      assert(!read_one(BASE, id, &value));
+  }
+  uint64_t elapsed = now() - start;
+  assert(live());
+  return elapsed;
 }

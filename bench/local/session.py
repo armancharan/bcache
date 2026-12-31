@@ -13,6 +13,7 @@ if not __debug__:
     raise RuntimeError("requires assertions")
 os.environ["SPIN"] = "0"
 lib.session_cost.restype = word
+lib.miss_cost.restype = word
 lib.check_boundary()
 modes = lib.session_modes()
 labels = ["base", "unsafe", "ns", "late", "vdso"][:modes]
@@ -65,5 +66,8 @@ for block in range(25):
             assert hits(handles[0], int.from_bytes(b"abcdefgh", "little")) == all_hits
             assert b("DEL key:00000000") == b":1"
             assert hits(handles[0], 0) == 0
+            for late in random.Random(block).sample([0, 1], 2):
+                elapsed = lib.miss_cost(late, word(handles[0]), n)
+                rows.writerow([block, "miss-late" if late else "miss-base", n, elapsed])
             assert b("SET key:00000000 12345678 EX 60") == b"+OK"
             assert hits(handles[0], 0) == 0
