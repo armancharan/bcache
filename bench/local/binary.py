@@ -63,6 +63,7 @@ def trial(direct, names, data, trace):
             exchange(b, probe, expected)
             end = time.perf_counter_ns()
             wakes = lib.wake_count()
+        closed = time.perf_counter_ns()
         b.socket.sendall(b"".join(frame(b"GET", k) for k in names))
         with b.socket.makefile("rb") as f:
             for v in data:
@@ -70,7 +71,7 @@ def trial(direct, names, data, trace):
                 assert f.read(len(want)) == want
     return [
         sum(times) / len(times),
-        (end - start) / len(times),
+        (closed - start) / len(times),
         end - t,
         wakes,
         retries.value,
@@ -97,7 +98,7 @@ def report():
         label, r, direct, *stats = json.loads(line)
         rows[label, direct].append(stats)
     print(
-        "size direct n mean_ns p50 p99 p999 pair_ns next_GET_us wakes retries tcp_set tcp_get"
+        "size direct n mean_ns p50 p99 p999 pair_through_close_ns next_GET_us wakes retries tcp_set tcp_get"
     )
     for key_, blocks in sorted(rows.items()):
         mean, pair, drain, wakes, retries, falls, misses, samples = zip(*blocks)
@@ -150,7 +151,7 @@ def interleave():
                                 exchange(b, cmd, ok)
                             if j % gap == 0:
                                 exchange(b, queries[i], expected)
-                        elapsed = time.perf_counter_ns() - start
+                    elapsed = time.perf_counter_ns() - start
                     rows[gap, direct].append((elapsed / len(trace), falls))
                     b.socket.sendall(b"".join(queries))
                     with b.socket.makefile("rb") as f:

@@ -84,6 +84,43 @@ with mapped("writer") as (a, b):
                 assert local(ids[i]) == v, i
         check(b, names[:count], values)
         print("multi-buffer drain and reuse passed", size, flush=True)
+    # Pull records out of registration order. A later barrier must never
+    # replay a superseded image or discard a still-pending neighbour.
+    observer = conn(b.port)
+    for barrier in ("pipeline", "renew", "partial", "close"):
+        values = [rng.randbytes([0, 8, 31, 512, 1025][i % 5]) for i in range(256)]
+        with burst(a, 1, 64):
+            ready(ids[-1])
+            for handle, v in zip(ids, values):
+                assert put(handle, v)
+            exchange(b, frame(b"GET", b"absent"), b"$-1\r\n")
+            for i in (254, 1, 100, 133, 254):
+                values[i] = rng.randbytes(75 + i)
+                exchange(b, frame(b"SET", names[i], values[i]), ok)
+                exchange(observer, frame(b"GET", names[i]), bulk(values[i]))
+                assert local(ids[i]) == values[i]
+            assert local(ids[19]) == values[19]
+            assert not put(ids[19], b"closed")
+            if barrier == "pipeline":
+                exchange(
+                    b,
+                    frame(b"GET", names[19]) + frame(b"GET", names[200]),
+                    bulk(values[19]) + bulk(values[200]),
+                )
+            elif barrier == "renew":
+                lib.renew_bytes(h)
+                ready(ids[-1])
+                values[19] = b"renewed"
+                assert put(ids[19], values[19])
+            elif barrier == "partial":
+                cmd = frame(b"GET", names[19])
+                b.socket.sendall(cmd[:-3])
+                exchange(observer, frame(b"GET", names[42]), bulk(values[42]))
+                exchange(b, cmd[-3:], bulk(values[19]))
+        check(b, names, values)
+    print(
+        "two observers, repeated overwrite, pipeline, renewal, partial and close passed"
+    )
     # Exhaust every page with the server stopped. A rejected replacement
     # must leave the published bytes untouched. A fresh grant reclaims them.
     import signal
