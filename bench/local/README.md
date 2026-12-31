@@ -19,6 +19,8 @@ On an M2 Pro with one outstanding request and a million resident keys, replacing
 
 ## Optional direct reads
 
+See [registered read costs and TCP controls](floors.md) for the separate eight-byte group experiment.
+
 The launcher in this revision allocates an extra 256 KiB for 2,048 pairs of 64-byte entries. The server is the sole writer. A short GET hit or plain SET publishes a key and its full bulk reply before acknowledging the caller. A large replacement clears the entry. Clients check the full key, copy atomic words between matching even sequence numbers and check the epoch and session deadline. In eligible mode, standalone RESP PING and GET preserve entries. Single-key DEL and INCR invalidate the matching entry before dispatch. A standalone plain SET updates the table as described below. These exceptions require a complete uppercase frame of at most 65,536 bytes. Other commands, pipelines and partial frames revoke the table conservatively. The old mapping still works without this feature.
 
 The key and encoded reply must fit in 46 bytes together. The server disables publication for a database with expiring keys or a configured memory limit. Misses, collisions and ambiguous snapshots fall back to the queue. Hits skip server counters and access-time updates. Use only with a live, trusted, single server. The launcher must discard the mapping on exit. This experiment has no immediate crash detection or automatic reconnect.
