@@ -1,0 +1,30 @@
+--- a/queue.c
++++ b/queue.c
+@@ -3,4 +3,5 @@
+ #include "bench/linux/lifetime.h"
+ static Lifetime *lifetime;
++static unsigned slice=64;
+ static int rejected;
+ #include <stdlib.h>
+@@ -307,5 +308,5 @@
+ int32_t bc_shm_pending(void){
+ #ifdef HAS_CELLS
+-    return (writer || lifetime) && mirror && (opened || fold<dirty);
++    return (writer || (lifetime && slice)) && mirror && (opened || fold<dirty);
+ #else
+     return 0;
+@@ -411,4 +412,7 @@
+                pthread_mutex_lock(&p->owner))abort();
+             lifetime=p;
++            const char *mode=getenv("BC_DRAIN_TRIAL");
++            if(mode && !strcmp(mode,"full"))slice=0;
++            if(mode && !strcmp(mode,"small"))slice=8;
+             registry=&p->registry;
+             if(!index_names())abort();
+@@ -685,5 +689,5 @@
+         if((!writer && !lifetime) || opened)return -1;
+         // Bound both tiny-record work and bytes before checking sockets.
+-        return drain_cells(dst,space,dirty-fold>64 ? fold+64 : dirty);
++        return drain_cells(dst,space,dirty-fold>slice ? fold+slice : dirty);
+     }
+     if(registry){close_cells();return drain_cells(dst,space,dirty);}
