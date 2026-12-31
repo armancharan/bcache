@@ -66,7 +66,9 @@ priv fn next_page(mut p: EntryPages, need: u64) -> u64 {
 /// Writes a name and its value for a row, with room to grow when `room` is more than both take.
 priv fn place_entry(mut p: EntryPages, row: u64, name: [u8], value: [u8], room: u64) -> EntrySpot {
     if room > SHORT_MOST { return place_long(mut p,name,value,room) }
-    let spot=reserve_short(mut p,row,room)
+    // Zero room means no entry to the page compactor. Even an empty name
+    // with an empty value has a live row and a page header.
+    let spot=reserve_short(mut p,row,std.num.max(1,room))
     let q=spot.page.to_u64()
     let at=spot.at.to_u64()
     let middle=at+name.len()
