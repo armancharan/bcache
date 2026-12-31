@@ -426,20 +426,41 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
     let parse = bcache.net.parse()
     let out = std.bytes.Bytes.with_capacity(65536)
     let turned = false
-    let pending=[0u8;15360]
+    let pending=[0u8;30720]
     loop {
         let input = bcache.net.next(mut net)
         // A grant exists only after parking the eligible DB-zero owner.
         // Fold its committed prefix before any command, disconnect or timer.
-        let n=Begin.local_drain(mut pending)
+        let owner=if input && bcache.net.input(net) == b"PING\r\n" { bcache.net.id(net) } else { 0u64 }
+        let n=Begin.local_drain(mut pending,owner)
         if n < 0 { fail Stop.Broken }
         if n > 0 {
-            let frames=pending[0..n.to_u64()]
-            out.clear()
-            let now=tell_time(mut s.k)
-            if s.k.db != 0 || string_run(frames,0,mut parse.args,mut s,mut out,now) != frames.len() { fail Stop.Broken }
-            Begin.local_applied(frames)
-            out.clear()
+            let until=std.perf.now_ns()+100000
+            let resume=0i32
+            loop {
+                let frames=pending[0..n.to_u64()]
+                out.clear()
+                let now=tell_time(mut s.k)
+                if s.k.db != 0 || string_run(frames,0,mut parse.args,mut s,mut out,now) != frames.len() { fail Stop.Broken }
+                resume=Begin.local_applied(frames)
+                out.clear()
+                if resume != 1 || std.perf.now_ns() >= until { break }
+                n=Begin.local_drain(mut pending,owner)
+                if n < 0 { fail Stop.Broken }
+                if n == 0 { resume=0; break }
+            }
+            if resume != 0 {
+                // Retain the control PING across bounded slices. A fresh
+                // event loop turn lets other sockets reclaim the grant.
+                bcache.net.resume(mut net,mut parse)
+                parse.need=0
+                if resume == 2 {
+                    bcache.net.wait_local(mut net,Begin.local_pipe(),Begin.local_deadline())
+                    parse.need=bcache.net.input(net).len()+1
+                }
+                bcache.net.reply(mut net,0,mut parse,mut out)
+                continue
+            }
         }
         forget_departed(mut s, mut net)
         if filling && bcache.net.called(mut net) != 0 { s.z.ends_by = .Some(0) }
