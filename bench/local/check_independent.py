@@ -1,9 +1,10 @@
 """Hold back a reply to catch accidental pipelining or skipped validation."""
 
+import os
 import socket
 from concurrent.futures import ThreadPoolExecutor
 
-from independent import Boundary, lib, word
+from independent import Boundary, activity, lib, word
 
 if not __debug__:
     raise RuntimeError("requires assertions")
@@ -48,3 +49,14 @@ def check(corrupt):
 
 check(False)
 check(True)
+
+# A known write/read pair per iteration should register at least two
+# Unix calls. The snapshots can introduce additional calls themselves.
+left, right = socket.socketpair()
+with left, right:
+    before = activity(os.getpid())
+    for _ in range(64):
+        left.sendall(b"x")
+        assert right.recv(1) == b"x"
+    after = activity(os.getpid())
+    assert (after["unix_calls"] - before["unix_calls"]) % (1 << 32) >= 128
