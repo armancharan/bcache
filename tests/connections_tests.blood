@@ -1,5 +1,5 @@
 // How clients come, stay and go: 128 are served, 128 more wait up to 0.4 seconds for a place, and clients
-// that stop reading cannot keep theirs. Every test has a bcache of its own that holds one large value.
+// that stop reading after a protocol error or EOF cannot keep theirs. Every test has a bcache of its own that holds one large value.
 namespace bcache.connections;
 
 priv const SLOTS: u64 = 128
@@ -427,6 +427,27 @@ test "a reader that falls behind gets each reply once and in order" {
                 assert reply.to_str()? == bcache.client.bulk(std.text.repeat("${got%10}",30000))
             }
             assert bcache.client.ping(mut c,5000)
+        })?
+    }
+}
+
+test "a full server keeps an open slow reader past the closing deadline" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let c = bcache.client.connect_small(port)?
+            bcache.client.send(c,get(80))?
+            let quiet = fill(port,SLOTS-1)?
+            assert !welcome(port,750)?
+            pause(21000)
+            assert !welcome(port,750)?
+            let expected = replies(1)
+            for _ in 0..80 {
+                let reply = bcache.client.read(mut c)?
+                assert reply.to_str()? == expected
+            }
+            assert bcache.client.ping(mut c,5000)
+            bcache.client.close(c)
+            drop_all(quiet)
         })?
     }
 }

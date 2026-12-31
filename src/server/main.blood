@@ -127,7 +127,7 @@ priv const FIRST_KEYS: u64 = 32768 // space taken at the start; the table grows 
 priv const MAX_VALUE: u64 = 536870912
 priv const MAX_REPLY: u64 = 1073741824
 priv const CLOSE: u64 = bcache.net.CLOSE
-priv const PAUSE: u64 = 4194304 // replies waiting to be sent before the next command must wait
+priv const PAUSE: u64 = bcache.net.REPLY_BUDGET
 priv const LINE: u64 = 65536 // longest line in a request
 priv const NOT_INT: str = "-ERR value is not an integer or out of range\r\n"
 priv const SYNTAX: str = "-ERR syntax error\r\n"
@@ -690,7 +690,7 @@ priv fn hear_servers(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside
 /// Runs what one client sent, and hands its reply over to be sent.
 priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.net.Parse, mut out: std.bytes.Bytes, prepared: bool, focused: u64, end: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
     // One large command or reply must not hold its memory for good.
-    if out.cap() > 2 * PAUSE { out = std.bytes.Bytes.with_capacity(65536) }
+    if out.cap() > 8388608 { out = std.bytes.Bytes.with_capacity(65536) }
     if parse.args.cap() > 4096 { parse = bcache.net.parse() }
     out.clear()
     bcache.net.resume(mut net, mut parse)

@@ -5,7 +5,10 @@ priv const W: u64 = 128 // clients that may wait for a slot at once: a whole poo
 priv const BUF: u64 = 65536
 // The most room for replies that a connection keeps once they are sent. More goes to whoever needs it next.
 priv const KEPT: u64 = 4096
-// Bytes written at once, input kept for a client that waits, and unsent replies after which no more commands of a client run.
+// Yield between commands after this many reply bytes. A single command can exceed it.
+pub const REPLY_BUDGET: u64 = 524288
+priv const LOOKAHEAD: u64 = 4194304 // target when a waiting client needs a slot
+// Bytes written at once and input kept for a parked client.
 priv const HIGH: u64 = 1048576
 // Input that is still taken from a client that does not read its replies. Libraries send a whole pipeline before they
 // read, so both sides would wait for each other if it were not.
@@ -115,7 +118,7 @@ priv struct Slot {
     room: u64, // what `out` had room for then
     more: bool, // whole commands may remain in `held`
     withheld: bool, // what comes next waits until the net is no longer hushed
-    out: std.bytes.Bytes, // unsent replies from `off`. Bounded by HIGH plus the replies to one batch.
+    out: std.bytes.Bytes, // unsent replies from `off`. One command can exceed the reply budget.
     off: u64,
     phase: Phase,
     until: u64,
@@ -197,6 +200,7 @@ pub struct Net {
     priv holding: bool, priv over: bool, priv bound: i64,
     // woke: when this round began, in ns. tops, second: see `crest`.
     priv woke: u64, priv tops: Vec<(u64,u64)>, priv second: u64,
+    priv revisit: bool, priv retry_after: u64, // one extra turn per admission grace period
     priv polled: u64, // when the last poll began; closes after this may not be known yet
     priv flow: Flow,
     priv buses: Vec<i32>, // where other servers connect
@@ -475,11 +479,11 @@ priv fn went(mut t: Net, i: u64, n: u64) {
 // Call only for bytes in hand, never for a length promised by a peer.
 @inline(always)
 pub fn room_for_bytes(mut b: std.bytes.Bytes, more: u64) {
-    if !LINUX && b.cap() >= HIGH && b.len()+more > b.cap() { grow_large(mut b,more) }
+    if !LINUX && b.cap() >= HIGH && b.len()+more > b.cap() { grow_large(mut b,std.num.max(2*b.cap(),b.len()+more)) }
 }
 @cold
-priv fn grow_large(mut b: std.bytes.Bytes, more: u64) {
-    let next=std.bytes.Bytes.with_capacity(std.num.max(2*b.cap(),b.len()+more))
+priv fn grow_large(mut b: std.bytes.Bytes, capacity: u64) {
+    let next=std.bytes.Bytes.with_capacity(capacity)
     next.push_bytes(b.view_of())
     b=move next
 }
@@ -567,6 +571,12 @@ priv fn send_or_queue(mut t: Net, i: u64, mut p: std.bytes.Bytes) needs { Mac, s
     t.slots[i].out.consume(off)
     t.slots[i].off=0
     if t.slots[i].out.cap() == 0 && p.len()-from > KEPT { std.mem.swap(mut t.slots[i].out,mut t.spare) }
+    // Under sustained admission pressure, avoid copying the backlog at each
+    // growth step. Reserve once, only when an actual batch requires growth.
+    if t.revisit && t.slots[i].out.len() >= REPLY_BUDGET {
+        let needed=t.slots[i].out.len()+p.len()-from
+        if needed > t.slots[i].out.cap() && needed <= LOOKAHEAD { grow_large(mut t.slots[i].out,LOOKAHEAD) }
+    }
     append_bytes(mut t.slots[i].out,p.view_range(from,p.len()))
     owe(mut t,i)
     load(mut t,i)
@@ -657,7 +667,7 @@ pub fn start(o: Opening) -> Option<Net> needs { Mac, std.os.Libc, std.sys.Dns } 
     }
     let slots = Vec.new<Slot>()
     slots.push(fresh(-1))
-    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, polled: 0, holding: false, over: false, bound: -1 }
+    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, revisit: false, retry_after: 0, polled: 0, holding: false, over: false, bound: -1 }
     want(mut net,0,std.os.POLLIN)
     Option.Some { value: net }
 }
@@ -699,7 +709,21 @@ priv fn seat(mut t: Net) needs { Mac, std.os.Libc } {
         let fd = t.waiting[k].fd
         if gone(fd) { close(fd); k+=1; continue }
         let j = vacant(mut t)
-        if j == 0 { break }
+        if j == 0 {
+            // A paused pipeline can hide a protocol error or EOF. While newcomers
+            // wait, grant one extra turn per grace period. Leave room for the
+            // next batch within the old 4 MiB target.
+            // Only the normal closing rules may time out an unread reply.
+            let now=ms()
+            if now >= t.retry_after {
+                t.revisit=true
+                t.retry_after=now+GRACE
+                for i in 1..t.slots.len() {
+                    if t.slots[i].fd >= 0 && t.slots[i].phase == Phase.Open && t.slots[i].more && pending(t.slots[i]) >= REPLY_BUDGET { list(mut t,i) }
+                }
+            }
+            break
+        }
         t.slots[j].fd=fd
         t.slots[j].addr=t.waiting[k].addr
         t.slots[j].door=t.waiting[k].door
@@ -883,6 +907,7 @@ priv fn round(mut t: Net, work: bool) needs { Mac, std.os.Libc } {
 }
 
 priv fn take_new(mut t: Net) -> i64 needs { Mac, std.os.Libc } {
+    t.revisit=false
     // Accept after the round's clients, so one that closed before reconnecting has left its slot.
     if t.waiting.len() > 0 || t.slots[0].revents != 0 || t.knock { join(mut t) }
     t.slots[0].revents=0
@@ -981,7 +1006,10 @@ priv fn time_round(mut t: Net, wait: i64) needs { Mac } {
     crest(mut t)
 }
 // Whether a client left so many replies unread that no more of its commands run for now.
-priv fn choked(t: Net, i: u64) -> bool { t.slots[i].role.client() && pending(t.slots[i]) >= HIGH }
+priv fn choked(t: Net, i: u64) -> bool {
+    let n=pending(t.slots[i])
+    n >= REPLY_BUDGET && t.slots[i].role.client() && (!t.revisit || n >= LOOKAHEAD-REPLY_BUDGET)
+}
 // Attends to one connection. True when it has input to run.
 priv fn attend(mut t: Net, i: u64) -> bool needs { Mac, std.os.Libc } {
     let fd = t.slots[i].fd
