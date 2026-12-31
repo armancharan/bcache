@@ -411,11 +411,15 @@ priv fn local_burst(mut s: State, mut args: std.Vec<u64>, mut out: std.bytes.Byt
         // Expiry and usage tracking use monotonic milliseconds. The caller
         // refreshes the wall clock on each side of this short slice.
         let now=bcache.net.ms()
+        let dated=s.k.cache.dated
         out.clear()
         if plain_strings(s,now) {
             let _=string_run(input[0..n.to_u64()],0,mut args,mut s,mut out,now)
         }
         Begin.local_reply(out.view_of(),input[0..n.to_u64()])
+        // A lazy expiration can remove the final TTL during this slice.
+        // Recheck eligibility before another mailbox SET or a new grant.
+        if dated != 0 && s.k.cache.dated == 0 { return 0 }
     }
     0
 }
