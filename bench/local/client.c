@@ -43,6 +43,12 @@ int failed(void) { return errors; }
 int sleeping(void) { return atomic_load(&q->parked); }
 
 static Writable *journal;
+static DoubleLog *banks;
+static unsigned threshold, budget;
+// Producer-local. Repeated grant revocation signals competing work. Until
+// the next session, cap pending writes at one bank and skip early wakes.
+static unsigned interruptions;
+static int committed;
 static size_t mapped_size;
 static int map_file(int fd, size_t size) {
   if (ftruncate(fd, size))
@@ -52,16 +58,29 @@ static int map_file(int fd, size_t size) {
     return -1;
   memset(q, 0, size);
   mapped_size = size;
-  journal = size == sizeof(Writable) ? (Writable *)q : NULL;
+  banks = size == sizeof(DoubleLog) ? (DoubleLog *)q : NULL;
+  journal = size >= sizeof(Writable) ? (Writable *)q : NULL;
   return size;
 }
 int attach(int fd) { return map_file(fd, sizeof(Shared)); }
 int attach_log(int fd) { return map_file(fd, sizeof(Writable)); }
+int attach_double(int fd, unsigned mark, unsigned wait) {
+  if (!mark || mark > LOG_CAP || wait > 100000)
+    return -1;
+  int n = map_file(fd, sizeof(DoubleLog));
+  if (n > 0) {
+    banks->threshold = threshold = mark;
+    budget = wait;
+  }
+  return n;
+}
 void detach(void) {
+  banks = NULL;
   munmap(q, mapped_size);
   journal = NULL;
 }
 void begin_run(int n, int cap, uint64_t owner) {
+  interruptions = committed = 0;
   q->owner = owner;
   wakes = errors = probes = 0;
   q->waits = 0;
@@ -179,21 +198,57 @@ static int live(void) {
          clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000 <
              atomic_load(&q->until_ms);
 }
+static int interrupted_grant(void) {
+  if (banks && committed && interruptions < 2)
+    interruptions++;
+  committed = 0;
+  return 0;
+}
+
 int direct_set(const unsigned char *p, int n) {
   if (!journal || n < 1 || n > PAYLOAD || !valid(p, n) || p[8] != 'S')
     return 0;
   uint64_t t = atomic_load(&journal->token);
   unsigned j = t & 255;
-  if (!t || j >= LOG_CAP || !live())
+  if (!t || (banks ? t == FROZEN : j >= LOG_CAP) || !live())
+    return interrupted_grant();
+  if (banks && interruptions == 2 && t - atomic_load(&banks->head) >= LOG_CAP)
     return 0;
+  if (banks && t - atomic_load(&banks->head) >= 2 * LOG_CAP) {
+    if (!budget) {
+      committed = 0;
+      return 0;
+    }
+    uint64_t until = now() + budget;
+    while (t - atomic_load(&banks->head) >= 2 * LOG_CAP) {
+      if (atomic_load(&journal->token) != t)
+        return interrupted_grant();
+      if (now() >= until) {
+        committed = 0;
+        return 0;
+      }
+    }
+    if (!live())
+      return 0;
+  }
   unsigned k, off = key_offset(p, &k);
-  Record *r = &journal->log[j];
+  Record *r = banks ? record_at(banks, t) : &journal->log[j];
   uint64_t words[PAYLOAD / 8] = {0};
   memcpy(words, p, n);
   for (unsigned i = 0; i < (n + 7u) / 8; i++)
     atomic_store(&r->words[i], words[i]);
   atomic_store(&r->tag, (bucket(p + off, k) << 8) | n);
-  return atomic_compare_exchange_strong(&journal->token, &t, t + 1);
+  if (!atomic_compare_exchange_strong(&journal->token, &t, t + 1))
+    return interrupted_grant();
+  if (banks)
+    committed = 1;
+  if (banks && interruptions < 2 &&
+      t + 1 - atomic_load(&banks->head) >= threshold &&
+      atomic_load(&q->parked) && atomic_exchange(&q->parked, 0)) {
+    ring();
+    wakes++;
+  }
+  return 1;
 }
 
 // Search newest first. The token must still match after either a log hit
@@ -201,8 +256,12 @@ int direct_set(const unsigned char *p, int n) {
 static int overlay(uint64_t t, const unsigned char *key, unsigned k,
                    char *out) {
   unsigned hash = bucket(key, k);
-  for (unsigned j = t & 255; j > 0; j--) {
-    Record *r = &journal->log[j - 1];
+  uint64_t head = banks ? atomic_load(&banks->head) : 0;
+  uint64_t count = banks ? t - head : (t & 255);
+  if (count > 2 * LOG_CAP)
+    return -1;
+  for (unsigned j = count; j > 0; j--) {
+    Record *r = banks ? record_at(banks, head + j - 1) : &journal->log[j - 1];
     unsigned tag = atomic_load(&r->tag);
     if ((tag >> 8) != hash)
       continue;
@@ -213,7 +272,8 @@ static int overlay(uint64_t t, const unsigned char *key, unsigned k,
     for (unsigned i = 0; i < (n + 7) / 8; i++)
       words[i] = atomic_load(&r->words[i]);
     const unsigned char *p = (const unsigned char *)words;
-    if (atomic_load(&journal->token) != t || !valid(p, n) || p[8] != 'S')
+    if ((banks && atomic_load(&banks->head) > head + j - 1) ||
+        atomic_load(&journal->token) != t || !valid(p, n) || p[8] != 'S')
       return -1;
     unsigned len, off = key_offset(p, &len);
     if (k != len || memcmp(key, p + off, k))
@@ -240,8 +300,8 @@ int probe(const unsigned char *p, int n, char *out) {
     return 0;
   const unsigned char *key = p + i + 2;
   uint64_t t = journal ? atomic_load(&journal->token) : 0;
-  if (journal && (t & 255) != CLOSED) {
-    if ((t & 255) > LOG_CAP)
+  if (journal && (banks ? t != 0 : (t & 255) != CLOSED)) {
+    if (banks ? t == FROZEN : (t & 255) > LOG_CAP)
       return 0;
     int found = overlay(t, key, k, out);
     if (found)
@@ -443,6 +503,12 @@ int set_trial(int direct, int count, int gap, const unsigned char *sets, int sw,
                  memcmp(reply, "+OK\r\n", 5)))
       return -1;
     uint64_t done = now();
+    if (!gw) {
+      hits += hit;
+      times[i * 2] = done - start;
+      times[i * 2 + 1] = 0;
+      continue;
+    }
     int n = probe(gets, gw, reply);
     if (!n)
       n = one((const char *)gets, gw, reply);
@@ -456,7 +522,12 @@ int set_trial(int direct, int count, int gap, const unsigned char *sets, int sw,
   return hits;
 }
 
+int backed_off(void) { return interruptions == 2; }
+
 int grant_open(void) {
   uint64_t t = journal ? atomic_load(&journal->token) : 0;
-  return t && (t & 255) < LOG_CAP && live();
+  return t &&
+         (banks ? t != FROZEN && t - atomic_load(&banks->head) < 2 * LOG_CAP
+                : (t & 255) < LOG_CAP) &&
+         live();
 }
