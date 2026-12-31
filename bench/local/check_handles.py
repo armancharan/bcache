@@ -19,6 +19,16 @@ def read8(h):
         return v.value.to_bytes(8, "little")
 
 
+def check_group(h, expected):
+    # A late miss must reject even a valid prefix. Never use partial output.
+    out = (word * 2)()
+    assert not lib.registered_read_many((word * 2)(h, 0), out, 2)
+    ok = lib.registered_read_many((word * 2)(h, h), out, 2)
+    assert bool(ok) == (expected is not None)
+    if ok:
+        assert bytes(out) == expected * 2
+
+
 def queued(req, expected):
     out = ct.create_string_buffer(120)
     n = lib.one(req, len(req), out)
@@ -88,10 +98,14 @@ with mapped("cells") as (a, b):
         ready(h)
         assert read8(h) == b"10000001"
         assert b("SET counter 20000000") == b"+OK" and read8(h) == b"20000000"
+        check_group(h, b"20000000")
         assert b("DEL counter") == b":1" and read8(h) is None
+        check_group(h, None)
         assert b("SET counter 30000000") == b"+OK" and read8(h) == b"30000000"
         assert b("SET counter short") == b"+OK" and read8(h) is None
+        check_group(h, None)
         assert b("SET counter 40000000 EX 60") == b"+OK" and read8(h) is None
+        check_group(h, None)
         queued(frame(b"GET", b"counter"), bulk(b"40000000"))
         assert not write(h, b"50000000") and read8(h) is None
         assert b("FLUSHDB") == b"+OK"
@@ -112,6 +126,7 @@ with mapped("cells") as (a, b):
         print("idle server CPU ns", usage(a)[0] - before)
         time.sleep(0.30)
         assert not write(h, b"80000000") and read8(h) is None
+        check_group(h, None)
     assert b("GET counter") == b"70000000"
     print(
         "all slots, collisions, binary, stopped server, TTL, delete/recreate, pipeline and expiry passed"
@@ -125,6 +140,7 @@ with mapped("cells") as (a, b), cf.ThreadPoolExecutor(3) as pool:
     with burst(a, 1, 64):
         ready(h)
         assert not write(stale, val(7)) and read8(stale) is None
+        check_group(stale, None)
         assert write(h, val(0))
         published = 0
 
