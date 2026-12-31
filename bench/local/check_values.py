@@ -77,7 +77,7 @@ with mapped("pool") as (a, b):
         assert not lib.registered_read(h, ct.byref(word()))
         exchange(b, frame(b"GET", k) + frame(b"SET", k, b"new"), bulk(b"a" * 80) + ok)
         assert read_value(h) is None
-        # A pipeline revokes the table until the owner is eligible again.
+        # The pipeline retires its SET target. Renew before a standalone refill.
         p = frame(b"GET", b"unused")
         assert lib.one(p, len(p), out) == 5 and out.raw[:5] == b"$-1\r\n"
         ready(h)

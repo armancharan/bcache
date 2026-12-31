@@ -1058,3 +1058,63 @@ int busy_trial(unsigned threads, int *fds, unsigned width, const char *cmd,
   return 0;
 }
 #endif
+
+#ifdef HAS_CELLS
+// Each lane carries consecutive commands from one independent session.
+// All 32 initial commands are ready at the gate. A validated reply makes
+// its replacement ready. Charge dispatch and queueing to the new request.
+typedef struct {
+  unsigned end, reply;
+} Boundary;
+
+int window_trial(unsigned threads, const int *fds, unsigned depth,
+                 unsigned count, const Boundary *ops, const char *commands,
+                 const char *expected, uint64_t *times) {
+  if (!depth || 32 % depth || count < 32 || count % 32)
+    return -1;
+  char buf[32 * 64];
+  uint64_t ready[32];
+  uint64_t until = now() + 200000000;
+  atomic_fetch_add(&waiting, 1);
+  while (atomic_load(&waiting) < threads)
+    if (now() > until)
+      return -2;
+  uint64_t start = now();
+  times[count] = start;
+  for (unsigned i = 0; i < 32; i++)
+    ready[i] = start;
+  for (unsigned j = 0; j < count + 32; j += depth) {
+    unsigned slot = j % 32;
+    int fd = fds[slot / depth];
+    if (j >= 32) {
+      unsigned first = j - 32;
+      unsigned base = first ? ops[first - 1].reply : 0;
+      unsigned bytes = ops[first + depth - 1].reply - base;
+      if (bytes > sizeof buf)
+        return -3;
+      unsigned have = 0, done = first;
+      while (have < bytes) {
+        ssize_t n = recv(fd, buf + have, bytes - have, 0);
+        if (n <= 0 || memcmp(buf + have, expected + base + have, n))
+          return -4;
+        have += n;
+        uint64_t t = now();
+        while (done < first + depth && ops[done].reply <= base + have) {
+          times[done] = t - ready[done % 32];
+          ready[done % 32] = t;
+          done++;
+        }
+      }
+    }
+    if (j < count) {
+      unsigned offset = j ? ops[j - 1].end : 0;
+      unsigned len = ops[j + depth - 1].end - offset;
+      // Short sends abort the trial. Never replay an ambiguous SET.
+      if (send(fd, commands + offset, len, 0) != len)
+        return -5;
+    }
+  }
+  times[count + 1] = now();
+  return 0;
+}
+#endif

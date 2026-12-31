@@ -716,7 +716,7 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
     }
     // Retain the control frame while the owner is active. Normal event loop
     // turns service sockets and timers between short slices of shared work.
-    // Partial commands, pipelines and any stateful mode still invalidate.
+    // Partial commands, unsupported pipelines and stateful modes invalidate.
     let visibility=if local_result == -1 { Begin.local_visible() } else { 0i32 }
     let (publish_from,publish_to)=if focused != 0 { (focused,end) } else if visibility != 0 {
         if parse.todo == 0 && s.client.db == 0 && s.k.cache.dated == 0
@@ -1246,18 +1246,25 @@ priv fn look_soon(mut net: bcache.net.Net) {
     bcache.net.alarm(mut net, 1)
 }
 
-priv fn single_string(d: [u8], limit: u64) -> (u64,u64) {
-    if d.len() < 19 || d.len() > 65536 { return (0,0) }
+priv fn string_prefix(d: [u8], limit: u64) -> (u64,u64,u64) {
+    if d.len() < 19 || d.len() > 65536 { return (0,0,0) }
     let set=d[0..13] == b"*3\r\n\x243\r\nSET\r\n"
-    if !set && d[0..13] != b"*2\r\n\x243\r\nGET\r\n" { return (0,0) }
+    if !set && d[0..13] != b"*2\r\n\x243\r\nGET\r\n" { return (0,0,0) }
     let (k0,k1)=string_bulk(d,13,limit)
-    if k1 == 0 { return (0,0) }
+    if k1 == 0 { return (0,0,0) }
     let (_,end)=if set { string_bulk(d,k1+2,limit) } else { (0u64,k1) }
-    if end+2 != d.len() { return (0,0) }
-    (k0,k1)
+    if end == 0 { return (0,0,0) }
+    (k0,k1,end+2)
 }
 
-// Keep unrelated local entries only for one complete, bounded command.
+priv fn single_string(d: [u8], limit: u64) -> (u64,u64) {
+    let (from,to,end)=string_prefix(d,limit)
+    if end == d.len() { return (from,to) }
+    (0,0)
+}
+
+// A single command may publish its reply. A complete registered pipeline
+// only retires SET targets. Any unclassified suffix revokes the mirror.
 // Return a pending GET or SET key range, or zeroes when no publication is due.
 // Extra bytes could start another write, so never accept just a prefix.
 priv fn local_frame(d: [u8],fill: bool) -> (u64,u64) needs { Begin } {
@@ -1266,8 +1273,21 @@ priv fn local_frame(d: [u8],fill: bool) -> (u64,u64) needs { Begin } {
     // in place, without copying the payload into a queue slot.
     let limit=65536u64
     if d.len() < 19 || d.len() > limit { Begin.local_revoke(); return (0,0) }
-    let (from,to)=single_string(d,limit)
-    if from != 0 {
+    let (from,to,end)=string_prefix(d,limit)
+    if fill && end != 0 && end < d.len() {
+        // The full drain preceded dispatch. Retire before running the
+        // batch so even repeated writes cannot expose an older image.
+        if d[8] == 'S' { Begin.local_invalidate(d[from..to]) }
+        while end < d.len() {
+            let rest=d[end..d.len()]
+            let (a,b,n)=string_prefix(rest,limit)
+            if n == 0 { Begin.local_revoke(); return (0,0) }
+            if rest[8] == 'S' { Begin.local_invalidate(rest[a..b]) }
+            end+=n
+        }
+        return (0,0)
+    }
+    if end == d.len() {
         if fill || d[8] == 'S' { return (from,to) }
         return (0,0)
     }
