@@ -108,4 +108,14 @@ typedef struct {
     Name names[KEYS];
     _Atomic Cell cells[KEYS];
 } Registry;
+
+// Optional server-written circular buffer for registered reads. Locations
+// use absolute word positions, so reused bytes cannot revive old handles.
+enum { EXTERNAL=8, POOL_WORDS=8192, MAX_BYTES=4096 };
+typedef struct {
+    Registry base;
+    _Atomic uint64_t end;
+    _Atomic Cell words[POOL_WORDS];
+} BytePool;
+_Static_assert(sizeof(BytePool)<sizeof(Shared),"mapping discrimination");
 #endif

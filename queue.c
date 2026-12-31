@@ -19,6 +19,7 @@ static int mirror;
 // Mapping-lifetime, immutable name -> slot index. Only the server resolves
 // byte strings. Handles never contain a keyspace row or an arena address.
 static Registry *registry;
+static BytePool *pool;
 static unsigned count;
 static unsigned short directory[2*KEYS];
 static int opened;
@@ -45,21 +46,59 @@ static void reset_cells(void){
     for(unsigned i=0;i<count;i++)atomic_store(&registry->cells[i],0);
 }
 
+// Only the server allocates. Publish the reservation before reusing words.
+// A reader observing any replacement word must see at least this end.
+static Cell pack_bulk(const unsigned char *bulk,size_t n){
+    if(n<6 || n>MAX_BYTES+9 || bulk[0]!='$')return 0;
+    unsigned i=1,len=0;
+    while(i<n && bulk[i]>='0' && bulk[i]<='9'){
+        len=len*10+bulk[i++]-'0';
+        if(len>MAX_BYTES)return 0;
+    }
+    if(i==1 || i+len+4!=n || memcmp(bulk+i,"\r\n",2) ||
+       memcmp(bulk+n-2,"\r\n",2))return 0;
+    const unsigned char *p=bulk+i+2;
+    if(len==8){
+        uint64_t value;
+        memcpy(&value,p,8);
+        return ((Cell)value<<64)|PRESENT;
+    }
+    if(!pool)return 0;
+    uint64_t pos=atomic_load(&pool->end);
+    unsigned words=(len+15)/16;
+    unsigned index=pos%POOL_WORDS;
+    if(index+words>POOL_WORDS){
+        pos+=POOL_WORDS-index;
+        index=0;
+    }
+    if(pos>=(UINT64_C(1)<<48))return 0;
+    atomic_store(&pool->end,pos+words);
+    atomic_thread_fence(memory_order_release);
+    for(unsigned j=0;j<words;j++){
+        Cell value=0;
+        unsigned left=len-16*j;
+        memcpy(&value,p+16*j,left<16?left:16);
+        atomic_store_explicit(&pool->words[index+j],value,memory_order_relaxed);
+    }
+    return ((Cell)((pos<<16)|len)<<64)|EXTERNAL;
+}
+
 // Invoked while grants are closed. An unsupported value retires its image.
-static void update_cell(const unsigned char *key,size_t k,const unsigned char *bulk,size_t n){
+static void update_cell(const unsigned char *key,size_t k,const unsigned char *bulk,size_t n,int fill){
     if(k>KEY_BYTES)return;
     unsigned j=bucket(key,k)%(2*KEYS);
     while(directory[j]){
         unsigned id=directory[j]-1;
         Name *name=&registry->names[id];
         if(name->len==k && !memcmp(name->bytes,key,k)){
-            Cell image=0;
-            if(n==14 && !memcmp(bulk,"$8\r\n",4)){
-                uint64_t value;
-                memcpy(&value,bulk+4,8);
-                image=((Cell)value<<64)|PRESENT;
+            // A TCP GET can fill a cold slot. Repeated reads of a hot
+            // value must not cycle the pool and displace unrelated keys.
+            if(pool && fill){
+                Cell old=atomic_load(&registry->cells[id]);
+                if(old&PRESENT)return;
+                if((old&EXTERNAL) && atomic_load(&pool->end)-(uint64_t)(old>>80)<=POOL_WORDS)return;
             }
-            atomic_store(&registry->cells[id],image);
+            atomic_store(&registry->cells[id],pack_bulk(bulk,n));
             return;
         }
         j=(j+1)%(2*KEYS);
@@ -67,7 +106,7 @@ static void update_cell(const unsigned char *key,size_t k,const unsigned char *b
 }
 
 static void open_cells(void){
-    generation+=8;
+    generation+=16;
     for(unsigned i=0;i<count;i++){
         Cell prior=atomic_load(&registry->cells[i]);
         atomic_store(&registry->cells[i],prior|generation|OWNED);
@@ -84,6 +123,10 @@ static int close_cells(unsigned char *dst,size_t space){
     unsigned used=0;
     for(unsigned i=0;i<count;i++){
         Cell prior=atomic_exchange(&registry->cells[i],0);
+        if(prior&EXTERNAL){
+            atomic_store(&registry->cells[i],((prior>>64)<<64)|EXTERNAL);
+            continue;
+        }
         if(!(prior&PRESENT))continue;
         uint64_t value=prior>>64;
         atomic_store(&registry->cells[i],((Cell)value<<64)|PRESENT);
@@ -108,7 +151,12 @@ static int close_cells(unsigned char *dst,size_t space){
 #endif
 // A new session starts a new epoch. No socket reclassification is
 // needed until a direct-enabled session can actually publish entries.
-int32_t bc_shm_visible(void){return mirror;}
+int32_t bc_shm_visible(void){
+#ifdef HAS_CELLS
+    if(pool && mirror)return 2; // populate on ordinary TCP GET too
+#endif
+    return mirror;
+}
 void bc_shm_revoke(void){
 #ifdef HAS_CELLS
     if(registry)reset_cells();
@@ -140,7 +188,7 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
         if (fd<3 || fstat(fd,&st) || !S_ISREG(st.st_mode) ||
             st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared)&&st.st_size!=sizeof(Writable)&&st.st_size!=sizeof(DoubleLog)
 #ifdef HAS_CELLS
-            &&st.st_size!=sizeof(Registry)
+            &&st.st_size!=sizeof(Registry)&&st.st_size!=sizeof(BytePool)
 #endif
             )) return 0;
         void *mem=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
@@ -149,6 +197,7 @@ int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
         q=mem;
 #ifdef HAS_CELLS
         if(st.st_size==sizeof(Registry))registry=mem;
+        if(st.st_size==sizeof(BytePool)){pool=mem;registry=&pool->base;}
 #endif
         if(st.st_size==sizeof(DoubleLog))banks=mem;
         if(st.st_size>=sizeof(Writable))journal=mem;
@@ -313,7 +362,7 @@ static Line *locate(const unsigned char *key,unsigned k,uint64_t epoch,enum Admi
 }
 void bc_shm_invalidate(const unsigned char *key,size_t k){
 #ifdef HAS_CELLS
-    if(registry){update_cell(key,k,NULL,0);return;}
+    if(registry){update_cell(key,k,NULL,0,0);return;}
 #endif
     if(!lines || k>sizeof(((Image*)0)->data))return;
     Line *line=locate(key,(unsigned)k,atomic_load(&q->epoch),MATCH_ONLY);
@@ -340,11 +389,11 @@ static void write_image(Line *line,const unsigned char *key,unsigned k,
     atomic_fetch_add(&line->seq,1);
 }
 // The last bulk argument of a plain SET already encodes its GET reply.
-void bc_shm_store(const unsigned char *key,size_t k,const unsigned char *bulk,size_t n){
+void bc_shm_store(const unsigned char *key,size_t k,const unsigned char *bulk,size_t n,uint64_t fill){
 #ifdef HAS_CELLS
-    if(registry){update_cell(key,k,bulk,n);return;}
+    if(registry){update_cell(key,k,bulk,n,fill);return;}
 #endif
-    if(!mirror || k>sizeof(((Image*)0)->data))return;
+    if(fill || !mirror || k>sizeof(((Image*)0)->data))return;
     uint64_t epoch=atomic_load(&q->epoch);
     Line *line=locate(key,(unsigned)k,epoch,USE_VACANCY);
     if(line)write_image(line,key,(unsigned)k,bulk,n,epoch);
@@ -362,7 +411,7 @@ static void publish(const unsigned char *p,unsigned width,const unsigned char *r
         n=width-(off+k+2);
     }else if(!n||response[0]!='$'||response[1]=='-')return;
 #ifdef HAS_CELLS
-    if(registry){update_cell(key,k,response,n);return;}
+    if(registry){update_cell(key,k,response,n,p[8]=='G');return;}
 #endif
     uint64_t epoch=atomic_load(&q->epoch);
     Line *line=locate(key,k,epoch,ALLOW_REPLACEMENT);
