@@ -1,4 +1,4 @@
-"""Verify publication, exact-length copies, eviction and concurrent reuse."""
+"""Verify publication, exact-length copies, retention and concurrent reuse."""
 
 from values import *
 
@@ -97,12 +97,12 @@ with mapped("pool") as (a, b):
         assert read_value(h) == b"keep"
         for _ in range(33):
             exchange(b, frame(b"SET", b"other", big), ok)
-        assert read_value(h) is None
+        assert read_value(h) == b"keep"
         exchange(b, frame(b"GET", k), bulk(b"keep"))
         assert read_value(h) == b"keep"
         assert b("FLUSHDB") == b"+OK"
         assert read_value(h) is None
-    print("hot TCP reads, rollover, refill, flush passed")
+    print("hot TCP reads and writes, retention, flush passed")
     with cf.ThreadPoolExecutor(2) as executor, burst(a, 1, 64):
         ready(other)
 
@@ -123,7 +123,7 @@ with mapped("pool") as (a, b):
         exchange(b, frame(b"SET", k, b"a" * 127), ok)
         jobs = [executor.submit(race) for _ in range(2)]
         for j in range(1200):
-            v = bytes([j % 255]) * [127, 1023, 4096][j % 3]
+            v = bytes([j % 255]) * [127, 1023, 4096, 4096][j % 4]
             exchange(b, frame(b"SET", k, v), ok)
             assert read_value(h) == v
             exchange(b, frame(b"SET", b"other", b"\xff" * 4096), ok)
@@ -134,3 +134,59 @@ with mapped("pool") as (a, b):
         time.sleep(0.1)
         print("idle CPU ns", usage(a)[0] - before)
     assert read_value(h) is None
+
+# No individual hole exceeds 16 bytes before replacing the final record.
+# Packing must move overlapping binary records without losing any of them.
+with mapped("pool") as (a, b):
+    lib.enable(3)
+    names = [key(i) for i in range(256)]
+    ids = bind(names)
+    values = [rng.randbytes(512) for _ in names]
+    with burst(a, 1, 64):
+        ready(ids[-1])
+
+        def put(i, v):
+            exchange(b, frame(b"SET", names[i], v), ok)
+            values[i] = v
+
+        def verify_all():
+            for i, v in enumerate(values):
+                assert read_value(ids[i]) == v, i
+
+        for i, v in enumerate(values):
+            put(i, v)
+        verify_all()
+        for i in range(255):
+            put(i, values[i][:496])
+        put(255, rng.randbytes(4096))
+        verify_all()
+        # Too large in aggregate. Retire just the changed key. Repeated
+        # misses must not evict its neighbours or return the old value.
+        put(0, rng.randbytes(4096))
+        for _ in range(3):
+            assert read_value(ids[0]) is None
+            exchange(b, frame(b"GET", names[0]), bulk(values[0]))
+        assert read_value(ids[0]) is None
+        for i in range(1, 256):
+            assert read_value(ids[i]) == values[i]
+        # Empty strings and inline values return space to the pool.
+        put(255, b"")
+        exchange(b, frame(b"GET", names[0]), bulk(values[0]))
+        verify_all()
+        put(0, b"12345678")
+        put(255, rng.randbytes(4096))
+        verify_all()
+        # Random changes keep the aligned live set within the pool.
+        for step in range(1000):
+            i = rng.randrange(256)
+            remaining = 131072 - sum(
+                (len(v) + 15) & ~15
+                for j, v in enumerate(values)
+                if j != i and len(v) != 8
+            )
+            put(i, rng.randbytes(rng.randrange(min(4096, remaining) + 1)))
+            assert read_value(ids[i]) == values[i]
+            if step % 100 == 0:
+                verify_all()
+        verify_all()
+    print("fragmentation, saturation, refill, random resize passed")

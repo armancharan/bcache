@@ -697,8 +697,7 @@ int registered_bytes(uint64_t id, unsigned char *dst, unsigned cap) {
   }
   if (!(image & EXTERNAL))
     return -1;
-  uint64_t pos = ref >> 16;
-  unsigned len = ref & 65535, offset = pos % POOL_WORDS;
+  unsigned len = ref & FIELD_MASK, offset = (ref >> FIELD_BITS) & FIELD_MASK;
   if (len > cap || len > MAX_BYTES || offset + (len + 15) / 16 > POOL_WORDS)
     return -1;
   const _Atomic Cell *src = pool->words + offset;
@@ -716,7 +715,8 @@ int registered_bytes(uint64_t id, unsigned char *dst, unsigned cap) {
     memcpy(dst + i, &v, len - i);
   }
   atomic_thread_fence(memory_order_acquire);
-  if (atomic_load(&pool->end) - pos > POOL_WORDS)
+  Cell after = atomic_load(&registry->cells[index]);
+  if (!(after & EXTERNAL) || (uint64_t)(after >> 64) != ref)
     return -1;
   return len;
 }
