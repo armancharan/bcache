@@ -991,3 +991,70 @@ A longer repeat with `RATES="100 250" ROUNDS=256 BLOCKS=5` gave
 effects for periodic clients. Keep already-ready work immediate.
 Exploratory limits on kqueue batch size and changes to reply order
 did not consistently improve saturated clients, so the server is unchanged.
+
+### Kernel calls at saturation
+
+After rebuilding the client library, run the closed-loop case alone.
+This keeps one request outstanding on each socket. The example uses
+65,536 checked requests per block at each concurrency.
+
+```sh
+python3 bench/local/check_independent.py
+for c in 16 32 64 128 256; do
+  CLIENTS=$c BLOCKS=6 ROUNDS=$((65536/c)) RATES="" python3 bench/local/independent.py
+done > saturation.jsonl
+python3 bench/local/independent.py --summary < saturation.jsonl
+```
+
+The driver samples the server's PROC_PIDTASKINFO counters before worker
+submission and after all callers finish. Summary columns show median
+block Unix calls, Mach calls and context switches per completed request.
+These are process totals including background work during the interval.
+A syscall count does not measure time in the kernel or identify the call.
+Older traces show a dash for missing counters.
+
+M2 Pro loopback, c64ea39 server, six blocks per row. Rates and calls
+are medians across blocks. P99 pools all 393,216 requests per row.
+
+| Active connections | kops/s | Pooled p99 µs | Unix calls/op |
+| ---: | ---: | ---: | ---: |
+| 16 | 136.9 | 161 | 2.252 |
+| 32 | 143.8 | 320 | 2.112 |
+| 64 | 149.1 | 654 | 2.053 |
+| 128 | 151.2 | 1288 | 2.038 |
+| 256 | 155.0 | 2629 | 2.030 |
+
+
+Four blocks in descending order reproduced the trend. At 64 clients,
+147.5 kops/s and 607 µs compared with 155.3 kops/s and 2680 µs at
+256 clients. This changes the population generating work. Limiting a
+pool when 256 callers are ready could move the wait into the application.
+Include that wait when measuring end-to-end latency.
+
+Exploratory builds on the same Mac tested whether skipping readiness
+checks helped. Six randomized blocks per case, 256 clients × 192
+commands each. The reference here uses the same experimental binary
+with speculation disabled.
+
+| Server path | Unix calls/op | kops/s | Pooled p99 µs |
+| --- | ---: | ---: | ---: |
+| Normal kqueue | 2.059 | 156 | 2488 |
+| Try active sockets directly for up to two rounds in three | 2.420 | 156 | 2637 |
+| Try up to four rounds in five | 2.457 | 158 | 2498 |
+| Add one SO_NWRITE query before each read | 3.050 | 158 | 2713 |
+
+The normal path already shares readiness checks across clients. The
+speculative scans attempted reads before some clients had sent their
+next command. A poll-based prototype also missed the shutdown timeout.
+None of those server changes were retained.
+
+Raising client SO_RCVLOWAT to five bytes initially looked promising.
+In an eight-block repeat of 256 × 256 commands, median block p99 fell
+from 2584 to 2081 µs, but pooled p99 rose from 2594 to 3226 µs and
+throughput fell from 156 to 144 kops/s. Client CPU fell from 19.30 to
+11.56 µs/op. This harness knows the minimum reply length. General
+clients cannot assume a five-byte minimum for every response.
+
+A separate six-block comparison combined send or write with recv
+(with or without MSG_WAITALL) or read, looping for short replies.
+All six combinations landed between 2571 and 2621 µs pooled p99.
