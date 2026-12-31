@@ -190,3 +190,59 @@ the final zero-length replacement. The warm controls use handles.py with
 WORK="get set", 12 blocks of 65,536 operations per build, alternating
 build order every two blocks. Small differences in these controls do not
 establish a speedup. Testing covered the same ARM64 VM and native macOS.
+
+## Native Linux x86-64 screening
+
+From a clean committed checkout on a trusted Linux x86-64 host with CX16,
+Blood 0.0.19, Clang 19, GNU libatomic, Python 3, Git and binutils, run
+
+```sh
+CC=clang-19 bash bench/linux/x86.sh
+```
+
+The script builds HEAD in an isolated directory. The local-arm64.patch
+experiment now also accepts x86-64 when the compiler enables CMPXCHG16B.
+The default server and mapping sizes are unchanged. The launcher must
+still own the server and shared descriptors. Do not pass them to untrusted
+clients. Keep the client and server ABI in sync.
+
+Clang's inline 16-byte atomic load used a locked CMPXCHG16B on x86-64 in
+the inspected build. That instruction also requests write access to the
+cache line. The dispatch client asks GNU libatomic to select the load
+implementation for the CPU. See [GCC's x86 feature selection](https://github.com/gcc-mirror/gcc/blob/master/libatomic/config/x86/init.c).
+Both clients use sequentially consistent loads, the same monotonic clock
+and the same 16-byte compare-exchange to commit a SET. Neither caches a
+grant across requests. Both rely on the existing wake pipe to park.
+
+Each mode runs the concurrent snapshot test and the handles, binary,
+pipeline, oversized value, variable value and idle checks. Each timed
+attempt alternates client order over six rounds with two blocks per mode
+per round. Each block makes 65,536 synchronous iterations over 256 random
+registered keys with eight-byte values. The native loop checks each GET.
+A separate TCP connection checks the final state. Inclusive costs also
+cover registration, open, warmup and drain. Dataset loading, preparation
+of the inputs and TCP verification are outside both timers.
+
+The table reports medians of block means in ns per iteration. A paired
+iteration writes and reads back the same key. No per-request percentiles
+are implied. These trials measure trusted same-host access. Production
+TCP performance needs a separate load generator and a representative
+network, key distribution and payload mix.
+
+[Attempt 1](https://github.com/armancharan/bcache/actions/runs/52953566198/attempts/1)
+used an AMD EPYC 9V45 on Azure. [Attempt 2](https://github.com/armancharan/bcache/actions/runs/52953566198/attempts/2)
+used an Intel Xeon 6975P-C on AWS. Both exposed four vCPUs on two cores.
+Both used Ubuntu 24.04, Clang 19, Blood 0.0.19 and the same code at 8d74e7a.
+The temporary workflow commit was bf5043c. [Raw registered blocks](x86.csv)
+pair within attempt by command and block. CI placement was uncontrolled.
+
+| CPU | Load | GET | SET | SET + GET | Inclusive GET | Inclusive SET |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| AMD | Inline | 26.80 | 32.36 | 58.98 | 36.86 | 36.26 |
+| AMD | Dispatch | 22.26 | 28.72 | 51.02 | 33.03 | 32.22 |
+| Intel | Inline | 27.58 | 35.15 | 62.12 | 40.06 | 41.33 |
+| Intel | Dispatch | 25.61 | 31.23 | 56.23 | 37.95 | 36.21 |
+
+Dispatch won all 24 matched blocks per workload. All registered blocks
+had zero fallbacks. The 200 ms and 250 ms idle observations recorded zero
+main-thread CPU time. All correctness checks passed on both machines.
