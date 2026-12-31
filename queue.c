@@ -163,11 +163,16 @@ static Cell pack_bulk(unsigned id,const unsigned char *bulk,size_t n){
     // A reader observing a replacement word must see the preceding
     // retirement when it rechecks the reference after its acquire fence.
     atomic_thread_fence(memory_order_release);
-    for(unsigned j=0;j<words;j++){
-        Cell value=0;
-        unsigned left=len-16*j;
-        memcpy(&value,p+16*j,left<16?left:16);
+    // Only the tail can be short. Full words need no variable-size copy.
+    for(unsigned j=0;j<len/16;j++){
+        Cell value;
+        memcpy(&value,p+16*j,16);
         atomic_store_explicit(&pool->words[index+j],value,memory_order_relaxed);
+    }
+    if(len%16){
+        Cell value=0;
+        memcpy(&value,p+(len&~15u),len%16);
+        atomic_store_explicit(&pool->words[index+words-1],value,memory_order_relaxed);
     }
     return external(index,len);
 }
