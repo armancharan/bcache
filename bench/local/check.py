@@ -1,0 +1,142 @@
+from harness import *
+
+out = ct.create_string_buffer(120)
+
+
+def hit(k, v):
+    req = frame(b"GET", k)
+    n = lib.probe(req, len(req), out)
+    assert (out.raw[:n] if n else None) == v, (k, v, out.raw[:n])
+
+
+def call(args, res):
+    req = frame(*args)
+    n = lib.one(req, len(req), out)
+    assert n == len(res) and out.raw[:n] == res, (args, n, out.raw[:n])
+
+
+with mapped() as (a, b):
+    lib.enable(1)
+    with burst(a, 1, 64):
+        for k in (b"", b"k", b"abc\x00\r\n"):
+            call((b"SET", k, b"old"), ok)
+            hit(k, bulk(b"old"))
+            call((b"SET", k, b"new"), ok)
+            hit(k, bulk(b"new"))
+            call((b"SET", k, b"x" * 60), ok)
+            hit(k, None)
+            call((b"GET", k), bulk(b"x" * 60))
+            hit(k, None)
+        k = b"x"
+        call((b"SET", k, b"first"), ok)
+        hit(k, bulk(b"first"))
+        assert b("SET x second") == b"+OK"
+        hit(k, None)
+        call((b"GET", k), bulk(b"second"))
+        hit(k, bulk(b"second"))
+        assert b("DEL x") == b":1"
+        hit(k, None)
+        call((b"GET", k), b"$-1\r\n")
+        hit(k, None)
+        call((b"SET", k, b"expire"), ok)
+        assert b("PEXPIRE x 30") == b":1"
+        hit(k, None)
+        call((b"GET", k), bulk(b"expire"))
+        hit(k, None)
+        time.sleep(0.04)
+        call((b"GET", k), b"$-1\r\n")
+        call((b"SET", k, b"new"), ok)
+        hit(k, bulk(b"new"))
+        assert b("FLUSHDB") == b"+OK"
+        hit(k, None)
+    print("write-through, binary keys, oversize, TCP SET/DEL, TTL, FLUSHDB passed")
+    with burst(a, 1, 64):
+        seen = {}
+        for i in range(4097):
+            slot = lib.index_for(key(i), 12)
+            if slot in seen:
+                break
+            seen[slot] = key(i)
+        x, y = seen[slot], key(i)
+        assert x != y
+        call((b"SET", x, b"alpha"), ok)
+        hit(y, None)
+        call((b"SET", y, b"beta"), ok)
+        hit(x, bulk(b"alpha"))
+        hit(y, bulk(b"beta"))
+        call((b"GET", x), bulk(b"alpha"))
+        hit(x, bulk(b"alpha"))
+        call((b"SET", x, b"z" * 60), ok)
+        hit(x, None)
+        call((b"SET", y, b"changed"), ok)
+        hit(y, bulk(b"changed"))
+        call((b"SET", x, b"alpha"), ok)
+        hit(y, bulk(b"changed"))
+        z = next(
+            key(j)
+            for j in range(i + 1, i + 100000)
+            if lib.index_for(key(j), 12) // 2 == slot // 2
+        )
+        call((b"SET", z, b"gamma"), ok)
+        hit(z, bulk(b"gamma"))
+        hit(x, None)
+        hit(y, bulk(b"changed"))
+        call((b"GET", x), bulk(b"alpha"))
+        hit(x, bulk(b"alpha"))
+        req = frame(b"GET", x) + frame(b"GET", y)
+        assert not lib.probe(req, len(req), out)
+    hit(x, None)
+    with burst(a, 1, 64):
+        hit(x, None)
+        call((b"GET", x), bulk(b"alpha"))
+        hit(x, bulk(b"alpha"))
+        time.sleep(0.53)
+        hit(x, None)
+    print("collision, malformed request, new session and expired session passed")
+    with burst(a, 1, 64):
+        call((b"SET", b"counter", b"1"), ok)
+        hit(b"counter", bulk(b"1"))
+        assert b("INCR counter") == b":2"
+        hit(b"counter", None)
+        call((b"GET", b"counter"), bulk(b"2"))
+        hit(b"counter", bulk(b"2"))
+        assert b("PING") == b"+PONG"
+        hit(b"counter", bulk(b"2"))
+        assert b("GET counter") == b"2"
+        hit(b"counter", bulk(b"2"))
+        # A read-only prefix cannot mask a write in the same read.
+        exchange(
+            b,
+            frame(b"GET", b"counter") + frame(b"SET", b"counter", b"3"),
+            bulk(b"2") + ok,
+        )
+        hit(b"counter", None)
+        call((b"GET", b"counter"), bulk(b"3"))
+        hit(b"counter", bulk(b"3"))
+        # The final bulk argument is itself a complete GET frame.
+        # A resumed SET must invalidate even when that payload looks safe.
+        payload = frame(b"GET", b"counter")
+        wire = frame(b"SET", b"counter", payload)
+        b.socket.sendall(wire[: -len(payload) - 2])
+        time.sleep(0.005)
+        call((b"GET", b"counter"), bulk(b"3"))
+        exchange(b, wire[-len(payload) - 2 :], ok)
+        hit(b"counter", None)
+        call((b"GET", b"counter"), bulk(payload))
+    print("standalone PING and GET retained, INCR, pipelined and split SET revoked")
+    with cf.ThreadPoolExecutor(3) as pool:
+        req = frame(b"GET", b"race")
+        hits = 0
+        for r in range(4):
+            with burst(a, 1, 64):
+                call((b"SET", b"race", b"a" * 32), ok)
+                jobs = [pool.submit(lib.race, req, len(req), 300000) for _ in range(3)]
+                for i in range(2000):
+                    v = bytes([i % 256]) * 32
+                    call((b"SET", b"race", v), ok)
+                    hit(b"race", bulk(v))
+                for job in jobs:
+                    count = job.result()
+                    assert count > 0, count
+                    hits += count
+        print("8000 acknowledged updates, concurrent complete reads", hits)

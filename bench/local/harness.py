@@ -151,7 +151,7 @@ def choose(wr, name):
 @contextlib.contextmanager
 def start_with_pipe(rd, wr):
     with tempfile.TemporaryFile() as f, tempfile.TemporaryDirectory() as td:
-        assert lib.attach(f.fileno()) == 65664
+        assert lib.attach(f.fileno()) == 327808
         try:
             path = td + "/ctrl"
             with server(

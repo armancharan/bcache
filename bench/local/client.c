@@ -42,15 +42,15 @@ int failed(void) { return errors; }
 int sleeping(void) { return atomic_load(&q->parked); }
 
 int attach(int fd) {
-  if (ftruncate(fd, sizeof(Queue)))
+  if (ftruncate(fd, sizeof(Shared)))
     return -1;
-  q = mmap(NULL, sizeof(Queue), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  q = mmap(NULL, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (q == MAP_FAILED)
     return -1;
-  memset(q, 0, sizeof(Queue));
-  return sizeof(Queue);
+  memset(q, 0, sizeof(Shared));
+  return sizeof(Shared);
 }
-void detach(void) { munmap(q, sizeof(Queue)); }
+void detach(void) { munmap(q, sizeof(Shared)); }
 void begin_run(int n, int cap, uint64_t owner) {
   q->owner = owner;
   wakes = errors = probes = 0;
@@ -160,4 +160,82 @@ int one(const char *wire, int width, char *out) {
   memcpy(out, m->bytes, size);
   atomic_store_explicit(&m->state, 0, memory_order_release);
   return (int)size;
+}
+void enable(int on) { q->direct = on; }
+int index_for(const unsigned char *k, unsigned n) { return bucket(k, n); }
+// Zero means consult the authoritative queue. One probe, no retry or spin.
+int probe(const unsigned char *p, int n, char *out) {
+  if (!q->direct || n < 19 || n > PAYLOAD ||
+      memcmp(p, "*2\r\n$3\r\nGET\r\n$", 14))
+    return 0;
+  unsigned k = 0, i = 14;
+  while (i < (unsigned)n && p[i] >= '0' && p[i] <= '9') {
+    k = k * 10 + p[i++] - '0';
+    if (k > 46)
+      return 0;
+  }
+  if (i == 14 || (i > 15 && p[14] == '0') || i + k + 4 != (unsigned)n ||
+      memcmp(p + i, "\r\n", 2) || memcmp(p + n - 2, "\r\n", 2))
+    return 0;
+  const unsigned char *key = p + i + 2;
+  Line *first = &((Shared *)q)->lines[bucket(key, k) & ~1u];
+  for (int way = 0; way < 2; way++) {
+    Line *line = first + way;
+    uint64_t seq = atomic_load(&line->seq);
+    if (!seq || (seq & 1))
+      continue;
+    uint64_t words[7];
+    for (int j = 0; j < 7; j++)
+      words[j] = atomic_load(&line->words[j]);
+    Image img;
+    memcpy(&img, words, sizeof img);
+    if (img.key_len != k || !img.reply_len ||
+        k + img.reply_len > sizeof img.data || memcmp(img.data, key, k) ||
+        atomic_load(&line->seq) != seq || atomic_load(&q->active) != 2 ||
+        atomic_load(&q->epoch) != img.epoch ||
+        clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000 >=
+            atomic_load(&q->until_ms))
+      continue;
+    memcpy(out, img.data + k, img.reply_len);
+    return img.reply_len;
+  }
+  return 0;
+}
+int measure(int n, unsigned char *req, int w, char *resp, int z, uint64_t *ns,
+            int gap) {
+  int hits = 0;
+  for (int j = 0; j < n; j++) {
+    if (gap)
+      usleep(gap);
+    char out[PAYLOAD];
+    unsigned char *p = req + j * w;
+    uint64_t t = now();
+    int k = probe(p, w, out);
+    if (k)
+      hits++;
+    else
+      k = one((char *)p, w, out);
+    ns[j] = now() - t;
+    if (k != z || memcmp(out, resp + j * z, z))
+      return -j - 1;
+  }
+  return hits;
+}
+// Readers race one writer. Check each accepted reply contains one complete
+// repeated-byte value. The writer checks its precise version after every ack.
+int race(const unsigned char *p, int n, int iters) {
+  int hits = 0;
+  for (int i = 0; i < iters; i++) {
+    char out[PAYLOAD];
+    int len = probe(p, n, out);
+    if (!len)
+      continue;
+    if (len != 39 || memcmp(out, "$32\r\n", 5) || memcmp(out + 37, "\r\n", 2))
+      return -1;
+    for (int j = 6; j < 37; j++)
+      if (out[j] != out[5])
+        return -2;
+    hits++;
+  }
+  return hits;
 }

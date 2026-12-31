@@ -8,9 +8,15 @@
 #include <time.h>
 #include <fcntl.h>
 static Queue *q;
+static Line *lines;
+static int mirror;
+void bc_shm_revoke(void){
+    if(lines)atomic_fetch_add(&q->epoch,1);
+    mirror=0;
+}
 static int use_pipe;
 static int pipe_fd=-1;
-static unsigned clients,cap,cursor,used,ids[GROUP];
+static unsigned clients,cap,cursor,used,ids[GROUP],widths[GROUP];
 
 static uint64_t deadline,idle_since;
 static uint32_t spin,policy,groups,commands;
@@ -23,21 +29,23 @@ void bc_shm_flush(void){
 }
 static uint64_t parked_at;
 static uint64_t ticks(void){return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);}
-int32_t bc_shm_start(uint64_t id,uint64_t now) {
+int32_t bc_shm_start(uint64_t id,uint64_t now,uint64_t eligible) {
     if (!q) {
         const char *v=getenv("BC_TRIAL_FD");
         if (!v) return 0;
         int fd=atoi(v);
         struct stat st;
         if (fd<3 || fstat(fd,&st) || !S_ISREG(st.st_mode) ||
-            st.st_uid!=getuid() || (st.st_mode&077) || st.st_size!=sizeof(Queue)) return 0;
-        void *mem=mmap(NULL,sizeof(Queue),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+            st.st_uid!=getuid() || (st.st_mode&077) || (st.st_size!=sizeof(Queue)&&st.st_size!=sizeof(Shared))) return 0;
+        void *mem=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
         if(mem==MAP_FAILED)return 0;
         close(fd);
         q=mem;
+        if(st.st_size==sizeof(Shared))lines=((Shared*)mem)->lines;
     }
     unsigned status=atomic_load_explicit(&q->active,memory_order_acquire);
     if(!status || q->owner!=id)return 0;
+    mirror=lines && eligible && q->direct;
     if(status==2){
         if(now>=deadline)return 0;
         if(parked_at){
@@ -54,6 +62,11 @@ int32_t bc_shm_start(uint64_t id,uint64_t now) {
     if(status!=1)return 0;
     clients=q->clients;cap=q->cap;
     if(!clients||clients>LIMIT||!cap||cap>GROUP)return 0;
+    deadline=now+500;
+    if(lines){
+        atomic_fetch_add(&q->epoch,1);
+        atomic_store(&q->until_ms,deadline);
+    }
     unsigned expected=1;
     if(!atomic_compare_exchange_strong(&q->active,&expected,2))return 0;
     // Older clients cannot send a wake signal.
@@ -71,7 +84,6 @@ int32_t bc_shm_start(uint64_t id,uint64_t now) {
     spin=policy==ADAPTIVE ? 25000 : policy;
     parked_at=0;
     idle_since=0;
-    deadline=now+500;
     groups=commands=0;
     grace=NORMAL;
     cursor=0;
@@ -124,6 +136,7 @@ int32_t bc_shm_take(unsigned char *dst,size_t space){
         if(w>PAYLOAD){finish(id,NULL,0);continue;}
         memcpy(dst+n,m->bytes,w);
         if(!valid(dst+n,w)){finish(id,NULL,0);continue;}
+        widths[used]=w;
         ids[used++]=id;
         n+=w;
     }
@@ -155,7 +168,48 @@ int32_t bc_shm_take(unsigned char *dst,size_t space){
     if(use_pipe){q->waits++;return -2;}
     return -1; // release control PING and return to normal event loop
 }
-void bc_shm_reply(const unsigned char *p,size_t n){
+// Publish in command order before making the corresponding response visible.
+// SET without options returns exactly the bytes in its value argument on GET.
+static void publish(const unsigned char *p,unsigned width,const unsigned char *response,size_t n){
+    unsigned k,off=key_offset(p,&k);
+    if(k>46)return;
+    const unsigned char *key=p+off;
+    // Two lines per set. Always replace an exact match before reusing
+    // an empty slot, so an older copy cannot reappear after eviction.
+    Line *first=&lines[bucket(key,k)&~1u], *line=first;
+    uint64_t epoch=atomic_load(&q->epoch);
+    for(int j=0;j<2;j++){
+        Line *candidate=first+j;
+        if(atomic_load(&candidate->words[0])!=epoch){
+            line=candidate;
+            if(j==0 && atomic_load(&first[1].words[0])!=epoch)break;
+            continue;
+        }
+        uint64_t old[7];
+        for(int i=0;i<7;i++)old[i]=atomic_load(&candidate->words[i]);
+        Image prior;
+        memcpy(&prior,old,sizeof prior);
+        if(prior.key_len==k&&!memcmp(prior.data,key,k)){line=candidate;break;}
+    }
+    if(p[8]=='S'){
+        if(n!=5||memcmp(response,"+OK\r\n",5))return;
+        response=key+k+2;
+        n=width-(off+k+2);
+    }else if(!n||response[0]!='$'||response[1]=='-')return;
+    Image img={0};
+    if(k+n<=sizeof img.data){
+        img.epoch=epoch;
+        img.key_len=k;img.reply_len=n;
+        memcpy(img.data,key,k);
+        memcpy(img.data+k,response,n);
+    } // Large replacements invalidate any previous short value.
+    uint64_t words[7];
+    memcpy(words,&img,sizeof img);
+    atomic_fetch_add(&line->seq,1);
+    for(int i=0;i<7;i++)atomic_store(&line->words[i],words[i]);
+    atomic_fetch_add(&line->seq,1);
+}
+void bc_shm_reply(const unsigned char *p,size_t n,const unsigned char *input,size_t remaining){
     groups++;commands+=used;
     for(unsigned j=0;j<used;j++){
         size_t w=0;
@@ -169,6 +223,14 @@ void bc_shm_reply(const unsigned char *p,size_t n){
             }
         }
         if(w>n)w=0;
+        // Use the validated server copy, never reparse mutable shared input.
+        if(mirror){
+            if(widths[j]>remaining)bc_shm_revoke();
+            else{
+                publish(input,widths[j],p,w);
+                input+=widths[j];remaining-=widths[j];
+            }
+        }
         finish(ids[j],p,w);
         p+=w;n-=w;
     }
