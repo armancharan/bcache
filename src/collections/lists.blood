@@ -609,16 +609,18 @@ priv fn lrange(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Byt
     let .Some(x) = int(arg(d,a,2)) else { out.push_str(NOT_INT); return }
     let .Some(y) = int(arg(d,a,3)) else { out.push_str(NOT_INT); return }
     let .Some(h) = open<Lists>(mut s,key(d,a,1),now,mut out) else { return }
-    let part=span(x,y,length(s,h))
+    write_list_range(s,h,span(x,y,length(s,h)),false,mut out)
+}
+priv fn write_list_range(s: Keyspace, h: At<Lists>, part: Span, back: bool, mut out: std.bytes.Bytes) {
     let mark=out.len()
     array(mut out,part.len)
     let cursor=ListSpot { block: 0, at: 0 }
-    if part.len > 0 { cursor=item_spot(s,h,part.from) }
-    for _ in 0..part.len {
+    if part.len > 0 { cursor=item_spot(s,h,if back { length(s,h)-1-part.from } else { part.from }) }
+    for i in 0..part.len {
         let digits=no_digits()
         bulk(mut out,item_value(s,h,cursor,mut digits))
         if huge(mut out,mark) { return }
-        cursor=item_next(s,h,cursor)
+        if i+1 < part.len { cursor=if back { item_previous(s,h,cursor) } else { item_next(s,h,cursor) } }
     }
 }
 priv fn ltrim(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) {
