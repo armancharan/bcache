@@ -5,6 +5,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 int usage(int pid, uint64_t *out) {
@@ -287,4 +288,73 @@ int write_read(int fd, int n, const char *sets, int sw, const char *gets,
     times[2 * i + 1] = end - read_start;
   }
   return hits;
+}
+
+// One event loop, up to 64 ready plain SETs. Abort the run on any short
+// write or unexpected reply. Retrying could duplicate a committed write.
+enum dispatch { SERIAL, SOCKETS, PIPELINE, GATHER, PACKED };
+
+static int read_oks(int fd, int count, uint64_t start, uint64_t *times) {
+  char buf[64 * 5];
+  int have = 0, done = 0;
+  while (done < count) {
+    ssize_t n = recv(fd, buf + have, count * 5 - have, 0);
+    if (n <= 0)
+      return -1;
+    have += n;
+    while ((done + 1) * 5 <= have) {
+      if (memcmp(buf + done * 5, "+OK\r\n", 5))
+        return -1;
+      times[done++] = now() - start;
+    }
+  }
+  return 0;
+}
+
+int tcp_sets(const int *fds, int count, int rounds, int strategy,
+             const char *data, int width, uint64_t *times) {
+  if (count < 1 || count > 64 || width < 1 || width > 120 ||
+      strategy < SERIAL || strategy > PACKED)
+    return -1;
+  for (int r = 0; r < rounds; r++, data += count * width, times += count) {
+    struct pollfd pending[64];
+    struct iovec frames[64];
+    uint64_t start = now();
+    if (strategy == GATHER) {
+      for (int j = 0; j < count; j++)
+        frames[j] = (struct iovec){(void *)(data + j * width), (size_t)width};
+      if (writev(fds[0], frames, count) != count * width)
+        return -1;
+    } else if (strategy == PACKED) {
+      if (send(fds[0], data, count * width, 0) != count * width)
+        return -1;
+    } else {
+      for (int j = 0; j < count; j++) {
+        int fd = fds[strategy == SOCKETS ? j : 0];
+        if (send(fd, data + j * width, width, 0) != width)
+          return -1;
+        if (strategy == SERIAL && read_oks(fd, 1, start, times + j))
+          return -1;
+        if (strategy == SOCKETS)
+          pending[j] = (struct pollfd){fd, POLLIN, 0};
+      }
+    }
+    if (strategy == SOCKETS) {
+      for (int left = count; left;) {
+        if (poll(pending, count, 2000) <= 0)
+          return -1;
+        for (int j = 0; j < count; j++) {
+          if (!pending[j].revents)
+            continue;
+          if (read_oks(fds[j], 1, start, times + j))
+            return -1;
+          pending[j].fd = -1;
+          left--;
+        }
+      }
+    } else if (strategy != SERIAL && read_oks(fds[0], count, start, times)) {
+      return -1;
+    }
+  }
+  return 0;
 }

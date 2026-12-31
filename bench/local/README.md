@@ -126,3 +126,49 @@ Each 8,192-request block starts cold. The benchmark-only policy disables direct 
 | 512 cold reads followed by recurring keys | 4.05 | 9.76 | 3.77 |
 
 The last case deliberately breaks the prediction. Keep selection explicit until it can detect changes within a session cheaply.
+
+## TCP SETs ready together
+
+When one application already has several independent SETs for the same session,
+send them together. Use one send for a contiguous buffer or writev for separate
+frames. Flush a lone command immediately. Each SET still needs its own reply.
+Avoid combining separate sessions or replaying a failed burst. The error check
+shows that a later SET can succeed after an earlier command fails.
+
+Build client.dylib as above. This test uses ordinary IPv4 loopback TCP with
+TCP_NODELAY, no persistence and no shared mapping. Set BIN to test another server.
+
+```sh
+SEED=25 python3 bench/local/tcp_sets.py > /tmp/sets-a.jsonl
+SEED=391 python3 bench/local/tcp_sets.py > /tmp/sets-b.jsonl
+cat /tmp/sets-{a,b}.jsonl | python3 bench/local/tcp_sets.py report
+```
+
+One native event loop starts each burst with all frames ready. Serial waits for
+each reply. Sockets sends one command per connection then polls for replies.
+Pipeline sends one frame per syscall on one connection before reading.
+Gather builds an iovec array and calls writev once. Packed sends the already
+contiguous buffer once. Encoding and connection setup are outside the timer.
+Each latency starts at common readiness and ends when the client validates
+that command's +OK. The next burst waits for all replies. A second connection
+checks the final value of every touched key.
+
+M2 Pro, bcache 2a73bec, 16 randomized blocks, 16,384 resident keys, changing
+8-byte values on 256 recurring keys, distinct keys within a burst. Latencies
+are pooled microseconds and rates are medians across blocks.
+
+| Ready | Method | p50 | p99 | SET/s |
+|---:|---|---:|---:|---:|
+| 1 | Serial | 17.54 | 51.29 | 52,085 |
+| 16 | Sockets | 77.92 | 262.58 | 147,584 |
+| 16 | Pipeline | 35.92 | 149.79 | 327,683 |
+| 16 | Gather | 19.83 | 65.46 | 754,195 |
+| 64 | Sockets | 341.96 | 927.92 | 146,252 |
+| 64 | Pipeline | 128.58 | 513.21 | 386,243 |
+| 64 | Gather | 27.33 | 80.46 | 2,103,987 |
+| 64 | Packed | 26.79 | 78.21 | 2,199,391 |
+
+Gather beat pipeline on p99 in all 16 blocks at both 16 and 64 ready writes.
+At one ready write it won only nine blocks. This measures dispatch within one
+application. It excludes waiting for a batch to form, independent client threads
+and callback scheduling. Commands in a burst share scheduling delays.
