@@ -398,6 +398,17 @@ int registered_set_bytes(uint64_t id, const unsigned char *p, unsigned len) {
 }
 int registered_read(uint64_t id, uint64_t *out) { return get8(id, out); }
 int registered_write(uint64_t id, uint64_t value) { return set8(id, value); }
+// Observe staging without sending a command that would force a drain.
+// Sample only during a quiescent test of external values.
+int staged_count(void) {
+  if (!writer)
+    return -1;
+  int n = 0;
+  for (unsigned i = 0; i < registry->count; ++i)
+    n += (atomic_load(&registry->cells[i]) & (EXTERNAL | CHANGED)) ==
+         (EXTERNAL | CHANGED);
+  return n;
+}
 int ready8(uint64_t id) {
   return registry && id - base_id < registry->count && live() &&
          (atomic_load(&registry->cells[id - base_id]) & OWNED);
