@@ -194,6 +194,7 @@ pub struct Net {
     priv held: u64, // memory for input that waits, over all clients
     priv room: u64, // the most that `held` may reach
     priv line: u64, // how many may wait for a slot
+    priv expired: u64, // prefix whose deadlines have been settled by a poll
     priv waiting: Vec<Waiter>, // accepted clients that wait for a slot, oldest first, and when each is refused
     priv cur: u64,
     priv last: u64, // the newest client's id
@@ -679,7 +680,7 @@ pub fn start(o: Opening) -> Option<Net> needs { Mac, std.os.Libc, std.sys.Dns } 
     }
     let slots = Vec.new<Slot>()
     slots.push(fresh(-1))
-    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, linux_events: Vec.new<u64>(), changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, swept_at: 0, revisit: false, retry_after: 0, polled: 0, holding: false, over: false, bound: -1 }
+    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, linux_events: Vec.new<u64>(), changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, expired: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, swept_at: 0, revisit: false, retry_after: 0, polled: 0, holding: false, over: false, bound: -1 }
     want(mut net,0,std.os.POLLIN)
     Option.Some { value: net }
 }
@@ -722,6 +723,7 @@ priv fn forget(mut t: Net, k: u64) {
 // each would hold it for a whole round while the clients behind run out of time.
 priv fn seat(mut t: Net) needs { Mac, std.os.Libc } {
     let k: u64 = 0
+    if t.expired > 0 { return }
     while k < t.waiting.len() {
         let fd = t.waiting[k].fd
         // Recheck the head only when a place may be available. A full
@@ -789,10 +791,20 @@ priv fn admit(mut t: Net, x: Arrival, now: u64) needs { Mac, std.os.Libc } {
     t.waiting.push(Waiter { fd: s, by: now+GRACE, addr: x.at, door: x.port, sealed: x.sealed })
     seat(mut t)
 }
+// Commit the refusal decision for the whole prefix before yielding. Do
+// not seat an expired client if a slot opens while its peers are closing.
+priv fn refuse_due(mut t: Net) needs { Mac, std.os.Libc } {
+    let n=if LINUX && t.expired > 4 { 4u64 } else { t.expired }
+    for k in 0..n { turn_away(t.waiting[k].fd,t.waiting[k].sealed,crowded(t)) }
+    t.flow.refused+=n
+    t.expired-=n
+    forget(mut t,n)
+}
 // Takes new connections and seats those it can, oldest first. The rest wait for GRACE, because news of
 // a close can arrive just after the client that replaces it. Each has its own deadline, so clients that
 // arrive together are refused together.
 priv fn join(mut t: Net) needs { Mac, std.os.Libc } {
+    if t.expired > 0 { refuse_due(mut t); return }
     let now = ms()
     seat(mut t)
     for d in 0..t.doors.len() {
@@ -816,8 +828,8 @@ priv fn join(mut t: Net) needs { Mac, std.os.Libc } {
     }
     // A close may be waiting to be seen, so only a poll that began after the deadline settles it.
     let k: u64 = 0
-    while k < t.waiting.len() && t.waiting[k].by <= t.polled { turn_away(t.waiting[k].fd,t.waiting[k].sealed,crowded(t)); t.flow.refused += 1; k+=1 }
-    forget(mut t,k)
+    while k < t.waiting.len() && t.waiting[k].by <= t.polled { k+=1 }
+    if k > 0 { t.expired=k; refuse_due(mut t) }
 }
 // Tells the system what to report about a slot. Changes go out with the next wait.
 priv fn change(mut t: Net, i: u64, had: i16, events: i16, bit: i16, filter: i16) {

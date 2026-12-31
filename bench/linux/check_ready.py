@@ -101,6 +101,13 @@ def run(binary, epoll):
         peers.pop().close()
         assert a.recv(7, socket.MSG_WAITALL) == b"+PONG\r\n"
         assert b.recv(256).startswith(b"-ERR max number")
+        # A full server must finish multiple refusal batches without new I/O.
+        wave = [stack.enter_context(connect()) for _ in range(32)]
+        for c in wave:
+            c.sendall(b"PING\r\n")
+        for c in wave:
+            assert c.recv(256).startswith(b"-ERR max number")
+        ping(a)
         a.close()
         ping(control)
         check()
