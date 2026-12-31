@@ -92,6 +92,42 @@ with mapped() as (a, b):
         hit(x, bulk(b"alpha"))
         time.sleep(0.53)
         hit(x, None)
+    # x, y and z map to the same two-way set.
+    with burst(a, 1, 64):
+        call((b"SET", x, b"10"), ok)
+        call((b"SET", y, b"20"), ok)
+        exchange(b, frame(b"SET", z, b"30"), ok)
+        hit(x, bulk(b"10"))
+        hit(y, bulk(b"20"))
+        exchange(b, frame(b"SET", x, b"99"), ok)
+        hit(x, None)
+        hit(y, bulk(b"20"))
+        call((b"GET", x), bulk(b"99"))
+        exchange(b, frame(b"INCR", y), b":21\r\n")
+        hit(y, None)
+        hit(x, bulk(b"99"))
+        call((b"GET", y), bulk(b"21"))
+        exchange(b, frame(b"DEL", x), b":1\r\n")
+        hit(x, None)
+        hit(y, bulk(b"21"))
+        call((b"GET", x), b"$-1\r\n")
+        for target in (b"", b"a\x00\r\nb"):
+            call((b"SET", target, b"before"), ok)
+            hit(target, bulk(b"before"))
+            exchange(b, frame(b"SET", target, b"after"), ok)
+            hit(target, None)
+            call((b"GET", target), bulk(b"after"))
+        # The value exceeds a mailbox, but the short key still needs eviction.
+        hit(target, bulk(b"after"))
+        exchange(b, frame(b"SET", y, b"x" * 1024), ok)
+        hit(y, None)
+        hit(target, bulk(b"after"))
+        exchange(b, frame(b"GET", y), bulk(b"x" * 1024))
+        call((b"SET", y, b"21"), ok)
+        exchange(b, frame(b"MSET", x, b"1", y, b"2"), ok)
+        hit(y, None)
+        hit(target, None)
+    print("isolated TCP writes, exact key collisions and MSET fallback passed")
     print("collision, malformed request, new session and expired session passed")
     with burst(a, 1, 64):
         call((b"SET", b"counter", b"1"), ok)
@@ -140,3 +176,23 @@ with mapped() as (a, b):
                     assert count > 0, count
                     hits += count
         print("8000 acknowledged updates, concurrent complete reads", hits)
+        # Race direct readers with TCP changes. Check each acknowledged
+        # mutation before allowing the server to refill the affected line.
+        hits = 0
+        for r in range(8):
+            with burst(a, 1, 64):
+                call((b"SET", b"safe", b"keep"), ok)
+                call((b"SET", b"race", b"a" * 32), ok)
+                jobs = [pool.submit(lib.race, req, len(req), 300000) for _ in range(3)]
+                for i in range(128):
+                    v = bytes([i]) * 32
+                    exchange(b, frame(b"SET", b"race", v), ok)
+                    hit(b"race", None)
+                    hit(b"safe", bulk(b"keep"))
+                    call((b"GET", b"race"), bulk(v))
+                    hit(b"race", bulk(v))
+                for job in jobs:
+                    count = job.result()
+                    assert count > 0, count
+                    hits += count
+        print("1024 acknowledged TCP overwrites, concurrent complete reads", hits)

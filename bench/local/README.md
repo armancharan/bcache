@@ -45,15 +45,38 @@ Neither mode consumed measurable median server CPU during six idle 200 ms interv
 
 The traffic test starts each session cold and issues one unrelated command per 64 local reads. Each row uses 4,096 local GETs across 256 keys. These percentages measure local hits, independent of CPU scheduling.
 
-| Interleaved command | Revoke on every socket command | Preserve standalone reads |
+| Interleaved command | Revoke on every socket command | Key-specific invalidation |
 |---|---:|---:|
 | None | 75.46% | 75.46% |
 | TCP PING | 11.47% | 75.54% |
 | TCP GET | 11.30% | 75.54% |
-| TCP SET | 11.23% | 11.23% |
+| TCP SET | 11.23% | 75.32% |
 | Queued SET | 75.42% | 75.42% |
 
 The lookup still compares the full key. A read prefix followed by a write must invalidate before acknowledging that write. The tests include a pipelined SET and a split SET with a RESP frame for its value.
+
+### Interleaved TCP writes
+
+Compare a build of 842fa21 with this branch. From the repository root, pass a server path, seed and TCP value size. For example, run
+
+```sh
+BIN=./bcache python3 bench/local/interleaved.py 1 1024
+```
+
+Each JSON line contains the pause in µs, GETs per TCP SET, direct hits, local wake signals, elapsed ns, server CPU ns, TCP SET times in ns and local GET times in ns. The local timer includes the probe and any queue fallback. It excludes the requested pause. The block timer includes the TCP writes, pauses and client overhead. Both timers exclude session setup and warmup. Every GET and SET reply is checked, and the last write is read back over TCP.
+
+Ten pairs alternated build order, using seeds 1 through 10 on an M2 Pro with a fresh server per invocation, 16,384 resident keys and a warmed 256-key subset. The SET target was outside this subset. Each cell shows the previous build followed by this branch. Per-request percentiles pool the ten runs. Block times are medians.
+
+| SET bytes | GETs per SET | Pause | GET median µs | GET p99 µs | SET p99 µs | Block ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 1 | 1 ms | 11.584 → 0.250 | 58.500 → 1.542 | 149.9 → 164.8 | 107.69 → 107.10 |
+| 8 | 64 | none | 0.333 → 0.042 | 10.083 → 0.167 | 116.5 → 107.5 | 7.04 → 4.35 |
+| 8 | 1 | none | 9.209 → 0.084 | 37.208 → 0.542 | 104.7 → 113.8 | 34.78 → 29.87 |
+| 1,024 | 1 | 1 ms | 10.792 → 0.208 | 61.584 → 3.125 | 147.0 → 173.8 | 108.29 → 107.98 |
+| 1,024 | 64 | none | 0.375 → 0.042 | 9.833 → 0.125 | 105.8 → 108.3 | 6.89 → 4.33 |
+| 1,024 | 1 | none | 8.917 → 0.083 | 16.417 → 0.292 | 79.2 → 102.5 | 33.11 → 29.55 |
+
+All 93,760 measured GETs hit directly. The TCP SETs still require a running server. Their p99 increased in five of six cases. Keep this experimental until the write tail and the earlier intermittent producer failure are understood.
 
 ## Choosing a mode
 
