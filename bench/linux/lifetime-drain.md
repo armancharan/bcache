@@ -94,3 +94,5 @@ GET races and instrumented post-commit deaths. Loopback timing cannot
 guarantee records were still pending at SIGKILL. Server death invalidates
 the volatile mapping. Recovery means safe rejection and fresh binding,
 with no persistence or automatic replay of ambiguous writes.
+
+See [sparse grant experiments](lifetime-scan.md) for the cost of closing all cells.
