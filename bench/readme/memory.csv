@@ -1,0 +1,19 @@
+case,server,footprint_mib
+empty,bcache,1.59375
+empty,redis-server,3.0625
+32768x100,bcache,6.75
+32768x100,redis-server,9.40625
+32768x1000,bcache,35.0
+32768x1000,redis-server,38.0
+32768x10000,bcache,347.0
+32768x10000,redis-server,349.0
+1Mx3,bcache,65.0
+1Mx3,redis-server,71.0
+10k hashes,bcache,4.9375
+10k hashes,redis-server,5.75
+300k ranking,bcache,14.0
+300k ranking,redis-server,21.0
+1M ints list,bcache,6.671875
+1M ints list,redis-server,8.296875
+big hashes,bcache,14.0
+big hashes,redis-server,18.0

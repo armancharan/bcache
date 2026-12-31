@@ -362,7 +362,7 @@ Both:
 
 ## Known weak spots
 
-- Requests sent one at a time are no faster than in Redis. See [Speed in detail](#speed-in-detail).
+- With one outstanding request per connection, throughput remains close to Redis and depends on the workload. See [Speed in detail](#speed-in-detail).
 - Some data takes more memory than in Redis: dates of fields in hashes of five fields take about 1.5 times as much. A sorted set that grew large and shrank keeps the larger form.
 - When the cache is full, `XGROUP CREATE` and `CREATECONSUMER` are refused with `-OOM`, while `SETID`, `DESTROY`, and `DELCONSUMER` work.
 - After `SUBSCRIBE` in RESP2, the error for a refused `HIMPORT` or `XGROUP` names the command without its subcommand.
@@ -384,10 +384,17 @@ Both:
 
 ## Speed in detail
 
-The [README](README.md#speed) gives results measured with one key, 3-byte values and 50 connections. Each figure is the median of five alternating runs, each on a fresh server. Redis was 8.12.2 with persistence off. The commands were `redis-benchmark -p <port> --csv -t set,get,incr,lpush,sadd,hset,zadd -n 100000 -P 1` and `-n 1000000 -P 16`. macOS was analysing photos and indexing files meanwhile, on up to about three processor cores. The runs of bcache differed by up to 12%, and those of Redis by up to 13%. Separate machines and values above 1 KB have not been compared.
+The [README](README.md#speed) gives results measured with one key, 3-byte values and 50 connections. Each figure is the median of five alternating runs, each on a fresh server. Redis was 8.12.2 with persistence off. The commands were `redis-benchmark -p <port> --csv -t set,get,incr,lpush,sadd,hset,zadd -n 100000 -P 1` and `-n 1000000 -P 16`. The [speed samples](bench/readme/speed.csv) and [memory samples](bench/readme/memory.csv) are from the ordinary server built at `1941ae4` on an Apple M2 Pro with Blood 0.0.19. The machine was also doing other work. Small differences may reflect scheduling. All runs used ordinary TCP on loopback.
 
-With 20,000 random keys and values of 100 and 1,024 bytes (`-t set,get -r 20000 -d 100` or `-d 1024`, with `-n 150000 -P 1` and `-n 800000 -P 16`; also the median of five alternating runs), bcache handled as many requests as Redis one at a time, within 2%, and 1.16 to 1.42 times as many in batches of 16.
+With one key and one request at a time per connection, the median p99 across five runs ranged from 0.44 to 0.66 ms by command in bcache and from 0.52 to 0.78 ms in Redis.
 
-One at a time, the slowest 1% of requests took 0.41 to 0.42 ms or more with one key, against 0.47 to 0.49 ms in Redis. The exception was `SET`, which ran first on each fresh server: 0.94 ms against 0.61, with bcache between 0.50 and 1.06 from run to run. When only `SET` ran, on nine fresh servers each, it took 0.47 ms against 0.52 the first time and 0.41 against 0.47 the second. With 20,000 random keys the slowest 1% took 0.41 to 0.46 ms or more, against 0.47 to 0.56. In batches of 16 they were faster than in Redis too, except for `GET` with random keys and values of 1,024 bytes: 1.12 ms against 0.94.
+A second test used `-t set,get -r 20000` with 100-byte and 1,024-byte values, five runs per server and configuration. Each cell gives throughput in thousands of requests per second, bcache / Redis.
+
+| Value size | Command | One at a time, 150,000 requests | Batches of 16, 800,000 requests |
+|---|---|---:|---:|
+| 100 bytes | SET | 112 / 110 | 1,347 / 815 |
+| 100 bytes | GET | 106 / 109 | 1,431 / 998 |
+| 1,024 bytes | SET | 111 / 122 | 1,363 / 848 |
+| 1,024 bytes | GET | 111 / 107 | 1,256 / 958 |
 
 Short replies wait until each client that asked at the same time was served, up to 64 KB of them, and go out before a command that may take long. So a quick command does not wait for the slow command of a client that comes after it.
