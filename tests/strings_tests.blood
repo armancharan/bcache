@@ -204,3 +204,22 @@ test "plain GET and SET runs preserve changing values and stop at other commands
         }
     }
 }
+
+test "plain GET and SET lookups survive growth and intervening inserts" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let lines=std.Vec.new<str>()
+            for i in 1000..4070 { lines.push("SET k${i} a") }
+            compare(mut p,"populate",lines)?
+            lines.clear()
+            for i in 4070..4200 {
+                lines.push("SET k${i} b")
+                lines.push("SET k1000 c")
+                lines.push("SET k${i} d")
+            }
+            lines.push("DBSIZE")
+            for i in 4000..4220 { lines.push("GET k${i}") }
+            compare(mut p,"overwrite and read",lines)?
+        })?
+    }
+}
