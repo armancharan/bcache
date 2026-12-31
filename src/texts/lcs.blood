@@ -26,7 +26,41 @@ priv fn lcs_options(d: [u8], a: std.Vec<u64>, n: u64, mut out: std.bytes.Bytes) 
     .Some(LcsOptions { only_len, ranges, lengths, least })
 }
 
-priv struct LcsPath { total: u64, up: std.Vec<u64> }
+priv struct LcsPath { total: u64, stride: u64, up: std.Vec<u64> }
+
+/// A set bit marks a column where the LCS length increased by one from the left.
+/// For each byte, keep the first match or old increase in each interval between
+/// old increases. Subtracting the shifted row borrows up to that first bit.
+/// On a mismatch an increase means above > left, exactly the traceback decision.
+priv fn lcs_words(x: [u8], y: [u8], only_len: bool) -> LcsPath {
+    let words=(y.len()+63)/64
+    let masks=std.Vec.filled<u64>(256*words,0)
+    for j in 0..y.len() {
+        let at=y[j].to_u64()*words+j/64
+        masks[at]=masks[at] | (1u64 << (j%64))
+    }
+    let row=std.Vec.filled<u64>(words,0)
+    let up=std.Vec.filled<u64>(if only_len { 0 } else { words*x.len() },0)
+    for i in 0..x.len() {
+        let base=x[i].to_u64()*words
+        let carry=1u64
+        let borrow=0u64
+        for j in 0..words {
+            let old=row[j]
+            let candidates=old | masks[base+j]
+            let starts=(old << 1) | carry
+            carry=old >> 63
+            let diff=candidates.wrapping_sub(starts).wrapping_sub(borrow)
+            borrow=if candidates < starts || (candidates == starts && borrow != 0) { 1 } else { 0 }
+            let next=candidates & ~diff
+            row[j]=next
+            if !only_len { up[i*words+j]=next }
+        }
+    }
+    let total=0u64
+    for word in row { total += std.u64.popcount(word) }
+    LcsPath { total, stride: words*64, up: move up }
+}
 
 /// One row stores the best length so far. Unless LEN is requested,
 /// one bit per pair records whether to go up instead of left on a mismatch.
@@ -52,7 +86,7 @@ priv fn lcs_path(x: [u8], y: [u8], only_len: bool) -> LcsPath {
             row[j + 1] = left
         }
     }
-    LcsPath { total: row[width].to_u64(), up: move up }
+    LcsPath { total: row[width].to_u64(), stride: width, up: move up }
 }
 
 priv fn lcs_range(mut out: std.bytes.Bytes, start: u64, length: u64) {
@@ -88,7 +122,7 @@ priv fn lcs_reply(x: [u8], y: [u8], path: LcsPath, options: LcsOptions, proto: u
         }
         run = 0
         if i == 0 || j == 0 { break }
-        let at = (i - 1) * y.len() + j - 1
+        let at = (i - 1) * path.stride + j - 1
         if (path.up[at / 64] >> (at % 64)) & 1 == 1 { i -= 1 } else { j -= 1 }
     }
     if !options.ranges {
@@ -121,7 +155,9 @@ priv fn lcs(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.B
         if options.only_len { count(mut out, 0) } else { bulk(mut out, d[0..0]) }
         return
     }
-    let path = lcs_path(x, y, options.only_len)
+    // Avoid the 256 masks on short inputs and excessive row padding on narrow ones.
+    let path = if x.len() >= 128 && y.len() >= 32 { lcs_words(x,y,options.only_len) }
+        else { lcs_path(x,y,options.only_len) }
     lcs_reply(x, y, path, options, s.client.proto, mut out)
 }
 // Where a key that was found is now, after another one may have been removed.
