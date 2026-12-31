@@ -445,7 +445,8 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
         if from != 0 {
             take_client(mut s,net)
             prepared=true
-            if !plain_strings(s,tell_time(mut s.k)) { from=0 }
+            let now=tell_time(mut s.k)
+            if !plain_strings(s,now) || s.k.cache.dated != 0 || s.k.limit != NONE { from=0 }
         }
         let n=if from != 0 { Begin.local_focus(mut pending,bcache.net.input(net)[from..to]) }
             else { Begin.local_drain(mut pending,owner) }
@@ -728,7 +729,11 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
             Begin.local_store(d[publish_from..publish_to],out.view_of(),1)
         } else if used == d.len() && out.view_of() == b"+OK\r\n" {
             Begin.local_store(d[publish_from..publish_to],d[publish_to+2..d.len()],0)
-        } else if focused != 0 { fail Stop.Broken } else { Begin.local_revoke() }
+        } else if focused != 0 {
+            // This key has already been folded. Retire only its image on
+            // a failed command, preserving other committed staging bytes.
+            Begin.local_invalidate(d[publish_from..publish_to])
+        } else { Begin.local_revoke() }
     }
     if pub_is_cut(s, s.client.id) {
         bcache.net.dismiss(mut net, s.b.place, s.client.id)
@@ -1252,16 +1257,15 @@ priv fn local_frame(d: [u8],fill: bool) -> (u64,u64) needs { Begin } {
     // in place, without copying the payload into a queue slot.
     let limit=65536u64
     if d.len() < 19 || d.len() > limit { Begin.local_revoke(); return (0,0) }
-    let head=d[0..13]
-    let read=head == b"*2\r\n\x243\r\nGET\r\n"
-    let set=head == b"*3\r\n\x243\r\nSET\r\n"
+    let (from,to)=single_string(d,limit)
+    if from != 0 {
+        if fill || d[8] == 'S' { return (from,to) }
+        return (0,0)
+    }
     let incr=d[0..14] == b"*2\r\n\x244\r\nINCR\r\n"
-    if !read && !set && !incr && head != b"*2\r\n\x243\r\nDEL\r\n" { Begin.local_revoke(); return (0,0) }
+    if !incr && d[0..13] != b"*2\r\n\x243\r\nDEL\r\n" { Begin.local_revoke(); return (0,0) }
     let (k0,k1)=string_bulk(d,if incr { 14u64 } else { 13u64 },limit)
-    if k1 == 0 { Begin.local_revoke(); return (0,0) }
-    let (_,end)=if set { string_bulk(d,k1+2,limit) } else { (0u64,k1) }
-    if end+2 != d.len() { Begin.local_revoke(); return (0,0) }
-    if set || (read && fill) { return (k0,k1) }
-    if !read { Begin.local_invalidate(d[k0..k1]) }
+    if k1+2 != d.len() { Begin.local_revoke(); return (0,0) }
+    Begin.local_invalidate(d[k0..k1])
     (0,0)
 }
