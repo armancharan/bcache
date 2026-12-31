@@ -222,6 +222,10 @@ priv fn dice(mut s: Keyspace, below: u64) -> u64 {
 }
 priv fn live(mut s: Keyspace, key: [u8], now: u64) -> u64 {
     let i=seek(s.cache,key)
+    live_row(mut s,i,now)
+}
+@inline
+priv fn live_row(mut s: Keyspace, i: u64, now: u64) -> u64 {
     if i == NONE { s.tallies.absent += 1; return NONE }
     if past_due(s, i, now) && !s.applying && !s.shows {
         s.tallies.absent += 1

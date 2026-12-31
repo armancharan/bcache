@@ -596,10 +596,53 @@ priv fn string_time(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, read:
     count_run(s.commands.specs[id],if read { "get" } else { "set" },at,d,a,a.len()/2,mut s,took,reply)
 }
 
+/// Read independent slots, then row headers, then names. Keep no pointers:
+/// a write may move the backing pages. A live row number stays valid across
+/// plain GET/SET unless a key expires. Discard hints after any removal.
+priv struct Probes { next: u64, left: u64, width: u64, count: u64, offset: u64, size: u64, rows: [u64;32] }
+priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u64, mut hints: Probes) {
+    let mask=t.slots.len()-1
+    let hashes=[0u32;32]
+    for j in 0..32 {
+        let at=pos+width*j+offset
+        let hash=marked(t,d[at..at+size])
+        hashes[j]=hash
+        hints.rows[j]=t.slots[hash.to_u64()&mask].to_u64()
+    }
+    for j in 0..32 {
+        let x=hints.rows[j]
+        let hash=hashes[j].to_u64()
+        let at=hash&mask
+        while x != 0 && (x^hash)&~mask != 0 {
+            at=(at+1)&mask
+            x=t.slots[at].to_u64()
+        }
+        hints.rows[j]=x&mask
+    }
+    for j in 0..32 {
+        let row=hints.rows[j]
+        if row != 0 && head_of(t.rows[row-1].tag) != size { hints.rows[j]=0 }
+    }
+    for j in 0..32 {
+        let row=hints.rows[j]
+        let at=pos+width*j+offset
+        let k=d[at..at+size]
+        if row != 0 && name_of(t,row-1) == k { hints.rows[j]=row-1 }
+        else { hints.rows[j]=seek_marked(t,k,hashes[j]) }
+    }
+    hints.count=t.rows.len()
+    hints.left=32
+    hints.next=pos
+    hints.width=width
+    hints.offset=offset
+    hints.size=size
+}
+
 /// Handle a run of complete plain GET and SET frames. Recheck the memory
 /// budget after every operation. Any other command ends the run.
 priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 {
     let pos=start
+    let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
     let last=NONE
     let prev=0u64
     let prev_end=0u64
@@ -622,13 +665,34 @@ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: 
         let start_time=begins(s)
         let k=d[k0..k1]
         // No other command can move a row in this run. A hit stays live at
-        // the batch clock, and SET replaces it in place. Never cache misses.
+        // the batch clock, and SET replaces it in place. Only repeat hits.
         let i=last
         let again=last != NONE && d[prev..prev_end] == k
         if again {
             s.k.tallies.found += 1
             if !s.k.still { used_now(mut s.k,i,now) }
-        } else { i=live(mut s.k,k,now) }
+        } else {
+            let width=v1+2-pos
+            if hints.next != pos || hints.width != width || hints.offset != k0-pos || hints.size != k.len() { hints.left=0 }
+            if hints.left == 0 && pos != start && width <= 256 && pos+32*width <= d.len()
+                && s.k.cache.rows.len() >= 1024 && !s.o.hot.on && s.o.slower != 0
+                && d[pos..k0] == d[pos+width..k0+width]
+                && d[pos..k0] == d[pos+31*width..k0+31*width] {
+                // These are speculative reads only. Each frame must still parse
+                // and match the probed key range before consuming a result.
+                probe_rows(s.k.cache,d,pos,k0-pos,k.len(),width,mut hints)
+            }
+            if hints.left > 0 {
+                let row=hints.rows[32-hints.left]
+                hints.left -= 1
+                hints.next += width
+                // A missing key may have been created since the probe.
+                let before=s.k.cache.rows.len()
+                if row != NONE || hints.count == before { i=live_row(mut s.k,row,now) }
+                else { i=live(mut s.k,k,now) }
+                if s.k.cache.rows.len() < before { hints.left=0 }
+            } else { i=live(mut s.k,k,now) }
+        }
         last=i
         prev=k0
         prev_end=k1
