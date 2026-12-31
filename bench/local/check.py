@@ -176,3 +176,23 @@ with mapped() as (a, b):
                     assert count > 0, count
                     hits += count
         print("8000 acknowledged updates, concurrent complete reads", hits)
+        # Race direct readers with TCP changes. Check each acknowledged
+        # mutation before allowing the server to refill the affected line.
+        hits = 0
+        for r in range(8):
+            with burst(a, 1, 64):
+                call((b"SET", b"safe", b"keep"), ok)
+                call((b"SET", b"race", b"a" * 32), ok)
+                jobs = [pool.submit(lib.race, req, len(req), 300000) for _ in range(3)]
+                for i in range(128):
+                    v = bytes([i]) * 32
+                    exchange(b, frame(b"SET", b"race", v), ok)
+                    hit(b"race", None)
+                    hit(b"safe", bulk(b"keep"))
+                    call((b"GET", b"race"), bulk(v))
+                    hit(b"race", bulk(v))
+                for job in jobs:
+                    count = job.result()
+                    assert count > 0, count
+                    hits += count
+        print("1024 acknowledged TCP overwrites, concurrent complete reads", hits)
