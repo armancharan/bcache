@@ -54,6 +54,9 @@ pub struct Next { pub at: u64 }
 @repr(C)
 pub struct Ends { pub from: i32, pub to: i32 }
 pub extern service Mac {
+    fn ready_open() -> i32 = "bc_ready_open";
+    fn ready_watch(queue: i32, fd: i32, slot: u32, mask: i32, modify: i32) -> i32 = "bc_ready_watch";
+    fn ready_wait(queue: i32, mut buf: [u64], wait: i32) -> i32 = "bc_ready_wait";
     fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
     fn poll(mut fds: [std.os.PollFd], wait: i32) -> i32 fails { std.os.Errno } = "poll";
     fn kqueue() -> i32 fails { std.os.Errno } = "kqueue";
@@ -180,6 +183,7 @@ pub struct Net {
     priv departed: Vec<Gone>, // clients that went, or can run no more commands
     priv alarm: u64, // when `next` must return even without input, or 0
     priv deaf: u64, // when to accept again after running out of files, or 0
+    priv linux_events: Vec<u64>,
     priv queue: i32,
     priv changes: Vec<std.os.Kevent64>,
     priv events: Vec<std.os.Kevent64>,
@@ -444,6 +448,9 @@ priv fn due(mut t: Net, i: u64, wait: u64) needs { Mac } {
 priv fn drop(mut t: Net, i: u64) needs { Mac, std.os.Libc } {
     if t.slots[i].line != 0 { bcache.secure.farewell(mut t.wall,t.slots[i].line,t.slots[i].fd); bcache.secure.end(mut t.wall,t.slots[i].line) }
     if t.feeds.len() > 0 { stop_feed(mut t,i) }
+    // A fork may still hold the underlying socket. Remove even a zero-mask
+    // watch before this slot can be assigned to a new connection.
+    if LINUX && t.queue >= 0 && Mac.ready_watch(t.queue,t.slots[i].fd,0,-1,0) < 0 { use_poll(mut t) }
     close(t.slots[i].fd)
     t.slots[i].fd=-1
     t.slots[i].revents=0
@@ -663,19 +670,23 @@ pub fn start(o: Opening) -> Option<Net> needs { Mac, std.os.Libc, std.sys.Dns } 
     let doors=std.mem.replace(mut first.list,Vec.new<Door>())
     if doors.len() == 0 { say("Configured to not listen anywhere, exiting.\n"); return Option.None }
     let queue: i32 = -1
-    if !LINUX {
+    if LINUX { queue=Mac.ready_open() } else {
         queue=try { Mac.kqueue()? } catch { std.os.Errno { code: _ } => -1 }
         if queue < 0 { say("kqueue: no open files are left\n"); return Option.None }
     }
     let slots = Vec.new<Slot>()
     slots.push(fresh(-1))
-    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, swept_at: 0, revisit: false, retry_after: 0, polled: 0, holding: false, over: false, bound: -1 }
+    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, linux_events: Vec.new<u64>(), changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, swept_at: 0, revisit: false, retry_after: 0, polled: 0, holding: false, over: false, bound: -1 }
     want(mut net,0,std.os.POLLIN)
     Option.Some { value: net }
 }
 
-/// Closes nothing but the encrypted lines, whose keys are wiped.
-pub fn end(move t: Net) { let Net { wall, .. } = t; bcache.secure.close(move wall) }
+/// Release the readiness queue and wipe the encrypted lines.
+pub fn end(move t: Net) needs { Mac } {
+    let Net { wall, queue, .. } = t
+    if queue >= 0 { close(queue) }
+    bcache.secure.close(move wall)
+}
 
 
 priv fn server_count(t: Net) -> u64 { t.flow.inner+if t.link != 0 { 1 } else { 0 } }
@@ -811,12 +822,25 @@ priv fn change(mut t: Net, i: u64, had: i16, events: i16, bit: i16, filter: i16)
     let fd = t.slots[i].fd.to_u64()
     t.changes.push(std.os.Kevent64 { ident: fd, filter: filter, flags: if events&bit != 0 { 1 } else { 2 }, udata: i })
 }
-priv fn want(mut t: Net, i: u64, events: i16) {
+// Watch masks are authoritative even if epoll cannot allocate a watch.
+priv fn use_poll(mut t: Net) needs { Mac } { close(t.queue); t.queue= -1 }
+priv const TLS_DOOR: u64 = 4294967295 // outside the slot range
+priv fn want(mut t: Net, i: u64, events: i16) needs { Mac } {
     if i > 0 && t.slots[i].fd < 0 { return }
     let had = t.slots[i].watched
     if had == events { return }
     t.slots[i].watched=events
-    if LINUX { return }
+    if LINUX {
+        if t.queue < 0 { return }
+        let modify=if had != 0 { 1i32 } else { 0i32 }
+        if i == 0 {
+            for d in t.doors {
+                let key=if d.sealed { TLS_DOOR } else { 0u64 }
+                if Mac.ready_watch(t.queue,d.fd,key.to_u32(),events.to_i32(),modify) < 0 { use_poll(mut t); return }
+            }
+        } else if Mac.ready_watch(t.queue,t.slots[i].fd,i.to_u32(),events.to_i32(),modify) < 0 { use_poll(mut t) }
+        return
+    }
     if i == 0 {
         for d in t.doors { t.changes.push(std.os.Kevent64 { ident: d.fd.to_u64(), filter: -1, flags: if events&std.os.POLLIN != 0 { 1 } else { 2 }, udata: if d.sealed { GATE } else { 0 } }) }
         return
@@ -836,6 +860,24 @@ priv fn report(mut t: Net, i: u64, bits: i16) {
 // reports every slot, so a close that came before it is always seen.
 priv fn attention(mut t: Net, wait: i64) needs { Mac } {
     if LINUX {
+        // Keep the original poll path for auxiliary descriptors and as a
+        // fallback on resource exhaustion. Both paths use the same masks.
+        if t.queue >= 0 && t.feeds.len() == 0 && t.buses.len() == 0 {
+            // Enough space to observe simultaneous closes before seating
+            // replacements. The C adapter uses two u64s per native event.
+            let size=2*(t.slots.len()+t.doors.len())
+            while t.linux_events.len() < size { t.linux_events.push(0) }
+            let n=Mac.ready_wait(t.queue,mut t.linux_events,wait.to_i32())
+            if n >= 0 {
+                for k in 0..n.to_u64() {
+                    let v=t.linux_events[k]
+                    let i=v>>16
+                    if i == TLS_DOOR { t.knock=true } else { report(mut t,i,(v&65535).to_i16()) }
+                }
+                return
+            }
+            use_poll(mut t)
+        }
         t.polls.clear()
         for i in 0..t.slots.len() { t.polls.push(std.os.PollFd { fd: t.slots[i].fd, events: t.slots[i].watched, revents: 0 }) }
             for d in t.doors { t.polls.push(std.os.PollFd { fd: d.fd, events: t.slots[0].watched, revents: 0 }) }
@@ -973,7 +1015,7 @@ priv fn expire_handshakes(mut t: Net, delay: i64) -> i64 needs { Mac, std.os.Lib
     wait
 }
 
-priv fn settle_interest(mut t: Net, delay: i64) -> i64 {
+priv fn settle_interest(mut t: Net, delay: i64) -> i64 needs { Mac } {
     let wait = delay
     // Only a slot that had a turn can want something new. Those with more to run keep their place.
     let kept: u64 = 0
