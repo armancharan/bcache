@@ -170,3 +170,15 @@ test "string encoding distinguishes decimal results from integer counters" {
         })?
     }
 }
+
+test "LCS carries across words and follows Redis on ties" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2,|mut p: Pair| -> () {
+            let x=std.text.repeat("abca",45)
+            let y=std.text.repeat("bcaa",32)
+            compare(mut p,"LCS words",["SET a ${x}","SET b ${y}b","LCS a b LEN","LCS a b","LCS a b IDX WITHMATCHLEN","LCS b a IDX MINMATCHLEN 2"])?
+            let run=std.text.repeat("a",128)
+            compare(mut p,"LCS borrow",["SET a ${run}","SET b ${run}a","LCS a b IDX","LCS b a LEN","LCS b a"])?
+        })?
+    }
+}
