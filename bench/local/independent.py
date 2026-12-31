@@ -27,6 +27,16 @@ from window import (
 lib.independent_now.restype = word
 
 
+COUNTERS = ("unix_calls", "mach_calls", "switches")
+
+
+def activity(pid):
+    data = (ct.c_uint32 * len(COUNTERS))()
+    if lib.server_activity(pid, data):
+        raise RuntimeError("cannot sample server task counters")
+    return dict(zip(COUNTERS, data))
+
+
 def trace(peer, index, count, seed):
     rng = random.Random((seed << 32) + index)
     name = key(index)
@@ -70,6 +80,7 @@ def trial(a, b, pool, traces, hz, spread, precise, seed):
 
     for name, initial, _, _ in traces:
         exchange(b, frame(b"SET", name, initial), ok)
+    first = activity(a.pid)
     before = usage(a)[0]
     client_start = time.process_time_ns()
     jobs = [
@@ -79,6 +90,8 @@ def trial(a, b, pool, traces, hz, spread, precise, seed):
     results = [job.result() for job in jobs]
     client_cpu = time.process_time_ns() - client_start
     cpu = usage(a)[0] - before
+    last = activity(a.pid)
+    delta = {k: (last[k] - first[k]) % (1 << 32) for k in COUNTERS}
     elapsed = max(t[-1] for t in results) - start
     for name, _, final, _ in traces:
         exchange(b, frame(b"GET", name), bulk(final))
@@ -86,6 +99,7 @@ def trial(a, b, pool, traces, hz, spread, precise, seed):
         max(elapsed, count * period),
         cpu,
         client_cpu,
+        delta,
         [x for t in results for x in t[:count]],
         [x for t in results for x in t[count:-1]],
     )
@@ -104,7 +118,8 @@ def summarize(lines):
         row = json.loads(line)
         groups[row["clients"], row["hz"], row["timer"], row["phase"]].append(row)
     print(
-        "clients Hz timer phase blocks kops server_ns client_ns median_p99_us pooled_p99_us dispatch_p99_us"
+        "clients Hz timer phase blocks kops server_ns client_ns median_p99_us pooled_p99_us dispatch_p99_us",
+        *(k + "/op" for k in COUNTERS),
     )
     for label, rows in sorted(groups.items()):
         samples = [v for r in rows for v in r["total_ns"]]
@@ -120,6 +135,12 @@ def summarize(lines):
             round(median(p99(r["total_ns"]) for r in rows) / 1000),
             round(p99(samples) / 1000),
             round(p99(late) / 1000),
+            *(
+                round(median(r[k] / len(r["total_ns"]) for r in rows), 5)
+                if all(k in r for r in rows)
+                else "-"
+                for k in COUNTERS
+            ),
         )
 
 
@@ -149,7 +170,7 @@ if __name__ == "__main__":
         for r in range(blocks):
             traces = [trace(p, i, count, r) for i, p in enumerate(peers)]
             for hz, spread, precise in order.sample(cases, len(cases)):
-                elapsed, cpu, client_cpu, times, late = trial(
+                elapsed, cpu, client_cpu, delta, times, late = trial(
                     a, b, pool, traces, hz, spread, precise, r
                 )
                 print(
@@ -163,6 +184,7 @@ if __name__ == "__main__":
                             elapsed_ns=elapsed,
                             server_cpu_ns=cpu,
                             client_cpu_ns=client_cpu,
+                            **delta,
                             total_ns=times,
                             dispatch_ns=late,
                         )

@@ -1119,6 +1119,17 @@ int window_trial(unsigned threads, const int *fds, unsigned depth,
   return 0;
 }
 
+// Snapshot the server from the driver, outside the request loop.
+int server_activity(int pid, uint32_t *out) {
+  struct proc_taskinfo info;
+  if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof info) != sizeof info)
+    return -1;
+  out[0] = info.pti_syscalls_unix;
+  out[1] = info.pti_syscalls_mach;
+  out[2] = info.pti_csw;
+  return 0;
+}
+
 uint64_t independent_now(void) { return now(); }
 
 // One blocking caller per socket. Zero period means closed loop.
