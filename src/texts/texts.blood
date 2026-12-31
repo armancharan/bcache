@@ -273,6 +273,31 @@ priv fn mset(d: [u8], a: Vec<u64>, n: u64, only_new: bool, mut s: State, mut out
     }
     let notices = !only_new && s.k.hears != 0 && !s.fx.replaying
     let j: u64 = 1
+    // Without expiry, replacements and inserts preserve live row numbers.
+    // A previous pair may have created a key that was absent at probe time.
+    if !only_new && !notices && s.k.cache.dated == 0 {
+        if n >= 65 && s.k.cache.rows.len() >= 1024 {
+            let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
+            while j+64 <= n && probe_args(s.k.cache,d,a,j,2,mut hints) {
+                for idx in 0..32 {
+                    let k=key(d,a,j)
+                    let row=hints.rows[idx]
+                    let i=if row == NONE && hints.count != s.k.cache.rows.len() { live(mut s.k,k,now) }
+                        else { live_row(mut s.k,row,now) }
+                    store_text_at(mut s.k,i,k,arg(d,a,j+1),0,now,.Automatic)
+                    j+=2
+                }
+            }
+        }
+        while j < n {
+            let k=key(d,a,j)
+            let i=live(mut s.k,k,now)
+            store_text_at(mut s.k,i,k,arg(d,a,j+1),0,now,.Automatic)
+            j+=2
+        }
+        out.push_str("+OK\r\n")
+        return
+    }
     while j < n {
         let k = key(d, a, j)
         let row = if only_new { NONE } else { live(mut s.k, k, now) }
@@ -368,6 +393,22 @@ priv fn getdel(key: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) {
     if row != NONE { drop(mut s.k, key) }
 }
 
+// Only consume already parsed, equally spaced key ranges. MSET skips
+// every value argument. Irregular layouts continue through scalar lookup.
+@inline(always)
+priv fn probe_args(t: Table, d: [u8], a: Vec<u64>, j: u64, step: u64, mut hints: Probes) -> bool {
+    let first=a[2*j]
+    if a[2*(j+step)] < first { return false }
+    let width=a[2*(j+step)]-first
+    let size=a[2*j+1]-first
+    for k in 1..32 {
+        let at=2*(j+k*step)
+        if a[at] != first+k*width || a[at+1] != first+k*width+size { return false }
+    }
+    probe_rows(t,d,first,0,size,width,mut hints)
+    true
+}
+
 /// Return the strings in request order, limiting the size of the whole reply.
 priv fn mget(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
     let mark = out.len()
@@ -377,15 +418,7 @@ priv fn mget(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Byte
     // keys. Expiry may move rows, so keep it on the scalar path.
     if n >= 33 && s.k.cache.rows.len() >= 1024 && s.k.cache.dated == 0 {
         let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
-        while j+32 <= n {
-            let first=a[2*j]
-            if a[2*j+2] < first { break }
-            let width=a[2*j+2]-first
-            let size=a[2*j+1]-first
-            let k=1u64
-            while k < 32 && a[2*(j+k)] == first+k*width && a[2*(j+k)+1] == first+k*width+size { k+=1 }
-            if k != 32 { break }
-            probe_rows(s.k.cache,d,first,0,size,width,mut hints)
+        while j+32 <= n && probe_args(s.k.cache,d,a,j,1,mut hints) {
             for idx in 0..32 {
                 let row=live_row(mut s.k,hints.rows[idx],now)
                 if row != NONE && kind(s.k,row) != TEXT { nil(mut out,s.client.proto) } else { value(mut out,s,row) }
