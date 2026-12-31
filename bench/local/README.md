@@ -238,3 +238,67 @@ depth, a Python loopback GET took 51 µs median with an empty log and 74 µs
 with 128 pending SETs. Unrelated local GETs can also scan the full log.
 Keep this opt-in for sparse local writers. Mixed traffic, longer sessions and
 server crash recovery need further work.
+
+## Double-buffered SET experiment
+
+Use this mode for sustained writes by one trusted local producer. It has
+the same volatile acknowledgement and lifetime restrictions as direct SET.
+The old mappings remain supported. A second bank and two control words add
+16,400 bytes to the single log. The server's temporary drain area also grows
+from 15 to 30 KiB. Local GETs may inspect up to 256 records.
+
+The producer advances a committed tail across two 128-record banks. At 128
+pending writes it claims the park and signals the pipe. Only the retained
+owner PING can overlap another batch. The server applies records in order and
+releases space every 16 published values. Readers check that a matching
+record has not been reclaimed. The server checks a 100 µs time budget between
+chunks. Other commands and timers freeze the tail and apply the whole remaining
+prefix before dispatch. A full producer waits up to 100 µs for space before
+falling back to the mailbox. No thread polls for new work while idle.
+
+A competing TCP reader can pay for a whole drain. After two interrupted
+grants the producer limits pending writes to one bank and stops proactive
+wakes until the next session. This heuristic can also trigger on other events.
+In three runs with a continuous TCP reader, median GET latency was 42–49 µs
+with backoff and 42–46 µs with one bank. TCP p99 varied considerably and local
+SET throughput was 6–10% lower with backoff. Prefer one bank for mixed traffic.
+
+### Reproduce
+
+Build the client above. For the original baseline, point SINGLE and PRIOR
+at a release build of 40c45e8. If unset, all modes use the current server.
+The bank mode suffix gives the wake threshold in records and the writer's
+maximum full-log wait in nanoseconds.
+
+```sh
+BANK_MARK=128 BANK_WAIT=100000 python3 bench/local/check_set.py
+python3 bench/local/mixed_set.py
+(
+  export MODES='queue direct bank128+100000' GAPS=0 BLOCKS=16 COUNT=32768 SEED=625
+  SET_ONLY=1 python3 bench/local/direct_set.py > /tmp/bcache-sets.jsonl
+  python3 bench/local/direct_set.py > /tmp/bcache-pairs.jsonl
+)
+python3 bench/local/direct_set.py report < /tmp/bcache-sets.jsonl
+python3 bench/local/direct_set.py report < /tmp/bcache-pairs.jsonl
+```
+
+M2 Pro, 524,288 synchronous SETs per mode per workload, randomized mode
+order, 256 recurring keys. Each SET-only block verifies final values via TCP.
+The paired workload also checks every write immediately with a local GET.
+Times include fallbacks. Rates include session setup and final drain. Timer
+resolution is about 42 ns. GET columns are zero placeholders in SET-only mode.
+
+| Workload | Mode | SET mean | SET p50 | SET p99 | SET p99.9 | Median iterations/s |
+|---|---|---:|---:|---:|---:|---:|
+| SET | Adaptive queue | 571 ns | 500 ns | 1,125 ns | 21.13 µs | 1,636,439 |
+| SET | Single log | 325 ns | 83 ns | 1,417 ns | 46.25 µs | 3,176,811 |
+| SET | Double log | 146 ns | 83 ns | 292 ns | 16.58 µs | 7,063,183 |
+| SET then GET | Single log | 296 ns | 83 ns | 209 ns | 31.96 µs | 2,810,892 |
+| SET then GET | Double log | 120 ns | 83 ns | 292 ns | 12.33 µs | 6,227,863 |
+
+The double log beat single-log SET-only p99.9 in 16/16 blocks and adaptive
+queue p99.9 in 11/16. Nine SETs fell back to the queue. Median client/server
+CPU per SET fell from 308/186 ns to 141/125 ns. Paired GET p99 increased from
+84 to 125 ns. Five 250 ms idle checks and a 200 ms pause after streaming
+showed no measured server CPU increment. The stopped-server test checks both
+banks, refusal at capacity, exact readback and recovery.
