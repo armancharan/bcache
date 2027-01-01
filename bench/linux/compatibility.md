@@ -88,3 +88,36 @@ CACHE_TRIAL=compat BLOCKS=5 python3 bench/linux/cache_mix.py
 python3 bench/linux/cache_report.py bench/linux/compatibility.csv compat prior
 python3 bench/linux/cache_report.py bench/linux/compatibility.csv compat redis
 ```
+
+### Full Linux run
+
+[Case ledger](compatibility-tests.csv) · [Earlier run](qualification.md)
+
+| ARM64 Linux run | Selected | Passed | Failed | Could not link |
+|---|---:|---:|---:|---:|
+| b8e9384, previous unresolved cases | 77 | 18 | 54 | 5 |
+| e5b1109, same cases within the full run | 77 | 70 | 7 | 0 |
+| e5b1109, whole suite | 1,349 | 1,340 | 9 | 0 |
+
+Both builds ran as an unprivileged user in a loopback-only Debian
+container with IPv6 enabled, privileged ports below 1024, lsof, OpenBSD
+netcat and absolute binary paths. The 18 cases already passing under those
+conditions are excluded from the 52 additional recoveries. Those 52 include
+server fixes, fixture corrections, link repairs and timing variation. One
+LATENCY test failed in a focused run and passed in the full run.
+
+Two additional TLS failures came from a missing system CA bundle in this
+container. Both passed in a focused rerun after installing the Debian
+bundle. The full-run counts above preserve the original outcome. The seven
+other failures covered binary glob ranges, two configuration comparisons,
+memory pressure with a half-closed client, config-file parsing, scoped IPv6
+and the wording and output streams of system diagnostics.
+
+Use an isolated environment with the above tools and ca-certificates.
+With the server and Redis CLI built, run from the project root. The longer
+per-test allowance covers tests that intentionally wait a minute.
+
+```sh
+export BCACHE="$PWD/bcache" REDIS_SERVER="$(command -v redis-server)"
+BLOOD_NO_VERDICT_CACHE=1 blood test --timeout 180 --slowest 12
+```

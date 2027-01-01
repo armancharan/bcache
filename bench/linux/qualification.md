@@ -2,6 +2,8 @@
 
 ## Overview
 
+The [follow-up run](compatibility.md) records the later fixes and remaining failures.
+
 The selected server source matches 3615270. On ARM64 Linux the full
 suite did not pass. The [failure ledger](qualification.csv) records
 the initial 107 unsuccessful cases and their follow-up results. **72
