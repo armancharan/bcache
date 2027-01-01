@@ -24,20 +24,45 @@ print("placement", clients, peer, flush=True)
 modes = {"bcache": os.environ["BIN"], "redis": shutil.which("redis-server")}
 if "CANDIDATE" in os.environ:
     modes["candidate"] = os.environ["CANDIDATE"]
+pin_all = os.getenv("PIN_ALL") == "1"
+jitter = os.getenv("JITTER") == "1"
+seed = int(os.getenv("SEED", "0"))
+print("pin_all", pin_all, "jitter", jitter, "seed", seed, flush=True)
+rates = [int(x) for x in os.getenv("RATES", "").split()]
+assert all(3000 <= r <= 1000000 for r in rates)
+assert len(set(rates)) == len(rates)
 for block in range(int(os.getenv("BLOCKS", "7"))):
-    rng = random.Random(314+block)
-    shapes = [(n, depth) for n in (4, 32) for depth in (1, 16)]
-    for lanes, depth in rng.sample(shapes, len(shapes)):
+    rng = random.Random(314+seed+block)
+    shapes = [(n, depth, 0) for n in (4, 32) for depth in (1, 16)]
+    if os.getenv("PACED_ONLY") == "1":
+        assert rates
+        shapes.clear()
+    shapes += [(32, 1, r) for r in rates]
+    for lanes, depth, rate in rng.sample(shapes, len(shapes)):
         for name in rng.sample(list(modes), len(modes)):
+            if pin_all:
+                # Inherit the server CPU at exec, including helper threads.
+                os.sched_setaffinity(0, {peer})
             with server(modes[name]) as (a, b):
+                os.sched_setaffinity(0, set(clients))
                 os.sched_setaffinity(a.pid, {peer})
                 raw = subprocess.check_output(
-                    [f"./cache-{lanes}", str(a.port), str(depth), str(block+1), str(a.pid)],
+                    [f"./cache-{lanes}", str(a.port), str(depth), str(seed+block+1), str(a.pid)]
+                    + ([str(rate)] if rate else []),
                     timeout=60, text=True)
-                ops, elapsed, p50, p99, cpu = map(int, raw.split())
+                ops, elapsed, p50, p99, cpu, *schedule = map(int, raw.split())
                 assert ops == 131072 and elapsed > p99 >= p50 > 0 and cpu > 0
                 assert b("DBSIZE") == b":65536"
                 assert 0 < int(b("TTL user:00000000000")[1:]) <= 3600
                 rss, pss = memory(a.pid)
-                print("mixed", block, lanes, depth, name, ops, elapsed, p50, p99,
-                      cpu, rss, pss, flush=True)
+                if rate:
+                    lag99, total50, total99, total999 = schedule
+                    assert elapsed >= (ops-(lanes if jitter else 1))*1_000_000_000//rate
+                    assert total999 >= total99 >= max(p99, total50, lag99)
+                    assert total50 >= p50 and lag99 >= 0
+                    print("paced", block, lanes, depth, name, ops, elapsed, p50, p99,
+                          cpu, rss, pss, rate, *schedule, flush=True)
+                else:
+                    assert not schedule
+                    print("mixed", block, lanes, depth, name, ops, elapsed, p50, p99,
+                          cpu, rss, pss, flush=True)
