@@ -62,3 +62,62 @@ uint64_t service(const int *fd, const char *data, unsigned bytes,
     }
     return ticks() - begin;
 }
+
+// Diagnostic peer for floor.py only. The caller supplies frame boundaries
+// and destination rows. This is neither a RESP parser nor a cache server.
+int replay_set(const int *fd, unsigned bytes, unsigned cycle, unsigned rounds,
+               unsigned mode, const char *sample, unsigned key, unsigned value,
+               unsigned length, const uint16_t *rows, char *store, char *input) {
+    struct pollfd sockets[CLIENTS];
+    unsigned done[CLIENTS] = {0}, off[CLIENTS] = {0}, completed = 0;
+    const unsigned width = bytes / DEPTH;
+    if (bytes % DEPTH || !cycle || key + 16 > value || value + length > width)
+        return -1;
+    char reply[DEPTH*5];
+    for (unsigned i = 0; i < DEPTH; i++) memcpy(reply+i*5, "+OK\r\n", 5);
+    for (unsigned i = 0; i < CLIENTS; i++)
+        sockets[i] = (struct pollfd){.fd=fd[i], .events=POLLIN};
+    while (completed < rounds * CLIENTS) {
+        int n = poll(sockets, CLIENTS, 5000);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        for (unsigned i = 0; i < CLIENTS; i++) {
+            struct pollfd *p = &sockets[i];
+            if (!p->revents) continue;
+            if (!(p->revents & p->events)) return -1;
+            char *buf = input + (size_t)i*bytes;
+            if (p->events == POLLIN) {
+                ssize_t r = recv(p->fd, buf+off[i], bytes-off[i], MSG_DONTWAIT);
+                if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                if (r <= 0) return -1;
+                off[i] += r;
+                if (off[i] < bytes) continue;
+                size_t batch = (done[i] % cycle) * CLIENTS + i;
+                for (unsigned j = 0; mode && j < DEPTH; j++) {
+                    const char *f = buf + j*width;
+                    if (memcmp(f, sample, key) ||
+                        memcmp(f+key+16, sample+key+16, value-key-16) ||
+                        memcmp(f+value+length, sample+value+length, width-value-length))
+                        return -2;
+                    if (mode >= 2)
+                        memcpy(store + rows[batch*DEPTH+j]*length, f+value, length);
+                    if (mode >= 3) (void)ticks();
+                }
+                off[i] = 0;
+                p->events = POLLOUT;
+            }
+            ssize_t w = send(p->fd, reply+off[i], sizeof(reply)-off[i],
+                             MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (w < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (w <= 0) return -1;
+            off[i] += w;
+            if (off[i] == sizeof(reply)) {
+                completed++;
+                if (++done[i] == rounds) p->fd = -1;
+                off[i] = 0;
+                p->events = POLLIN;
+            }
+        }
+    }
+    return 0;
+}
