@@ -16,6 +16,8 @@ servers = {"base": "./base", "candidate": "./bcache", "redis": shutil.which("red
 set_trial = os.getenv("SET_TRIAL")
 if set_trial:
     servers["replay"] = None
+    if os.getenv("SET_COMPARE"):
+        servers["prefix"] = "./prefix"
 elif os.getenv("BULK_FLOOR"):
     servers = {"redis": servers["redis"], "replay": None}
 size = int(os.getenv("KEYSPACE", "262144"))
