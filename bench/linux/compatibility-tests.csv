@@ -1,0 +1,80 @@
+test,b8e9384_selected,e5b1109_full
+"bcache.access.a server without data stays under 1.6 MB, and one with limits for its users too",link refused,pass
+"bcache.aof.the single file of old versions is taken over as by Redis, whatever state a crash left it in",fail,pass
+"bcache.blocking.a full cache still lets readers wait, but not with much to remember",fail,pass
+"bcache.blocking.timeouts, transactions and bad words answer as in Redis",fail,pass
+bcache.closing.Ctrl-C and kill save as SHUTDOWN does,fail,pass
+"bcache.closing.a client that leaves while its write waits is gone, and costs nothing",link refused,pass
+bcache.cluster.a torn vote line is refused on restart,fail,pass
+bcache.compat.HyperLogLog matches Redis in random mixes,fail,pass
+bcache.compat.Redis decimal limits apply to increments and sorted set weights,fail,pass
+bcache.compat.SORT matches Redis in random mixes,fail,pass
+bcache.compat.arrays match Redis in random mixes,fail,pass
+bcache.compat.arrays match Redis on edge cases,fail,pass
+bcache.compat.bits of texts match Redis in random mixes,fail,pass
+"bcache.compat.conditions, digests, MSETEX and INCREX match Redis on edge cases",fail,pass
+bcache.compat.dates of fields match Redis in random mixes,fail,pass
+bcache.compat.dates of members match Redis in random mixes,fail,pass
+bcache.compat.geo commands match Redis in random mixes,fail,pass
+bcache.compat.hash edge cases match Redis,fail,pass
+bcache.compat.large sorted sets made from others match Redis,fail,pass
+bcache.compat.large sorted sets match Redis,fail,pass
+bcache.compat.moves and prepared hashes match Redis in random mixes,fail,pass
+bcache.compat.owned process measurements cover Redis and bcache,link refused,pass
+bcache.compat.random hash mixes match Redis,fail,pass
+bcache.compat.random list mixes match Redis,fail,pass
+bcache.compat.random mixes across the packed bounds match Redis,fail,pass
+"bcache.compat.random mixes match Redis, RESP2",fail,pass
+"bcache.compat.random mixes match Redis, RESP3",fail,pass
+bcache.compat.random name patterns match Redis,fail,fail
+bcache.compat.random set mixes match Redis,fail,pass
+bcache.compat.random sorted set mixes match Redis,fail,pass
+bcache.compat.random transactions match Redis,fail,pass
+bcache.compat.sorted sets made from others match Redis in random mixes,fail,pass
+bcache.compat.string commands match Redis in random mixes,fail,pass
+bcache.compat.the regular expressions of ARGREP match those of Redis,fail,pass
+bcache.compat.vector sets match Redis in random mixes,fail,pass
+"bcache.databases.a server with too few databases says so, and calls nothing damaged",fail,pass
+"bcache.errors.settings refuse what those of Redis refuse, in the same words",fail,fail
+"bcache.insides.LATENCY tells of keys that took long to let go of, and of what else the server does",fail,pass
+bcache.knobs.settings take and refuse the values that they do in Redis,fail,fail
+bcache.limits.connection commands that client libraries send,pass,pass
+"bcache.loading.SHUTDOWN ends a server that is still loading, and its files stay as they are",fail,pass
+bcache.loading.a server that is told to end by a signal while it loads tidies up as after SHUTDOWN,fail,pass
+bcache.memory.OBJECT ENCODING includes the key in the Apple silicon embedded string limit,fail,pass
+bcache.memory.a client that stopped sending stops counting while its replies wait,fail,fail
+"bcache.more.dates, renames and decimals match Redis, RESP2",fail,pass
+"bcache.more.dates, renames and decimals match Redis, RESP3",fail,pass
+"bcache.options.a server alone, one that follows, and one whose leader is gone give the errors of Redis",fail,pass
+bcache.options.and so in RESP3,fail,pass
+"bcache.options.commands with mistakes get the errors of Redis, word for word",fail,pass
+bcache.parity.INFO reports bytes received before a snapshot record is complete and during a walk,pass,pass
+bcache.parity.MIGRATE never retries a cached transfer that timed out awaiting confirmation,pass,pass
+bcache.parity.MIGRATE removes only acknowledged keys when the next reply is incomplete,pass,pass
+bcache.parity.a full copy retains hidden keys for later updates from the leader,pass,pass
+"bcache.parity.a snapshot that comes in parts lands in its database, and does not get into files half way",pass,pass
+bcache.process_settings.INFO says how long a server that ends still waits for its followers,fail,pass
+bcache.process_settings.shutdown-on-sigint and shutdown-on-sigterm say how the server ends,fail,pass
+bcache.replication.REPLICAOF keeps its upstream connection when only the hostname case changes,pass,pass
+bcache.rotating a failed AOF keeps writes blocked until its replacement is installed,link refused,pass
+"bcache.save.every write command survives a crash, before and after a rewrite, and leaves what Redis holds",fail,pass
+"bcache.starting.BC_REPLICAOF takes an address in brackets, or says what it takes",pass,pass
+"bcache.starting.CONFIG REWRITE that cannot write says why, and leaves the file",fail,pass
+bcache.starting.MONITOR says by which socket in the file system a client came,pass,pass
+"bcache.starting.a cluster runs on IPv6 addresses, and starts again from its file",pass,pass
+"bcache.starting.a file that Redis refuses is refused, with the same words",fail,fail
+"bcache.starting.a file, the standard input and the command line set what they set in Redis",pass,pass
+"bcache.starting.a server in the background has its number and its messages in files, and takes them along",fail,pass
+bcache.starting.an address may say which network it is on,fail,fail
+"bcache.starting.bcache and Redis are in one cluster over IPv6, and follow each other there",pass,pass
+"bcache.starting.clients of every kind of address are shown, found and closed as in Redis",pass,pass
+bcache.starting.nobody who waits at a port is cut off when the port changes,pass,pass
+bcache.starting.servers follow and hand keys over by IPv6 addresses,pass,pass
+bcache.starting.servers of a cluster do without the command CLUSTER,pass,pass
+bcache.starting.the environment counts where a file and the command line say nothing,pass,pass
+bcache.starting.words that only ask are answered without a server,fail,fail
+bcache.streams.long random stream mixes match Redis,fail,pass
+bcache.streams.many readers that wait with CLAIM cost little,link refused,pass
+"bcache.tls_lines.the port for TLS follows the settings: a file, both kinds of address, changes on the way, and back into the file",pass,pass
+tls.TrustStore.from_pem accepts legacy OS roots and tracks skipped CERTIFICATE blocks,not selected,fail
+tls.the system trust store has anchors (needs this machine's CA bundle),not selected,fail

@@ -17,12 +17,13 @@ with open(sys.argv[1], newline="") as f:
 cases = sorted({k for k, _, _ in rows})
 hosts = sorted({host for _, host, _ in rows}, reverse=True)
 candidate = sys.argv[2]
-if len(cases) != 18 or not hosts or candidate == "redis":
+reference = sys.argv[3] if len(sys.argv) > 3 else "redis"
+if len(cases) != 18 or not hosts or candidate == reference:
     raise ValueError("expected all 18 cases and a distinct candidate")
 
 
 def metrics(case, host):
-    a, b = [rows[case, host, name] for name in (candidate, "redis")]
+    a, b = [rows[case, host, name] for name in (candidate, reference)]
     if set(a) != set(b) or set(a) != set(range(5)):
         raise ValueError(f"incomplete blocks for {host} {case}")
     speed, rss, p99 = [median(x[j] for x in a.values())/median(x[j] for x in b.values())
@@ -40,6 +41,12 @@ for case in cases:
         speed, rss, _, wins = metrics(case, h)
         cells.append(f"{speed:.3f}× | {rss:.1%} | {wins}/5 |")
     print(f"| {size} | {'yes' if ex else 'no'} | {cmd.upper()} | {depth} |", *cells)
+
+for host in hosts:
+    values = [metrics(case, host) for case in cases]
+    print(host, candidate, "vs", reference,
+          *[f"{name} {median(v[i] for v in values):.4f}×"
+            for i, name in enumerate(("throughput", "RSS", "batch p99"))])
 
 for label, check in [
     ("Faster and smaller", lambda s, r, p, w: s > 1 and r < 1),
