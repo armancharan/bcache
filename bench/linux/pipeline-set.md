@@ -164,3 +164,5 @@ on hosts where those CPUs are allowed and in different sibling groups.
 The native paired and fixed runs also ran check_pipeline_set.py and
 check_bulk.py for grouped. The unconstrained native trial preceded the
 additional LFU and invalid-command tests.
+
+See [bounded TCP overlap](overlap.md) for the follow-up on multiple outstanding batches.
