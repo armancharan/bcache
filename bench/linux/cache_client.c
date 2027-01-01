@@ -21,7 +21,18 @@ _Static_assert(LANES == 4 || LANES == 32, "keep the dataset and command count fi
 #define WINDOWS 1
 #endif
 _Static_assert(WINDOWS >= 1 && WINDOWS <= 64, "bound client memory");
-enum { CLIENTS=LANES, KEYS=65536/CLIENTS, PERIOD_OPS=131072/CLIENTS,
+#ifndef POPULATION
+#define POPULATION 65536
+#endif
+#ifndef PERIOD_COMMANDS
+#define PERIOD_COMMANDS 131072
+#endif
+// Every key belongs to one lane. Setup and verification use full batches.
+_Static_assert(POPULATION >= 512 && POPULATION <= 2097152 && POPULATION%(16*LANES)==0,
+               "invalid lane size");
+_Static_assert(PERIOD_COMMANDS >= 512 && PERIOD_COMMANDS <= 524288 && PERIOD_COMMANDS%(16*LANES)==0,
+               "invalid command count");
+enum { CLIENTS=LANES, KEYS=POPULATION/CLIENTS, PERIOD_OPS=PERIOD_COMMANDS/CLIENTS,
        OPS=PERIOD_OPS*WINDOWS, MAX_PIPE=16 };
 static clockid_t server_clock;
 static int measure_cpu;
