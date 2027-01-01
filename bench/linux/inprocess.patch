@@ -1,0 +1,272 @@
+diff --git a/src/persistence/loading.blood b/src/persistence/loading.blood
+index 093c617..2728444 100644
+--- a/src/persistence/loading.blood
++++ b/src/persistence/loading.blood
+@@ -32,7 +32,7 @@ priv fn cluster_while_loading(sub: [u8]) -> bool {
+ }
+
+ // Serves whoever sent something, when enough was loaded since the last time. False when the server is to end.
+-priv fn meanwhile(mut s: State, mut net: bcache.net.Net, upto: u64) -> bool needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, Twin, std.sys.Env, bcache.net.Mac, Disk, Drive, std.os.Libc } {
++priv fn meanwhile(mut s: State, mut net: bcache.net.Net, upto: u64) -> bool needs { std.tasks.Tasks, Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, Twin, std.sys.Env, bcache.net.Mac, Disk, Drive, std.os.Libc } {
+     let done=s.z.filling.past+upto
+     s.z.filling.done=done
+     if done < s.z.filling.next { return true }
+diff --git a/src/server/dispatch.blood b/src/server/dispatch.blood
+index dacbef0..bea3fd2 100644
+--- a/src/server/dispatch.blood
++++ b/src/server/dispatch.blood
+@@ -524,7 +524,7 @@ priv enum Next { Command, Pause, Close, After }
+
+ /// Runs every complete command in d, up to one that waits, and returns the bytes used, or CLOSE. x says where to go on in
+ /// the first command, and then how far an unfinished last one was read.
+-priv fn batch(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 needs { Lua, Outside } {
++priv fn batch(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 needs { std.tasks.Tasks, Lua, Outside } {
+     let start = if s.o.least > 0 { std.perf.now_ns() } else { 0 }
+     if !s.l.busy {
+         sweep_some(mut s.k, CHECKS, now)
+@@ -667,10 +667,83 @@ priv fn can_overwrite(s: State) -> bool {
+         && !counts_uses(s.k.policy)
+ }
+
++// Benchmark only. No page or row can move until both joins complete.
++// An ineligible frame rejects the whole group before any mutation.
++priv const WAVE: u64 = 128
++priv const STORE_PARALLEL: bool = true
++priv fn wave_probe(t: Table,d: [u8],pos: u64,k0: u64,k1: u64,v0: u64,v1: u64,width: u64,
++    now: u64,deadline: u64,mut rows: [u64]) needs { std.tasks.Tasks } {
++    std.tasks.par_for_chunks_mut<u64>(mut rows,32,|group: u64, mut part: [u64]| {
++        let h=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
++        probe_rows(t,d,pos+group*32*width,k0-pos,k1-k0,width,mut h)
++        let total=k1-k0+v1-v0
++        for j in 0..32 {
++            let off=(group*32+j)*width
++            let i=h.rows[j]
++            if i == NONE || t.rows[i].tag != tagged(k1-k0,TEXT) || t.rows[i].len.to_u64() != total
++                || t.rows[i].spot.room.to_u64() > 2*total+16
++                || (deadline != 0 && date_of(t,i) <= now)
++                || d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]
++                || d[v1+off..pos+width+off] != d[v1..pos+width] { break }
++            part[j]=i
++        }
++    })
++}
++
++// Give a page to one worker for the entire wave. Scan in wire order,
++// including multiple writes to the same key. No concurrent metadata edits.
++priv fn wave_store(mut pages: [EntryPage],spots: [EntrySpot],d: [u8],key: u64,v0: u64,v1: u64,width: u64) needs { std.tasks.Tasks } {
++    let step=(pages.len()+1)/2
++    std.tasks.par_for_chunks_mut<EntryPage>(mut pages,step,|group: u64, mut part: [EntryPage]| {
++        let base=group*step
++        for j in 0..spots.len() {
++            let page=spots[j].page.to_u64()
++            if page >= base && page < base+part.len() {
++                let at=spots[j].at.to_u64()+key
++                let off=j*width
++                let _ = std.slice.copy_bytes(mut part[page-base].data[at..at+(v1-v0)],d[v0+off..v1+off])
++            }
++        }
++    })
++}
++
++priv fn wave(d: [u8],pos: u64,k0: u64,k1: u64,v0: u64,v1: u64,width: u64,
++    mut a: Vec<u64>,mut s: State,mut out: std.bytes.Bytes,now: u64,start_time: u64,deadline: u64) -> bool needs { std.tasks.Tasks } {
++    if pos+WAVE*width > d.len() || out.len()+5*WAVE > PAUSE { return false }
++    let rows=[NONE;128]
++    wave_probe(s.k.cache,d,pos,k0,k1,v0,v1,width,now,deadline,mut rows)
++    let spots=[no_spot();128]
++    for j in 0..WAVE {
++        if rows[j] == NONE { return false }
++        if STORE_PARALLEL { spots[j]=s.k.cache.rows[rows[j]].spot }
++    }
++    if STORE_PARALLEL {
++        let size=s.k.cache.pages.all.len()
++        wave_store(mut s.k.cache.pages.all.slice_mut(0,size),spots,d,k1-k0,v0,v1,width)
++    }
++    let begin=start_time
++    for group in 0..WAVE/32 {
++        let h=Probes { next: 0, left: 0, width: width, count: 0, offset: 0, size: 0, rows: [0u64;32] }
++        for j in 0..32 { h.rows[j]=rows[group*32+j] }
++        let off=group*32*width
++        if deadline != 0 {
++            for j in 0..10 { a[j]+=off }
++        }
++        if group != 0 { s.f.piped+=1 }
++        let n=overwrite_run(d,pos+off,k0+off,k1+off,v0+off,v1+off,h,mut a,mut s,mut out,now,begin,deadline,true)
++        assert n == 32
++        begin=s.o.clock
++        if deadline != 0 {
++            for j in 0..10 { a[j]-=off }
++        }
++    }
++    true
++}
++
+ // The ordinary parser has validated the first five arguments. Only renew
+ // existing live deadlines. A different option, time or shape stops the run.
+ priv fn renew_run(d: [u8], pos: u64, width: u64, mut a: Vec<u64>, mut s: State,
+-    mut out: std.bytes.Bytes, now: u64) -> u64 {
++    mut out: std.bytes.Bytes, now: u64) -> u64 needs { std.tasks.Tasks } {
+     if width > 256 || pos+8*width > d.len() || out.len()+160 > PAUSE
+         || s.k.cache.dated == 0 || s.k.cache.rows.len() < 1024 || s.o.hot.on
+         || s.o.slower == 0 || full(s.k) || !can_overwrite(s) || !plain_strings(s,now)
+@@ -689,6 +762,7 @@ priv fn renew_run(d: [u8], pos: u64, width: u64, mut a: Vec<u64>, mut s: State,
+     if d[pos..k0] != d[pos+width..k0+width] || d[pos..k0] != d[pos+last..k0+last]
+         || d[k0..k1] == d[k0+width..k1+width] { return 0 }
+     let start_time=begins(s)
++    if wave(d,pos,k0,k1,v0,v1,width,mut a,mut s,mut out,now,start_time,deadline) { return WAVE }
+     let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
+     if span == 32 {
+         probe_rows(s.k.cache,d,pos,k0-pos,k1-k0,width,mut hints)
+@@ -706,7 +780,7 @@ priv fn renew_run(d: [u8], pos: u64, width: u64, mut a: Vec<u64>, mut s: State,
+     for j in 0..span {
+         if date_of(s.k.cache,hints.rows[j]) <= now { hints.rows[j]=NONE }
+     }
+-    overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time,deadline)
++    overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time,deadline,false)
+ }
+
+ // Consume only the prefix of a probed group that can overwrite in place.
+@@ -714,7 +788,7 @@ priv fn renew_run(d: [u8], pos: u64, width: u64, mut a: Vec<u64>, mut s: State,
+ // The caller has parsed and counted the first SET. A different frame or
+ // storage shape resumes ordinary dispatch at exactly that command.
+ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hints: Probes,
+-    mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64, start_time: u64, deadline: u64) -> u64 {
++    mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64, start_time: u64, deadline: u64, validated: bool) -> u64 {
+     let width=hints.width
+     let total=k1-k0+v1-v0
+     let tag=tagged(k1-k0,TEXT)
+@@ -724,15 +798,17 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
+     let n=0u64
+     while n < 32 {
+         let i=hints.rows[n]
+-        if i == NONE || s.k.cache.rows[i].tag != tag || s.k.cache.rows[i].len.to_u64() != total
+-            || s.k.cache.rows[i].spot.room.to_u64() > 2*total+16 { break }
+         let off=n*width
+-        // The key and value can be arbitrary binary data. Compare everything else.
+-        if n != 0 && (d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]
+-            || d[v1+off] != '\r' || d[v1+off+1] != '\n') { break }
++        if !validated {
++            if i == NONE || s.k.cache.rows[i].tag != tag || s.k.cache.rows[i].len.to_u64() != total
++                || s.k.cache.rows[i].spot.room.to_u64() > 2*total+16 { break }
++            // The key and value can be arbitrary binary data. Compare everything else.
++            if n != 0 && (d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]
++                || d[v1+off] != '\r' || d[v1+off+1] != '\n') { break }
++        }
+         if deadline != 0 {
+             let was=date_of(s.k.cache,i)
+-            if d[v1+off..pos+width+off] != d[v1..pos+width] { break }
++            if !validated && d[v1+off..pos+width+off] != d[v1..pos+width] { break }
+             // Both dates are nonzero. The row already has storage and the
+             // live count cannot change. Re-read was on every repeated key.
+             if was != deadline {
+@@ -746,7 +822,7 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
+             }
+         }
+         let spot=s.k.cache.rows[i].spot
+-        write_entry(mut s.k.cache.pages,spot,k1-k0,d[v0+off..v1+off])
++        if !validated || !STORE_PARALLEL { write_entry(mut s.k.cache.pages,spot,k1-k0,d[v0+off..v1+off]) }
+         s.k.cache.rows[i].seen=seen
+         let end=std.perf.now_ns()
+         s.o.clock=end
+@@ -775,7 +851,7 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
+
+ /// Handle a run of complete plain GET and SET frames. Recheck the memory
+ /// budget after every operation. Any other command ends the run.
+-priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 {
++priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 needs { std.tasks.Tasks } {
+     let pos=start
+     let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
+     let last=NONE
+@@ -816,9 +892,15 @@ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out:
+                 && (read || d[k0..k1] != d[k0+width..k1+width]) {
+                 // These are speculative reads only. Each frame must still parse
+                 // and match the probed key range before consuming a result.
++                if !read && s.k.cache.dated == 0 && can_overwrite(s)
++                    && wave(d,pos,k0,k1,v0,v1,width,mut a,mut s,mut out,now,start_time,0) {
++                    pos+=width*WAVE
++                    last=NONE
++                    continue
++                }
+                 probe_rows(s.k.cache,d,pos,k0-pos,k.len(),width,mut hints)
+                 if !read && out.len()+160 <= PAUSE && s.k.cache.dated == 0 && can_overwrite(s) {
+-                    let n=overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time,0)
++                    let n=overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time,0,false)
+                     if n > 0 {
+                         pos+=width*n
+                         hints.next=pos
+@@ -914,7 +996,7 @@ priv fn open_pipeline(d: [u8], s: State) -> bool {
+ }
+
+ /// Consume complete commands until the client pauses or needs more input.
+-priv fn run_all(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 needs { Lua, Outside } fails { Garbled } {
++priv fn run_all(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 needs { std.tasks.Tasks, Lua, Outside } fails { Garbled } {
+     let pos: u64 = 0
+     let typed = std.bytes.Bytes.new() // the words of a line that somebody typed
+     while pos < d.len() && out.len() < PAUSE {
+diff --git a/src/server/main.blood b/src/server/main.blood
+index 33124b4..8c80dfc 100644
+--- a/src/server/main.blood
++++ b/src/server/main.blood
+@@ -401,7 +401,7 @@ priv fn sender(net: bcache.net.Net) -> Sender {
+ }
+
+ // Bounded experimental service window. Poll only while the owner is active.
+-priv fn local_burst(mut s: State, mut args: std.Vec<u64>, mut out: std.bytes.Bytes) -> i32 needs { Begin, bcache.net.Mac } {
++priv fn local_burst(mut s: State, mut args: std.Vec<u64>, mut out: std.bytes.Bytes) -> i32 needs { std.tasks.Tasks, Begin, bcache.net.Mac } {
+     let input=[0u8;7680]
+     let until=std.perf.now_ns()+100000
+     while std.perf.now_ns() < until {
+@@ -425,7 +425,7 @@ priv fn local_burst(mut s: State, mut args: std.Vec<u64>, mut out: std.bytes.Byt
+ }
+
+ /// Serves clients until the server is to stop. With `filling` only those who sent something by now.
+-priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
++priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { std.tasks.Tasks, Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+     bcache.net.heed_limits(mut net, s.x.most_input)
+     let parse = bcache.net.parse()
+     let out = std.bytes.Bytes.with_capacity(65536)
+@@ -688,7 +688,7 @@ priv fn hear_servers(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside
+ }
+
+ /// Runs what one client sent, and hands its reply over to be sent.
+-priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.net.Parse, mut out: std.bytes.Bytes, prepared: bool, focused: u64, end: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
++priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.net.Parse, mut out: std.bytes.Bytes, prepared: bool, focused: u64, end: u64) needs { std.tasks.Tasks, Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+     // One large command or reply must not hold its memory for good.
+     if out.cap() > 8388608 { out = std.bytes.Bytes.with_capacity(65536) }
+     if parse.args.cap() > 4096 { parse = bcache.net.parse() }
+@@ -842,7 +842,7 @@ priv fn marks_of(s: State) -> u64 {
+ }
+
+ /// Runs the commands that are there, and counts and measures them. Answers what `batch` does.
+-priv fn run_input(mut s: State, mut net: bcache.net.Net, mut parse: bcache.net.Parse, mut out: std.bytes.Bytes, now: u64) -> u64 needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
++priv fn run_input(mut s: State, mut net: bcache.net.Net, mut parse: bcache.net.Parse, mut out: std.bytes.Bytes, now: u64) -> u64 needs { std.tasks.Tasks, Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
+     if now != s.o.checked && (s.o.measures || s.o.hot.kept) { read_burnt(mut s, now) }
+     let (piped, ended) = (s.f.piped, s.f.ended)
+     bcache.net.stir(mut net, now)
+@@ -956,7 +956,7 @@ priv fn soonest(s: State, now: u64) -> u64 {
+
+ /// Start the server and map shutdown and startup errors to exit codes.
+ pub fn main() -> u8 {
+-    provide { Lua, Outside.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Dns.Live, std.os.Libc, Twin, Disk, Begin, std.sys.SystemFs, Drive.Live, bcache.net.Mac, std.sys.SystemEnv, std.sys.Random.Live } {
++    provide { std.tasks.PoolTasks, Lua, Outside.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Dns.Live, std.os.Libc, Twin, Disk, Begin, std.sys.SystemFs, Drive.Live, bcache.net.Mac, std.sys.SystemEnv, std.sys.Random.Live } {
+         try {
+             start(std.os.args_bytes())?
+             0
+@@ -975,7 +975,7 @@ pub fn main() -> u8 {
+ priv struct Places { priv log: str, priv cluster: str, priv snapshot: str, priv times: str }
+
+ /// Sets the server up, first from the environment, then from the command line and its file, and serves until it is to stop.
+-priv fn start(given: std.Vec<std.bytes.Bytes>) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env, std.sys.Process, std.sys.Random } fails { Stop } {
++priv fn start(given: std.Vec<std.bytes.Bytes>) needs { std.tasks.Tasks, Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env, std.sys.Process, std.sys.Random } fails { Stop } {
+     answer_question(given)?
+     let plain = given.len() > 0 // started as redis-server is, and so with its values
+     let s = first_state(plain)?
+@@ -1204,7 +1204,7 @@ priv fn join_cluster(mut s: State, mut net: bcache.net.Net, file: str, plain: bo
+ }
+
+ /// Loads the data, and serves those who ask for little meanwhile.
+-priv fn load_data(mut s: State, mut net: bcache.net.Net, places: Places) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
++priv fn load_data(mut s: State, mut net: bcache.net.Net, places: Places) needs { std.tasks.Tasks, Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
+     if places.log != "" {
+         let now = start_clock(mut s.k)
+         let good = begin_saving(mut s, places.log, now, |mut s: State, done: u64| -> bool { meanwhile(mut s, mut net, done) })
