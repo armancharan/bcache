@@ -993,7 +993,7 @@ priv fn start(given: std.Vec<std.bytes.Bytes>) needs { Lua, Outside, Begin, std.
     set_up_net(mut s, mut net)?
     if places.cluster != "" { join_cluster(mut s, mut net, places.cluster, plain)? }
     if plain { write_pid(mut s) }
-    bcache.net.heed(mut net)
+    if !bcache.net.heed(mut net) { fail Stop.Broken }
     load_data(mut s, mut net, places)?
     if s.g.leader is .Some(to) {
         follow_server(mut s, to.host.clone(), to.port, bcache.net.ms())

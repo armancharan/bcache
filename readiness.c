@@ -4,6 +4,34 @@
 #ifdef __linux__
 #include <errno.h>
 #include <sys/epoll.h>
+#include <signal.h>
+#include <sys/signalfd.h>
+#include <unistd.h>
+
+// Installed once in the standalone server after daemonization. A signal
+// remains readable even if it arrives immediately before the kernel wait.
+// Children cannot consume pending signals directed at the server process.
+int bc_ready_signals(void) {
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &set, &old)) return -1;
+    int fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (fd < 0) {
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        return -1;
+    }
+    // A background shell can leave SIGINT ignored across exec.
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    return fd;
+}
+
+int bc_ready_signal(int fd) {
+    struct signalfd_siginfo info;
+    return read(fd, &info, sizeof info) == sizeof info ? (int)info.ssi_signo : 0;
+}
 
 int bc_ready_open(void) { return epoll_create1(EPOLL_CLOEXEC); }
 
@@ -33,6 +61,8 @@ int bc_ready_wait(int queue, uint64_t *buf, size_t words, int ms) {
     return n;
 }
 #else
+int bc_ready_signals(void) { return -1; }
+int bc_ready_signal(int fd) { return 0; }
 int bc_ready_open(void) { return -1; }
 int bc_ready_watch(int queue, int fd, uint32_t slot, int mask, int modify) { return -1; }
 int bc_ready_wait(int queue, uint64_t *buf, size_t words, int ms) { return -1; }
