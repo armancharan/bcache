@@ -17,3 +17,20 @@ test "command timing grows across histogram edges without losing or duplicating 
     assert time_at(r,total,50.0) == 65
     assert time_at(r,total,100.0) == 131
 }
+
+test "overwrite timing can skip details only below the first positive threshold" {
+    provide { std.sys.Random.Live } {
+        let s=new_state(std.crypto.SipKey.random()?,NONE,false,move "")
+        s.o.most=128
+        s.o.slower=1
+        s.o.least=1
+        assert !needs_details(s,999) && needs_details(s,1000)
+        s.o.slower=-1
+        assert !needs_details(s,999999) && needs_details(s,1000000)
+        s.o.slower=0
+        assert needs_details(s,0)
+        s.o.slower=-1
+        s.o.hot.on=true
+        assert needs_details(s,0)
+    }
+}
