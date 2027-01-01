@@ -111,6 +111,27 @@ def check(binary):
         logged = a("SLOWLOG GET 100")
         assert [entry[3] for entry in logged if entry[3][0].upper() == b"SET"] == [
             [b"SET", key(i), val(i)] for i in reversed(range(64))]
+        # Rebuild the histogram from an empty state, then toggle it off
+        # and on. Slow log entries use each frame's own binary arguments.
+        expected = [[b"SET", key(500+i), bytes([i, 0, 13, 10])*2] for i in range(96)]
+        payload = b"".join(frame(*args) for args in expected)
+        for tracking in ("yes", "no", "yes"):
+            assert a("CONFIG SET slowlog-log-slower-than 1") == b"+OK"
+            assert a(f"CONFIG SET latency-tracking {tracking}") == b"+OK"
+            assert a("CONFIG RESETSTAT") == b"+OK"
+            assert a("SLOWLOG RESET") == b"+OK"
+            exchange(a, payload, ok*96)
+            assert b"cmdstat_set:calls=96," in b("INFO commandstats")
+            histogram = b("LATENCY HISTOGRAM SET")
+            if tracking == "yes":
+                assert histogram[1][1] == histogram[1][3][-1] == b":96", histogram
+            else:
+                assert histogram == [], histogram
+            logged = [entry[3] for entry in b("SLOWLOG GET 128") if entry[3][0] == b"SET"]
+            indexes = [expected.index(args) for args in logged]
+            assert indexes == sorted(set(indexes), reverse=True)
+            exchange(b, b"".join(frame(b"GET", k) for _, k, _ in expected),
+                     b"".join(bulk(v) for _, _, v in expected))
         print("pipeline SET checks passed", binary, total, flush=True)
 
 
