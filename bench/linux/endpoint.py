@@ -134,7 +134,7 @@ if __name__ == "__main__":
         rng = random.Random(6189+block)
         for depth, ex in rng.sample([(256, 0), (256, 1), (1, 0)], 3):
             data = trace(block, depth, ex)
-            modes = [(1, 0), (1, 8), (2, 1), (2, 8)]
+            modes = [(1, 0), (1, 8), (2, 1), (2, 8), (2, 64)]
             if len(cpus) >= 6:
                 modes.append((4, 8))
             for count, window in rng.sample(modes, len(modes)):

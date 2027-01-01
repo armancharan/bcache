@@ -326,13 +326,16 @@ int main(int argc,char **argv) {
                 if (p->fd>=0 && p->events==POLLIN && c->used) buffered=1;
                 continue;
             }
+            int eof=0;
             if (p->revents && c->used<CAP) {
                 int r=recv(p->fd,c->in+c->used,CAP-c->used,MSG_DONTWAIT);
                 if (r>0) c->used+=r;
-                else if (!r || (errno!=EAGAIN && errno!=EINTR)) c->closing=1;
+                else if (!r || (errno!=EAGAIN && errno!=EINTR)) eof=1;
             }
-            if (!c->used && !c->closing) continue;
-            if (!consume(c) && !c->closing) continue;
+            if (!c->used && !eof) continue;
+            int consumed=consume(c);
+            if (eof && (!consumed || !c->used)) c->closing=1;
+            if (!consumed && !c->closing) continue;
             ready[nready++]=i;
             if (nready==window || i==CLIENTS) {
                 commit();
