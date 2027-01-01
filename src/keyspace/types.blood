@@ -167,7 +167,9 @@ priv fn clear(mut s: Keyspace) {
 // change in the offset between the real-time and monotonic clocks.
 @inline(always)
 priv fn date_now(s: Keyspace, now: u64) -> u64 {
-    if s.calendar == 0 { now } else { s.calendar }
+    // AOF replay passes zero through both the base and the incremental
+    // commands. A later record can extend or remove an earlier expiry.
+    if now == 0 || s.calendar == 0 { now } else { s.calendar }
 }
 
 // A poll timeout is relative to the monotonic clock. Recheck the actual
