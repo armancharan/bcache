@@ -12,7 +12,7 @@ static uint64_t now(void) {
 
 int point(int fd, unsigned count, const char *requests, unsigned width,
           const char *expected, unsigned size, uint64_t *ns) {
-  char response[32];
+  char response[16384];
   if (size > sizeof response) return -1;
   uint64_t start = now();
   for (unsigned i = 0; i < count; ++i) {
@@ -24,6 +24,20 @@ int point(int fd, unsigned count, const char *requests, unsigned width,
     if (!start || end < start) return -1;
     ns[i] = end - start;
     start = end;
+  }
+  return 0;
+}
+
+// Replay control only. The reply is known in advance, so the server does
+// no parsing, key lookup, mutation or readiness polling.
+int replay(int fd, unsigned count, unsigned width, const char *replies,
+           unsigned size) {
+  char request[96];
+  if (width > sizeof request) return -1;
+  for (unsigned i = 0; i < count; ++i) {
+    if (recv(fd, request, width, MSG_WAITALL) != width ||
+        send(fd, replies + i * size, size, MSG_NOSIGNAL) != size)
+      return -1;
   }
   return 0;
 }

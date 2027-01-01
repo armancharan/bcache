@@ -314,3 +314,54 @@ Throughput differences over TCP were small. Switching to direct registered
 access removes the per-command socket round trip. The resulting ratio
 includes that change of API, communication and accounting. A sub-30 ns
 write took compatible hardware even in this small working set.
+
+### How much of a synchronous TCP request can the engine save?
+
+Run the same experiment with PLACEMENT_TRIAL=1 and COMPARE_REDIS=1.
+The [corrected comparison](https://github.com/armancharan/bcache/actions/runs/52956481318)
+used an Intel Xeon Platinum 8370C, Clang 19, Blood 0.0.19 and Redis
+8.12.2. The driver now requires every server in each randomized block.
+An initial three-way run incorrectly chose two of three servers and is
+excluded. Earlier two-server controls always ran both.
+
+The replay process reads exactly one fixed-width request and sends the
+precomputed response from memory. It performs no RESP decoding, lookup,
+mutation or readiness polling. This is a transport control, not a usable
+server or a universal lower bound. Times below are medians of five block
+means, 16,384 requests each, in µs. [Raw blocks](placement.csv)
+
+| Client and server | Command | Redis | bcache | Replay |
+| --- | --- | ---: | ---: | ---: |
+| Scheduler default | GET | 32.19 | 29.36 | 27.28 |
+| Scheduler default | SET | 31.75 | 29.74 | 27.23 |
+| Separate guest cores | GET | 29.12 | 27.84 | 25.10 |
+| Separate guest cores | SET | 29.06 | 27.40 | 25.16 |
+| Same guest CPU | GET | 12.13 | 11.33 | 9.11 |
+| Same guest CPU | SET | 12.48 | 11.31 | 9.08 |
+
+Even the precomputed reply took 85–86% of Redis time at default placement.
+Same-CPU placement substantially reduced latency for both engines. It also
+forces them to share one CPU and may hurt concurrent workloads. No affinity
+change ships in the server.
+
+In the separate 65,536-request comparison on this same runner, bcache TCP
+averaged 28.97 / 29.81 µs for GET / SET and Redis TCP 30.75 / 30.58 µs.
+Direct registered GET / SET measured 20.55 / 29.49 ns in the loop and
+37.87 / 34.98 ns inclusive. At 256 concurrent TCP clients, bcache sustained
+88.5k requests/s and Redis 81.9k, with pooled p99.9 of 4.65 and 6.62 ms.
+
+### Production qualification
+
+Choose the CPU family and VM class used by the target deployment. Record
+the image digest, kernel, CPU topology, cgroup limits, affinity, compiler,
+Redis build, persistence settings and clock source. Recreate the VM and
+repeat the same binary pair to measure variation across hosts. A dedicated
+CPU allocation helps separate the software effect from host contention.
+
+For trusted local use, keep both processes on the same host and compare
+same-core, separate-core and unpinned placement. Report short bursts and
+session setup separately. For the ordinary Redis protocol, place a second
+client VM at the expected network distance, record baseline RTT, and use
+the intended value sizes, key popularity, TTLs, write mix and offered
+load. Compare throughput at a fixed tail-latency target. Repeat with the
+deployment's durability settings before claiming production speedups.
