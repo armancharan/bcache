@@ -17,7 +17,12 @@
 #define LANES 32
 #endif
 _Static_assert(LANES == 4 || LANES == 32, "keep the dataset and command count fixed");
-enum { CLIENTS=LANES, KEYS=65536/CLIENTS, OPS=131072/CLIENTS, MAX_PIPE=16 };
+#ifndef WINDOWS
+#define WINDOWS 1
+#endif
+_Static_assert(WINDOWS >= 1 && WINDOWS <= 64, "bound client memory");
+enum { CLIENTS=LANES, KEYS=65536/CLIENTS, PERIOD_OPS=131072/CLIENTS,
+       OPS=PERIOD_OPS*WINDOWS, MAX_PIPE=16 };
 static clockid_t server_clock;
 static int measure_cpu;
 static uint64_t first_cpu[CLIENTS], last_cpu[CLIENTS];
@@ -175,6 +180,20 @@ static int compare(const void *l, const void *r) {
     return (x > y) - (x < y);
 }
 
+#if WINDOWS > 1
+// Group by scheduled slot, including late completions in their original
+// window. Analyze only after all workers exit. The global sort below
+// still covers the entire run.
+static uint64_t window_p99(const uint64_t *samples, int window) {
+    static uint64_t scratch[CLIENTS*PERIOD_OPS];
+    for (int lane = 0; lane < CLIENTS; lane++)
+        memcpy(scratch+lane*PERIOD_OPS, samples+lane*OPS+window*PERIOD_OPS,
+               PERIOD_OPS*sizeof(*samples));
+    qsort(scratch, CLIENTS*PERIOD_OPS, sizeof(*samples), compare);
+    return scratch[CLIENTS*PERIOD_OPS*99/100];
+}
+#endif
+
 int main(int argc, char **argv) {
     assert(argc >= 4 && argc <= 6);
     if (argc >= 5) {
@@ -207,6 +226,14 @@ int main(int argc, char **argv) {
         if (begin[j] < a) a = begin[j];
         if (end[j] > b) b = end[j];
     }
+#if WINDOWS > 1
+    assert(rate && depth == 1);
+    for (int w = 0; w < WINDOWS; w++)
+        printf("window %d %llu %llu %llu\n", w,
+               (unsigned long long)window_p99(delays, w),
+               (unsigned long long)window_p99(latency, w),
+               (unsigned long long)window_p99(totals, w));
+#endif
     if (rate) a = epoch;
     size_t count = CLIENTS*OPS/depth;
     qsort(latency, count, sizeof(*latency), compare);
