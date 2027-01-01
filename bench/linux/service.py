@@ -20,7 +20,7 @@ clients = ct.c_uint.in_dll(driver, "service_clients").value
 depth = ct.c_uint.in_dll(driver, "service_depth").value
 cycle, rounds = 16, 128
 paths = {name: "./"+name for name in sys.argv[1:]}
-if not paths or len(paths) != len(sys.argv)-1 or "redis" in paths:
+if __name__ == "__main__" and (not paths or len(paths) != len(sys.argv)-1 or "redis" in paths):
     raise ValueError("supply distinct bcache binary names")
 paths["redis"] = shutil.which("redis-server")
 keys = [f"key:{i:012}".encode() for i in range(65536)]
@@ -35,7 +35,7 @@ measure.argtypes = [ct.POINTER(ct.c_int), ct.c_char_p, ct.c_uint, ct.c_uint,
                     ct.c_uint, ct.POINTER(ct.c_uint64), ct.POINTER(ct.c_uint)]
 
 
-def prepare(block, expiry):
+def prepare(block, expiry, rows=None):
     rng = random.Random(72119 + block)
     ttl = (b"EX", b"3600") if expiry else ()
     values = [b"_"*length]*len(keys)
@@ -48,6 +48,8 @@ def prepare(block, expiry):
         for i in range(clients):
             for _ in range(depth):
                 j = rng.randrange(i, working, clients)
+                if rows is not None:
+                    rows.append(j)
                 values[j] = rng.randbytes(length)
                 data.extend(frame(b"SET", keys[j], values[j], *ttl))
     assert len(data) == width*clients*cycle and rounds % cycle == 0
@@ -101,13 +103,14 @@ def run(binary, seed, width, data, values, expiry):
                 memory, cpu, end_reads-reads, end_writes-writes, idle, client)
 
 
-for block in range(int(os.getenv("BLOCKS", "5"))):
-    rng = random.Random(9243+block)
-    for expiry in rng.sample([False, True], 2):
-        data = prepare(block, expiry)
-        for name in rng.sample(list(paths), len(paths)):
-            result = run(paths[name], *data, expiry)
-            if sweep:
-                print("working", block, name, working, length, int(expiry), *result, flush=True)
-            else:
-                print("quota", block, name, int(expiry), *result[:-1], flush=True)
+if __name__ == "__main__":
+    for block in range(int(os.getenv("BLOCKS", "5"))):
+        rng = random.Random(9243+block)
+        for expiry in rng.sample([False, True], 2):
+            data = prepare(block, expiry)
+            for name in rng.sample(list(paths), len(paths)):
+                result = run(paths[name], *data, expiry)
+                if sweep:
+                    print("working", block, name, working, length, int(expiry), *result, flush=True)
+                else:
+                    print("quota", block, name, int(expiry), *result[:-1], flush=True)
