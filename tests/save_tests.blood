@@ -1103,7 +1103,7 @@ test "keys keep their dates across a restart, and lapse while the server is down
         let date = bcache.client.ask(mut c,"PEXPIRETIME later")?
         std.sys.Clock.sleep(std.time.millis(200))
         bcache.client.expect(mut c,[("EXISTS now",":0\r\n")])?
-        assert std.text.contains(bcache.client.run("tr '\\r\\n' '  ' < ${dir}/log | grep -c 'DEL  .3  now'"),"1")
+        assert std.text.contains(bcache.client.run("export LC_ALL=C; tr '\\r\\n' '  ' < ${dir}/log | grep -a -c -F 'DEL  $$3  now'"),"1")
         crash(s)
         std.sys.Clock.sleep(std.time.millis(1700))
         let again = start(dir,"BC_SYNC=always")?
