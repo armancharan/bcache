@@ -12,7 +12,21 @@
 #include <string.h>
 #include <time.h>
 
-enum { CLIENTS=32, KEYS=2048, OPS=4096, MAX_PIPE=16 };
+#ifndef LANES
+#define LANES 32
+#endif
+_Static_assert(LANES == 4 || LANES == 32, "keep the dataset and command count fixed");
+enum { CLIENTS=LANES, KEYS=65536/CLIENTS, OPS=131072/CLIENTS, MAX_PIPE=16 };
+static clockid_t server_clock;
+static int measure_cpu;
+static uint64_t first_cpu[CLIENTS], last_cpu[CLIENTS];
+
+static uint64_t server_ns(void) {
+    struct timespec t;
+    assert(clock_gettime(server_clock, &t) == 0);
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
 static pthread_barrier_t ready;
 static int port, depth;
 static unsigned seed;
@@ -83,6 +97,7 @@ static void *worker(void *arg) {
         int n = phase == 1 ? OPS : KEYS;
         int width = phase == 1 ? depth : MAX_PIPE;
         pthread_barrier_wait(&ready);
+        if (phase == 1 && measure_cpu) first_cpu[lane] = server_ns();
         if (phase == 1) begin[lane] = ns();
         for (int i = 0; i < n; i += width) {
             uint64_t start = ns();
@@ -93,7 +108,8 @@ static void *worker(void *arg) {
                     op = p < 8 ? HIT : p == 8 ? MISS : WRITE;
                     // 80% of requests target the hottest eighth of the lane.
                     int hot = draw(&rng)%5 != 0;
-                    k = hot ? (int)(draw(&rng)%256) : 256 + (int)(draw(&rng)%(KEYS-256));
+                    int cutoff = KEYS/8;
+                    k = hot ? (int)(draw(&rng)%cutoff) : cutoff + (int)(draw(&rng)%(KEYS-cutoff));
                     if (op == WRITE) version[k]++;
                 }
                 pending[j] = (Request){op, lane*KEYS+k, version[k]};
@@ -103,6 +119,7 @@ static void *worker(void *arg) {
             if (phase == 1) latency[(lane*OPS+i)/width] = ns()-start;
         }
         if (phase == 1) end[lane] = ns();
+        if (phase == 1 && measure_cpu) last_cpu[lane] = server_ns();
     }
     redisFree(c);
     return NULL;
@@ -114,7 +131,12 @@ static int compare(const void *l, const void *r) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 4);
+    assert(argc == 4 || argc == 5);
+    if (argc == 5) {
+        int pid = atoi(argv[4]);
+        assert(pid > 0 && clock_getcpuclockid(pid, &server_clock) == 0);
+        measure_cpu = 1;
+    }
     port = atoi(argv[1]);
     depth = atoi(argv[2]);
     seed = atoi(argv[3]);
@@ -134,7 +156,17 @@ int main(int argc, char **argv) {
     }
     size_t count = CLIENTS*OPS/depth;
     qsort(latency, count, sizeof(*latency), compare);
-    printf("%d %llu %llu %llu\n", CLIENTS*OPS, (unsigned long long)(b-a),
+    printf("%d %llu %llu %llu", CLIENTS*OPS, (unsigned long long)(b-a),
            (unsigned long long)latency[count/2], (unsigned long long)latency[count*99/100]);
+    if (measure_cpu) {
+        uint64_t lo = first_cpu[0], hi = last_cpu[0];
+        for (int j = 1; j < CLIENTS; j++) {
+            if (first_cpu[j] < lo) lo = first_cpu[j];
+            if (last_cpu[j] > hi) hi = last_cpu[j];
+        }
+        assert(hi > lo);
+        printf(" %llu", (unsigned long long)(hi-lo));
+    }
+    putchar('\n');
     return 0;
 }
