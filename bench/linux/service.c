@@ -7,6 +7,9 @@
 #include <time.h>
 
 enum { CLIENTS = 50, DEPTH = 256 };
+// Python uses these same dimensions for the descriptor and sample arrays.
+const unsigned service_clients = CLIENTS;
+const unsigned service_depth = DEPTH;
 
 static uint64_t ticks(void) {
     struct timespec t;

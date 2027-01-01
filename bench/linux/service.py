@@ -15,13 +15,16 @@ from harness import bulk, exchange, frame, ok, server
 if not __debug__:
     raise RuntimeError("assertions required")
 
-clients, depth, cycle, rounds = 50, 256, 16, 128
+driver = ct.CDLL("./service.so")
+clients = ct.c_uint.in_dll(driver, "service_clients").value
+depth = ct.c_uint.in_dll(driver, "service_depth").value
+cycle, rounds = 16, 128
 paths = {name: "./"+name for name in sys.argv[1:]}
 if not paths or len(paths) != len(sys.argv)-1 or "redis" in paths:
     raise ValueError("supply distinct bcache binary names")
 paths["redis"] = shutil.which("redis-server")
 keys = [f"key:{i:012}".encode() for i in range(65536)]
-measure = ct.CDLL("./service.so").service
+measure = driver.service
 measure.restype = ct.c_uint64
 measure.argtypes = [ct.POINTER(ct.c_int), ct.c_char_p, ct.c_uint, ct.c_uint,
                     ct.c_uint, ct.POINTER(ct.c_uint64), ct.POINTER(ct.c_uint)]
