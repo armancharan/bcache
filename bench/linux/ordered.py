@@ -49,11 +49,18 @@ def layout():
 
 keys = [b"key:%012d" % i for i in range(65536)]
 buckets = [[[] for _ in range(4)] for _ in range(clients)]
+local = [[] for _ in range(clients)]
+positions = [0]*4
 for i, k in enumerate(keys):
-    buckets[i % clients][route(k, 4)].append(i)
+    slot = route(k, 4)
+    buckets[i % clients][slot].append(i)
+    # Split each slot range across its assigned clients without dropping
+    # keys. With 50 clients two ranges have 13 clients and two have 12.
+    local[slot+4*positions[slot]].append(i)
+    positions[slot] = (positions[slot]+1) % len(range(slot, clients, 4))
 
 
-def trace(block, width, expiry, skew):
+def trace(block, width, expiry, pattern):
     rng = random.Random(51209+block)
     cycle, rounds = (16, 128) if width == depth else (256, 1024)
     ttl = (b"EX", b"3600") if expiry else ()
@@ -65,8 +72,9 @@ def trace(block, width, expiry, skew):
         for i in range(clients):
             # Rotate through the four slot ranges. Every client changes
             # owner between consecutive batches in the balanced 2-worker run.
-            bucket = ((0, 2, 1, 0) if skew else (0, 2, 1, 3))[(j+i) % 4]
-            group = [rng.choice(buckets[i][bucket]) for _ in range(width)]
+            bucket = ((0, 2, 1, 0) if pattern == "skew" else (0, 2, 1, 3))[(j+i) % 4]
+            pool = local[i] if pattern == "local" else buckets[i][bucket]
+            group = [rng.choice(pool) for _ in range(width)]
             owners.append(owner((keys[q] for q in group), 4))
             for q in group:
                 values[q] = rng.randbytes(128)
@@ -157,11 +165,13 @@ if __name__ == "__main__":
     print("placement", cpus[:max(counts)], cpus[-2:], flush=True)
     for block in range(int(os.getenv("BLOCKS", "5"))):
         rng = random.Random(20931+block)
-        cases = [(depth, 0, 0), (depth, 1, 0), (depth, 0, 1), (1, 0, 0)]
+        cases = [(depth, 0, "rotate"), (depth, 1, "rotate"), (depth, 0, "skew"),
+                 (1, 0, "rotate"), (depth, 0, "local"), (depth, 1, "local"),
+                 (1, 0, "local")]
         rng.shuffle(cases)
-        for width, expiry, skew in cases:
-            data = trace(block, width, expiry, skew)
+        for width, expiry, pattern in cases:
+            data = trace(block, width, expiry, pattern)
             for count in rng.sample(counts, len(counts)):
                 for name in rng.sample(["bcache", "redis"], 2):
-                    print("ordered", block, name, count, width, expiry, skew,
+                    print("ordered", block, name, count, width, expiry, pattern,
                           *run(name, count, cpus, width, expiry, data), flush=True)
