@@ -121,3 +121,68 @@ per-test allowance covers tests that intentionally wait a minute.
 export BCACHE="$PWD/bcache" REDIS_SERVER="$(command -v redis-server)"
 BLOOD_NO_VERDICT_CACHE=1 blood test --timeout 180 --slowest 12
 ```
+
+### Follow-up with the CA bundle installed
+
+The [half-close change](half-close.md) and the Linux socket-mode change
+brought the original 77 cases to **72 passing** on be37d57. A second
+uncached ARM64 run executed all 1,349 tests. **1,342 passed and seven
+failed**, with no skips or link refusals. The ledger above includes both
+full runs and the two additional failures. There were no changes to the
+test assertions between those runs.
+
+* Five failures repeated. These cover high-byte glob ranges, two CONFIG
+  comparisons including OOM score settings, a scoped IPv6 fixture that
+  expects a macOS loopback interface and link-local address, and the
+  Linux system diagnostic output. The container has ::1 on lo.
+* The second full run also saw a vector-search interruption during
+  REPLICAOF and a missing append-only base manifest after loading.
+  Both passed in two isolated reruns each on be37d57 and e5b1109.
+  Those retries leave the full-run failures unresolved.
+* On Linux a quoted empty unixsocketperm means zero, leaving permissions
+  to the process umask. A missing argument remains an error. With umask
+  027 the empty and zero cases both created mode 0750 sockets. The
+  explicit modes 0600 and 0770 matched Redis on disk and in CONFIG GET.
+  Use an explicit mode to avoid relying on the inherited mask. To repeat,
+  run `PYTHONPATH=bench/local python3 bench/linux/check_socket_mode.py`.
+* With idle TCP clients, the main threads of e5b1109 and
+  be37d57 showed no measurable runtime increase in /proc/PID/schedstat
+  over ten seconds on the ARM VM. Both answered PING afterward.
+  This is one idle sample, with no scheduled persistence or replication.
+
+### Final TCP comparison on be37d57
+
+[Primary samples](compatibility-final.csv) · [ARM repeat](compatibility-confirmation.csv) ·
+[Same-binary control](compatibility-sham.csv) · [Native AMD EPYC 7763 run](https://github.com/armancharan/bcache/actions/runs/53106264250)
+
+Same workloads and five-block procedure as above. Ratios give the median
+across the 18 case medians. The control used be37d57 for both bcache
+labels, with Redis still present. A ratio of 1.000 would mean no difference.
+
+| Host | Reference | Throughput | RSS | Batch p99 |
+|---|---|---:|---:|---:|
+| EPYC | b8e9384 | 0.986× | 0.996× | 1.021× |
+| EPYC | Same binary | 0.996× | 1.007× | 1.005× |
+| EPYC | Redis | 1.153× | 0.825× | 0.923× |
+| ARM VM | b8e9384 | 0.989× | 0.988× | 1.287× |
+| ARM VM repeat | b8e9384 | 1.094× | 0.989× | 0.939× |
+| ARM VM | Same binary | 1.101× | 1.000× | 0.864× |
+| ARM VM | Redis | 1.082× | 0.858× | 0.903× |
+| ARM VM repeat | Redis | 1.064× | 0.858× | 0.688× |
+
+On x86-64 all 18 cases had higher median throughput and lower RSS than
+Redis. Three reached 2×. On the ARM VM the joint count was 13 and then
+11. The same-binary control showed large differences there. Small timing
+changes on that VM remain inconclusive.
+
+**Regression to investigate.** On EPYC, expiring 128-byte SETs at depth
+256 fell from 2.883 to 2.529 million commands/s, losing all five paired
+blocks. Batch p99 rose from 118 to 128 µs. Redis reached 0.796 million/s.
+A 3.18× lead over Redis still leaves a 12.3% decline against b8e9384.
+The same-binary control for this case differed by 3.5%. This deserves
+a dedicated repeat with intermediate revisions on a stable host. The
+largest x86 p99 increase was 17.8% for 8-byte SETs at depth 16.
+
+To reproduce, use b8e9384 and be37d57 in the commands above. For the
+control, supply the same be37d57 executable as both ./base and ./bcache.
+Use the corresponding CSV filename with cache_report.py.
