@@ -858,27 +858,41 @@ test "nobody who waits at a port is cut off when the port changes" {
 test "an address may say which network it is on" {
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
         let near = "printf 'PING\\r\\n' | nc -6 -w 1"
-        two([],"--port $$BC_PORT --bind ::1%lo0 127.0.0.1 --protected-mode no",|mut t: Two| -> () {
+        // Darwin gives lo0 a link-local address. Linux loopback normally
+        // has only ::1. Its zone must be numeric even on a named interface.
+        let initial=if std.os.linux() { "::1%1" } else { "::1%lo0" }
+        let target=if std.os.linux() { "::1%1" } else { "fe80::1%lo0" }
+        let shown=if std.os.linux() { "::1" } else { "fe80::1" }
+        two([],"--port $$BC_PORT --bind ${initial} 127.0.0.1 --protected-mode no",|mut t: Two| -> () {
             both(mut t,["CONFIG GET bind"])?
-            for (binds,at) in [("fe80::1%lo0 127.0.0.1","fe80::1%lo0"),("::1%lo9 127.0.0.1","::1"),("fe80::1%lo9 127.0.0.1","::1"),("-fe80::1%lo9 127.0.0.1","::1"),("fe80::1%1 127.0.0.1","fe80::1%lo0"),("fe80::1 127.0.0.1","fe80::1%lo0"),("127.0.0.1%lo0","127.0.0.1")] {
-                both(mut t,["CONFIG SET bind '${binds}'","CONFIG GET bind"])?
-                let x = bcache.client.run("${std.text.replace(near,if at == "127.0.0.1" { "-6" } else { "" },"")} ${at} ${t.ours.port} 2>&1")
-                let y = bcache.client.run("${std.text.replace(near,if at == "127.0.0.1" { "-6" } else { "" },"")} ${at} ${t.theirs.port} 2>&1")
-                if x != y { t.wrong.push("${binds}: at ${at} ${x}, Redis ${y}") }
+            if std.os.linux() {
+                for addr in ["::1%lo","::1%lo0","::1%lo9","::1%","::1%+1","::1%01","::1%4294967295","::1%4294967296","::1%1%1","fe80::1%lo","fe80::1%lo9","-fe80::1%lo9","fe80::1%1","fe80::1","127.0.0.1%lo","::1%1"] {
+                    both(mut t,["CONFIG SET bind '${addr} 127.0.0.1'","CONFIG GET bind"])?
+                    for port in [t.ours.port,t.theirs.port] {
+                        assert bcache.client.run("${near} -N ::1 ${port}") == "+PONG\r\n"
+                    }
+                }
+            } else {
+                for (binds,at) in [("fe80::1%lo0 127.0.0.1","fe80::1%lo0"),("::1%lo9 127.0.0.1","::1"),("fe80::1%lo9 127.0.0.1","::1"),("-fe80::1%lo9 127.0.0.1","::1"),("fe80::1%1 127.0.0.1","fe80::1%lo0"),("fe80::1 127.0.0.1","fe80::1%lo0"),("127.0.0.1%lo0","127.0.0.1")] {
+                    both(mut t,["CONFIG SET bind '${binds}'","CONFIG GET bind"])?
+                    let x = bcache.client.run("${std.text.replace(near,if at == "127.0.0.1" { "-6" } else { "" },"")} ${at} ${t.ours.port} 2>&1")
+                    let y = bcache.client.run("${std.text.replace(near,if at == "127.0.0.1" { "-6" } else { "" },"")} ${at} ${t.theirs.port} 2>&1")
+                    if x != y { t.wrong.push("${binds}: at ${at} ${x}, Redis ${y}") }
+                }
+                both(mut t,["CONFIG SET bind 'fe80::1%lo0 127.0.0.1'"])?
             }
-            both(mut t,["CONFIG SET bind 'fe80::1%lo0 127.0.0.1'"])?
             // From there to there.
             let dir = scratch()
-            let s = bcache.client.launch("exec ${OURS} --port $$BC_PORT --bind 127.0.0.1 --replicaof fe80::1%lo0 ${t.ours.port} --bind-source-addr fe80::1%lo0 --save '' --dir ${dir}")?
+            let s = bcache.client.launch("exec ${OURS} --port $$BC_PORT --bind 127.0.0.1 --replicaof ${target} ${t.ours.port} --bind-source-addr ${target} --save '' --dir ${dir}")?
             defer bcache.client.stop(move s)
             bcache.client.ready(s.port)?
             let c = bcache.client.connect(s.port)?
             assert soon(mut c,"INFO replication","master_link_status:up")?
-            bcache.client.expect(mut c,[is("replicaof","fe80::1%lo0 ${t.ours.port}")])?
-            assert std.text.contains(bcache.client.ask(mut t.ours.client,"INFO replication")?,"slave0:ip=fe80::1,port=${s.port},state=online")
-            bcache.client.expect(mut c,[("REPLICAOF fe80::1%lo0 ${t.theirs.port}","+OK\r\n")])?
+            bcache.client.expect(mut c,[is("replicaof","${target} ${t.ours.port}")])?
+            assert std.text.contains(bcache.client.ask(mut t.ours.client,"INFO replication")?,"slave0:ip=${shown},port=${s.port},state=online")
+            bcache.client.expect(mut c,[("REPLICAOF ${target} ${t.theirs.port}","+OK\r\n")])?
             assert soon(mut c,"INFO replication","master_link_status:up")?
-            assert std.text.contains(bcache.client.ask(mut t.theirs.client,"INFO replication")?,"slave0:ip=fe80::1,port=${s.port},state=online")
+            assert std.text.contains(bcache.client.ask(mut t.theirs.client,"INFO replication")?,"slave0:ip=${shown},port=${s.port},state=online")
             bcache.client.close(c)
             let _ = bcache.client.run("rm -r ${dir}")
         })?

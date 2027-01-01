@@ -12,9 +12,19 @@ pub fn ip_on(v: str) -> Option<At> needs { Mac } {
     let cut=std.text.find(v,"%") ?? v.len
     if cut == v.len { return ip(v) }
     let .Some(At.Six { high, low })=ip(v[0..cut].clone()) else { return Option.None }
-    if high>>54 != 1018 { return Option.Some { value: At.Six { high, low } } }
     let name=v[cut+1..v.len].clone()
+    if high>>54 != 1018 {
+        // Linux accepts only numeric zone IDs here, including on ::1.
+        // Do not turn a malformed listener into a successful unscoped bind.
+        if LINUX {
+            let n=std.text.parse_u64(name) ?? 4294967296
+            if n > 4294967295 || name.len == 0 || name.byte(0) == 43 { return Option.None }
+        }
+        return Option.Some { value: At.Six { high, low } }
+    }
     let scope=std.text.parse_u64(name) ?? provide { std.mem.Arena } { try { Mac.if_nametoindex(std.ffi.CStr.from_str(name)?).to_u64() } catch { std.Malformed { .. } => 0 } }
+    // The compact address representation stores a 16-bit interface ID.
+    if LINUX && (scope == 0 || scope > 65535) { return Option.None }
     Option.Some { value: At.Six { high: (high&18446462603027808255)|((scope&65535)<<32), low } }
 }
 // Takes an address apart that ip_on made.
