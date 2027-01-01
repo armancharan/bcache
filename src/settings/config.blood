@@ -62,6 +62,8 @@ priv fn one_setting(name: str) -> str {
 priv fn setting_name(d: [u8]) -> str { std.text.ascii_lower_str(std.text.from_utf8_lossy(d)) }
 // What CONFIG does outside of the data: where the server listens, the folder it runs in, and the file of its settings.
 service Outside default Outside.Live {
+    /// Ask the process allocator to release unused pages.
+    fn purge()
     /// Write the snapshot at the point FLUSHALL takes effect.
     fn flushed_all(mut s: State, now: u64)
     /// Apply a CONFIG SET request including changes to the listening sockets.
@@ -70,6 +72,8 @@ service Outside default Outside.Live {
     fn rewrite(s: State) -> str
 }
 layer Outside.Live: Outside needs { Twin, Lua, bcache.net.Mac, std.os.Libc, std.sys.Fs, Disk, Drive, Begin, std.sys.Dns } {
+    fn purge() { Begin.purge() }
+
     /// Cancel any older save and replace its snapshot if saving is enabled.
     fn flushed_all(mut s: State, now: u64) { keep_nothing(mut s, now) }
 

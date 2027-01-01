@@ -107,6 +107,7 @@ priv fn unsound(t: VectorSet) -> str {
 // Runs one command, given as words with single spaces. A word of v and a number stands for that many bytes.
 // No test here changes where a server listens.
 layer Outside.Still: Outside {
+    fn purge() {}
     fn flushed_all(mut s: State, now: u64) {}
     fn set(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) { out.push_str("-ERR\r\n") }
     fn rewrite(s: State) -> str { "nothing here has a file" }
