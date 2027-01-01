@@ -1,0 +1,19 @@
+namespace bcache;
+
+test "command timing grows across histogram edges without losing or duplicating samples" {
+    let r=no_runs()
+    add_call(mut r,63,true)
+    add_call(mut r,64,true)
+    add_call(mut r,65,true)
+    add_call(mut r,128,true)
+    add_call(mut r,63,true)
+    add_call(mut r,4096,false)
+    assert r.calls == 6 && r.nanos == 4479
+    assert r.times.len() == 97
+    assert r.times[63] == 2 && r.times[64] == 2 && r.times[96] == 1
+    let total=0u64
+    for n in r.times { total+=n }
+    assert total == 5
+    assert time_at(r,total,50.0) == 65
+    assert time_at(r,total,100.0) == 131
+}

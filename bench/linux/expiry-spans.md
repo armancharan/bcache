@@ -125,3 +125,5 @@ BLOCKS=9 python3 bench/linux/renewal_cost.py base current bcache
 python3 bench/linux/cache_report.py bench/linux/isolated-cache.csv isolated current 9
 python3 bench/linux/cache_report.py bench/linux/isolated-cache.csv isolated redis 9
 ```
+
+[Follow-up on compiler output, alignment and plain SET performance](codegen.md).
