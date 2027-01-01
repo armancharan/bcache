@@ -1,0 +1,13 @@
+--- a/src/network/net.blood
++++ b/src/network/net.blood
+@@ -375,5 +375,9 @@
+ priv fn hear(mut t: Net, i: u64) -> Io needs { std.os.Libc, bcache.net.Mac } {
+     let (fd,line)=(t.slots[i].fd,t.slots[i].line)
+-    if line == 0 { return take(fd,mut t.buf.slice_mut(0,BUF)) }
++    if line == 0 {
++        // Trial only. Return a prefix while the kernel receives later frames.
++        let cap=if LINUX && t.slots[i].role.client() { 16384u64 } else { BUF }
++        return take(fd,mut t.buf.slice_mut(0,cap))
++    }
+     let r=bcache.secure.read(mut t.wall,line,fd,mut t.buf.slice_mut(0,BUF))
+     t.slots[i].owed=bcache.secure.owed(t.wall,line)

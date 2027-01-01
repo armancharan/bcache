@@ -38,6 +38,22 @@ def check(binary):
         assert histogram[1][1] == b":%d" % total, histogram
         exchange(b, b"".join(frame(b"GET", k) for k in state), b"".join(map(bulk, state.values())))
 
+        # Cross both decimal header boundaries. Repeated keys must keep
+        # the final binary value even across a storage shape change.
+        for nk, nv in [(9, 8), (10, 9), (99, 1), (100, 10), (12, 0), (12, 8)]:
+            keys = [b"\0\r\n" + bytes([i])*(nk-3) for i in range(23)]
+            exchange(a, b"".join(frame(b"SET", k, b"_"*nv) for k in keys), ok*len(keys))
+            writes = []
+            final = {}
+            for i in range(96):
+                k = keys[i % len(keys)]
+                value = bytes([i])*(nv + (i == 45))
+                writes.append(frame(b"SET", k, value))
+                final[k] = value
+            exchange(a, b"".join(writes), ok*len(writes))
+            exchange(b, b"".join(frame(b"GET", k) for k in keys),
+                     b"".join(bulk(final[k]) for k in keys))
+
         # Commands with the same wire length can still mean different things.
         # Exercise every switch point in the first group, plus the next group.
         for j in range(1, 34):
