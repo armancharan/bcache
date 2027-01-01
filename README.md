@@ -46,6 +46,15 @@ The 50-connection test used `redis-benchmark` with 16-byte keys.
 [Full Linux results, latency, ARM64 and limitations](bench/linux/milestone.md)
 · [Earlier memory locality experiments](bench/linux/locality.md)
 
+### Mixed traffic with 32 hiredis clients
+
+With hot and cold keys, misses, changing value sizes and expiry,
+bcache handled **127,300 commands/s** against Redis’s **122,400** on
+a Xeon 8573C at depth one. At depth 16 it handled **1.13 million/s**
+against **862,400**. Server RSS was about 17% lower. In the ARM64 VM,
+depth-one p99 was worse at 573 µs against 398 µs.
+[Workload, latency and memory on both hosts](bench/linux/application.md)
+
 ### Earlier single-key measurements
 
 At 50 connections, the standard Linux build handled **215,000 GETs/s** against Redis 8.12.2’s **197,000**. For SET with a pipeline of 16, it handled **2.99 million/s** against **2.38 million/s**. Results vary with client count and workload.
