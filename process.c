@@ -32,6 +32,83 @@ void bc_process_purge(void) {
 #endif
 }
 
+// One server per process. Enabling adjustment captures a baseline once,
+// including when the inherited value is nonzero. Failed writes do not
+// commit a new baseline or change the next child's target.
+#include <unistd.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <stdio.h>
+static const char score_path[] = "/proc/self/oom_score_adj";
+static int score_active, score_base;
+static char child_score[16];
+static size_t child_length;
+
+static int read_score(int *result) {
+    int fd = open(score_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[32], *end;
+    ssize_t n;
+    do n = read(fd, buf, sizeof(buf)-1); while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    long x = strtol(buf, &end, 10);
+    if (end == buf || (*end != '\n' && *end != 0) || x < -1000 || x > 1000) return -1;
+    *result = (int)x;
+    return 0;
+}
+
+static int write_score(const char *text, size_t length) {
+    int fd = open(score_path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n;
+    do n = write(fd, text, length); while (n < 0 && errno == EINTR);
+    close(fd);
+    return n == (ssize_t)length ? 0 : -1;
+}
+
+static size_t score_text(char text[16], int value) {
+    int clamped = value < -1000 ? -1000 : value > 1000 ? 1000 : value;
+    return (size_t)snprintf(text, 16, "%d\n", clamped);
+}
+#endif
+
+// Mode 0 restores, 1 is relative to the inherited value, 2 is absolute.
+// All adjustments have already been checked to lie in [-2000, 2000].
+int32_t bc_process_score(int32_t mode, int32_t server, int32_t child) {
+#ifdef __linux__
+    if (!mode && !score_active) return 0;
+    int base = score_base;
+    if (!score_active && read_score(&base)) return -1;
+    int offset = mode == 1 ? base : 0;
+    char text[16];
+    size_t n = score_text(text, mode ? server + offset : base);
+    if (write_score(text, n)) return -1;
+    score_base = base;
+    child_length = score_text(child_score, child + offset);
+    score_active = mode != 0;
+    return 0;
+#else
+    (void)server;
+    (void)child;
+    return mode ? -1 : 0;
+#endif
+}
+
+// Prepare the text before fork. A child unable to adjust keeps the
+// inherited score and still performs the requested work.
+int32_t bc_process_fork(void) {
+    pid_t pid = fork();
+#ifdef __linux__
+    if (pid == 0 && score_active && write_score(child_score, child_length)) {
+        static const char warning[] = "Could not set child oom_score_adj.\n";
+        (void)write(STDERR_FILENO, warning, sizeof(warning)-1);
+    }
+#endif
+    return pid;
+}
+
 struct usage_sample { uint64_t resident, footprint, cpu_ns; };
 
 #ifdef __APPLE__

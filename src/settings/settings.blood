@@ -334,7 +334,7 @@ priv fn normalized(s: State, i: u64, v: [u8], text: str) -> str needs { Lua } fa
         .Whole => whole_text(i, v)?,
         .Size => size_text(i, v)?,
         .Octal => octal_text(SETTINGS[i].high, v)?,
-        .OneOf => one_of(SETTINGS[i].choices, v)?,
+        .OneOf => if SETTINGS[i].name == "oom-score-adj" && eq(v,"relative") { "yes" } else { one_of(SETTINGS[i].choices, v)? },
         .SomeOf => several_of(SETTINGS[i].name, SETTINGS[i].choices, text)?,
         .Text | .Word => list_text(s, SETTINGS[i].name, v, text)?,
     }
@@ -432,8 +432,8 @@ priv fn constrained(mut s: State, name: str, kept: str, change: bool) needs { Lu
         "cluster-announce-human-nodename" => if is_plain(kept) { "" } else { "Announced human node name contained invalid character" },
         // Only the library can tell whether it knows a locale, and it takes it on in doing so.
         "locale-collate" => if change { collate_by(mut s, kept) } else { "" },
-        "oom-score-adj-values" => if kept == knob_text(s, row_of(name)) { "" } else { NO_SCORES },
-        "oom-score-adj" => if kept == "no" { "" } else { NO_SCORES },
+        "oom-score-adj-values" => if std.os.linux() || kept == knob_text(s, row_of(name)) { "" } else { NO_SCORES },
+        "oom-score-adj" => if std.os.linux() || kept == "no" { "" } else { NO_SCORES },
         "tls-expected-peer-name" => bcache.secure.unusable(kept),
         "array-slice-size" => if is_power_of_two(number_in(kept)) { "" } else { "array-slice-size must be a power of two" },
         // Redis checks these two against each other.
@@ -624,6 +624,20 @@ priv const WARNING: u64 = 3
 priv fn tell_log(s: State, level: u64, what: str) needs { std.os.Libc } { if level >= s.x.loud { bcache.net.say(what) } }
 // bcache does not change how the system chooses what to end when memory runs out. Redis says this where it cannot.
 priv const NO_SCORES: str = "Failed to set current oom_score_adj. Check server logs."
+
+// Use only validated, canonical values. One write applies the final
+// combination, even if CONFIG SET supplied both settings in either order.
+priv fn apply_scores(s: State, replica: bool) -> bool needs { Begin } {
+    let how=knob_text(s,row_of("oom-score-adj"))
+    if how == "no" { return Begin.score(0,0,0) == 0 }
+    let words=std.text.split(knob_text(s,row_of("oom-score-adj-values"))," ")
+    if words.len() != 3 { return false }
+    let .Some(server)=int(std.bytes.of_str(words[if replica { 1u64 } else { 0u64 }])) else { return false }
+    let .Some(child)=int(std.bytes.of_str(words[2])) else { return false }
+    Begin.score(if how == "absolute" { 2i32 } else { 1i32 },server.to_i32(),child.to_i32()) == 0
+}
+
+priv fn score_option(name: str) -> bool { name == "oom-score-adj" || name == "oom-score-adj-values" }
 
 /// The three OOM adjustments in their canonical decimal form.
 priv fn three_scores(v: [u8]) -> str fails { Unfit } {
@@ -955,6 +969,12 @@ priv fn undo_settings(mut s: State, mut net: bcache.net.Net, changes: std.Vec<Ch
     while i > 0 {
         i -= 1
         restore_setting(mut s, changes[i].name, changes[i].was.view_of(), now)
+    }
+    for c in changes {
+        if score_option(c.name) {
+            if !apply_scores(s,follows(s)) { bcache.net.say("${NO_SCORES}\n") }
+            break
+        }
     }
     seal_anew(mut s, mut net)
 }

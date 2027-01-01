@@ -30,7 +30,7 @@ priv fn new_snapshots() -> Snapshots {
 @repr(C)
 priv struct Status { v: i32 }
 extern service Twin {
-    fn fork() -> i32 = "fork";
+    fn fork() -> i32 = "bc_process_fork";
     fn waitpid(pid: i32, mut status: Status, options: i32) -> i32 = "waitpid";
     fn leave(code: i32) = "_exit";
     fn kill(pid: i32, sig: i32) -> i32 = "kill";

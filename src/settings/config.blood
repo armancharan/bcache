@@ -287,7 +287,7 @@ priv fn apply_undoable(changes: std.Vec<Change>, mut trial: Trial, mut s: State,
 }
 
 /// Opens the new doors and sets the client limit, in the order of the command, and then the backlog, which nothing can refuse.
-priv fn apply_last(changes: std.Vec<Change>, mut trial: Trial, mut s: State, now: u64) needs { Lua, bcache.net.Mac, std.os.Libc, std.sys.Dns } fails { NotSet } {
+priv fn apply_last(changes: std.Vec<Change>, mut trial: Trial, mut s: State, now: u64) needs { Begin, Lua, bcache.net.Mac, std.os.Libc, std.sys.Dns } fails { NotSet } {
     for i in 0..changes.len() {
         let name = changes[i].name.clone()
         let fault = ""
@@ -300,6 +300,16 @@ priv fn apply_last(changes: std.Vec<Change>, mut trial: Trial, mut s: State, now
         if fault == "" { continue }
         if opened { let _ = bcache.net.open_doors(mut s.doors, s.f.bind, s.r.own, trial.tls, knob(s, "tcp-backlog"), true) }
         fail NotSet { name, why: fault }
+    }
+    // After listener and client validation, before any destructive resize.
+    for c in changes {
+        if score_option(c.name) {
+            if !apply_scores(s,follows(s)) {
+                if trial.listens.is_some() { let _ = bcache.net.open_doors(mut s.doors, s.f.bind, s.r.own, trial.tls, knob(s, "tcp-backlog"), true) }
+                fail NotSet { name: c.name.clone(), why: NO_SCORES }
+            }
+            break
+        }
     }
     for i in 0..changes.len() { if changes[i].name == "repl-backlog-size" { let _ = set_setting(mut s, changes[i].name, changes[i].value.view_of(), true, now) } }
 }

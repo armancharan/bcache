@@ -568,6 +568,7 @@ priv fn between_inputs(mut s: State, mut net: bcache.net.Net) needs { Lua, Outsi
         if !s.c.on && s.c.jobs.len() == 0 && s.c.line < 0 { bcache.net.rounds(mut net, false) }
     }
     if replicating(s) {
+        if s.r.cut && !apply_scores(s,follows(s)) { bcache.net.say("${NO_SCORES}\n") }
         keep_following(mut s, mut net, now)
         share(mut s, mut net, now)
         bcache.net.rounds(mut net, replicating(s) || s.c.on)
@@ -994,6 +995,7 @@ priv fn start(given: std.Vec<std.bytes.Bytes>) needs { Lua, Outside, Begin, std.
     if places.cluster != "" { join_cluster(mut s, mut net, places.cluster, plain)? }
     if plain { write_pid(mut s) }
     if !bcache.net.heed(mut net) { fail Stop.Broken }
+    if !apply_scores(s,follows(s) || s.g.leader.is_some()) { fail Stop.Wrong { why: "${NO_SCORES}\n" } }
     load_data(mut s, mut net, places)?
     if s.g.leader is .Some(to) {
         follow_server(mut s, to.host.clone(), to.port, bcache.net.ms())
