@@ -4,7 +4,7 @@ import re
 import shutil
 import socket
 
-from harness import bulk, exchange, frame, key, ok, server, val
+from harness import bulk, exchange, frame, key, ok, read, server, val
 
 if not __debug__:
     raise RuntimeError("requires assertions")
@@ -62,6 +62,28 @@ def check(binary):
         other = frame(b"GET", b"q" * 26)
         assert len(cmd) == len(other)
         exchange(a, cmd*13 + other + cmd*18, ok*13+b"$-1\r\n"+ok*18)
+        # Keep the same offsets and delimiters but change the command.
+        # A speculative hit must not authorize a write or lose later replies.
+        frames = [frame(b"SET", key(i), val(i)) for i in range(32)]
+        frames[19] = frame(b"XYZ", key(19), b"rejected")
+        old = b("GET key:00000019")
+        a.socket.sendall(b"".join(frames))
+        with a.socket.makefile("rb") as stream:
+            for i in range(32):
+                response = read(stream)
+                if i == 19:
+                    assert response.startswith(b"-ERR unknown command"), response
+                else:
+                    assert response == b"+OK"
+        assert b("GET key:00000019") == old and b("GET key:00000020") == val(20)
+        # No LFU accesses or expiry changes may be collapsed.
+        assert a("CONFIG SET maxmemory-policy allkeys-lfu") == b"+OK"
+        assert a("CONFIG SET lfu-log-factor 0") == b"+OK"
+        assert a("SET counter 00000000") == b"+OK"
+        freq = int(a("OBJECT FREQ counter")[1:])
+        exchange(a, frame(b"SET", b"counter", b"11111111")*64, ok*64)
+        assert int(a("OBJECT FREQ counter")[1:]) >= freq + 64
+        assert a("CONFIG SET maxmemory-policy noeviction") == b"+OK"
         assert b("WATCH key:00000012") == b"+OK"
         commands = b"".join(frame(b"SET", key(i), val(i)) for i in range(64))
         exchange(a, commands, ok*64)
