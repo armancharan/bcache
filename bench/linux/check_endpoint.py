@@ -45,6 +45,15 @@ def check(name):
                      ok+queued+b"-ERR unsupported operation in benchmark\r\n"
                      b"-EXECABORT Transaction discarded because of previous errors.\r\n")
             exchange(other, pair, b"*2\r\n"+bulk(b"0")*2)
+        # Equal widths need not mean equal operations or deadlines.
+        for at in (1, 31, 32, 63, 255):
+            cmds = [frame(b"SET", a, b"\x00\r\n", b"EX", b"3600")]*256
+            cmds[at] = frame(b"SET", b, b"abc", b"PX", b"5000")
+            exchange(s, b"".join(cmds)+pair, ok*256+b"*2\r\n"+bulk(b"\x00\r\n")+bulk(b"abc"))
+            with connect(entries[owner(b, 2)][1]) as admin, admin.makefile("rb") as stream:
+                admin.sendall(frame(b"PTTL", b))
+                assert 0 < int(stream.readline()[1:]) <= 5000
+        exchange(s, frame(b"MSET", a, b"0", b, b"0"), ok)
         barrier = threading.Barrier(2, timeout=5)
 
         def observe():
@@ -81,6 +90,7 @@ def check(name):
         # A failed cross-worker operation must not yield a success or
         # leave the gateway serving the surviving worker.
         os.kill(entries[1][0], signal.SIGKILL)
+        os.waitid(os.P_PID, entries[1][0], os.WEXITED | os.WNOWAIT)
         s.sendall(frame(b"MSET", a, b"2", b, b"2"))
         assert proc.wait(timeout=6) == 2
         assert s.recv(1) == b""

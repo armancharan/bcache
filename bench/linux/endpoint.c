@@ -208,6 +208,27 @@ static void execute(Client *c) {
     }
     commit();
 }
+static int writable(Frame *f) {
+    Span *a=f->args;
+    return is(a[0],"SET") && (f->n==3 || (f->n==5 &&
+        (is(a[3],"EX") || is(a[3],"PX")) && number(a[4].p,a[4].n,999999999)>0));
+}
+// The first frame is fully parsed. Match every byte outside the binary
+// key and value, including any expiry arguments, before consuming more.
+static int run_sets(Client *c,Frame *f,const char *p,int n,int available) {
+    Span key=f->args[1], value=f->args[2];
+    int front=key.p-p, middle=front+key.n, data=value.p-p, tail=data+value.n;
+    int pos=0;
+    do {
+        stage((Span){p+pos+front,key.n},p+pos,n);
+        say(c,"+OK\r\n");
+        pos+=n;
+    } while (available-pos>=n && CAP-c->len>=5 &&
+             !memcmp(p+pos,p,front) &&
+             !memcmp(p+pos+middle,p+middle,data-middle) &&
+             !memcmp(p+pos+tail,p+tail,n-tail));
+    return pos;
+}
 static void command(Client *c,Frame *f,const char *wire,int n) {
     Span *a=f->args;
     int argc=f->n, set=is(a[0],"SET"), read=is(a[0],"GET") && argc==2;
@@ -222,11 +243,6 @@ static void command(Client *c,Frame *f,const char *wire,int n) {
             return;
         }
         c->failed=1;
-    } else if (set && (argc==3 || (argc==5 && (is(a[3],"EX") || is(a[3],"PX"))
-                          && number(a[4].p,a[4].n,999999999)>0))) {
-        stage(a[1],wire,n);
-        say(c,"+OK\r\n");
-        return;
     } else if (read) {
         Value v;
         snapshot(a+1,1,&v);
@@ -265,8 +281,11 @@ static int consume(Client *c) {
         int need=(is(f.args[0],"MGET") || is(f.args[0],"EXEC")) ?
                  MAX_KEYS*(STR+16)+32 : STR+128;
         if (CAP-c->len<need) break;
-        command(c,&f,c->in+pos,n);
-        pos+=n;
+        if (!c->multi && writable(&f)) pos+=run_sets(c,&f,c->in+pos,n,c->used-pos);
+        else {
+            command(c,&f,c->in+pos,n);
+            pos+=n;
+        }
     }
     if (pos) {
         c->used-=pos;
@@ -294,6 +313,16 @@ static void deliver(int i) {
     c->len=c->sent=0;
     if (c->closing) drop(i);
     else p->events=POLLIN;
+}
+static int publish(int *ready,int n) {
+    int buffered=0;
+    commit();
+    for (int j=0;j<n;j++) {
+        int k=ready[j];
+        deliver(k);
+        if (polls[k].events==POLLIN && clients[k-1].used) buffered=1;
+    }
+    return buffered;
 }
 int main(int argc,char **argv) {
     // Inherited loopback listener, clients per barrier, connected worker fds.
@@ -337,22 +366,12 @@ int main(int argc,char **argv) {
             if (eof && (!consumed || !c->used)) c->closing=1;
             if (!consumed && !c->closing) continue;
             ready[nready++]=i;
-            if (nready==window || i==CLIENTS) {
-                commit();
-                for (int j=0;j<nready;j++) {
-                    int k=ready[j];
-                    deliver(k);
-                    if (polls[k].events==POLLIN && clients[k-1].used) buffered=1;
-                }
+            if (nready==window) {
+                buffered|=publish(ready,nready);
                 nready=0;
             }
         }
-        commit();
-        for (int j=0;j<nready;j++) {
-            int k=ready[j];
-            deliver(k);
-            if (polls[k].events==POLLIN && clients[k-1].used) buffered=1;
-        }
+        buffered|=publish(ready,nready);
         if (polls[0].revents&POLLIN) {
             int fd=accept(polls[0].fd,NULL,NULL);
             if (fd<0) continue;
