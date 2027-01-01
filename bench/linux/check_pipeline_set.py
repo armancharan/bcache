@@ -132,6 +132,17 @@ def check(binary):
             assert indexes == sorted(set(indexes), reverse=True)
             exchange(b, b"".join(frame(b"GET", k) for _, k, _ in expected),
                      b"".join(bulk(v) for _, _, v in expected))
+        # A zero threshold must include even commands shorter than 1 µs.
+        # Leave space for CONFIG and SLOWLOG commands in the 128-entry log.
+        assert a("CONFIG SET slowlog-log-slower-than 0") == b"+OK"
+        for suffix in ([], [b"EX", b"3600"]):
+            requests = [args + suffix for args in expected]
+            wire = b"".join(frame(*args) for args in requests)
+            exchange(a, wire, ok*96)
+            assert a("SLOWLOG RESET") == b"+OK"
+            exchange(a, wire, ok*96)
+            entries = a("SLOWLOG GET 128")
+            assert [e[3] for e in entries if e[3][0] == b"SET"] == requests[::-1]
         print("pipeline SET checks passed", binary, total, flush=True)
 
 
