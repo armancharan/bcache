@@ -47,11 +47,12 @@ fn secured(dir: str, cert: str, settings: str, body: |Place| -> () fails E)
     secured_on(.Client,dir,cert,settings,body)?
 }
 // Runs the body with a server that has a plain and an encrypted port. Another program holds the number of the second one meanwhile.
+// For a TLS cluster the bus is the encrypted port plus 10000. Reserve both on the spare.
 fn secured_on(ports: bcache.client.Ports, dir: str, cert: str, settings: str, body: |Place| -> () fails E)
     needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost, E } {
-    let spare = bcache.client.launch("sleep 600")?
+    let spare = bcache.client.launch_on(ports,"sleep 600")?
     defer bcache.client.stop(move spare)
-    let s = bcache.client.launch_on(ports,"BC_TLS_PORT=${spare.port} ${files(dir,cert)} ${settings} ${bcache.client.BCACHE} 2>${dir}/err")?
+    let s = bcache.client.launch("BC_TLS_PORT=${spare.port} ${files(dir,cert)} ${settings} ${bcache.client.BCACHE} 2>${dir}/err")?
     defer bcache.client.stop(move s)
     bcache.client.ready(s.port)?
     // An answer comes when both ports are open.
@@ -439,9 +440,9 @@ fn gather(dir: str, certs: [str], mut all: std.Vec<Node>, body: |std.Vec<Node>| 
     needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost, E } {
     let i = all.len()
     if i == certs.len { body(all)?; return }
-    let spare = bcache.client.launch("sleep 600")?
+    let spare = bcache.client.launch_on(.Cluster,"sleep 600")?
     defer bcache.client.stop(move spare)
-    let s = bcache.client.launch_on(.Cluster,"BC_TLS_PORT=${spare.port} ${files(dir,certs[i])} BC_TLS_CLUSTER=yes BC_TLS_REPLICATION=yes BC_TLS_AUTH_CLIENTS=optional BC_CLUSTER=${dir}/n${i} BC_CLUSTER_TIMEOUT=1000 ${bcache.client.BCACHE} 2>/dev/null")?
+    let s = bcache.client.launch("BC_TLS_PORT=${spare.port} ${files(dir,certs[i])} BC_TLS_CLUSTER=yes BC_TLS_REPLICATION=yes BC_TLS_AUTH_CLIENTS=optional BC_CLUSTER=${dir}/n${i} BC_CLUSTER_TIMEOUT=1000 ${bcache.client.BCACHE} 2>/dev/null")?
     defer bcache.client.stop(move s)
     bcache.client.ready(s.port)?
     all.push(Node { port: s.port, secure: spare.port, pid: s.pid })
@@ -503,7 +504,7 @@ test "a key file that is locked opens with its password" {
 test "the warning of an open cluster port comes once, and only when the port has opened" {
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
         let dir = made()
-        secured(dir,"server","BC_CLUSTER=${dir}/nodes.conf BC_TLS_CLUSTER=yes BC_CLUSTER_PROTECTED=no",|p: Place| -> () {
+        secured_on(.Cluster,dir,"server","BC_CLUSTER=${dir}/nodes.conf BC_TLS_CLUSTER=yes BC_CLUSTER_PROTECTED=no",|p: Place| -> () {
             for (settings,answer,warnings) in [("tls-cluster no tls-cert-file ${dir}/nope",FAILED,"0"),("tls-session-cache-size 100 tls-cluster no","+OK\r\n","1"),("tls-cluster no","+OK\r\n","1")] {
                 has(settings,one(p.port,"CONFIG SET ${settings}")?,answer)
                 bcache.client.same(settings,bcache.client.run("grep -c 'is not protected' ${dir}/err"),"${warnings}\n")
@@ -640,13 +641,13 @@ test "slots move over TLS between servers of bcache and of Redis, and each clien
         let both = redis()
         for theirs in [false,true] {
             if theirs && !both { continue }
-            let x = bcache.client.launch("sleep 600")?
+            let x = bcache.client.launch_on(.Cluster,"sleep 600")?
             defer bcache.client.stop(move x)
-            let y = bcache.client.launch("sleep 600")?
+            let y = bcache.client.launch_on(.Cluster,"sleep 600")?
             defer bcache.client.stop(move y)
-            let a = bcache.client.launch_on(.Cluster,member(dir,if theirs { 3 } else { 1 },x.port,false))?
+            let a = bcache.client.launch(member(dir,if theirs { 3 } else { 1 },x.port,false))?
             defer bcache.client.stop(move a)
-            let b = bcache.client.launch_on(.Cluster,member(dir,2,y.port,theirs))?
+            let b = bcache.client.launch(member(dir,2,y.port,theirs))?
             defer bcache.client.stop(move b)
             bcache.client.ready(a.port)?
             bcache.client.ready(b.port)?
