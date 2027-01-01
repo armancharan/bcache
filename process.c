@@ -3,9 +3,23 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <limits.h>
+#include <errno.h>
+#include <stdlib.h>
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
+
+// Redis asks strtoull to parse the digits before a memory unit. Some
+// C libraries set EINVAL for an empty digit string and others accept 0.
+int32_t bc_process_empty_number(void) {
+    int saved = errno;
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull("", &end, 10);
+    int accepts = value == 0 && errno != EINVAL && *end == 0;
+    errno = saved;
+    return accepts;
+}
 
 // Redis compares plain C chars when ordering bracket ranges.
 int32_t bc_process_signed_char(void) { return CHAR_MIN < 0; }

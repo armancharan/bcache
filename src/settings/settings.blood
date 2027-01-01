@@ -328,7 +328,7 @@ priv fn take_knob(mut s: State, i: u64, v: [u8], change: bool) needs { Lua } fai
 }
 
 /// The value in the form that CONFIG GET shows.
-priv fn normalized(s: State, i: u64, v: [u8], text: str) -> str fails { Unfit } {
+priv fn normalized(s: State, i: u64, v: [u8], text: str) -> str needs { Lua } fails { Unfit } {
     match SETTINGS[i].takes {
         .YesNo => yes_no_text(v)?,
         .Whole => whole_text(i, v)?,
@@ -363,13 +363,18 @@ priv fn whole_text(i: u64, v: [u8]) -> str fails { Unfit } {
 }
 
 /// maxmemory-clients may also be a share of maxmemory, as "5%".
-priv fn size_text(i: u64, v: [u8]) -> str fails { Unfit } {
+priv fn size_text(i: u64, v: [u8]) -> str needs { Lua } fails { Unfit } {
     let shared = SETTINGS[i].name == "maxmemory-clients"
     if shared && v.len() > 1 && v[v.len() - 1] == '%' && int(v[0..v.len() - 1]) is .Some(part) && part >= 0 {
         if part > 100 { fail Unfit { why: "percentage argument must be less or equal to 100" } }
         return if part == 0 { "0" } else { "${part}%" }
     }
+    // Match the C library only for these numeric CONFIG options. Keep
+    // maxmemory, environment parsing and ordinary commands strict.
     let y = size_within(v, 9223372036854775807)
+    if y == NONE && v.len() <= 2 && Lua.empty_number() != 0 {
+        for unit in ["","b","k","kb","m","mb","g","gb"] { if eq(v,unit) { y=0; break } }
+    }
     if y == NONE { fail Unfit { why: if shared { "argument must be a memory or percent value" } else { "argument must be a memory value" } } }
     "${within_row(i, y.to_i64())?}"
 }
