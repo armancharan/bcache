@@ -1,10 +1,14 @@
-// Allocator maintenance and integration test measurements. The snapshot path
+// Target properties, allocator maintenance and integration test measurements. The snapshot path
 // already reads Linux smaps_rollup directly in unshared.blood.
 #include <stdint.h>
 #include <stddef.h>
+#include <limits.h>
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
+
+// Redis compares plain C chars when ordering bracket ranges.
+int32_t bc_process_signed_char(void) { return CHAR_MIN < 0; }
 
 // Explicit MEMORY PURGE only. Trimming may pause the event loop.
 // The reply is OK even when no memory was released.

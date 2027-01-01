@@ -341,3 +341,26 @@ test "a step of SCAN as large as the keys gives all of them" {
         })?
     }
 }
+
+test "binary ranges spanning the high bit follow Redis on this target" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for protocol in [2u64,3u64] {
+            both(protocol,|mut p| -> () {
+                for name in ["\\x01","a","\\x7f","\\x81","\\x90","\\xfe"] {
+                    compare_names(mut p,"SET '${name}' v")?
+                    compare_names(mut p,"HSET !h '${name}' field")?
+                    compare_names(mut p,"SADD !s '${name}'")?
+                    compare_names(mut p,"ZADD !z 1 '${name}'")?
+                }
+                for like in ["[a-\\x90]","[\\x90-a]","[^a-\\x90]","[\\x80-\\xff]","[a-z]"] {
+                    compare_names(mut p,"KEYS '${like}'")?
+                    compare_names(mut p,"SCAN 0 MATCH '${like}' COUNT 100")?
+                    compare_names(mut p,"HSCAN !h 0 MATCH '${like}' COUNT 100")?
+                    compare_names(mut p,"HSCAN !h 0 MATCH '${like}' COUNT 100 NOVALUES")?
+                    compare_names(mut p,"SSCAN !s 0 MATCH '${like}' COUNT 100")?
+                    compare_names(mut p,"ZSCAN !z 0 MATCH '${like}' COUNT 100")?
+                }
+            })?
+        }
+    }
+}
