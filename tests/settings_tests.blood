@@ -342,3 +342,13 @@ test "save schedules accept leading zeros in decimal intervals and counts" {
         })?
     }
 }
+
+test "memory settings with a missing digit string agree with the local Redis" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
+            for value in ["''","KB","g","b","' '","invalid","-1","1mb","1k","0","0GB","0002Mb"] {
+                bcache.compat.compare(mut p,"size",["CONFIG SET hash-max-listpack-value 42","CONFIG SET hash-max-listpack-value ${value}","CONFIG GET hash-max-ziplist-value"])?
+            }
+        })?
+    }
+}
