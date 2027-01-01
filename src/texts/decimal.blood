@@ -32,8 +32,12 @@ priv fn wide_sum(a: IncrementFloat, b: IncrementFloat, subtract: bool) -> Increm
 }
 priv fn wide_text(a: IncrementFloat) -> std.bytes.Bytes needs { Lua } {
     let x = a
-    let out = std.bytes.Bytes.zeroed(5120)
-    let n = Lua.decimal_show(mut x,mut out.slice_mut(0,5120))
+    let out = std.bytes.Bytes.zeroed(64)
+    let n = Lua.decimal_show(mut x,mut out.slice_mut(0,64))
+    if n < 0 {
+        out = std.bytes.Bytes.zeroed(5120)
+        n = Lua.decimal_show(mut x,mut out.slice_mut(0,5120))
+    }
     assert(n > 0)
     out.truncate(n.to_u64())
     out
