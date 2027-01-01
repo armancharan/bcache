@@ -674,7 +674,7 @@ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: 
         } else {
             let width=v1+2-pos
             if hints.next != pos || hints.width != width || hints.offset != k0-pos || hints.size != k.len() { hints.left=0 }
-            if hints.left == 0 && pos != start && width <= 256 && pos+32*width <= d.len()
+            if hints.left == 0 && width <= 256 && pos+32*width <= d.len()
                 && s.k.cache.rows.len() >= 1024 && !s.o.hot.on && s.o.slower != 0
                 && d[pos..k0] == d[pos+width..k0+width]
                 && d[pos..k0] == d[pos+31*width..k0+31*width] {
@@ -812,6 +812,15 @@ priv fn frame_count(d: [u8], start: u64) -> (u64, Option<i64>) {
         let digit = d[start + 1]
         if digit >= '0' && digit <= '9' && d[start] != '\r' {
             return (start + 2, .Some((digit - '0').to_i64()))
+        }
+    }
+    // Two-digit lengths are common in bulk keys. Leave noncanonical
+    // lengths and incomplete headers to the general parser.
+    if start+3 < d.len() && d[start+3] == '\r' && d[start] != '\r' {
+        let tens=d[start+1]
+        let ones=d[start+2]
+        if tens >= '1' && tens <= '9' && ones >= '0' && ones <= '9' {
+            return (start+3,.Some((tens-'0').to_i64()*10+(ones-'0').to_i64()))
         }
     }
     let end = if start < d.len() { ending(d, start) } else { start }
