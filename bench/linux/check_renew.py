@@ -11,7 +11,7 @@ if not __debug__:
 
 
 def check(binary):
-    with server(binary) as (a, b):
+    with server(binary, extra=["--enable-debug-command", "yes"]) as (a, b):
         for start in range(0, 8192, 256):
             exchange(a, b"".join(frame(b"SET", key(i), val(i), b"EX", b"3600")
                                  for i in range(start, start+256)), ok*256)
@@ -32,6 +32,23 @@ def check(binary):
             # bcache reports the exact mean in ms. Redis uses sampling.
             mean = 3600000 + 3600000*128//8192
             assert mean-10000 <= int(match[1]) <= mean, info
+
+        # Force lazy expiry inside a matching group. A blind overwrite
+        # would return the right bytes but skip accounting for expiry.
+        assert a("DEBUG SET-ACTIVE-EXPIRE 0") == b"+OK"
+        assert a(f"DEL {key(4109).decode()}") == b":1"
+        assert a("CONFIG RESETSTAT") == b"+OK"
+        assert a(f"PEXPIRE {key(4103).decode()} 50") == b":1"
+        time.sleep(0.15)
+        assert b("DBSIZE") == b":8191"
+        exchange(a, b"".join(frame(b"SET", key(i), val(i+1), b"EX", b"3600")
+                             for i in range(4096, 4160)), ok*64)
+        assert b"expired_keys:1\r\n" in b("INFO stats")
+        assert b("DBSIZE") == b":8192"
+        for i in range(4096, 4160):
+            exchange(b, frame(b"GET", key(i)), bulk(val(i+1)))
+            assert 3590 < int(b(("TTL", key(i).decode()))[1:]) <= 3600
+        assert a("DEBUG SET-ACTIVE-EXPIRE 1") == b"+OK"
 
         # A same-width option change can mean seconds or milliseconds.
         # Check every switch point, including both sides of the group.
