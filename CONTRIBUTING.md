@@ -18,9 +18,10 @@ A pull request should say what you ran and what you did not. Contributions are a
 
 ## Tests
 
-Build `./bcache` first. Run from the workspace root with Redis 8.12.2 and its matching `redis-cli` installed together. The TLS tests use `openssl` or the executable named by `OPENSSL`. Set `REDIS_TLS_SERVER` to a TLS-enabled Redis server with a matching CLI to include the TLS comparisons.
+Build `./bcache` first. Run from the workspace root with Redis 8.12.2 and its matching `redis-cli` installed together. Set `BCACHE` to an absolute path because several tests change directories before starting the server. Connection checks use `lsof`. The TLS tests use `openssl` or the executable named by `OPENSSL`. Set `REDIS_TLS_SERVER` to a TLS-enabled Redis server with a matching CLI to include the TLS comparisons.
 
 ```sh
+export BCACHE="$PWD/bcache"
 blood test
 # Or select a Redis installation explicitly
 REDIS_SERVER=/path/to/redis-server blood test
