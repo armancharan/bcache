@@ -49,6 +49,31 @@ def check(binary):
         exchange(a, payload[:32*first]+invalid+payload[33*first:],
                  ok*32+b"-ERR invalid expire time in 'set' command\r\n"+ok*63)
         exchange(b, frame(b"GET", key(32)), bulk(val(32)))
+        # Cross half-group boundaries, interleave repeated keys and ensure
+        # that changing an equal-width deadline refreshes the right row.
+        for count in (15, 16, 17, 31, 32, 33, 63, 64, 65):
+            frames = []
+            state = {}
+            for j in range(count):
+                k = key(j % 13)
+                seconds = 7200 if j == 15 else 3600
+                state[k] = (val(count*100+j), seconds)
+                frames.append(frame(b"SET", k, state[k][0], b"EX", str(seconds).encode()))
+            exchange(a, b"".join(frames), ok*count)
+            for k, (v, seconds) in state.items():
+                exchange(b, frame(b"GET", k), bulk(v))
+                assert seconds-10 < int(b(("TTL", k.decode()))[1:]) <= seconds
+
+        # If slow commands are captured inside a group, the log must
+        # contain the five arguments of that command in reverse order.
+        assert a("CONFIG SET slowlog-log-slower-than 1") == b"+OK"
+        assert a("SLOWLOG RESET") == b"+OK"
+        expected_log = [[b"SET", key(i), val(i), b"PX", b"3600000"] for i in range(96)]
+        exchange(a, payload, ok*96)
+        logged = [entry[3] for entry in a("SLOWLOG GET 100") if entry[3][0] == b"SET"]
+        indexes = [expected_log.index(args) for args in logged]
+        assert indexes == sorted(set(indexes), reverse=True)
+        assert a("CONFIG SET slowlog-log-slower-than 10000") == b"+OK"
         short = b"".join(frame(b"SET", key(i), val(i), b"PX", b"100") for i in range(96))
         exchange(a, short, ok*96)
         time.sleep(0.2)
