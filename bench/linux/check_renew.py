@@ -50,6 +50,21 @@ def check(binary):
             assert 3590 < int(b(("TTL", key(i).decode()))[1:]) <= 3600
         assert a("DEBUG SET-ACTIVE-EXPIRE 1") == b"+OK"
 
+        # Hold the last frame back until another client confirms that
+        # only complete commands ran. Two sendall calls alone may coalesce.
+        for count in (7, 8, 15, 16, 17, 31, 32):
+            start = 5000 + count*33
+            last = key(start+count)
+            complete = b"".join(frame(b"SET", key(start+j), val(j), b"EX", b"7200")
+                                for j in range(count))
+            partial = frame(b"SET", last, b"partial!", b"EX", b"7200")
+            exchange(a, complete + partial[:-4], ok*count)
+            exchange(b, frame(b"GET", key(start+count-1)), bulk(val(count-1)))
+            exchange(b, frame(b"GET", last), bulk(val(start+count)))
+            assert 3590 < int(b(("TTL", last.decode()))[1:]) <= 3600
+            exchange(a, partial[-4:] + frame(b"GET", last), ok+bulk(b"partial!"))
+            assert 7190 < int(b(("TTL", last.decode()))[1:]) <= 7200
+
         # A same-width option change can mean seconds or milliseconds.
         # Check every switch point, including both sides of the group.
         for j in range(34):
@@ -87,7 +102,7 @@ def check(binary):
         exchange(b, frame(b"GET", key(32)), bulk(val(32)))
         # Cross half-group boundaries, interleave repeated keys and ensure
         # that changing an equal-width deadline refreshes the right row.
-        for count in (15, 16, 17, 31, 32, 33, 63, 64, 65):
+        for count in (*range(7, 34), 63, 64, 65):
             frames = []
             state = {}
             for j in range(count):
