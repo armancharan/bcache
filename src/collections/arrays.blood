@@ -274,30 +274,45 @@ priv fn reply_place(t: Array, mut r: ArrayReader, place: u64, mut out: std.bytes
         .None => nil(mut out,proto),
     }
 }
-// Walks the filled places from one to another, in either direction, and gives each with its value until `each` says false.
-priv fn array_walk(t: Array, from: u64, to: u64, each: |u64, [u8]| -> bool) {
-    if t.count == 0 { return }
+// Walk only occupied blocks, including when an endpoint is in a gap.
+// Each caller can consume the borrowed values without copying the range.
+priv struct ArrayRange { spot: ArraySpot, back: bool, low: u64, high: u64 }
+priv fn array_range(t: Array, from: u64, to: u64) -> ArrayRange {
     let back=from > to
     let low=if back { to } else { from }
     let high=if back { from } else { to }
-    let spot=block_for(t,from)
-    loop {
+    let spot=if t.count == 0 { ArraySpot { page: NONE, block: 0 } } else { block_for(t,from) }
+    ArrayRange { spot, back, low, high }
+}
+priv fn next_block(t: Array, mut r: ArrayRange) -> Option<ArraySpot> {
+    while r.spot.page != NONE {
+        let spot=r.spot
         let first=t.pages[spot.page][spot.block].first
         let last=t.pages[spot.page][spot.block].last
-        if (back && last < low) || (!back && first > high) { return }
-        if last >= low && first <= high {
-            let all=entries_of(t.pages[spot.page][spot.block])
-            for j in 0..all.len() {
-                let e=all[if back { all.len()-1-j } else { j }]
-                if e.place < low || e.place > high { continue }
-                if !each(e.place,t.pages[spot.page][spot.block].data[e.from..e.to]) { return }
+        if (r.back && last < r.low) || (!r.back && first > r.high) { return .None }
+        if r.back {
+            if spot.block > 0 { r.spot.block -= 1 }
+            else if spot.page == 0 { r.spot.page=NONE }
+            else { r.spot=ArraySpot { page: spot.page-1, block: t.pages[spot.page-1].len()-1 } }
+        } else {
+            r.spot.block += 1
+            if r.spot.block == t.pages[spot.page].len() {
+                r.spot=ArraySpot { page: if spot.page+1 == t.pages.len() { NONE } else { spot.page+1 }, block: 0 }
             }
         }
-        if back {
-            if spot.block > 0 { spot.block -= 1 } else { if spot.page == 0 { return }; spot=ArraySpot { page: spot.page-1, block: t.pages[spot.page-1].len()-1 } }
-        } else {
-            spot.block += 1
-            if spot.block == t.pages[spot.page].len() { if spot.page+1 == t.pages.len() { return }; spot=ArraySpot { page: spot.page+1, block: 0 } }
+        if last >= r.low && first <= r.high { return .Some(spot) }
+    }
+    .None
+}
+priv fn array_walk(t: Array, from: u64, to: u64, each: |u64, [u8]| -> bool) {
+    let r=array_range(t,from,to)
+    loop {
+        let .Some(spot)=next_block(t,mut r) else { return }
+        let all=entries_of(t.pages[spot.page][spot.block])
+        for j in 0..all.len() {
+            let e=all[if r.back { all.len()-1-j } else { j }]
+            if e.place < r.low || e.place > r.high { continue }
+            if !each(e.place,t.pages[spot.page][spot.block].data[e.from..e.to]) { return }
         }
     }
 }
@@ -588,7 +603,7 @@ priv fn array_operation(word: [u8]) -> Option<ArrayOp> {
     .None
 }
 
-priv fn arop(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+priv fn arop(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua } {
     let k = key(d, a, 1)
     let .Some(from) = place_arg(arg(d, a, 2), mut out) else { return }
     let .Some(to) = place_arg(arg(d, a, 3), mut out) else { return }
@@ -685,7 +700,7 @@ priv fn array_pairs(t: Array, from: u64, to: u64, limit: u64, values: bool, mut 
     array(mut out,n)
     out.push_bytes(inner.view_of())
 }
-priv fn array_op(what: ArrayOp, t: Array, from: u64, to: u64, match_with: [u8], mut out: std.bytes.Bytes, proto: u64) {
+priv fn array_op(what: ArrayOp, t: Array, from: u64, to: u64, match_with: [u8], mut out: std.bytes.Bytes, proto: u64) needs { Lua } {
     match what {
         .Used | .Match => {
             let hits = 0u64
@@ -719,59 +734,28 @@ priv fn array_bits(op: ArrayOp, t: Array, from: u64, to: u64, mut out: std.bytes
     if any { integer(mut out, bits) } else { nil(mut out, proto) }
 }
 
-priv fn array_numbers(op: ArrayOp, t: Array, from: u64, to: u64, mut out: std.bytes.Bytes, proto: u64) {
-    let result = 0.0
+priv fn array_numbers(op: ArrayOp, t: Array, from: u64, to: u64, mut out: std.bytes.Bytes, proto: u64) needs { Lua } {
+    let result = wide_zero()
     let any = false
-    array_walk(t, from, to, |_, value| -> bool {
-        let v = match int(value) {
-            .Some(x) => x.to_f64(),
-            .None => { let .Some(x) = number(value) else { return true }; x }
+    let r=array_range(t,from,to)
+    loop {
+        let .Some(spot)=next_block(t,mut r) else { break }
+        let all=entries_of(t.pages[spot.page][spot.block])
+        for j in 0..all.len() {
+            let e=all[if r.back { all.len()-1-j } else { j }]
+            if e.place < r.low || e.place > r.high { continue }
+            let .Some(v)=increment_float(t.pages[spot.page][spot.block].data[e.from..e.to]) else { continue }
+            if !any { result = v }
+            else if op == ArrayOp.Sum { result = wide_sum(result,v,false) }
+            else if (op == ArrayOp.Min && wide_less(v,result)) || (op == ArrayOp.Max && wide_less(result,v)) { result = v }
+            any = true
         }
-        if !any { result = v }
-        else if op == ArrayOp.Sum { result += v }
-        else if (op == ArrayOp.Min && v < result) || (op == ArrayOp.Max && v > result) { result = v }
-        any = true
-        true
-    })
-    if any { bulk(mut out, seventeen(result).view_of()) } else { nil(mut out, proto) }
-}
-// A number as C prints it with %.17g.
-priv fn seventeen(x: f64) -> std.bytes.Bytes {
-    let out=std.bytes.Bytes.new()
-    if x != x { out.push_str("nan"); return out }
-    if x < 0.0 || (x == 0.0 && x.to_bits() != 0) { out.push_str("-") }
-    let size=x.abs()
-    if size > 1.7976931348623157e308 { out.push_str("inf"); return out }
-    if size == 0.0 { out.push_str("0"); return out }
-    let sci=std.text.fmt_f64_sci(size,16)
-    let b=std.bytes.of_str(sci)
-    let e=b.len()
-    for i in 0..b.len() { if b[i] == 101 { e=i } }
-    let power=0i64
-    let down=false
-    for c in b[e+1..b.len()] { if c == 45 { down=true } else if c != 43 { power=power*10+(c-48).to_i64() } }
-    if down { power=0-power }
-    let digits=std.bytes.Bytes.new()
-    for c in b[0..e] { if c != 46 { digits.push_byte(c) } }
-    while digits.len() > 1 && digits.byte(digits.len()-1) == 48 { digits.truncate(digits.len()-1) }
-    let n=digits.len()
-    if power < -4 || power >= 17 {
-        out.push_byte(digits.byte(0))
-        if n > 1 { out.push_str("."); out.push_bytes(digits.view_range(1,n)) }
-        out.push_str(if power < 0 { "e-" } else { "e+" })
-        let far=(if power < 0 { 0-power } else { power }).to_u64()
-        if far < 10 { out.push_str("0") }
-        out.push_u64(far)
-    } else if power < 0 {
-        out.push_str("0.")
-        for _k in 0i64..(-1-power) { out.push_byte(48) }
-        out.push_bytes(digits)
-    } else {
-        let lead=power.to_u64()+1
-        if n <= lead { out.push_bytes(digits); for _ in n..lead { out.push_byte(48) } }
-        else { out.push_bytes(digits.view_range(0,lead)); out.push_str("."); out.push_bytes(digits.view_range(lead,n)) }
     }
-    out
+    if !any { nil(mut out, proto); return }
+    let text=std.bytes.Bytes.zeroed(64)
+    let n=Lua.decimal_general(mut result,mut text.slice_mut(0,64))
+    assert(n > 0 && n < 64)
+    bulk(mut out,text.view_range(0,n.to_u64()))
 }
 // The first three fields mean what they do in Redis. The others tell how the array is laid out, which differs: slices are
 // blocks, the directory is made of pages, and a slice is dense when it has no empty place in it.

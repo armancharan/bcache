@@ -61,3 +61,9 @@ int64_t bc_decimal_millis(const void *p) {
     if (whole == INT64_MAX && ms > whole) return -1;
     return whole + (ms > whole);
 }
+
+// Array aggregates use significant digits, including scientific notation.
+int bc_decimal_general(const void *p, char *out, size_t cap) {
+    long double v = load_decimal(p);
+    return isnan(v) ? snprintf(out, cap, "nan") : snprintf(out, cap, "%.17Lg", v);
+}

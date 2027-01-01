@@ -12,6 +12,7 @@ extern service Lua {
     fn decimal_finite(mut x: IncrementFloat) -> i32 = "bc_decimal_finite";
     fn decimal_less(mut x: IncrementFloat, mut y: IncrementFloat) -> i32 = "bc_decimal_less";
     fn decimal_add(mut x: IncrementFloat, mut y: IncrementFloat, subtract: i32) = "bc_decimal_add";
+    fn decimal_general(mut x: IncrementFloat, mut out: [u8]) -> i32 = "bc_decimal_general";
     fn decimal_show(mut x: IncrementFloat, mut out: [u8]) -> i32 = "bc_decimal_show";
     fn open(kind: i32, old: i32) -> i32 = "bc_lua_open";
     fn close(id: i32) = "bc_lua_close";
