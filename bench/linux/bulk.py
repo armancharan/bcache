@@ -12,6 +12,12 @@ from harness import bulk, exchange, frame, key, ok, server, val
 if not __debug__:
     raise RuntimeError("requires assertions")
 lib = ct.CDLL("./point.so")
+placement = os.getenv("BULK_CPUS")
+if placement:
+    client_cpu, server_cpu = map(int, placement.split(","))
+    assert client_cpu != server_cpu
+    assert {client_cpu, server_cpu} <= os.sched_getaffinity(0)
+    os.sched_setaffinity(0, {client_cpu})
 servers = {"base": "./base", "candidate": "./bcache", "redis": shutil.which("redis-server")}
 set_trial = os.getenv("SET_TRIAL")
 if set_trial:
@@ -125,10 +131,15 @@ def traces(block):
             yield (op, w, domain, count, b"".join(req), ok*w*(count+16), checks)
 
 
+def place_peer():
+    if placement:
+        os.sched_setaffinity(0, {server_cpu})
+
+
 def replay(block, cases):
     # An optimistic transport reference. No parsing, storage or scheduling
     # via the server event loop. The responding thread already knows every byte.
-    with socket.socket() as listener, ThreadPoolExecutor(1) as pool:
+    with socket.socket() as listener, ThreadPoolExecutor(1, initializer=place_peer) as pool:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         with socket.create_connection(listener.getsockname()) as client, listener.accept()[0] as peer:
@@ -159,6 +170,9 @@ for block in range(int(os.getenv("BLOCKS", "7"))):
             replay(block, cases)
             continue
         with server(servers[mode]) as (a, b):
+            if placement:
+                os.sched_setaffinity(a.pid, {server_cpu})
+                assert os.sched_getaffinity(a.pid) == {server_cpu}
             s = a.socket
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             for start in range(0, size, 256):
