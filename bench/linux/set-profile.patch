@@ -1,0 +1,101 @@
+--- a/src/observe/figures.blood
++++ b/src/observe/figures.blood
+@@ -21,4 +21,5 @@
+ // raw, base: what the net counted altogether, now and at the last RESETSTAT. passed: the last error inside a script.
+ priv struct Figures {
++    priv stages: [u64;7],
+     // runs: the commands that ran, in the order of their first call. homes: for each rule its place in runs plus one, or 0.
+     priv runs: std.Vec<Runs>, priv homes: std.Vec<u16>, priv ended: u64, priv ignored: u64, priv nanos: u64, priv hits: u64, priv misses: u64,
+@@ -58,5 +59,5 @@
+ }
+ priv fn new_figures(seed: std.crypto.SipKey) -> Figures {
+-    Figures {
++    Figures { stages: [0u64;7],
+         runs: std.Vec.new<Runs>(), homes: std.Vec.filled<u16>(RULE_COUNT,0), ended: 0, ignored: 0, nanos: 0, hits: 0, misses: 0, errors: 0, words: std.SecureMap.with_key<std.Vec<u8>,u64>(seed), full: false,
+         batches: 0, turn: 0, turns: 0, piped: 0, peak: 0, peak_at: 0, samples: std.Vec.new<Sample>(), next: 0, flow: bcache.net.no_flow(), raw: bcache.net.no_flow(), base: bcache.net.no_flow(), cut: 0, crowded: 0, passed: std.Vec.new<u8>(),
+@@ -473,4 +474,11 @@
+     let gap=if now > b.at { now-b.at } else { 1 }
+     line_of(mut t,"total_connections_received",f.came)
++    line_of(mut t,"cost_0",s.f.stages[0])
++    line_of(mut t,"cost_1",s.f.stages[1])
++    line_of(mut t,"cost_2",s.f.stages[2])
++    line_of(mut t,"cost_3",s.f.stages[3])
++    line_of(mut t,"cost_4",s.f.stages[4])
++    line_of(mut t,"cost_5",s.f.stages[5])
++    line_of(mut t,"cost_6",s.f.stages[6])
+     line_of(mut t,"total_commands_processed",s.f.ended-s.f.ignored)
+     line_of(mut t,"instantaneous_ops_per_sec",(s.f.ended-b.commands)*1000/gap)
+--- a/src/server/dispatch.blood
++++ b/src/server/dispatch.blood
+@@ -600,8 +600,9 @@
+ /// a write may move the backing pages. A live row number stays valid across
+ /// plain GET/SET unless a key expires. Discard hints after any removal.
+-priv struct Probes { next: u64, left: u64, width: u64, count: u64, offset: u64, size: u64, rows: [u64;32] }
++priv struct Probes { stamps: [u64;5], next: u64, left: u64, width: u64, count: u64, offset: u64, size: u64, rows: [u64;32] }
+ priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u64, mut hints: Probes) {
+     let mask=t.slots.len()-1
+     let hashes=[0u32;32]
++    hints.stamps[0]=std.perf.now_ns()
+     for j in 0..32 {
+         let at=pos+width*j+offset
+@@ -610,4 +611,5 @@
+         hints.rows[j]=t.slots[hash.to_u64()&mask].to_u64()
+     }
++    hints.stamps[1]=std.perf.now_ns()
+     for j in 0..32 {
+         let x=hints.rows[j]
+@@ -620,8 +622,10 @@
+         hints.rows[j]=x&mask
+     }
++    hints.stamps[2]=std.perf.now_ns()
+     for j in 0..32 {
+         let row=hints.rows[j]
+         if row != 0 && head_of(t.rows[row-1].tag) != size { hints.rows[j]=0 }
+     }
++    hints.stamps[3]=std.perf.now_ns()
+     for j in 0..32 {
+         let row=hints.rows[j]
+@@ -631,4 +635,5 @@
+         else { hints.rows[j]=seek_marked(t,k,hashes[j]) }
+     }
++    hints.stamps[4]=std.perf.now_ns()
+     hints.count=t.rows.len()
+     hints.left=32
+@@ -688,5 +693,5 @@
+ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 {
+     let pos=start
+-    let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
++    let hints=Probes { stamps: [0u64;5], next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
+     let last=NONE
+     let prev=0u64
+@@ -732,4 +737,14 @@
+                     && s.k.lapsed.len() == 0 && s.k.faded.len() == 0 && !counts_uses(s.k.policy) {
+                     let n=overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time)
++                    if n == 32 {
++                        let finish=std.perf.now_ns()
++                        for stage in 0..4 { s.f.stages[stage]+=hints.stamps[stage+1]-hints.stamps[stage] }
++                        s.f.stages[4]+=finish-hints.stamps[4]
++                        s.f.stages[5]+=32
++                        let begin_clock=std.perf.now_ns()
++                        let end_clock=begin_clock
++                        for sample in 0..32 { end_clock=std.perf.now_ns() }
++                        s.f.stages[6]+=end_clock-begin_clock
++                    }
+                     if n > 0 {
+                         pos+=width*n
+--- a/src/texts/texts.blood
++++ b/src/texts/texts.blood
+@@ -278,5 +278,5 @@
+     if !only_new && !notices && s.k.cache.dated == 0 {
+         if n >= 65 && s.k.cache.rows.len() >= 1024 {
+-            let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
++            let hints=Probes { stamps: [0u64;5], next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
+             while j+64 <= n && probe_args(s.k.cache,d,a,j,2,mut hints) {
+                 for idx in 0..32 {
+@@ -418,5 +418,5 @@
+     // keys. Expiry may move rows, so keep it on the scalar path.
+     if n >= 33 && s.k.cache.rows.len() >= 1024 && s.k.cache.dated == 0 {
+-        let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
++        let hints=Probes { stamps: [0u64;5], next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
+         while j+32 <= n && probe_args(s.k.cache,d,a,j,1,mut hints) {
+             for idx in 0..32 {

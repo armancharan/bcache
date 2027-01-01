@@ -2,6 +2,7 @@
 import ctypes as ct
 import os
 import random
+import re
 import shutil
 import socket
 import struct
@@ -36,6 +37,23 @@ cases = [(32, 1, False), (32, 4, False), (256, 1, False), (256, 4, False),
          (1024, 1, False), (1024, 2, False), (1024, 4, False), (1024, 1, True)]
 
 
+trial = os.getenv("SET_CPU")
+if trial:
+    assert trial in ("compare", "profile")
+    modes = {"base": "./base", "candidate": "./bcache", "redis": modes["redis"]}
+    if trial == "profile":
+        modes = {"profile": "./profile"}
+    cases = [(256, 4, False), (1024, 1, False), (1024, 4, False)]
+cases = [(*case, size) for case in cases]
+if trial:
+    cases.append((1024, 4, False, 256))
+
+
+def counters(conn):
+    stats = conn("INFO stats")
+    return [int(re.search(rb"cost_%d:(\d+)" % i, stats)[1]) for i in range(7)]
+
+
 def cpu(pid):
     return int(Path(f"/proc/{pid}/schedstat").read_text().split()[0])
 
@@ -57,9 +75,10 @@ def run(a, data, w, depth, probe):
 
 def traces(block):
     rng = random.Random(2500 + block)
-    ids = rng.choices(range(size), k=ops)
-    changed = sorted(set(ids))
+    uniform = rng.choices(range(size), k=ops)
     for j, case in enumerate(rng.sample(cases, len(cases))):
+        ids = uniform if case[3] == size else [i % case[3] for i in uniform]
+        changed = sorted(set(ids))
         # Same keys across depths, distinct value for every write in a block.
         values = [struct.pack("<II", j, i) for i in range(ops)]
         data = b"".join(headers[k] + v + b"\r\n" for k, v in zip(ids, values))
@@ -83,10 +102,19 @@ for block in range(int(os.getenv("BLOCKS", "9"))):
                 a.socket.setsockopt(socket.SOL_SOCKET, opt, struct.pack("ll", 5, 0))
             for off in range(0, len(seed), 512*stride):
                 exchange(a, seed[off:off+512*stride], ok*512)
-            for (width, depth, probe), data, checks in batches:
+            for (width, depth, probe, domain), data, checks in batches:
                 run(a, seed[:16*width*stride], width, depth, probe)
+                if mode == "profile":
+                    before = counters(a)
                 results = run(a, data, width, depth, probe)
                 for payload, result in checks:
                     exchange(b, payload, result)
-                print("overlap", block, mode, width, depth, int(probe), *results, flush=True)
+                if mode == "profile":
+                    delta = [y-x for x, y in zip(before, counters(a))]
+                    assert 0 < delta[5] <= ops
+                    print("profile", block, width, depth, domain, *delta, flush=True)
+                elif trial:
+                    print("cpu", block, mode, width, depth, domain, *results, flush=True)
+                else:
+                    print("overlap", block, mode, width, depth, int(probe), *results, flush=True)
     del batches
