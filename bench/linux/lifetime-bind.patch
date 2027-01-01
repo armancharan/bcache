@@ -1,0 +1,55 @@
+diff --git a/bench/linux/lifetime.c b/bench/linux/lifetime.c
+index c6a7896..04054f9 100644
+--- a/bench/linux/lifetime.c
++++ b/bench/linux/lifetime.c
+@@ -11,2 +11,6 @@
+ static unsigned owner_tid;
++// Binding captures an immutable upper bound. Every map_cells attachment
++// advances base_id by KEYS, so even a new unbound mapping has an empty
++// accepted range. detach() clears registry before unmapping.
++static uint64_t bound_end;
+ int lifetime_attach(int fd) {
+@@ -15,2 +19,3 @@ int lifetime_attach(int fd) {
+         return -1;
++    bound_end = 0;
+     owner_tid = 0;
+@@ -28,2 +33,3 @@ int lifetime_bind(unsigned tid) {
+     owner_tid = tid;
++    bound_end = base_id + registry->count;
+     return 1;
+@@ -32,2 +38,13 @@ int lifetime_bind(unsigned tid) {
+ static inline int read_owned(uint64_t id, uint64_t *value) {
++    uint64_t index = id - base_id;
++    if (!registry || id < base_id || id >= bound_end)
++        return 0;
++    Cell image = snapshot(&registry->cells[index]);
++    if (!(image & PRESENT) || owner_word((Lifetime *)registry) != owner_tid)
++        return 0;
++    *value = image >> 64;
++    return 1;
++}
++
++static inline int original(uint64_t id, uint64_t *value) {
+     uint64_t index = id - base_id;
+@@ -55,3 +72,6 @@ uint64_t lifetime_cost(int owned, const uint64_t *ids, const uint64_t *expected,
+     uint64_t start = now(), value;
+-    if (owned) {
++    if (owned == 2) {
++        for (unsigned i = 0; i < n; i++)
++            assert(original(ids[i], &value) && value == expected[i]);
++    } else if (owned) {
+         for (unsigned i = 0; i < n; i++)
+diff --git a/bench/linux/lifetime.py b/bench/linux/lifetime.py
+index 68bcb21..d1a0c8d 100644
+--- a/bench/linux/lifetime.py
++++ b/bench/linux/lifetime.py
+@@ -169,6 +169,7 @@ def bench():
+                     exchange(b, frame(b"SET", name, val(i)), b"+OK\r\n")
+-                elapsed = lib.lifetime_cost(owned, ids, values, n)
+-                print("sample", block, owned, n, elapsed, flush=True)
++                for mode in (rng.sample([1,2],2) if owned else [0]):
++                    elapsed = lib.lifetime_cost(mode, ids, values, n)
++                    print("sample", block, mode, n, elapsed, flush=True)
+
+
+ if __name__ == "__main__":

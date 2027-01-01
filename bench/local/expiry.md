@@ -78,3 +78,5 @@ with the same BIN and no assertion suppression. macOS and the LinuxKit
 ARM64 VM shared one M2 Pro host. The [native Linux run](https://github.com/armancharan/bcache/actions/runs/53048735314)
 uses the dispatched atomic load on x86-64. All timings are local shared
 memory measurements. There is no Redis or TCP throughput comparison.
+
+A separate [server-owned Linux experiment](../linux/lifetime.md) replaces the fixed session deadline with process lifetime for read-only clients.
