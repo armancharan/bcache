@@ -81,9 +81,9 @@ def trace(block, depth, ex):
     return seed, values, bytes(buf), size, cycle, rounds
 
 
-def run(name, count, window, depth, ex, data, router):
+def run(name, count, window, depth, ex, data, router, *, launch=endpoint, clock=cpu):
     seed, values, buf, size, cycle, rounds = data
-    with endpoint(name, count, window, router) as (port, entries, gateway), ExitStack() as stack:
+    with launch(name, count, window, router) as (port, entries, gateway), ExitStack() as stack:
         control = stack.enter_context(connect(port))
         for i in range(0, len(keys), 256):
             exchange(control, b"".join(seed[i:i+256]), ok*256)
@@ -95,11 +95,11 @@ def run(name, count, window, depth, ex, data, router):
         lat = (ct.c_uint64 * (clients*rounds))()
         mid = (ct.c_uint * clients)()
         procs = entries + ([(gateway.pid, port, None)] if gateway else [])
-        start = cpu(procs)
+        start = clock(procs)
         tick = time.thread_time_ns()
         elapsed = measure(fds, buf, size, cycle, rounds, lat, mid, 0, clients, depth, 0)
         client = time.thread_time_ns()-tick
-        used = [a-b for a, b in zip(cpu(procs), start)]
+        used = [a-b for a, b in zip(clock(procs), start)]
         assert elapsed and all(lat) and sum(mid) == clients*rounds//2
         rss, pss = map(sum, zip(*(memory(pid) for pid, _, _ in procs)))
         n = clients*rounds*depth
