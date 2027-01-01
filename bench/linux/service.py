@@ -24,6 +24,11 @@ if not paths or len(paths) != len(sys.argv)-1 or "redis" in paths:
     raise ValueError("supply distinct bcache binary names")
 paths["redis"] = shutil.which("redis-server")
 keys = [f"key:{i:012}".encode() for i in range(65536)]
+sweep = "WORKING" in os.environ or "VALUE_BYTES" in os.environ
+working = int(os.getenv("WORKING", str(len(keys))))
+length = int(os.getenv("VALUE_BYTES", "128"))
+if not clients <= working <= len(keys) or length not in (8, 128):
+    raise ValueError("expected one or more keys per client and 8 or 128 byte values")
 measure = driver.service
 measure.restype = ct.c_uint64
 measure.argtypes = [ct.POINTER(ct.c_int), ct.c_char_p, ct.c_uint, ct.c_uint,
@@ -33,7 +38,7 @@ measure.argtypes = [ct.POINTER(ct.c_int), ct.c_char_p, ct.c_uint, ct.c_uint,
 def prepare(block, expiry):
     rng = random.Random(72119 + block)
     ttl = (b"EX", b"3600") if expiry else ()
-    values = [b"_"*128]*len(keys)
+    values = [b"_"*length]*len(keys)
     seed = [frame(b"SET", k, v, *ttl) for k, v in zip(keys, values)]
     width = len(seed[0])*depth
     data = bytearray()
@@ -42,8 +47,8 @@ def prepare(block, expiry):
     for _ in range(cycle):
         for i in range(clients):
             for _ in range(depth):
-                j = rng.randrange(i, len(keys), clients)
-                values[j] = rng.randbytes(128)
+                j = rng.randrange(i, working, clients)
+                values[j] = rng.randbytes(length)
                 data.extend(frame(b"SET", keys[j], values[j], *ttl))
     assert len(data) == width*clients*cycle and rounds % cycle == 0
     return seed, width, bytes(data), values
@@ -75,7 +80,9 @@ def run(binary, seed, width, data, values, expiry):
         idle = int(sched.read_text().split()[0]) - idle
         reads, writes = counters(a.pid)
         start = int(sched.read_text().split()[0])
+        client = time.thread_time_ns()
         elapsed = measure(fds, data, width, cycle, rounds, lat, mid)
+        client = time.thread_time_ns()-client
         cpu = int(sched.read_text().split()[0])-start
         end_reads, end_writes = counters(a.pid)
         assert elapsed and all(lat) and sum(mid) == clients*rounds//2
@@ -91,7 +98,7 @@ def run(binary, seed, width, data, values, expiry):
             assert (0 < ttl <= 3600) if expiry else ttl == -1
         times = sorted(lat)
         return (count, elapsed, times[len(times)*99//100], times[-1], min(mid), max(mid),
-                memory, cpu, end_reads-reads, end_writes-writes, idle)
+                memory, cpu, end_reads-reads, end_writes-writes, idle, client)
 
 
 for block in range(int(os.getenv("BLOCKS", "5"))):
@@ -99,4 +106,8 @@ for block in range(int(os.getenv("BLOCKS", "5"))):
     for expiry in rng.sample([False, True], 2):
         data = prepare(block, expiry)
         for name in rng.sample(list(paths), len(paths)):
-            print("quota", block, name, int(expiry), *run(paths[name], *data, expiry), flush=True)
+            result = run(paths[name], *data, expiry)
+            if sweep:
+                print("working", block, name, working, length, int(expiry), *result, flush=True)
+            else:
+                print("quota", block, name, int(expiry), *result[:-1], flush=True)
