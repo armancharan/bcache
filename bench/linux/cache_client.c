@@ -34,6 +34,7 @@ static unsigned seed;
 // Optional depth-one arrival schedule. Each lane stays synchronous. If a
 // reply is late the next request retains its original due time.
 static unsigned rate;
+static int jitter;
 static uint64_t epoch, *delays, *totals;
 static uint64_t begin[CLIENTS], end[CLIENTS], latency[CLIENTS*OPS];
 
@@ -106,6 +107,8 @@ static void *worker(void *arg) {
     redisContext *c = redisConnectWithTimeout("127.0.0.1", port, timeout);
     assert(c && !c->err && redisSetTimeout(c, timeout) == REDIS_OK);
     uint32_t rng = 1 + seed * CLIENTS + lane;
+    // Keep arrival randomness independent of the command stream.
+    uint32_t arrivals = (0x93ca517bu ^ rng)*0x9e3779b1u;
     unsigned version[KEYS] = {0};
     Request pending[MAX_PIPE];
     for (int phase = 0; phase < 3; phase++) {
@@ -122,7 +125,15 @@ static void *worker(void *arg) {
         for (int i = 0; i < n; i += width) {
             uint64_t due = 0;
             if (phase == 1 && rate) {
-                due = epoch + (uint64_t)(i*CLIENTS+lane)*1000000000/rate;
+                // Jitter gives each lane an independent uniform offset in
+                // every period, with no reordering and exactly OPS requests.
+                if (jitter) {
+                    uint64_t period = (uint64_t)CLIENTS*1000000000/rate;
+                    uint64_t offset = ((uint64_t)draw(&arrivals)*period)>>32;
+                    due = epoch + (uint64_t)(i*CLIENTS)*1000000000/rate + offset;
+                } else {
+                    due = epoch + (uint64_t)(i*CLIENTS+lane)*1000000000/rate;
+                }
                 wait_for(due);
             }
             uint64_t start = ns();
@@ -177,6 +188,7 @@ int main(int argc, char **argv) {
     assert(depth == 1 || depth == MAX_PIPE);
     if (argc == 6) {
         rate = atoi(argv[5]);
+        jitter = getenv("JITTER") && !strcmp(getenv("JITTER"), "1");
         assert(depth == 1 && rate >= 1000 && rate <= 1000000);
         delays = calloc(CLIENTS*OPS, sizeof *delays);
         totals = calloc(CLIENTS*OPS, sizeof *totals);
