@@ -44,6 +44,7 @@ Everything hangs on `State` in `main.blood`. Its field `k`, the `Keyspace`, is t
 - Small hashes, sets, lists and sorted sets are one packed run of bytes (`pack.blood`), and share pages as names do. Sets of whole numbers hold the numbers alone, in order (`numbers.blood`). Lists have items that can be read from either end (`list_items.blood`), and a larger list gets a chain of blocks.
 - A larger hash or set is a `Members` (`members.blood`): rows in no order, names and values on shared pages, and slots that find a row by the hash of its name.
 - A larger sorted set is a `Ranking` (`ranking.blood`): its members lie in order in small leaves, scores beside names, and slots find the leaf of a name. Groups of leaves know how many members they have, which gives ranks.
+- The server keeps expiry dates in Unix milliseconds. It compares them with the wall time sampled for the command, including a whole transaction or script. Only the wait for the next timer uses the monotonic clock. During AOF replay, a zero time lets later entries extend or remove an earlier deadline before expiry runs. Embedded callers supply their own clock.
 - Dates of fields and members stand beside their hash or set in a column, and in one queue with the earliest on top (`hash_dates.blood`).
 - `s.k.used` counts the memory. It is changed in `memory.blood` alone.
 - `s.k.dirty` counts changes to texts, dates and whole keys, `s.k.edits` changes inside collections. That is how the server knows that a command changed something.
