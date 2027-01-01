@@ -1,0 +1,33 @@
+diff --git a/src/server/dispatch.blood b/src/server/dispatch.blood
+index c07f446..380e196 100644
+--- a/src/server/dispatch.blood
++++ b/src/server/dispatch.blood
+@@ -650,6 +650,8 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
+     let seen=tick(now).to_u32()
+     let begin=start_time
+     let id=s.commands.set_id
++    // Validate a prefix while the probed rows are hot. In-place writes
++    // leave key bytes, shape and location stable even for repeated keys.
+     let n=0u64
+     while n < 32 {
+         let i=hints.rows[n]
+@@ -659,6 +661,11 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
+         // The key and value can be arbitrary binary data. Compare everything else.
+         if n != 0 && (d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]
+             || d[v1+off] != '\r' || d[v1+off+1] != '\n') { break }
++        n+=1
++    }
++    for j in 0..n {
++        let i=hints.rows[j]
++        let off=j*width
+         let spot=s.k.cache.rows[i].spot
+         write_entry(mut s.k.cache.pages,spot,k1-k0,d[v0+off..v1+off])
+         s.k.cache.rows[i].seen=seen
+@@ -667,7 +674,6 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
+         let took=if end > begin { end-begin } else { 0 }
+         string_time(d,pos+off,k0+off,k1+off,v0+off,v1+off,false,id,mut a,mut s,took,5,false)
+         begin=end
+-        n+=1
+     }
+     if n > 0 {
+         // Copy identical replies together, including a short final prefix.

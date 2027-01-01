@@ -1,0 +1,24 @@
+diff --git a/src/server/dispatch.blood b/src/server/dispatch.blood
+index c07f446..03ee30b 100644
+--- a/src/server/dispatch.blood
++++ b/src/server/dispatch.blood
+@@ -657,10 +657,17 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
+             || s.k.cache.rows[i].spot.room.to_u64() > 2*total+16 { break }
+         let off=n*width
+         // The key and value can be arbitrary binary data. Compare everything else.
+-        if n != 0 && (d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]
++        // Fixed spans let the compiler use inline comparisons for two-digit
++        // key lengths and one-digit value lengths, including binary payloads.
++        if k0-pos == 18 && v0-k1 == 6 {
++            if d[pos+off..pos+off+18] != d[pos..pos+18] || d[k1+off..k1+off+6] != d[k1..k1+6]
++                || d[v1+off] != '\r' || d[v1+off+1] != '\n' { break }
++        } else if n != 0 && (d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]
+             || d[v1+off] != '\r' || d[v1+off+1] != '\n') { break }
+         let spot=s.k.cache.rows[i].spot
+-        write_entry(mut s.k.cache.pages,spot,k1-k0,d[v0+off..v1+off])
++        if v1-v0 == 8 {
++            write_entry(mut s.k.cache.pages,spot,k1-k0,d[v0+off..v0+off+8])
++        } else { write_entry(mut s.k.cache.pages,spot,k1-k0,d[v0+off..v1+off]) }
+         s.k.cache.rows[i].seen=seen
+         let end=std.perf.now_ns()
+         s.o.clock=end

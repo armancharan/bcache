@@ -40,7 +40,7 @@ cases = [(32, 1, False), (32, 4, False), (256, 1, False), (256, 4, False),
 trial = os.getenv("SET_CPU")
 if trial:
     assert trial in ("compare", "profile")
-    modes = {"base": "./base", "candidate": "./bcache", "redis": modes["redis"]}
+    modes = {"base": "./base", "ahead": "./ahead", "spans": "./bcache", "redis": modes["redis"]}
     if trial == "profile":
         modes = {"profile": "./profile"}
     cases = [(256, 4, False), (1024, 1, False), (1024, 4, False)]
