@@ -26,16 +26,32 @@ fn random(mut c: bcache.client.Client, mut r: std.rand.Rng, count: u64) needs { 
         for _ in 0..part.len() { let _ = bcache.client.read(mut c)? }
     }
 }
+// A PING can move both offsets while the leader's keys are being read.
+// Require exact agreement with the leader on both sides of the observation.
+fn same_offset(mut leader: bcache.client.Client, mut follower: bcache.client.Client) needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
+    let before = info(mut leader,"master_repl_offset")?
+    for attempt in 0..3000 {
+        let seen = info(mut follower,"master_repl_offset")?
+        let after = info(mut leader,"master_repl_offset")?
+        if before == seen && seen == after { return }
+        if attempt == 2999 {
+            bcache.client.same("leader before and after",before,after)
+            bcache.client.same("master_repl_offset",seen,after)
+        }
+        before = after
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+
 // Every follower has the whole stream, then all hold the same, apart from what lapsed while this looked.
 fn agree(what: str, mut leader: bcache.client.Client, at: u64, followers: [u64], direct: u64) -> u64 needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
     assert "${what}: ${bcache.client.ask(mut leader,"WAIT ${direct} 10000")?}" == "${what}: :${direct}\r\n"
-    let end = info(mut leader,"master_repl_offset")?
     let all: std.Vec<bcache.save.Dump> = std.Vec.new()
     all.push(bcache.save.look(at,"")?)
     for f in followers {
         let c = bcache.client.connect(f)?
         // A Redis server counts its own way, and WAIT has covered it.
-        if info(mut c,"master_replid")? == info(mut leader,"master_replid")? { until(mut c,"master_repl_offset",end)? }
+        if info(mut c,"master_replid")? == info(mut leader,"master_replid")? { same_offset(mut leader,mut c)? }
         bcache.client.close(c)
         all.push(bcache.save.look(f,"")?)
     }
