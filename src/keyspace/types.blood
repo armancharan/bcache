@@ -162,12 +162,30 @@ priv fn clear(mut s: Keyspace) {
     s.cursor=0
     s.dates=new_dates()
 }
+// The server samples wall time once per turn. Embedded callers supply
+// their own millisecond clock. Expiry stamps are never rebased on a
+// change in the offset between the real-time and monotonic clocks.
+@inline(always)
+priv fn date_now(s: Keyspace, now: u64) -> u64 {
+    // AOF replay passes zero through both the base and the incremental
+    // commands. A later record can extend or remove an earlier expiry.
+    if now == 0 || s.calendar == 0 { now } else { s.calendar }
+}
+
+// A poll timeout is relative to the monotonic clock. Recheck the actual
+// date on wake. Never schedule work for a missing deadline.
+priv fn timer_for_date(s: Keyspace, date: u64, now: u64) -> u64 {
+    if date == NONE { return NONE }
+    let time=date_now(s,now)
+    if date <= time { now } else { now+std.num.min(date-time,LONG_NAP) }
+}
+
 /// Existing keys remain visible through their deadline, including a zero TTL.
 /// Commands assigning an immediate expiry handle deletion separately.
 @inline(always)
 priv fn past_due(s: Keyspace, i: u64, now: u64) -> bool {
     let at = expiry(s, i)
-    at != 0 && at < now
+    at != 0 && at < date_now(s,now)
 }
 
 /// Note a new deadline.
@@ -182,7 +200,7 @@ priv fn veiled(s: Keyspace, i: u64) -> bool { s.veil.len() > 0 && bit_of(s.veil.
 // Checks entries downwards from the cursor, count at most. Removal moves the last entry into the
 // gap, and every entry above the cursor is already checked, so none is missed.
 priv fn sweep(mut s: Keyspace, count: u64, now: u64) {
-    if now < s.floor || !s.decides || s.naps { return }
+    if date_now(s,now) < s.floor || !s.decides || s.naps { return }
     if s.cursor == 0 || s.cursor > s.cache.rows.len() { s.cursor=s.cache.rows.len() }
     let left=count
     let start=std.perf.now_ns()
@@ -193,7 +211,7 @@ priv fn sweep(mut s: Keyspace, count: u64, now: u64) {
         let at=expiry(s,s.cursor)
         if at == 0 || veiled(s,s.cursor) { continue }
         looked += 1
-        if at < now { late += 1; s.tallies.unasked += 1; lapse(mut s,s.cursor) } else if at < s.next { s.next=at }
+        if at < date_now(s,now) { late += 1; s.tallies.unasked += 1; lapse(mut s,s.cursor) } else if at < s.next { s.next=at }
     }
     searched(mut s.tallies,looked,late,s.cursor > 0,start)
     if s.cursor == 0 { s.floor=s.next; s.next=NONE }
@@ -203,13 +221,13 @@ priv fn sweep(mut s: Keyspace, count: u64, now: u64) {
 // is visited, at most ten times a second.
 priv const SALVAGED: u64 = 2000
 priv fn salvage(mut s: Keyspace, now: u64) {
-    if now < s.floor || !s.decides || (now >= s.swept && now-s.swept < (if s.evicts { 1 } else { 100 })) { return }
+    if date_now(s,now) < s.floor || !s.decides || (now >= s.swept && now-s.swept < (if s.evicts { 1 } else { 100 })) { return }
     s.swept=now
     if s.evicts { sweep(mut s,SALVAGED,now) } else { reclaim(mut s,now) }
 }
 // Removes every key whose deadline has passed.
 priv fn reclaim(mut s: Keyspace, now: u64) {
-    if now < s.floor || !s.decides { return }
+    if date_now(s,now) < s.floor || !s.decides { return }
     s.cursor=0
     s.next=NONE
     sweep(mut s,NONE,now)

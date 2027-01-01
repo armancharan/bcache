@@ -609,10 +609,11 @@ priv fn keys_info(s: State, mut t: std.bytes.Bytes, now: u64) {
         if all == 0 || (s.c.on && i > 0) { continue }
         let open=i == s.k.db || s.k.others.len() == 0
         let dated=if open { s.k.cache.dated } else { s.k.others[i].cache.dated }
-        let mean=if dated == 0 { 0 } else { (if open { s.k.cache.dues } else { s.k.others[i].cache.dues })/dated }
+        let mean=if open { mean_date(s.k.cache) } else { mean_date(s.k.others[i].cache) }
+        let time=date_now(s.k,now)
         t.push_str("db"); t.push_u64(i); t.push_str(":keys="); t.push_u64(all)
         t.push_str(",expires="); t.push_u64(dated)
-        t.push_str(",avg_ttl="); t.push_u64(if mean > now { mean-now } else { 0 })
+        t.push_str(",avg_ttl="); t.push_u64(if mean > time { mean-time } else { 0 })
         t.push_str(",subexpiry="); t.push_u64(if open { dated_hashes(s.k.dates) } else { dated_hashes(s.k.others[i].dates) })
         t.push_str("\r\n")
     }

@@ -133,7 +133,7 @@ priv fn restore(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.byt
     let ver=little(v,end,2)
     let sum=little(v,end+2,8)
     if ver > SNAP_VERSION || (sum != 0 && !s.dbg.trusts && sum != crc64(s.snap.crc,0,v[0..end+2])) { out.push_str(BAD_DUMP); return }
-    let today=now+s.k.base
+    let today=date_now(s.k,now)
     if ttl != 0 && !absolute && ttl > LONGEST-today.to_i64() { bad_expire(mut out,"restore"); return }
     let c=new_cur(ver)
     let m=new_made()
@@ -161,7 +161,7 @@ priv fn restore(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.byt
     }
     if kept { bless_key(mut s.k,k) }
     let i=seek(s.k.cache,k)
-    if date != 0 { expire_at(mut s.k,i,date-s.k.base) }
+    if date != 0 { expire_at(mut s.k,i,date) }
     used_since(mut s.k,i,if idle < 0 { NONE } else { idle.to_u64() },if uses < 0 { NONE } else { uses.to_u64() },now)
     out.push_str("+OK\r\n")
 }
@@ -169,7 +169,7 @@ priv fn restore(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.byt
 priv fn valid_replacement(mut s: State, key: [u8], m: Made, now: u64) -> bool needs { Lua } {
     if m.vectors.len() > 0 || m.bitmaps.len() > 0 { return key.len() < V_NAME }
     let scratch = new_keyspace(s.k.seed, NONE, false)
-    scratch.base = s.k.base
+    scratch.calendar = s.k.calendar
     scratch.wall = s.k.wall
     scratch.pack = s.k.pack
     scratch.wide = s.k.wide
@@ -497,7 +497,7 @@ priv fn take_census(mut s: State, data: bool, now: u64) -> (std.Vec<Tally>, u64)
         let dated = 0u64
         for i in 0..s.k.cache.rows.len() {
             let due = expiry(s.k, i)
-            if due != 0 && due < now { continue }
+            if due != 0 && due < date_now(s.k,now) { continue }
             keys += 1
             if due != 0 { dated += 1 }
             if version_of(s.k, i) > version { version = version_of(s.k, i) }
@@ -531,10 +531,10 @@ priv fn pour_shelf(mut s: State, mut w: Sink, mut p: Pouring, db: u64, keys: u64
     put_len(mut p.out, dated)
     for i in 0..s.k.cache.rows.len() {
         let due = expiry(s.k, i)
-        if due != 0 && due < now { continue }
+        if due != 0 && due < date_now(s.k,now) { continue }
         if due != 0 {
             p.out.push_byte(252)
-            p.out.push_u64_le(day_number(s.k, due))
+            p.out.push_u64_le(due)
         }
         if blessed(s.k, name_of(s.k.cache, i)) { p.out.push_byte(241) }
         put_value_of(mut p.out, s.k, i, true)
@@ -734,14 +734,13 @@ priv fn take_record(v: [u8], mut g: Taking, mut s: State, now: u64) -> str needs
             if made.count == 0 { g.empty += 1 }
             // A replica must apply later updates to the original value, even
             // when its own clock already hides the key from readers.
-            else if g.date != 0 && g.date < now+s.k.base && !follows(s) { s.snap.late += 1 }
+            else if g.date != 0 && g.date < date_now(s.k,now) && !follows(s) { s.snap.late += 1 }
             else {
                 if seek(s.k.cache,name) != NONE { if !s.dbg.merges { return "a key is in it twice" }; drop(mut s.k,name) }
                 if !put_value(mut s,name,made,now) { return "it is damaged" }
                 let i=seek(s.k.cache,name)
                 if g.date != 0 {
-                    let deadline = if g.date <= s.k.base { 1 } else { g.date - s.k.base }
-                    expire_at(mut s.k, i, deadline)
+                    expire_at(mut s.k, i, g.date)
                 }
                 used_since(mut s.k,i,g.idle,g.uses,now)
                 if g.blessed { bless_key(mut s.k,name) }

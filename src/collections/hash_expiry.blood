@@ -39,11 +39,11 @@ priv fn tidy_dated(mut s: Keyspace, of: Dated, key: [u8], h: At<Hashes>) {
 priv fn field_deadline(mut out: std.bytes.Bytes, name: str, d: [u8], unit: i64, absolute: bool, s: Keyspace, now: u64, keep_past: bool) -> Option<u64> {
     let .Some(t) = int(d) else { out.push_str(NOT_INT); return .None }
     if t < 0 { out.push_str("-ERR invalid expire time, must be >= 0\r\n"); return .None }
-    if t > LATEST/unit || (!absolute && t*unit > LATEST-(now+s.base).to_i64()) { bad_expire(mut out,name); return .None }
+    if t > LATEST/unit || (!absolute && t*unit > LATEST-date_now(s,now).to_i64()) { bad_expire(mut out,name); return .None }
     let ms=(t*unit).to_u64()
     // A follower's own hash expiry leaves reached deadlines in place and hides those fields on reads.
-    if !absolute { return .Some(if ms == 0 && !keep_past { 0 } else { now+ms }) }
-    .Some(if ms <= now+s.base && !s.applying && !keep_past { 0 } else if ms <= s.base { 1 } else { ms-s.base })
+    if !absolute { return .Some(if ms == 0 && !keep_past { 0 } else { date_now(s,now)+ms }) }
+    .Some(if ms <= date_now(s,now) && !s.applying && !keep_past { 0 } else if ms == 0 { 1 } else { ms })
 }
 // Dates one field, or removes it when its time has passed.
 priv fn set_date(mut s: Keyspace, key: [u8], h: At<Hashes>, name: [u8], date: u64) { if date == 0 { let _ = cut(mut s,h,name) } else { date_field(mut s,key,h,name,date) } }
@@ -107,7 +107,7 @@ priv fn date_one(mut s: Keyspace, of: Dated, k: [u8], h: At<Hashes>, f: [u8], as
     if i == NONE { return .None }
     let j = number_of(s, h, i)
     let had = date_at(s, h, j)
-    if of == .Members && had != 0 && had < now && !s.applying { return .None }
+    if of == .Members && had != 0 && had < date_now(s,now) && !s.applying { return .None }
     if !accepts_expiry(ask.flags, had, ask.date) { return .Some(0) }
     if ask.date == 0 {
         if of == .Fields { s.tallies.fields += 1 }
@@ -131,13 +131,13 @@ priv fn httl(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut o
         let date = field_date(s, h, f)
         if date == 0 { out.push_str(":-1\r\n"); continue }
         // What replays the log or follows a leader does not judge: the one that wrote it did.
-        if date < now && !s.applying { out.push_str(":-2\r\n"); continue }
-        let left = if date > now { date - now } else { 0 }
+        if date < date_now(s,now) && !s.applying { out.push_str(":-2\r\n"); continue }
+        let left = if date > date_now(s,now) { date - date_now(s,now) } else { 0 }
         match name {
             "httl" | "sttl" => count(mut out, (left + 999) / 1000),
             "hpttl" | "spttl" => count(mut out, left),
-            "hexpiretime" | "sexpiretime" => count(mut out, (date + s.base + 999) / 1000),
-            "hpexpiretime" | "spexpiretime" => count(mut out, date + s.base),
+            "hexpiretime" | "sexpiretime" => count(mut out, (date + 999) / 1000),
+            "hpexpiretime" | "spexpiretime" => count(mut out, date),
             _ => {
                 let _ = undate(mut s, h, f)
                 s.named.push(i)
@@ -295,7 +295,7 @@ priv fn field_gone(mut out: std.bytes.Bytes, set: bool, key: [u8], name: [u8]) {
 // Fields of a hash, or members of a set, that share a date.
 priv fn field_dated(mut out: std.bytes.Bytes, set: bool, s: Keyspace, key: [u8], h: At<Hashes>, names: [[u8]]) {
     array(mut out,5+names.len())
-    word(mut out,if set { "SPEXPIREAT" } else { "HPEXPIREAT" }); bulk(mut out,key); bulk(mut out,day_of(s,field_date(s,h,names[0])).view_of()); word(mut out,if set { "MEMBERS" } else { "FIELDS" })
+    word(mut out,if set { "SPEXPIREAT" } else { "HPEXPIREAT" }); bulk(mut out,key); bulk(mut out,day_of(field_date(s,h,names[0])).view_of()); word(mut out,if set { "MEMBERS" } else { "FIELDS" })
     let t=std.bytes.Bytes.new(); t.push_u64(names.len()); bulk(mut out,t.view_of())
     for name in names { bulk(mut out,name) }
 }
@@ -321,7 +321,7 @@ priv fn fields_effect(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace, 
         while j < n {
             let w=arg(d,a,j)
             if eq(w,keyword) { let end=j+2+size(arg(d,a,j+1))*(if set { 1 } else { 2 }); while j < end { bulk(mut out,arg(d,a,j)); j += 1 }; continue }
-            if term(w) != 0 { word(mut out,"PXAT"); bulk(mut out,day_of(s,date).view_of()); j += 2; continue }
+            if term(w) != 0 { word(mut out,"PXAT"); bulk(mut out,day_of(date).view_of()); j += 2; continue }
             bulk(mut out,w)
             j += 1
         }
@@ -337,7 +337,7 @@ priv fn fields_effect(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: Keyspace, 
     array(mut out,4+kept.len()+(if date == 0 { 0 } else { 1+before-j+n-after }))
     word(mut out,match (set,date == 0) { (true,true) => "SPERSIST", (true,false) => "SPEXPIREAT", (false,true) => "HPERSIST", _ => "HPEXPIREAT" })
     bulk(mut out,k)
-    if date != 0 { bulk(mut out,day_of(s,date).view_of()); for i in j..before { bulk(mut out,arg(d,a,i)) } }
+    if date != 0 { bulk(mut out,day_of(date).view_of()); for i in j..before { bulk(mut out,arg(d,a,i)) } }
     word(mut out,worded(of,"FIELDS","MEMBERS"))
     let t=std.bytes.Bytes.new(); t.push_u64(kept.len()); bulk(mut out,t.view_of())
     for i in kept { bulk(mut out,arg(d,a,i)) }

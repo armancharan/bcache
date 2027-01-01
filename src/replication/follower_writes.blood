@@ -40,7 +40,8 @@ priv fn lend(name: str, x: Spec, d: [u8], a: std.Vec<u64>, n: u64, mut s: State)
 }
 // Lapses those that are due, and forgets those without a date.
 priv fn lapse_lent(mut s: State, now: u64) {
-    if now < s.r.lent_at { return }
+    let time=date_now(s.k,now)
+    if time < s.r.lent_at { return }
     s.r.lent_at=NONE
     if !follows(s) { s.r.lent.clear(); return }
     let home=s.k.db
@@ -52,7 +53,7 @@ priv fn lapse_lent(mut s: State, now: u64) {
         turn_to(mut s.k,db)
         let r=seek(s.k.cache,whole[from..whole.len()])
         let at=if r == NONE { 0 } else { expiry(s.k,r) }
-        if at != 0 && at >= now { if at < s.r.lent_at { s.r.lent_at=at }; continue }
+        if at != 0 && at >= time { if at < s.r.lent_at { s.r.lent_at=at }; continue }
         if at != 0 { lapse(mut s.k,r) }
         gone.push(move whole)
     }
@@ -60,7 +61,7 @@ priv fn lapse_lent(mut s: State, now: u64) {
     for k in gone { let _ = s.r.lent.remove(k) }
     if s.k.hears != 0 { spread_news(mut s,NONE) }
     // Keys that end one after another are looked for together.
-    if s.r.lent_at != NONE && s.r.lent_at < now+100 { s.r.lent_at=now+100 }
+    if s.r.lent_at != NONE && s.r.lent_at < time+100 { s.r.lent_at=time+100 }
 }
 // The leader sent a command that is refused here, so the two hold different things. Followers that take writes of their own go on, as
 // their clients may have caused it. The others stop or copy everything again.

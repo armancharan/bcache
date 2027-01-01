@@ -22,8 +22,8 @@ priv fn kind_of(tag: u32) -> u8 { (tag/TAG).to_u8() }
 // a hash say where to look first. A slot in use holds a row's number plus one in those bits, and the rest
 // of the hash above. A row sits in the first slot that was free from its place onwards.
 // dates: when each row lapses, or 0. It is only as long as the last row with a date needs, so that tables without
-// dates have no room for them. dated: how many rows have a date. dues: the sum of those dates, which may wrap around.
-priv struct Table { priv dates: std.Vec<u64>, priv dated: u64, priv dues: u64, priv seed: std.crypto.SipKey, priv rows: std.Vec<Item>, priv pages: EntryPages, priv forms: std.Vec<TextForm>, priv marks: std.Vec<u32>, priv slots: std.Vec<u32>, priv oldslots: std.Vec<u32>, priv migrate_at: u64, priv chain: Chain }
+// dates have no room for them. dated: how many rows have a date. dues: sums of the high and low halves of dates.
+priv struct Table { priv dates: std.Vec<u64>, priv dated: u64, priv dues: u64, priv upper: u64, priv seed: std.crypto.SipKey, priv rows: std.Vec<Item>, priv pages: EntryPages, priv forms: std.Vec<TextForm>, priv marks: std.Vec<u32>, priv slots: std.Vec<u32>, priv oldslots: std.Vec<u32>, priv migrate_at: u64, priv chain: Chain }
 // In a cluster, the rows of each hash slot form a list, by row number plus one. home: each row's hash slot.
 priv struct Chain {
     priv on: bool, priv crc: std.Vec<u16>, priv heads: std.Vec<u32>, priv counts: std.Vec<u32>,
@@ -108,7 +108,7 @@ priv fn set_form(mut t: Table, i: u64, form: TextForm) {
 }
 
 priv fn new_table(seed: std.crypto.SipKey, first: u64) -> Table {
-    let t=Table { dates: std.Vec.new<u64>(), dated: 0, dues: 0, seed, rows: std.Vec.with_capacity<Item>(first), pages: no_pages(), forms: std.Vec.new<TextForm>(), marks: std.Vec.with_capacity<u32>(first), slots: std.Vec.new<u32>(), oldslots: std.Vec.new<u32>(), migrate_at: 0, chain: no_chain() }
+    let t=Table { dates: std.Vec.new<u64>(), dated: 0, dues: 0, upper: 0, seed, rows: std.Vec.with_capacity<Item>(first), pages: no_pages(), forms: std.Vec.new<TextForm>(), marks: std.Vec.with_capacity<u32>(first), slots: std.Vec.new<u32>(), oldslots: std.Vec.new<u32>(), migrate_at: 0, chain: no_chain() }
     if first > 0 { spread(mut t,slots_for(first)) }
     t
 }
@@ -210,12 +210,25 @@ priv fn seek_marked(t: Table, name: [u8], h: u32) -> u64 {
 }
 @inline(always)
 priv fn date_of(t: Table, i: u64) -> u64 { if i < t.dates.len() { t.dates[i] } else { 0 } }
+// A table holds fewer than 2^32 rows. Summing the halves separately
+// keeps INFO accurate even for many dates near the signed 64-bit limit.
+@inline(always)
+priv fn change_total(mut t: Table, was: u64, date: u64) {
+    t.dues=t.dues-(was&4294967295)+(date&4294967295)
+    t.upper=t.upper-(was>>32)+(date>>32)
+}
+priv fn mean_date(t: Table) -> u64 {
+    if t.dated == 0 { return 0 }
+    let hi=t.upper+(t.dues>>32)
+    let rest=((hi%t.dated)<<32)+(t.dues&4294967295)
+    ((hi/t.dated)<<32)+rest/t.dated
+}
 // Gives a row a date, or 0 for none.
 priv fn date_row(mut t: Table, i: u64, date: u64) {
     let was=date_of(t,i)
     if was == date { return }
     if was == 0 { t.dated += 1 } else if date == 0 { t.dated -= 1 }
-    t.dues=t.dues.wrapping_add(date).wrapping_sub(was)
+    change_total(mut t,was,date)
     if t.dated == 0 { t.dates=std.Vec.new<u64>(); return }
     while t.dates.len() <= i { t.dates.push(0) }
     t.dates[i]=date

@@ -383,7 +383,7 @@ priv fn bitop_text(op: BitOp, d: [u8], a: std.Vec<u64>, n: u64, most: u64, mut s
         let row = seek(s.cache, to)
         if row != NONE {
             let due = expiry(s, row)
-            if due != 0 && due <= now && !s.applying { tell(mut s, TELL_GENERIC, "del", to) }
+            if due != 0 && due <= date_now(s,now) && !s.applying { tell(mut s, TELL_GENERIC, "del", to) }
             drop_at(mut s, row)
         }
         count(mut out, 0)
@@ -399,7 +399,7 @@ priv fn bitop_text(op: BitOp, d: [u8], a: std.Vec<u64>, n: u64, most: u64, mut s
     }
     let left: [u8] = if first == 4 { bits_of(s, key(d, a, 3)) } else { "" }
     finish_bits(op, mut sum, mut twice, left)
-    if s.floor <= now { let _ = quietly(mut s, to, now) }
+    if s.floor <= date_now(s,now) { let _ = quietly(mut s, to, now) }
     store_text(mut s, to, sum, 0, now, .Raw)
     count(mut out, most)
 }

@@ -528,7 +528,7 @@ priv fn batch(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes
     let start = if s.o.least > 0 { std.perf.now_ns() } else { 0 }
     if !s.l.busy {
         sweep_some(mut s.k, CHECKS, now)
-        if soonest_field(s.k) <= now { fade_all(mut s.k, now) }
+        if soonest_field(s.k) <= date_now(s.k,now) { fade_all(mut s.k, now) }
         if s.k.sweep_at <= now { sweep_senders(mut s.k, now) }
     }
     if start > 0 { spike_since(mut s, "expire-cycle", start) }
@@ -554,7 +554,7 @@ priv fn plain_strings(s: State, now: u64) -> bool {
         && s.p.live == 0 && s.p.cuts.len() == 0 && s.p.held == 0 && s.p.own.len() == 0 && s.p.lines[PUB_MONITOR].len() == 0
         && s.t.on.len() == 0 && s.t.own.bodies.len() == 0 && !s.k.traced
         && !s.b.again && s.b.live == 0 && !s.b.ask.on && !must_pause(s)
-        && s.k.hears == 0 && s.k.dates.soonest > now && !by_change(s.k.policy)
+        && s.k.hears == 0 && s.k.dates.soonest > date_now(s.k,now) && !by_change(s.k.policy)
 }
 
 /// The short decimal lengths are common. For longer ones use the same
@@ -704,7 +704,7 @@ priv fn renew_run(d: [u8], pos: u64, width: u64, mut a: Vec<u64>, mut s: State,
     }
     // Preload the independent date cells before the first store.
     for j in 0..span {
-        if date_of(s.k.cache,hints.rows[j]) <= now { hints.rows[j]=NONE }
+        if date_of(s.k.cache,hints.rows[j]) <= date_now(s.k,now) { hints.rows[j]=NONE }
     }
     overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time,deadline)
 }
@@ -736,7 +736,7 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
             // Both dates are nonzero. The row already has storage and the
             // live count cannot change. Re-read was on every repeated key.
             if was != deadline {
-                s.k.cache.dues=s.k.cache.dues.wrapping_add(deadline).wrapping_sub(was)
+                change_total(mut s.k.cache,was,deadline)
                 s.k.cache.dates[i]=deadline
             }
             if n == 0 {

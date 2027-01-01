@@ -400,7 +400,6 @@ priv fn load_files(mut s: State, now: u64, look: |mut State, u64| -> bool) -> bo
         begin_loading(mut s,total.to_u64())
         s.k.limit=NONE
         s.k.evicts=false
-        s.k.base=0
         s.fx.replaying=true
         s.client.entered=true // the files are the server's own
         s.client.db=0
@@ -410,8 +409,7 @@ priv fn load_files(mut s: State, now: u64, look: |mut State, u64| -> bool) -> bo
         s.fx.replaying=false
         s.client.db=0
         if !good { return false }
-        let base=s.k.base
-        settle_dates(mut s,base,now)
+        settle_dates(mut s,now)
     }
     // The stream goes on where it was. What the manifest says of its end holds only until the file grows.
     let at=s.aof.list.rows.len()
@@ -811,7 +809,7 @@ priv fn pour_commands(mut s: State, mut w: Sink, now: u64) -> i32 needs { Disk, 
         out.push_bytes(words(["SELECT","${db}"]).view_of())
         for i in 0..s.k.cache.rows.len() {
             let due=expiry(s.k,i)
-            if due != 0 && due < now { continue }
+            if due != 0 && due < date_now(s.k,now) { continue }
             wrote += 1
             let at=0u64
             while at != NONE {

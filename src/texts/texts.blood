@@ -91,7 +91,7 @@ priv fn set(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes
     let keep = ask.life is .Kept
     if keep && i != NONE { expiry = date_of(s.k.cache,i) }
     // A date in the past removes the key. One that is not there stays as it is, and a WATCH on it goes on.
-    if expiry != 0 && (expiry < now || (expiry == now && !keep)) && !s.k.applying {
+    if expiry != 0 && (expiry < date_now(s.k,now) || (expiry == date_now(s.k,now) && !keep)) && !s.k.applying {
         s.k.tallies.lapsed += 1
         if i != NONE { drop(mut s.k, k) }
         if !ask.get { out.push_str("+OK\r\n") }
@@ -127,7 +127,7 @@ priv fn getex(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Byt
     }
     if persist && expiry(s.k, i) != 0 { expire_at(mut s.k, i, 0) }
     value(mut out, s, i)
-    if i != NONE && time is .Some(_) && expiry(s.k, i) <= now && !s.k.applying { drop_at(mut s.k, i) }
+    if i != NONE && time is .Some(_) && expiry(s.k, i) <= date_now(s.k,now) && !s.k.applying { drop_at(mut s.k, i) }
 }
 // What adding to a number led to.
 priv enum Bump { To { value: i64 }, Wrong, NotWhole, TooFar }
@@ -361,11 +361,11 @@ priv fn setex(name: str, d: [u8], a: Vec<u64>, mut k: Keyspace, mut out: std.byt
     let due = read_moment(k, name, unit, arg(d, a, 2), now, mut out)
     if due == 0 { return }
     let target = key(d, a, 1)
-    if k.floor <= now && k.decides && !k.applying && !k.shows {
+    if k.floor <= date_now(k,now) && k.decides && !k.applying && !k.shows {
         let row = seek(k.cache, target)
         if row != NONE {
             let old = expiry(k, row)
-            if old != 0 && old < now { lapse(mut k, row) }
+            if old != 0 && old < date_now(k,now) { lapse(mut k, row) }
         }
     }
     store(mut k, target, arg(d, a, 3), due, now)

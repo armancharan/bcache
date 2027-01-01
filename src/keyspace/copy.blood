@@ -23,7 +23,7 @@ priv fn copy(d: [u8], a: std.Vec<u64>, n: u64, alone: bool, mut s: Keyspace, mut
     let i=live(mut s,from,now)
     if i == NONE { count(mut out,0); return }
     turn_to(mut s,target)
-    if target != home && s.dates.soonest <= now { fade_key(mut s,to,true,now) }
+    if target != home && s.dates.soonest <= date_now(s,now) { fade_key(mut s,to,true,now) }
     let there=quietly(mut s,to,now)
     turn_to(mut s,home)
     if there != NONE && !replace { count(mut out,0); return }

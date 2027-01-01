@@ -122,8 +122,8 @@ fn moment(reply: str) -> u64 {
     number(":${lines[2]}")*1000000+number(":${lines[4]}")
 }
 
-// Dates are kept on a clock that only moves forward. `rebase` keeps the difference to the clock on the wall.
-test "small steps of the clock on the wall change no date, larger ones do" {
+// Network and replication timestamps keep their offset across small clock changes.
+test "network timestamps rebase after a clock step over 100 milliseconds" {
     let now = 5000u64
     let base = bcache.net.rebase(0,1700000000000,now)
     assert base == 1700000000000-now
@@ -234,6 +234,48 @@ test "relative expiries use the current wall clock when checking that dates fit"
             long_lifetimes(mut p.theirs)?
             long_lifetimes(mut p.ours)?
             p.compared += 8
+        })?
+    }
+}
+
+test "relative deadlines and TIME agree within a transaction" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c=bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            for _ in 0..24 {
+                bcache.client.expect(mut c,[("MULTI","+OK\r\n"),("TIME","+QUEUED\r\n"),
+                    ("SET session value PX 9000","+QUEUED\r\n"),("PEXPIRETIME session","+QUEUED\r\n"),
+                    ("PTTL session","+QUEUED\r\n")])?
+                let reply=bcache.client.ask(mut c,"EXEC")?
+                let lines=std.text.split(reply,"\r\n")
+                assert lines.len() >= 9
+                let stamp=number(":${lines[3]}")*1000+number(":${lines[5]}")/1000
+                assert stamp > 0
+                assert lines[6] == "+OK"
+                assert number(lines[7]) == stamp+9000
+                assert lines[8] == ":9000"
+            }
+        })?
+    }
+}
+
+test "average TTL handles dates whose sum exceeds a machine word" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let c=bcache.client.connect(port)?
+            defer bcache.client.close(c)
+            let far=9000000000000000000u64
+            for k in ["first","second","third"] {
+                bcache.client.expect(mut c,[("SET ${k} v PXAT ${far}","+OK\r\n")])?
+            }
+            let before=moment(bcache.client.ask(mut c,"TIME")?)/1000
+            let info=bcache.client.ask(mut c,"INFO keyspace")?
+            let after=moment(bcache.client.ask(mut c,"TIME")?)/1000
+            let parts=std.text.split(info,"avg_ttl=")
+            assert parts.len() == 2
+            let mean=number(":${std.text.split(parts[1],",")[0]}")
+            assert mean >= far-after && mean <= far-before
         })?
     }
 }

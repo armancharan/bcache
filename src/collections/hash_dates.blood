@@ -194,23 +194,6 @@ priv fn queue_dates(mut s: Keyspace) {
     }
     s.dates.queue=std.BinaryHeap.from_vec<(u64,u64)>(move v)
 }
-// After a log was read, in which dates are times of day.
-priv fn localize_dates(mut s: Keyspace, base: u64) {
-    s.dates.soonest=NONE
-    for held in mut s.dates.held {
-        held.first=0
-        for chunk in mut held.column.all {
-            for j in 0..chunk.len() {
-                if chunk[j] == 0 { continue }
-                let at=date_in(chunk[j])
-                let date=if at <= base { 1 } else { at-base }
-                chunk[j]=date*TURNS+chunk[j]%TURNS
-                if date < s.dates.soonest { s.dates.soonest=date }
-            }
-        }
-    }
-    queue_dates(mut s)
-}
 // Takes a field's date away. False when it had none.
 priv fn undate(mut s: Keyspace, h: At<Hashes>, name: [u8]) -> bool {
     let was_hidden=s.dates.hidden.len() > 0 && unhide(mut s,h,name)
@@ -294,10 +277,10 @@ priv fn fade_field(mut s: Keyspace, h: At<Hashes>, name: [u8]) {
     if s.hears != 0 && seek(s.cache,key) == NONE { tell(mut s,TELL_GENERIC,"del",key) }
 }
 priv fn fade(mut s: Keyspace, now: u64) {
-    if s.dates.soonest >= now || !s.decides || s.applying || s.naps { return }
+    if s.dates.soonest >= date_now(s,now) || !s.decides || s.applying || s.naps { return }
     let start=std.perf.now_ns()
-    fade_some(mut s,now)
-    searched(mut s.tallies,0,0,s.dates.soonest < now,start)
+    fade_some(mut s,date_now(s,now))
+    searched(mut s.tallies,0,0,s.dates.soonest < date_now(s,now),start)
 }
 priv fn fade_some(mut s: Keyspace, now: u64) {
     let left=FADES
@@ -384,7 +367,7 @@ priv fn lift_lapsed(mut s: Keyspace, key: [u8], now: u64, mut v: std.Vec<Aside>)
     let .Some(h) = dated_at(s, key) else { return }
     let set = kind(s, seek(s.cache, key)) == SET
     let from = v.len()
-    for (_, stamp, name) in lapsed_fields(s, h, now) {
+    for (_, stamp, name) in lapsed_fields(s, h, date_now(s,now)) {
         let value = owned(value_in(s, h, find(s, h, name)))
         v.push(Aside { key: owned(key), h, name: move name, value: move value, stamp })
     }
@@ -426,7 +409,8 @@ priv fn put_back(mut s: Keyspace, v: std.Vec<Aside>) {
 }
 
 /// The date, the stamp and the name of each member whose time has come, in the order in which they stand.
-priv fn lapsed_fields(s: Keyspace, h: At<Hashes>, now: u64) -> std.Vec<(u64,u64,std.Vec<u8>)> {
+/// The cutoff is absolute. COPY and MOVE pass NONE to collect all dates.
+priv fn lapsed_fields(s: Keyspace, h: At<Hashes>, cutoff: u64) -> std.Vec<(u64,u64,std.Vec<u8>)> {
     let v = std.Vec.new<(u64,u64,std.Vec<u8>)>()
     let q = dates_of(s, h)
     if q == NONE { return v }
@@ -434,7 +418,7 @@ priv fn lapsed_fields(s: Keyspace, h: At<Hashes>, now: u64) -> std.Vec<(u64,u64,
     let i = place_from(s, h, 0, 0, j)
     while j != NONE {
         let stamp = date_stamp(s.dates.held[q].column, j)
-        if date_in(stamp) < now { v.push((date_in(stamp), stamp, owned(name_in(s, h, i)))) }
+        if date_in(stamp) < cutoff { v.push((date_in(stamp), stamp, owned(name_in(s, h, i)))) }
         let next = next_dated(s.dates.held[q].column, j + 1)
         i = place_from(s, h, i, j, next)
         j = next
@@ -448,7 +432,7 @@ priv fn fade_named(mut s: Keyspace, key: [u8], d: [u8], a: std.Vec<u64>, w: (u64
     while j < end {
         let .Some(h) = dated_at(s,key) else { return }
         let date=field_date(s,h,arg(d,a,j))
-        if date != 0 && date < now {
+        if date != 0 && date < date_now(s,now) {
             // Individual set lookups include both the source and destination of SMOVE.
             let announce = last && kind(s,seek(s.cache,key)) != SET
             fade_looked_at(mut s,h,arg(d,a,j),announce)
@@ -460,9 +444,9 @@ priv fn fade_key(mut s: Keyspace, key: [u8], last: bool, now: u64) {
     if !s.decides || s.applying || s.shows { return }
     let .Some(h) = dated_at(s,key) else { return }
     let q=dates_of(s,h)
-    if s.dates.held[q].first >= now { return }
-    let due=lapsed_fields(s,h,now)
-    s.dates.held[q].first=first_after(s,q,now)
+    if s.dates.held[q].first >= date_now(s,now) { return }
+    let due=lapsed_fields(s,h,date_now(s,now))
+    s.dates.held[q].first=first_after(s,q,date_now(s,now))
     // The one that lapsed first goes first, and of those with one date the one that got it last.
     due.sort_by(|x: (u64,u64,std.Vec<u8>), y: (u64,u64,std.Vec<u8>)| -> std.Ordering {
         if x.0 != y.0 { if x.0 < y.0 { .Less } else { .Greater } } else if x.1 == y.1 { .Equal } else if x.1 > y.1 { .Less } else { .Greater }

@@ -75,7 +75,7 @@ priv struct Known { priv code: i32, priv flags: u64, priv kept: bool, priv used:
 priv struct Served {
     priv db: u64,
     priv id: u64, priv proto: u64, priv user: u64, priv entered: bool, priv subscribed: u64, priv from: bcache.net.At, priv door: u64, priv place: u64,
-    priv wrote: bool, priv whole: bool, priv room: u64, priv limit: u64, priv base: u64, priv wall: u64,
+    priv wrote: bool, priv whole: bool, priv room: u64, priv limit: u64, priv base: u64, priv wall: u64, priv calendar: u64,
 }
 // on: a script runs, or is set aside. inside: one of its commands runs. busy: it is set aside, and others are being served.
 // late, took: one ended just now that took so many ms, so the time is to be read again. eval: it is no function. reads, loose, spread: it may not write; it may write when memory is full; its keys may be in several slots.
@@ -103,7 +103,7 @@ priv fn new_scripts(seed: std.crypto.SipKey) -> Scripts {
         text: std.Vec.new<u8>(), ends: std.Vec.new<u64>(), forms: no_forms(seed), swapped: false,
     }
 }
-priv fn nobody() -> Served { Served { id: 0, db: 0, proto: 2, user: 0, entered: false, subscribed: 0, from: bcache.net.At.Local, door: 0, place: 0, wrote: false, whole: false, room: MAX_REPLY, limit: NONE, base: 0, wall: 0 } }
+priv fn nobody() -> Served { Served { id: 0, db: 0, proto: 2, user: 0, entered: false, subscribed: 0, from: bcache.net.At.Local, door: 0, place: 0, wrote: false, whole: false, room: MAX_REPLY, limit: NONE, base: 0, wall: 0, calendar: 0 } }
 priv fn ms_since(began: u64) -> u64 { let t=std.perf.now_ns(); if t > began { (t-began)/1000000 } else { 0 } }
 
 // ---- the client
@@ -111,7 +111,7 @@ priv fn ms_since(began: u64) -> u64 { let t=std.perf.now_ns(); if t > began { (t
 priv fn myself(s: State) -> Served {
     Served {
         id: s.client.id, db: s.client.db, proto: s.client.proto, user: s.client.user, entered: s.client.entered, subscribed: s.client.subscribed, from: s.o.from, door: s.o.door, place: s.b.place,
-        wrote: s.fx.wrote, whole: s.tx.whole, room: s.tx.room, limit: s.k.limit, base: s.k.base, wall: s.k.wall,
+        wrote: s.fx.wrote, whole: s.tx.whole, room: s.tx.room, limit: s.k.limit, base: s.k.base, wall: s.k.wall, calendar: s.k.calendar,
     }
 }
 priv fn become(mut s: State, x: Served) {
@@ -128,6 +128,7 @@ priv fn become(mut s: State, x: Served) {
     s.k.limit=x.limit
     s.k.base=x.base
     s.k.wall=x.wall
+    s.k.calendar=x.calendar
     become_user(mut s,x.user,x.entered)
 }
 

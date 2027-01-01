@@ -1791,7 +1791,7 @@ pub fn reply(mut t: Net, used: u64, mut x: Parse, mut p: std.bytes.Bytes) needs 
     weigh(mut t,i)
 }
 // What to add to ms() to get the time of day in milliseconds. The two clocks are read a moment apart
-// and drift slightly, so `base` is kept until it is over 100 ms off: deadlines then read back steadily.
+// and drift slightly, so `base` is kept until it is over 100 ms off. Key expiry uses absolute dates independently.
 pub fn rebase(base: u64, wall: u64, now: u64) -> u64 {
     let fresh: u64 = if wall > now { wall-now } else { 0 }
     let off=if fresh > base { fresh-base } else { base-fresh }

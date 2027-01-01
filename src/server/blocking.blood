@@ -468,7 +468,11 @@ priv fn rouse(mut s: State, now: u64, mine: u64) needs { Lua, Outside } {
     if s.k.timed { spikes_of_keys(mut s) }
     pass_on(mut s)
     if s.b.ready.len() > 0 && !s.z.paused && !s.l.busy {
+        // Blocked clients resume after the command's frozen clock ends.
+        let calendar = s.k.calendar
+        if calendar != 0 { s.k.calendar += s.l.took }
         wake(mut s, now + s.l.took, mine)
+        s.k.calendar = calendar
     }
     s.l.took = 0
     spread_news(mut s, mine)
