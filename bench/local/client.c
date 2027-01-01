@@ -293,17 +293,45 @@ static inline Cell snapshot(_Atomic Cell *slot) {
 #else
 static inline Cell snapshot(_Atomic Cell *slot) { return atomic_load(slot); }
 #endif
+// Equivalent to floor(t / 1e6) < deadline, including UINT64_MAX.
+static inline int before_ms_deadline(uint64_t t, uint64_t deadline) {
+  return deadline > UINT64_MAX / 1000000 || t < deadline * 1000000;
+}
+
 // IDs are scoped to this launcher and mapping. No slot reuse.
 static inline int get8(uint64_t id, uint64_t *value) {
   unsigned long index = id - base_id;
-  if (!registry || index >= registry->count || !live())
+  if (!registry || index >= registry->count || atomic_load(&q->active) != 2)
     return 0;
   Cell image = snapshot(&registry->cells[index]);
-  if (!(image & PRESENT))
+  if (!(image & PRESENT) || atomic_load(&q->active) != 2)
+    return 0;
+  // Check the deadline after taking the snapshot. A reader descheduled
+  // before the load must not accept a cell from an expired session.
+  uint64_t deadline = atomic_load(&q->until_ms);
+  if (!before_ms_deadline(clock_gettime_nsec_np(CLOCK_MONOTONIC), deadline))
     return 0;
   *value = image >> 64;
   return 1;
 }
+// Caller owns the mapping and keeps this burst open until return.
+// Independent snapshots, never a transaction. Discard all output on miss.
+int registered_read_many(const uint64_t *ids, uint64_t *out, unsigned n) {
+  if (!registry || !n || n > KEYS || atomic_load(&q->active) != 2)
+    return 0;
+  for (unsigned i = 0; i < n; i++) {
+    uint64_t index = ids[i] - base_id;
+    if (index >= registry->count)
+      return 0;
+    Cell image = snapshot(&registry->cells[index]);
+    if (!(image & PRESENT))
+      return 0;
+    out[i] = image >> 64;
+  }
+  // Reject even a batch that expired partway through.
+  return live();
+}
+
 // One producer owns the bitmap for a whole grant. Neither readers nor
 // the server wait for an allocation. Never overwrite the current image.
 static uint64_t run_mask(unsigned len) {

@@ -22,6 +22,13 @@ static void *observe(void *arg) {
     unsigned i = value;
     assert(i >= prior && value == encode(i));
     prior = i;
+    uint64_t ids[4] = {1, 1, 1, 1}, batch[4];
+    assert(registered_read_many(ids, batch, 4));
+    for (unsigned j = 0; j < 4; ++j) {
+      unsigned version = batch[j];
+      assert(version >= prior && batch[j] == encode(version));
+      prior = version;
+    }
   } while (!atomic_load(&done));
   assert(get8(1, &value) && value == encode(100000));
   return NULL;
@@ -47,8 +54,14 @@ int main(void) {
   Cell last = atomic_exchange(&mapping.cells[0], 0);
   assert((last >> 64) == encode(100000));
   assert(!set8(1, 1) && !get8(1, &value));
+  uint64_t id = 1;
+  assert(!registered_read_many(&id, &value, 1));
+  atomic_store(&mapping.cells[0], EXTERNAL | OWNED);
+  assert(!registered_read_many(&id, &value, 1));
   atomic_store(&mapping.cells[0], last);
+  assert(registered_read_many(&id, &value, 1) && value == encode(100000));
   atomic_store(&q->until_ms, 0);
   assert(!set8(1, 1) && !get8(1, &value));
+  assert(!registered_read_many(&id, &value, 1));
   puts("100000 publications, two readers, revocation and expiry passed");
 }
