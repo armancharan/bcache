@@ -1,0 +1,13 @@
+--- a/src/network/net.blood
++++ b/src/network/net.blood
+@@ -558,7 +558,9 @@
+ // before the others were served. Alone in its round, a client is answered at once.
+ priv fn keep_ready(mut t: Net, i: u64, p: [u8]) -> bool {
+     if p.len() == 0 || p.len() > KEPT || t.ready.len()+p.len() > READY || t.holding || t.slots[i].muted || pending(t.slots[i]) != 0 { return false }
+-    if t.at >= t.turn.len() && t.answered.len() == 0 { return false }
++    // On the eighth reply, send_or_queue flushes the preceding seven
++    // before sending this one. Keep ordinary short-write handling.
++    if t.answered.len() >= 7 || (t.at >= t.turn.len() && t.answered.len() == 0) { return false }
+     let from=t.ready.len()
+     append_bytes(mut t.ready,p)
+     t.answered.push(Answer { slot: i, id: t.slots[i].id, from, to: from+p.len() })
