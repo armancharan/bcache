@@ -521,3 +521,27 @@ test "LOADAOF ends while a follower is being filled, and the follower asks again
         })?
     }
 }
+
+test "MGET keeps order when a lazy expiry moves the last row" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        two("BC_DEBUG_COMMAND=local","--enable-debug-command local",|mut t: Two| -> () {
+            for port in [t.ports.1,t.ports.0] {
+                let c = bcache.client.connect(port)?
+                defer bcache.client.close(c)
+                bcache.client.expect(mut c,[("DEBUG SET-ACTIVE-EXPIRE 0","+OK\r\n"),("SET gone old","+OK\r\n")])?
+                for j in 0..16u64 {
+                    let cmd="MSET"
+                    for i in 0..64u64 { cmd.push(" k${j*64+i} v${j*64+i}") }
+                    bcache.client.same("fill",bcache.client.ask(mut c,cmd)?,"+OK\r\n")
+                }
+                bcache.client.expect(mut c,[("HSET hash a b",":1\r\n"),("SET last fresh","+OK\r\n"),("PEXPIRE gone 20",":1\r\n")])?
+                std.sys.Clock.sleep(std.time.millis(40))
+                bcache.client.expect(mut c,[
+                    ("DBSIZE",":1027\r\n"),
+                    ("MGET k0 gone last gone k1 missing hash last k1023","*9\r\n$$2\r\nv0\r\n$$-1\r\n$$5\r\nfresh\r\n$$-1\r\n$$2\r\nv1\r\n$$-1\r\n$$-1\r\n$$5\r\nfresh\r\n$$5\r\nv1023\r\n"),
+                    ("DBSIZE",":1026\r\n")
+                ])?
+            }
+        })?
+    }
+}
