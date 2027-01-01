@@ -671,7 +671,7 @@ priv fn can_overwrite(s: State) -> bool {
 // existing live deadlines. A different option, time or shape stops the run.
 priv fn renew_run(d: [u8], pos: u64, width: u64, mut a: Vec<u64>, mut s: State,
     mut out: std.bytes.Bytes, now: u64) -> u64 {
-    if width > 256 || pos+32*width > d.len() || out.len()+160 > PAUSE
+    if width > 256 || pos+8*width > d.len() || out.len()+160 > PAUSE
         || s.k.cache.dated == 0 || s.k.cache.rows.len() < 1024 || s.o.hot.on
         || s.o.slower == 0 || full(s.k) || !can_overwrite(s) || !plain_strings(s,now)
         || !eq(arg(d,a,0),"set") { return 0 }
@@ -684,13 +684,26 @@ priv fn renew_run(d: [u8], pos: u64, width: u64, mut a: Vec<u64>, mut s: State,
     let k1=a[3]
     let v0=a[4]
     let v1=a[5]
-    if d[pos..k0] != d[pos+width..k0+width] || d[pos..k0] != d[pos+31*width..k0+31*width]
+    let span=if pos+32*width <= d.len() { 32u64 } else { (d.len()-pos)/width }
+    let last=(span-1)*width
+    if d[pos..k0] != d[pos+width..k0+width] || d[pos..k0] != d[pos+last..k0+last]
         || d[k0..k1] == d[k0+width..k1+width] { return 0 }
     let start_time=begins(s)
     let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
-    probe_rows(s.k.cache,d,pos,k0-pos,k1-k0,width,mut hints)
+    if span == 32 {
+        probe_rows(s.k.cache,d,pos,k0-pos,k1-k0,width,mut hints)
+    } else {
+        // A missing hint stops overwrite_run before it touches the frame.
+        // Keep the full probe and plain string paths fixed at 32 slots.
+        hints.width=width
+        for j in 0..span {
+            let off=j*width
+            hints.rows[j]=seek(s.k.cache,d[k0+off..k1+off])
+        }
+        hints.rows[span]=NONE
+    }
     // Preload the independent date cells before the first store.
-    for j in 0..32 {
+    for j in 0..span {
         if date_of(s.k.cache,hints.rows[j]) <= now { hints.rows[j]=NONE }
     }
     overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time,deadline)
