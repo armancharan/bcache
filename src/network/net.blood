@@ -1086,7 +1086,14 @@ priv fn time_round(mut t: Net, wait: i64) needs { Mac } {
 // Whether a client left so many replies unread that no more of its commands run for now.
 priv fn choked(t: Net, i: u64) -> bool {
     let n=pending(t.slots[i])
-    n >= REPLY_BUDGET && t.slots[i].role.client() && (!t.revisit || n >= LOOKAHEAD-REPLY_BUDGET || (t.slots[i].checked && !t.slots[i].over))
+    if n < REPLY_BUDGET || !t.slots[i].role.client() { return false }
+    // Once EOF is known, one further reply budget can finish buffered
+    // commands and release their input and uncommitted transaction state.
+    // A live sender still gets the normal budget. Admission retries keep
+    // their own ceiling and an outstanding reply is never discarded here.
+    // Only make that trade for clients retaining at least 1 MiB of input.
+    if t.slots[i].over && n < HIGH && t.slots[i].weight >= HIGH { return false }
+    !t.revisit || n >= LOOKAHEAD-REPLY_BUDGET || (t.slots[i].checked && !t.slots[i].over)
 }
 // Attends to one connection. True when it has input to run.
 priv fn attend(mut t: Net, i: u64) -> bool needs { Mac, std.os.Libc } {
