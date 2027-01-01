@@ -2,6 +2,11 @@
 
 ## Overview
 
+**[Longer follow-up](steady.md)** · The large ratios here describe the
+first 131,072 commands after loading. At 80,000/s with jitter, the
+median scheduled p99 ratio was 1.41× across 2,097,152 commands on
+another runner of the same CPU model. Service p99 was nearly tied.
+
 With 32 clients issuing individual requests on an AMD EPYC 9V74,
 bcache had lower scheduled p99 than Redis 8.12.2 in 52 of 56
 [matched comparisons](https://github.com/armancharan/bcache/actions/runs/53149177489).
