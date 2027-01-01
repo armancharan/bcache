@@ -193,9 +193,11 @@ test "a slow script that changes databases stays apart from what others write me
     }
 }
 
-// What the server at a port of its own says before it ends, or in half a second.
-fn sayings(settings: str) -> str needs { std.sys.Process } {
-    std.text.trim(bcache.client.run("BC_PORT=$$((20000+$$$$%20000)) ${settings} exec perl -e 'alarm 3; exec @ARGV' ${bcache.client.BCACHE} 2>&1 >/dev/null"))
+// What the server at a port of its own says before it ends, or in three seconds.
+fn sayings(settings: str) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let (port, reservation) = bcache.client.spare_port()?
+    defer { let _ = bcache.client.Sys.close(reservation) }
+    std.text.trim(bcache.client.run("BC_PORT=${port} ${settings} exec perl -e 'alarm 3; exec @ARGV' ${bcache.client.BCACHE} 2>&1 >/dev/null"))
 }
 test "a server with too few databases says so, and calls nothing damaged" {
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
@@ -203,13 +205,13 @@ test "a server with too few databases says so, and calls nothing damaged" {
         bcache.client.served_with("BC_SAVE=${dir}/log BC_DATABASES=20",|port: u64| -> () {
             let c = bcache.client.connect(port)?
             bcache.client.expect(mut c,[("SELECT 12","+OK\r\n"),("SET k v","+OK\r\n")])?
-            let said = sayings("BC_DATABASES=8 BC_REPLICAOF=127.0.0.1:${port}")
+            let said = sayings("BC_DATABASES=8 BC_REPLICAOF=127.0.0.1:${port}")?
             bcache.client.same("the follower",said,"replication: 127.0.0.1:${port}: uses database 12, and there are only 8 here. Set BC_DATABASES to 13 or more. Trying again every 30 seconds")
             bcache.client.expect(mut c,[("INFO nosuch","$$0\r\n\r\n")])?
             bcache.client.close(c)
         })?
         let before = bcache.client.run("cksum <${dir}/log")
-        bcache.client.same("the log",sayings("BC_DATABASES=8 BC_SAVE=${dir}/log"),"BC_SAVE: ${dir}/log uses database 12, and there are only 8 here. Not starting, and the file is unchanged. Set BC_DATABASES to 13 or more.")
+        bcache.client.same("the log",sayings("BC_DATABASES=8 BC_SAVE=${dir}/log")?,"BC_SAVE: ${dir}/log uses database 12, and there are only 8 here. Not starting, and the file is unchanged. Set BC_DATABASES to 13 or more.")
         assert before == bcache.client.run("cksum <${dir}/log")
         bcache.client.served_with("BC_SAVE=${dir}/log BC_DATABASES=13",|port: u64| -> () {
             let c = bcache.client.connect(port)?
