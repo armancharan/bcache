@@ -1,7 +1,19 @@
-// Process measurements used by the integration tests. The snapshot path
+// Allocator maintenance and integration test measurements. The snapshot path
 // already reads Linux smaps_rollup directly in unshared.blood.
 #include <stdint.h>
 #include <stddef.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+// Explicit MEMORY PURGE only. Trimming may pause the event loop.
+// The reply is OK even when no memory was released.
+void bc_process_purge(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
+}
+
 struct usage_sample { uint64_t resident, footprint, cpu_ns; };
 
 #ifdef __APPLE__

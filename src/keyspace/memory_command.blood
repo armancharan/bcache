@@ -104,12 +104,13 @@ priv fn memory(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.byte
             verbatim(mut out, s.client.proto, memory_diagnosis(s))
             return
         }
-        // The system's allocator has nothing to say, and gives memory back by itself. Redis answers the same with this allocator.
+        // The system allocator does not expose Redis-style statistics.
         "malloc-stats" => {
             text(mut out, "Stats not supported for the current allocator")
             return
         }
         "purge" => {
+            Outside.purge()
             out.push_str("+OK\r\n")
             return
         }

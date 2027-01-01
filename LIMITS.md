@@ -30,7 +30,7 @@ What bcache does at its edges, so that you can decide whether it suits you. The 
 - The summaries in `COMMAND DOCS` are written for bcache. It leaves out the complexity and the history of each command, and the summaries of four arguments. The notes in the key specifications of `COMMAND INFO` are left out too.
 - `MEMORY USAGE` counts exactly and ignores `SAMPLES`. `MEMORY DOCTOR` has its own rules and words.
 - `MEMORY STATS` has every field of Redis. `overhead.hashtable.expires` is 0, since a key and its date share one row, and the allocator's own figures are those that Redis shows when it is built with the allocator of the system.
-- `MEMORY PURGE` answers `OK` and does nothing. `MEMORY MALLOC-STATS` says that there are no such figures.
+- `MEMORY PURGE` answers `OK`. On Linux with glibc it asks the allocator to release unused pages synchronously. It may pause other clients and offers no guarantee of lower RSS. Restrict it with `-memory|purge` where appropriate. On other builds it does nothing. `MEMORY MALLOC-STATS` says that there are no such figures.
 
 ## Starting
 

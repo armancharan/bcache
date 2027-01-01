@@ -17,6 +17,29 @@ fn many(mut c: bcache.client.Client, from: u64, to: u64, command: str) -> u64 ne
     good
 }
 
+test "purging allocator pages leaves watched data and expiry intact" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        bcache.client.served(|port: u64| -> () {
+            let reader=bcache.client.connect(port)?
+            let admin=bcache.client.connect(port)?
+            bcache.client.expect(mut reader,[("SET k old EX 3600","+OK\r\n"),("WATCH k","+OK\r\n")])?
+            let before=bcache.client.ask(mut reader,"PEXPIRETIME k")?
+            assert std.text.starts_with(before,":") && before != ":-1\r\n" && before != ":-2\r\n"
+            bcache.client.expect(mut admin,[("MEMORY PURGE","+OK\r\n"),("MEMORY PURGE","+OK\r\n"),("PING","+PONG\r\n")])?
+            assert bcache.client.ask(mut reader,"PEXPIRETIME k")? == before
+            bcache.client.expect(mut reader,[("MULTI","+OK\r\n"),("GET k","+QUEUED\r\n"),("EXEC","*1\r\n$$3\r\nold\r\n")])?
+            bcache.client.expect(mut admin,[
+                ("MEMORY PURGE extra","-ERR wrong number of arguments for 'memory|purge' command\r\n"),
+                ("ACL SETUSER default -memory|purge","+OK\r\n"),
+                ("MEMORY PURGE","-NOPERM User default has no permissions to run the 'memory|purge' command\r\n"),
+                ("PING","+PONG\r\n")
+            ])?
+            bcache.client.close(admin)
+            bcache.client.close(reader)
+        })?
+    }
+}
+
 test "every way of removing a key gives its memory back" {
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
         bcache.client.served(|port: u64| -> () {
