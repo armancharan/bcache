@@ -1,4 +1,4 @@
-"""One-thread redis-benchmark, multiple TCP connections and seeded random keys."""
+"""CPU-limited redis-benchmark, multiple TCP connections and seeded random keys."""
 import csv
 import os
 from pathlib import Path
@@ -21,8 +21,11 @@ def siblings(cpu):
 
 
 peer = next(c for c in cpus if siblings(c) != siblings(cpus[0]))
-os.sched_setaffinity(0, {cpus[0]})
-print("placement", cpus[0], peer, flush=True)
+threads = int(os.getenv("CLIENT_THREADS", "1"))
+clients = [c for c in cpus if siblings(c) != siblings(peer)][:threads]
+assert 1 <= threads == len(clients)
+os.sched_setaffinity(0, set(clients))
+print("placement", clients, peer, flush=True)
 size = 65536
 keys = [f"key:{i:012}".encode() for i in range(size)]
 seed = [frame(b"SET", k, b"_"*128) for k in keys]
@@ -47,6 +50,8 @@ def sample(a, op, depth, block):
     argv = ["redis-benchmark", "-h", "127.0.0.1", "-p", str(a.port), "-c", "50",
             "-P", str(depth), "-n", str(count), "--csv", "-r", str(size),
             "--seed", str(8391+block)] + cmd
+    if threads > 1:
+        argv[1:1] = ["--threads", str(threads)]
     before = calls(a, op)
     sched = Path(f"/proc/{a.pid}/schedstat")
     start = int(sched.read_text().split()[0])
