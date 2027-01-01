@@ -39,8 +39,8 @@ priv struct News { priv db: u64, priv event: str, priv key: std.Vec<u8>, priv pa
 priv struct Glance { at: u64, kind: u8, edits: u64, expiry: u64, len: u64 }
 // flags: what notify-keyspace-events asks for. parts, dates: the members that the command names, and the date of each, or NONE for one that is not there.
 // again: which of the keys, or of those members, were named before in the same command. later: when to look for lapsed keys again.
-priv struct Newsroom { priv flags: u64, priv later: u64, priv was: u64, priv seen: std.Vec<Glance>, priv parts: std.Vec<std.Vec<u8>>, priv dates: std.Vec<u64>, priv again: std.Vec<bool> }
-priv fn new_newsroom() -> Newsroom { Newsroom { flags: 0, later: 0, was: 0, seen: std.Vec.new<Glance>(), parts: std.Vec.new<std.Vec<u8>>(), dates: std.Vec.new<u64>(), again: std.Vec.new<bool>() } }
+priv struct Newsroom { priv flags: u64, priv later: u64, priv shelf: u64, priv was: u64, priv seen: std.Vec<Glance>, priv parts: std.Vec<std.Vec<u8>>, priv dates: std.Vec<u64>, priv again: std.Vec<bool> }
+priv fn new_newsroom() -> Newsroom { Newsroom { flags: 0, later: 0, shelf: 0, was: 0, seen: std.Vec.new<Glance>(), parts: std.Vec.new<std.Vec<u8>>(), dates: std.Vec.new<u64>(), again: std.Vec.new<bool>() } }
 
 // The flags that letters stand for, or NONE when one of them stands for nothing.
 priv fn news_flags(d: [u8]) -> u64 {
@@ -86,11 +86,29 @@ priv fn tell_faded(mut s: Keyspace, set: bool, key: [u8], name: [u8]) {
     tell_parts(mut s,class,event,key,[owned(name)])
 }
 
-// Finds lapsed keys although no command comes, while someone listens for them: a part of the keys at a time, all of them within five seconds.
+// Listeners keep their existing, larger sweep. Without observers, give
+// one due database a small turn every two milliseconds until caught up.
+// The same floor drives the alarm, so no deadline means no wake-up.
 priv const LOOKS: u64 = 20000
 priv fn look_for_lapsed(mut s: State, now: u64) {
-    if (s.k.hears&TELL_LAPSED == 0 && !s.k.traced) || date_now(s.k,now) < lowest_floor(s.k) || now < s.n.later || !s.k.decides || s.k.naps { return }
+    if date_now(s.k,now) < lowest_floor(s.k) || now < s.n.later || !s.k.decides || s.k.naps { return }
     let home=s.k.db
+    if s.k.hears&TELL_LAPSED == 0 && !s.k.traced {
+        let total=shelves(s.k)
+        for j in 0..total {
+            let i=(s.n.shelf+j)%total
+            let floor=if i == home { s.k.floor } else { s.k.others[i].floor }
+            if floor > date_now(s.k,now) { continue }
+            turn_to(mut s.k,i)
+            sweep(mut s.k,256,now)
+            turn_to(mut s.k,home)
+            s.n.shelf=i+1
+            break
+        }
+        if s.k.away_floor <= date_now(s.k,now) { look_away(mut s.k) }
+        s.n.later=now+2
+        return
+    }
     let most=0u64
     for i in 0..shelves(s.k) {
         let n=rows_in(s.k,i)
@@ -104,7 +122,7 @@ priv fn look_for_lapsed(mut s: State, now: u64) {
     s.n.later=now+if most > LOOKS { 100 } else { 10 }
 }
 priv fn lapse_alarm(s: State, now: u64) -> u64 {
-    if (s.k.hears&TELL_LAPSED == 0 && !s.k.traced) || !s.k.decides || s.k.naps { return 0 }
+    if !s.k.decides || s.k.naps { return 0 }
     let floor=timer_for_date(s.k,lowest_floor(s.k),now)
     if floor == NONE { return 0 }
     let at=if floor > s.n.later { floor } else { s.n.later }
