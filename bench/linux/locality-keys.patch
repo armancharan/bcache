@@ -1,0 +1,43 @@
+--- a/src/server/dispatch.blood
++++ b/src/server/dispatch.blood
+@@ -623,12 +623,34 @@
+         let row=hints.rows[j]
+         if row != 0 && head_of(t.rows[row-1].tag) != size { hints.rows[j]=0 }
+     }
+-    for j in 0..32 {
+-        let row=hints.rows[j]
+-        let at=pos+width*j+offset
+-        let k=d[at..at+size]
+-        if row != 0 && name_of(t,row-1) == k { hints.rows[j]=row-1 }
+-        else { hints.rows[j]=seek_marked(t,k,hashes[j]) }
++    if size >= 8 && size <= 16 {
++        // Head and tail cover the whole name. Gather before branching
++        // on any comparison so independent page loads can overlap.
++        let first=[0u64;32]
++        let last=[0u64;32]
++        for j in 0..32 {
++            let row=hints.rows[j]
++            if row != 0 {
++                let name=name_of(t,row-1)
++                first[j]=std.bytes.load_u64_le(name,0)
++                last[j]=std.bytes.load_u64_le(name,size-8)
++            }
++        }
++        for j in 0..32 {
++            let row=hints.rows[j]
++            let at=pos+width*j+offset
++            if row != 0 && first[j] == std.bytes.load_u64_le(d,at)
++                && last[j] == std.bytes.load_u64_le(d,at+size-8) { hints.rows[j]=row-1 }
++            else { hints.rows[j]=seek_marked(t,d[at..at+size],hashes[j]) }
++        }
++    } else {
++        for j in 0..32 {
++            let row=hints.rows[j]
++            let at=pos+width*j+offset
++            let k=d[at..at+size]
++            if row != 0 && name_of(t,row-1) == k { hints.rows[j]=row-1 }
++            else { hints.rows[j]=seek_marked(t,k,hashes[j]) }
++        }
+     }
+     hints.count=t.rows.len()
+     hints.left=32

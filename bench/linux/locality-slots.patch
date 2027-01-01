@@ -1,0 +1,14 @@
+--- a/src/server/dispatch.blood
++++ b/src/server/dispatch.blood
+@@ -607,7 +607,10 @@
+         let at=pos+width*j+offset
+         let hash=marked(t,d[at..at+size])
+         hashes[j]=hash
+-        hints.rows[j]=t.slots[hash.to_u64()&mask].to_u64()
++    }
++    // Issue independent slot reads together, away from the hash calls.
++    for j in 0..32 {
++        hints.rows[j]=t.slots[hashes[j].to_u64()&mask].to_u64()
+     }
+     for j in 0..32 {
+         let x=hints.rows[j]

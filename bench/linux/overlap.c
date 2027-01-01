@@ -11,9 +11,9 @@ static uint64_t ticks(void) {
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
-uint64_t window(int fd, unsigned count, const char *requests, unsigned bytes,
+static uint64_t measure(int fd, unsigned count, const char *requests, unsigned bytes,
                 const char *expected, unsigned replies, unsigned depth,
-                uint64_t *latency, uint64_t *first) {
+                uint64_t *latency, uint64_t *first, unsigned step) {
     char buf[8192];
     uint64_t submitted[4];
     if (!count || !depth || depth > 4 || replies > sizeof buf || replies < 5 ||
@@ -35,8 +35,20 @@ uint64_t window(int fd, unsigned count, const char *requests, unsigned bytes,
             off = 5;
         }
         if (recv(fd, buf + off, replies - off, MSG_WAITALL) != replies - off ||
-            memcmp(buf, expected, replies)) return 0;
+            memcmp(buf, expected + (size_t)done * step, replies)) return 0;
         latency[done] = ticks() - start;
     }
     return ticks() - begin;
+}
+
+uint64_t window(int fd, unsigned count, const char *requests, unsigned bytes,
+                const char *expected, unsigned replies, unsigned depth,
+                uint64_t *latency, uint64_t *first) {
+    return measure(fd, count, requests, bytes, expected, replies, depth, latency, first, 0);
+}
+
+// Separate expected reply per batch for mixed commands and binary GETs.
+uint64_t trace(int fd, unsigned count, const char *requests, unsigned bytes,
+               const char *expected, unsigned replies, uint64_t *latency) {
+    return measure(fd, count, requests, bytes, expected, replies, 1, latency, NULL, replies);
 }

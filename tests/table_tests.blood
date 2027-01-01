@@ -399,3 +399,29 @@ test "small lists and hashes share their pages, and each keeps its own items" {
         }
     }
 }
+
+// Force the wrong row to be the first matching slot. Vary every byte,
+// including the middle byte just outside two eight-byte comparisons.
+test "batched probes compare the whole key on a slot collision" {
+    provide { std.sys.Random.Live } {
+        let seed=std.crypto.SipKey.random()?
+        for size in 7u64..18 {
+            let data=std.Vec.filled<u8>(size*32,0)
+            for byte in 0..size {
+                let t=new_table(seed,2)
+                let other=std.Vec.filled<u8>(size,0)
+                other[byte]=255
+                let wrong=insert(mut t,other,b"wrong",0,0,TEXT)
+                let right=insert(mut t,data[0..size],b"right",0,0,TEXT)
+                t.marks[wrong]=t.marks[right]
+                spread(mut t,8)
+                let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
+                for phase in 0..2 {
+                    if phase == 1 { grow_table(mut t,16) }
+                    probe_rows(t,data,0,0,size,size,mut hints)
+                    for j in 0..32 { assert hints.rows[j] == right }
+                }
+            }
+        }
+    }
+}

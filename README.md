@@ -2,24 +2,54 @@
 
 A Redis-compatible server, written in [Blood](https://blood-lang.org). Programs in any language can use it through a Redis client, and Blood programs can also [embed it](GUIDE.md#inside-a-blood-program). It keeps strings, hashes, lists, sets, sorted sets, streams and vectors in memory, and answers the same 316 commands as Redis 8.12.2, [with some differences](LIMITS.md). It can save to disk, replicate and run as a cluster, also together with Redis.
 
-**Early release for macOS.** Linux has been benchmarked in an ARM64 VM. Testing across machines, beyond 20 minutes of continuous load and through a real power cut remains open. Nobody outside the project has audited the TLS code.
+**Early release for macOS.** Linux has been benchmarked on x86-64 runners and in an ARM64 VM. Testing across machines, beyond 20 minutes of continuous load and through a real power cut remains open. Nobody outside the project has audited the TLS code.
 
 [Speed](#speed) · [Memory](#memory) · [Run it](#run-it) · [Settings](#settings) · [Features](#features) · [Commands](#commands)
 
 ## Speed
 
+### Linux TCP · random cache traffic
+
+With 65,536 keys and 128-byte values, the largest gain came from batched
+writes. One request at a time was close to Redis. Each bar compares median
+throughput with Redis 8.12.2 on the same AMD EPYC 9V74 runner.
+
+```text
+One connection       Throughput                    RSS vs Redis
+Redis                ██████████             1.00×       100%
+GET           × 1    ██████████▌            1.05×        83%
+SET           × 1    ██████████▋            1.07×        83%
+Mixed         × 16   ███████████            1.10×        83%
+SET with EX   × 256  ███████████████▎       1.53×        80%
+SET           × 256  ████████████████████████▎ 2.42×     83%
+```
+
+Mixed batches contain 14 GETs and two SETs. EX refreshes a one-hour
+expiry. RSS measures resident server memory after each case. Five runs
+on loopback with persistence off. [All 18 cases on both Linux hosts](bench/linux/cache.md)
+and [deeper pipelines with multiple batches in flight](bench/linux/locality.md).
+
+### Earlier single-key measurements
+
 At 50 connections, the standard Linux build handled **215,000 GETs/s** against Redis 8.12.2’s **197,000**. For SET with a pipeline of 16, it handled **2.99 million/s** against **2.38 million/s**. Results vary with client count and workload.
 
-Both tables show medians of five runs per server with `redis-benchmark`, one key, 3-byte values and persistence off. Throughput is in thousands of requests per second. Lower p99 means faster responses at the 99th percentile. **Bold** marks a result at least 5% better than every other result in its cell.
+The next two tables show medians of five runs per server with `redis-benchmark`, one key, 3-byte values and persistence off. Throughput is in thousands of requests per second. Lower p99 means faster responses at the 99th percentile. **Bold** marks a result at least 5% better than every other result in its cell.
 
 ### macOS · Apple M2 Pro
 
 Each cell shows **bcache / Redis 8.12.2**.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="charts/speed-dark.svg">
-  <img alt="macOS throughput and p99 for seven commands. Exact figures follow." src="charts/speed-light.svg">
-</picture>
+```text
+macOS   Pipeline 16      Throughput relative to Redis
+Redis   ████████████████             1.00×
+SET     ██████████████████████▊      1.42×
+GET     ██████████████████▏          1.13×
+INCR    ██████████████████▉          1.18×
+LPUSH   █████████████████████▍       1.34×
+SADD    ████████████████████▉        1.30×
+HSET    ██████████████████████████▎  1.64×
+ZADD    ███████████████████████████▌ 1.72×
+```
 
 | Command | Pipeline 16, k req/s | One at a time, k req/s | One at a time, p99 ms |
 |---|---:|---:|---:|
@@ -53,10 +83,19 @@ With **256 independent clients** alternating GET and SET on distinct keys, one o
 
 ## Memory
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="charts/memory-dark.svg">
-  <img alt="Bar chart of the memory of bcache as a share of that of Redis, from 49% when empty to 99.6% with 10,000-byte values. The table below has the figures." src="charts/memory-light.svg">
-</picture>
+```text
+macOS             Memory relative to Redis, lower is better
+Redis             ████████████████████████  100%
+Empty             ████████████             50.0%
+Strings 100 B     ████████████████▋        69.1%
+Strings 10 KB     ███████████████████████▉ 99.7%
+Hashes 6 B        █████████████████▉       74.6%
+Strings 1 KB      ██████████████████████▎  92.5%
+Strings 3 B       ██████████████████████   91.9%
+Hashes 100 B      ██████████████████▋      77.8%
+Sorted set        ███████████████████▉     82.8%
+List              ████████████████████     83.5%
+```
 
 | Memory | bcache | Redis 8.12.2 |
 |---|---|---|
