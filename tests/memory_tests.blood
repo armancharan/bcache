@@ -714,11 +714,13 @@ test "OBJECT ENCODING includes the key in the Apple silicon embedded string limi
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
         bcache.compat.both(2,|mut p: bcache.compat.Pair| -> () {
             let (ours,theirs)=p.ports
-            let at_limit=std.text.repeat("x",44)
+            let size = if std.os.linux() { 35u64 } else { 44u64 }
+            let keys = if std.os.linux() { 6u64 } else { 61u64 }
+            let at_limit=std.text.repeat("x",size)
             let too_long=std.text.repeat("x",45)
             let paired_key=std.text.repeat("k",70)
-            let boundary=std.text.repeat("k",61)
-            let over=std.text.repeat("k",62)
+            let boundary=std.text.repeat("k",keys)
+            let over=std.text.repeat("k",keys+1)
             for port in [theirs,ours] {
                 let c=bcache.client.connect(port)?
                 defer bcache.client.close(c)
@@ -727,7 +729,7 @@ test "OBJECT ENCODING includes the key in the Apple silicon embedded string limi
                     // The input bulk limit and optional expiry metadata do not enter the encoding rule.
                     bcache.client.same("set bulk limit",bcache.client.ask(mut c,"CONFIG SET proto-max-bulk-len 1mb")?,"+OK\r\n")
                     for (key,value,options,encoding) in [
-                        ("short",at_limit.clone(),"","embstr"),("short",too_long.clone(),"","raw"),
+                        ("short",std.text.repeat("x",44),"",if std.os.linux() { "raw" } else { "embstr" }),("short",at_limit.clone(),"","embstr"),("short",too_long.clone(),"","raw"),
                         (boundary.clone(),at_limit.clone(),"","embstr"),(boundary.clone(),at_limit.clone()," EX 100","embstr"),
                         (over.clone(),at_limit.clone(),"","raw"),(paired_key.clone(),at_limit.clone(),"","raw"),
                         (paired_key.clone(),"42","","int"),

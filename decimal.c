@@ -50,3 +50,14 @@ int bc_decimal_show(const void *p, char *out, size_t cap) {
     if (n == 2 && out[0] == '-' && out[1] == '0') out[0] = '0', n = 1;
     return n;
 }
+
+// Negative results distinguish invalid range from a negative timeout.
+// Check the exact power of two before converting to avoid signed overflow.
+int64_t bc_decimal_millis(const void *p) {
+    long double ms = load_decimal(p) * 1000;
+    if (ms >= 0x1p63L) return -1;
+    if (ms <= -1) return -2;
+    int64_t whole = (int64_t)ms;
+    if (whole == INT64_MAX && ms > whole) return -1;
+    return whole + (ms > whole);
+}

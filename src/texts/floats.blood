@@ -151,17 +151,3 @@ priv fn rounded_hex(digits: u64, power: i64) -> f64 {
     let bits: u64 = if top >= -1022 { ((top + 1022).to_u64() << 52) + kept } else { kept }
     std.f64.from_bits(bits)
 }
-
-/// Write a floating point value in the form used by Redis.
-priv fn float_text(x: f64) -> std.bytes.Bytes {
-    let shown: str = ""
-    std.text.push_f64_ties_even(mut shown, x, 17)
-    let end = shown.len()
-    while shown.byte(end - 1) == 48 { end -= 1 }
-    if shown.byte(end - 1) == 46 { end -= 1 }
-    let v = std.bytes.Bytes.with_capacity(end)
-    let minus_zero = end == 2 && shown.byte(0) == 45 && shown.byte(1) == 48
-    let from: u64 = if minus_zero { 1 } else { 0 }
-    for j in from..end { v.push_byte(shown.byte(j)) }
-    v
-}

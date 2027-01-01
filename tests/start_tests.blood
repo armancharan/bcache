@@ -204,7 +204,8 @@ test "a file, the standard input and the command line set what they set in Redis
                 bcache.client.same(f,a,b)
             }
             assert std.text.contains(bcache.client.ask(mut t.ours.client,"INFO server")?,"\r\nexecutable:/")
-            bcache.client.same("rights",bcache.client.run("cd ${t.ours.folder}; stat -f %Sp s.sock"),bcache.client.run("cd ${t.theirs.folder}; stat -f %Sp s.sock"))
+            let mode = if std.os.linux() { "stat -c %A" } else { "stat -f %Sp" }
+            bcache.client.same("rights",bcache.client.run("cd ${t.ours.folder}; ${mode} s.sock"),bcache.client.run("cd ${t.theirs.folder}; ${mode} s.sock"))
             assert std.text.trim(read("${t.ours.folder}/pid")) != ""
         })?
         // The command line wins over the standard input, and that over the file.
@@ -387,7 +388,8 @@ test "CONFIG REWRITE that cannot write says why, and leaves the file" {
             same_files(mut t,"made again")
             let _ = bcache.client.run("chmod 600 ${t.ours.folder}/r.conf")
             both(mut t,["CONFIG REWRITE"])?
-            bcache.client.same("rights",bcache.client.run("stat -f %Lp ${t.ours.folder}/r.conf"),"600\n")
+            let mode = if std.os.linux() { "stat -c %a" } else { "stat -f %Lp" }
+            bcache.client.same("rights",bcache.client.run("${mode} ${t.ours.folder}/r.conf"),"600\n")
         })?
     }
 }
@@ -637,7 +639,8 @@ test "a server in the background has its number and its messages in files, and t
             bcache.client.close(c)
             wait(300)
             assert std.text.contains(info,"\r\n${number}\r\n")
-            assert std.text.contains(first,"Could not create server TCP listening socket 1.2.3.4:${port}: bind: Can't assign requested address")
+            let error = if std.os.linux() { "Cannot assign requested address" } else { "Can't assign requested address" }
+            assert std.text.contains(first,"Could not create server TCP listening socket 1.2.3.4:${port}: bind: ${error}")
             assert std.text.contains(second,"1.2.3.4:${port}")
             bcache.client.same("left",bcache.client.run("ls ${dir}"),"log\nold\n")
             let _ = bcache.client.run("rm -r ${dir}")

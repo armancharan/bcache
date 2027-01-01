@@ -30,3 +30,13 @@ with server(os.getenv("REDIS_SERVER") or shutil.which("redis-server")) as (redis
         count += 1
     assert 0 < int(cr("TTL n")[1:]) <= 300
     print(count, "decimal operations and peer reads matched Redis")
+
+    for value in ("1e400", "-1e400", "1e5000", "1e-400", "-0.0009", "inf", "-inf"):
+        for cmd in ("LPUSH ready item", "BLPOP ready " + value, "DEL ready"):
+            assert cache(cmd) == redis(cmd), cmd
+    for length in (1, 5, 32, 40, 41, 42, 61):
+        k = "k" * length
+        for size in (0, 1, 9, 10, 35, 36, 37, 40, 41, 44, 45):
+            for cmd in (["SET", k, "v" * size, "EX", "300"], ["OBJECT", "ENCODING", k]):
+                assert cache(cmd) == redis(cmd), (length, size, cmd[0])
+    print("timeout and encoding boundaries matched Redis")

@@ -74,13 +74,11 @@ priv fn line_db(line: [u8]) -> u64 { line[1].to_u64()+256*line[2].to_u64() }
 // ---- the commands
 
 // Reads a timeout in seconds, with a fraction, into milliseconds rounded up. None, with the error written, when it is unusable.
-priv fn patience(d: [u8], now: u64, mut out: std.bytes.Bytes) -> Option<u64> {
-    let .Some(x) = float(d) else { say_fault(mut out,"timeout is not a float or out of range"); return .None }
-    let t=x*1000.0
-    if t > 9223372036854774784.0 { say_fault(mut out,"timeout is out of range"); return .None }
-    if t <= -1.0 { say_fault(mut out,"timeout is negative"); return .None }
-    let whole=if t <= 0.0 { 0i64 } else { t.to_i64() }
-    if whole.to_f64() < t { whole += 1 }
+priv fn patience(d: [u8], now: u64, mut out: std.bytes.Bytes) -> Option<u64> needs { Lua } {
+    let .Some(x) = increment_float(d) else { say_fault(mut out,"timeout is not a float or out of range"); return .None }
+    let whole = Lua.decimal_millis(mut x)
+    if whole == -1 { say_fault(mut out,"timeout is out of range"); return .None }
+    if whole == -2 { say_fault(mut out,"timeout is negative"); return .None }
     if whole > LONGEST-now.to_i64() { say_fault(mut out,"timeout is out of range"); return .None }
     .Some(whole.to_u64())
 }
