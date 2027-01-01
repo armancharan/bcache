@@ -26,7 +26,12 @@ print("placement", cpus[0], peer, flush=True)
 size = 65536
 names = [key(i) for i in range(size)]
 gets = [frame(b"GET", k) for k in names]
-modes = {"base": "./base", "keys": "./keys", "redis": shutil.which("redis-server")}
+trial = os.getenv("CACHE_TRIAL", "keys")
+if trial not in ("keys", "renew", "short"):
+    raise ValueError("expected keys, renew or short")
+modes = {"base" if trial == "keys" else "prior": "./base",
+         trial: "./keys" if trial == "keys" else "./bcache",
+         "redis": shutil.which("redis-server")}
 
 
 def rss(pid):
