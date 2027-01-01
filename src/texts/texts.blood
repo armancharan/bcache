@@ -405,7 +405,7 @@ priv fn probe_args(t: Table, d: [u8], a: Vec<u64>, j: u64, step: u64, mut hints:
         let at=2*(j+k*step)
         if a[at] != first+k*width || a[at+1] != first+k*width+size { return false }
     }
-    probe_rows(t,d,first,0,size,width,mut hints)
+    probe_rows(t,d,first,0,size,width,32,mut hints)
     true
 }
 

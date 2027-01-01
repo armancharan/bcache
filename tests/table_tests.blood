@@ -418,7 +418,7 @@ test "batched probes compare the whole key on a slot collision" {
                 let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
                 for phase in 0..2 {
                     if phase == 1 { grow_table(mut t,16) }
-                    probe_rows(t,data,0,0,size,size,mut hints)
+                    probe_rows(t,data,0,0,size,size,32,mut hints)
                     for j in 0..32 { assert hints.rows[j] == right }
                 }
             }
