@@ -58,7 +58,7 @@ and migrating tables. Extending the optimization to 17 in a disposable
 negative control failed this test. The selected build passed 12 targeted
 Blood tests on ARM and pipeline, bulk, ordered-window and readiness
 checks. The wider random string parity test found 37 differing replies
-out of 8,175 on both the original and combined builds. The first is an
+out of 8,175 on the original, selected and combined builds. The first is an
 INCREX BYFLOAT applied delta near the 64-bit integer limit. Full Redis
 parity is unresolved.
 
