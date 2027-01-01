@@ -186,3 +186,5 @@ largest x86 p99 increase was 17.8% for 8-byte SETs at depth 16.
 To reproduce, use b8e9384 and be37d57 in the commands above. For the
 control, supply the same be37d57 executable as both ./base and ./bcache.
 Use the corresponding CSV filename with cache_report.py.
+
+[Follow-up with two x86 CPUs, expiry checks and plain SET controls](renewal-cost.md).
