@@ -101,7 +101,9 @@ int replay_set(const int *fd, unsigned bytes, unsigned cycle, unsigned rounds,
                         return -2;
                     if (mode >= 2)
                         memcpy(store + rows[batch*DEPTH+j]*length, f+value, length);
-                    if (mode >= 3) (void)ticks();
+                    if (mode == 3) (void)ticks();
+                    if (mode == 4 && j % 32 == 31)
+                        for (unsigned k = 0; k < 32; k++) (void)ticks();
                 }
                 off[i] = 0;
                 p->events = POLLOUT;

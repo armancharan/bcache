@@ -69,10 +69,17 @@ full range and 95.92% for hot keys. The final row is a separate test.
 | Clock loop control | 28.8 | 28.8 | 28.8 |
 
 The largest measured interval still combines scattered writes with
-command timing. A useful next experiment is to compare interleaved
-and grouped clock reads in the diagnostic peer while holding copy
-addresses and clock count constant. This can isolate interactions
-without weakening production timing guarantees.
+command timing. A [separate replay](https://github.com/armancharan/bcache/actions/runs/53138026294)
+on a Xeon 6975P-C kept the clock count fixed and moved each set of
+32 reads after its 32 copies (mode 4). With full-range 128-byte plain
+frames, median peer CPU was 42.23 ns without clocks, 65.35 interleaved
+and 64.86 grouped. Grouped cost less in seven of nine blocks, but the
+difference of medians was only 0.49 ns. On hot keys that difference
+was 4.57 ns. Grouped readings lose individual completion times and
+cannot replace real command timing. See [samples](execution-clocks.csv)
+and [source](https://github.com/armancharan/bcache/tree/cedb681bc4ec401f2639a69fd1b120ed84ff922c).
+Run `CLOCK_GROUPS=1 BLOCKS=9 python3 bench/linux/floor.py` with the
+environment below to select modes 2, 3 and 4.
 
 ## Problem
 

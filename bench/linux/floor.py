@@ -62,11 +62,12 @@ def run(mode, args, rows):
         return clients*depth*rounds, elapsed, cpu, client_cpu, sorted(lat)[len(lat)*99//100]
 
 
+modes = [2, 3, 4] if os.getenv("CLOCK_GROUPS") == "1" else [0, 1, 2, 3]
 for block in range(int(os.getenv("BLOCKS", "5"))):
     rng = random.Random(3167+block)
     for expiry in rng.sample([False, True], 2):
         rows = array("H")
         args = prepare(block, expiry, rows)
-        for mode in rng.sample(range(4), 4):
+        for mode in rng.sample(modes, len(modes)):
             print("floor", block, working, length, int(expiry), mode,
                   *run(mode, args, rows), flush=True)
