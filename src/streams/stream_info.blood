@@ -216,8 +216,8 @@ priv fn encoding_of(s: Keyspace, i: u64) -> str {
             let form = text_form(s.cache,i)
             if form is .Raw { "raw" }
             else if form is .Automatic && v.len() <= 20 && int(v) != .None { "int" }
-            // Redis on Apple silicon fits the key, value, and 23 header bytes within 128 bytes.
-            else if v.len() <= 44 && name_of(s.cache,i).len()+v.len() <= 105 { "embstr" }
+            // Redis fits the key, value and 23 header bytes in a cache line.
+            else if v.len() <= 44 && name_of(s.cache,i).len()+v.len() <= (if std.os.linux() { 41 } else { 105 }) { "embstr" }
             else { "raw" }
         }
         _ => "hashtable",
