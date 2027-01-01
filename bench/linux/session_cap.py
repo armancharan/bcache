@@ -26,7 +26,7 @@ def container(image, binary, options, args):
         docker("rm", "-f", cid)
 
 
-def test(image, label, mib, size, seed, rate=0):
+def test(image, label, mib, size, seed, rate=0, requests=524288):
     budget = str(mib)+"m"
     options = ["--network", "none", "--cpuset-cpus", "1", "--memory", budget,
                "--memory-swap", budget]
@@ -38,13 +38,13 @@ def test(image, label, mib, size, seed, rate=0):
         share = ["--network", "container:"+s, "--pid", "container:"+s, "--cpuset-cpus", "0,2"]
         args = ["6379", "4", "16", str(seed), "1", str(size)]
         if rate:
-            args = ["6379", "5", "1", str(seed), "1", str(size), str(rate)]
+            args = ["6379", "5", "1", str(seed), "1", str(size), str(rate), str(requests)]
         with container(image, "flows", share, args) as c:
             maximum, swap = docker("exec", s, "cat", "/sys/fs/cgroup/memory.max",
                                    "/sys/fs/cgroup/memory.swap.max").split()
             assert int(maximum) == mib*1048576 and swap == "0"
             docker("start", c)
-            rc = int(docker("wait", c))
+            rc = int(docker("wait", c, timeout=180))
             state = json.loads(docker("inspect", "-f", "{{json .State}}", s))
             if state["OOMKilled"]:
                 assert rc and state["ExitCode"] == 137
@@ -55,7 +55,7 @@ def test(image, label, mib, size, seed, rate=0):
             assert elapsed > p99 >= p50 > 0 and cpu > 0
             if rate:
                 service, lag = extra
-                assert n == 524288 and elapsed >= (n-1)*1000000000//rate
+                assert n == requests and elapsed >= (n-1)*1000000000//rate
                 assert 0 < service <= p99 and 0 <= lag <= p99
             else:
                 assert n == 262144 and not extra
@@ -73,12 +73,18 @@ if __name__ == "__main__":
     blocks = int(sys.argv[1])
     assert blocks > 0 and len(sys.argv) in (2, 3)
     if len(sys.argv) == 3:
-        assert sys.argv[2] == "paced"
-        for seed in range(8121, 8121+blocks):
+        assert sys.argv[2] in ("paced", "refill")
+        if sys.argv[2] == "paced":
+            first, size, requests = 8121, 917504, 524288
+            cases = [(256, rate) for rate in (32000, 64000, 96000)]
+        else:
+            first, size, requests = 8321, 1000064, 2097152
+            cases = [(mib, 48000) for mib in (224, 256, 320)]
+        for seed in range(first, first+blocks):
             rng = random.Random(seed)
-            for rate in rng.sample([32000, 64000, 96000], 3):
+            for mib, rate in rng.sample(cases, len(cases)):
                 for label in rng.sample(["bcache", "redis-server"], 2):
-                    test(image, label, 256, 917504, seed, rate)
+                    test(image, label, mib, size, seed, rate, requests)
         sys.exit()
     for seed in range(9214, 9214+blocks):
         rng = random.Random(seed)

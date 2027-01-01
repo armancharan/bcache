@@ -237,9 +237,10 @@ static void churn(redisContext *c, int lane) {
 // Each lane replaces one expired generation every eight arrivals. Install
 // deadlines only after loading all keys. Use a distinct generation so a
 // refill cannot reclaim the expired record by touching that same key.
-enum { ARRIVALS = 2*OPS, EXPIRES = ARRIVALS/8 };
+enum { MAX_ARRIVALS = 8*OPS };
+static int arrivals, expires;
 static uint64_t epoch, wall, rate;
-static uint64_t total[LANES*ARRIVALS], service[LANES*ARRIVALS], lag[LANES*ARRIVALS];
+static uint64_t total[LANES*MAX_ARRIVALS], service[LANES*MAX_ARRIVALS], lag[LANES*MAX_ARRIVALS];
 
 static uint64_t offset(int lane, int i) {
     return (i*LANES+lane)*1000000000ULL/rate;
@@ -262,7 +263,7 @@ static void paced(redisContext *c, int lane) {
         wall = stamp(CLOCK_REALTIME)+3000000000ULL;
     }
     pthread_barrier_wait(&phase);
-    for (int i = 0; i < EXPIRES; i += WIDTH) {
+    for (int i = 0; i < expires; i += WIDTH) {
         for (int j = i; j < i+WIDTH; j++) {
             // Give the server 50 ms between expiry and scheduled refill.
             uint64_t ms = (wall+offset(lane,j*8))/1000000-50;
@@ -278,7 +279,7 @@ static void paced(redisContext *c, int lane) {
     pthread_barrier_wait(&phase);
     assert(stamp(CLOCK_MONOTONIC)+100000000 < epoch);
     start[lane] = epoch;
-    for (int i = 0; i < ARRIVALS; i++) {
+    for (int i = 0; i < arrivals; i++) {
         uint64_t due = epoch+offset(lane,i);
         if (stamp(CLOCK_MONOTONIC) < due) {
             struct timespec ts = {due/1000000000, due%1000000000};
@@ -294,8 +295,8 @@ static void paced(redisContext *c, int lane) {
             action = FILL;
         } else {
             int hot = draw(&rng)%5 != 0;
-            int active = count-EXPIRES;
-            k = EXPIRES+(hot ? draw(&rng)%(active/8) :
+            int active = count-expires;
+            k = expires+(hot ? draw(&rng)%(active/8) :
                          active/8+draw(&rng)%(active-active/8));
             unsigned op = draw(&rng)%7;
             action = op < 5 ? REFRESH : op == 5 ? ABSENT : UPDATE;
@@ -306,7 +307,7 @@ static void paced(redisContext *c, int lane) {
         issue(c,e);
         confirm(c,e);
         uint64_t end = stamp(CLOCK_MONOTONIC);
-        int pos = lane*ARRIVALS+i;
+        int pos = lane*arrivals+i;
         total[pos] = end-due;
         lag[pos] = sent-due;
         service[pos] = end-sent;
@@ -316,12 +317,12 @@ static void paced(redisContext *c, int lane) {
     pthread_barrier_wait(&phase);
     for (int i = 0; i < count; i += WIDTH) {
         for (int j = i; j < i+WIDTH; j++) {
-            if (j < EXPIRES)
+            if (j < expires)
                 assert(redisAppendCommand(c,"GET session:%08d:%08u",first+j,0u) == REDIS_OK);
             issue(c, (Event){first+j, CHECK, sessions[j]});
         }
         for (int j = i; j < i+WIDTH; j++) {
-            if (j < EXPIRES) freeReplyObject(next(c, REDIS_REPLY_NIL));
+            if (j < expires) freeReplyObject(next(c, REDIS_REPLY_NIL));
             confirm(c, (Event){first+j, CHECK, sessions[j]});
         }
     }
@@ -333,7 +334,9 @@ static void paced(redisContext *c, int lane) {
         r = redisCommand(c, "INFO stats");
         assert(r && r->type == REDIS_REPLY_STRING);
         assert(strstr(r->str, "\r\nevicted_keys:0\r\n"));
-        assert(strstr(r->str, "\r\nexpired_keys:65536\r\n"));
+        char expected[64];
+        snprintf(expected, sizeof expected, "\r\nexpired_keys:%d\r\n", expires*LANES);
+        assert(strstr(r->str, expected));
         freeReplyObject(r);
     }
     free(sessions);
@@ -391,12 +394,12 @@ static int compare(const void *a, const void *b) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc >= 6 && argc <= 8);
+    assert(argc >= 6 && argc <= 9);
     port = atoi(argv[1]);
     flow = atoi(argv[2]);
     depth = atoi(argv[3]);
     seed = atoi(argv[4]);
-    assert(argc == (flow == PACED ? 8 : flow == CHURN ? 7 : 6));
+    assert(argc == (flow == PACED ? 9 : flow == CHURN ? 7 : 6));
     if (flow >= CHURN) {
         population = atoi(argv[6]);
         assert(population > 0 && population <= 2097152 && population%(LANES*WIDTH) == 0);
@@ -404,8 +407,12 @@ int main(int argc, char **argv) {
     assert(flow >= SESSION && flow <= PACED && (depth == 1 || depth == WIDTH));
     if (flow == PACED) {
         rate = atoi(argv[7]);
-        assert(depth == 1 && rate >= 16000 && rate <= 200000);
-        assert(population/LANES >= EXPIRES+8);
+        int requests = atoi(argv[8]);
+        assert(requests == 524288 || requests == 2097152);
+        arrivals = requests/LANES;
+        expires = arrivals/8;
+        assert(depth == 1 && rate >= 32000 && rate <= 200000);
+        assert(population/LANES >= expires+8);
     }
     assert(!clock_getcpuclockid(atoi(argv[5]), &cpu));
     assert(!pthread_barrier_init(&phase, NULL, LANES));
@@ -432,7 +439,7 @@ int main(int argc, char **argv) {
             }
     }
     if (flow == PACED) {
-        int n = LANES*ARRIVALS;
+        int n = LANES*arrivals;
         qsort(total, n, sizeof(*total), compare);
         qsort(service, n, sizeof(*service), compare);
         qsort(lag, n, sizeof(*lag), compare);
