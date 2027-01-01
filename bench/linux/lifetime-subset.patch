@@ -1,0 +1,49 @@
+--- a/queue.c
++++ b/queue.c
+@@ -207,7 +207,25 @@
+ }
+
++// Snapshot the requested set privately before publishing the grant.
++// Zero means a conventional unrestricted grant.
++static uint16_t subset[KEYS];
++static unsigned selected;
++
+ static void open_cells(void){
+     generation+=16;
+-    for(unsigned i=0;i<count;i++){
++    selected=0;
++    if(lifetime){
++        for(unsigned w=0;w<KEYS/64;w++){
++            uint64_t bits=atomic_load(&lifetime->mask[w]);
++            for(;bits;bits&=bits-1){
++                unsigned i=w*64+__builtin_ctzll(bits);
++                if(i>=count)return;
++                subset[selected++]=i;
++            }
++        }
++    }
++    unsigned n=selected ? selected : count;
++    for(unsigned j=0;j<n;j++){
++        unsigned i=selected ? subset[j] : j;
+         Cell prior=atomic_load(&registry->cells[i]);
+         atomic_store(&registry->cells[i],prior|generation|OWNED);
+@@ -279,5 +297,7 @@
+     dirty=fold=0;
+     unsigned first=total;
+-    for(unsigned i=0;i<count;i++){
++    unsigned n=selected ? selected : count;
++    for(unsigned j=0;j<n;j++){
++        unsigned i=selected ? subset[j] : j;
+         Cell prior=atomic_exchange(&registry->cells[i],0);
+         if(!(prior&(PRESENT|EXTERNAL)))continue;
+--- a/bench/linux/lifetime.h
++++ b/bench/linux/lifetime.h
+@@ -11,5 +11,8 @@
+     pthread_mutex_t owner;
+     _Atomic unsigned request;
++    // Keep this ABI distinct in size from the first-touch experiment.
++    _Alignas(64)
++    _Atomic uint64_t mask[KEYS/64];
+ } Lifetime;
+
+ static inline unsigned owner_word(const Lifetime *p) {

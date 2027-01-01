@@ -1,0 +1,27 @@
+--- a/queue.c
++++ b/queue.c
+@@ -427,7 +427,13 @@
+     }
+     if(lifetime){
+-        // An eligible PING enables TCP fills. No retained frame or write grant.
++        // The previous grant was closed and drained before this PING.
++        // The mapping is single-use. Never wrap a grant generation.
++        unsigned request=atomic_exchange(&lifetime->request,0);
+         if(!eligible)bc_shm_revoke();
+-        else mirror=1;
++        else {
++            mirror=1;
++            if(request && eligible>=2 && generation<=UINT64_MAX-16)
++                open_cells();
++        }
+         return 0;
+     }
+--- a/bench/linux/lifetime.h
++++ b/bench/linux/lifetime.h
+@@ -10,5 +10,6 @@
+     Registry registry;
+     pthread_mutex_t owner;
++    _Atomic unsigned request;
+ } Lifetime;
+
+ static inline unsigned owner_word(const Lifetime *p) {

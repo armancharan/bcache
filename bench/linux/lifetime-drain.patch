@@ -1,0 +1,16 @@
+--- a/queue.c
++++ b/queue.c
+@@ -307,5 +307,5 @@
+ int32_t bc_shm_pending(void){
+ #ifdef HAS_CELLS
+-    return writer && mirror && (opened || fold<dirty);
++    return (writer || lifetime) && mirror && (opened || fold<dirty);
+ #else
+     return 0;
+@@ -683,5 +683,5 @@
+     if(idle){
+         // Never take an open grant away just because the network is quiet.
+-        if(!writer || opened)return -1;
++        if((!writer && !lifetime) || opened)return -1;
+         // Bound both tiny-record work and bytes before checking sockets.
+         return drain_cells(dst,space,dirty-fold>64 ? fold+64 : dirty);

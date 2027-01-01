@@ -122,3 +122,5 @@ The alternate range check adds state and helped only one configuration,
 so the original check remains the primary experiment. Neither approach
 reached 2.00 ns. Repeated kills passed on the follow-up build in all
 three configurations, 20 per configuration.
+
+For the separate one-producer experiment, see [server-owned direct SETs](lifetime-set.md).
