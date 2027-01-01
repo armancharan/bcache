@@ -2,7 +2,7 @@
 
 A Redis-compatible server, written in [Blood](https://blood-lang.org). Programs in any language can use it through a Redis client, and Blood programs can also [embed it](GUIDE.md#inside-a-blood-program). It keeps strings, hashes, lists, sets, sorted sets, streams and vectors in memory, and answers the same 316 commands as Redis 8.12.2, [with some differences](LIMITS.md). It can save to disk, replicate and run as a cluster, also together with Redis.
 
-**Early release for macOS.** Linux has been benchmarked on x86-64 runners and in an ARM64 VM. Testing across machines, beyond 20 minutes of continuous load and through a real power cut remains open. Nobody outside the project has audited the TLS code.
+**Early release for macOS.** Linux has been benchmarked on x86-64 runners and in an ARM64 VM. Testing across machines, beyond 20 minutes of continuous load and through a real power cut remains open. Nobody outside the project has audited the TLS code. The [Linux test suite still has failures](bench/linux/qualification.md).
 
 [Speed](#speed) · [Memory](#memory) · [Run it](#run-it) · [Settings](#settings) · [Features](#features) · [Commands](#commands)
 
