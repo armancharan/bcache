@@ -111,3 +111,5 @@ are in [the trial commit](https://github.com/armancharan/bcache/commit/6d52cd538
 The [confirmation commit](https://github.com/armancharan/bcache/commit/2a208ca02fc1a7b6a67a743a574ae5c9cab038f2)
 includes the short patch against current. The focused CSV calls the
 bcache executable gather and labels the historical build base.
+
+[Follow-up on 8–31 buffered expiry frames and plain SET controls](expiry-spans.md).
