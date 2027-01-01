@@ -1,0 +1,225 @@
+// Hiredis, RESP2, one connection per worker. Count completed application
+// operations, including all four commands of a limiter transaction as one.
+#ifdef NDEBUG
+#error assertions required
+#endif
+#include <assert.h>
+#include <hiredis.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+enum { LANES = 8, KEYS = 65536/LANES, OPS = 262144/LANES, WIDTH = 16 };
+enum { SESSION, PROFILE, LISTING, LIMITER };
+static int flow, depth, port;
+static unsigned seed;
+static clockid_t cpu;
+static pthread_barrier_t phase;
+static uint64_t latency[LANES*OPS], start[LANES], finish[LANES];
+static uint64_t cpu_start[LANES], cpu_end[LANES];
+static int observed[LANES][OPS];
+
+static uint64_t stamp(clockid_t clock) {
+    struct timespec t;
+    assert(!clock_gettime(clock, &t));
+    return (uint64_t)t.tv_sec*1000000000+t.tv_nsec;
+}
+
+static uint32_t draw(uint32_t *x) {
+    *x ^= *x<<13;
+    *x ^= *x>>17;
+    *x ^= *x<<5;
+    return *x;
+}
+
+static redisReply *next(redisContext *c, int type) {
+    void *raw = NULL;
+    assert(redisGetReply(c, &raw) == REDIS_OK && raw);
+    redisReply *r = raw;
+    if (r->type == REDIS_REPLY_ERROR) fprintf(stderr, "%s\n", r->str);
+    assert(r->type == type);
+    return r;
+}
+
+static void status(redisContext *c, const char *expected) {
+    redisReply *r = next(c, REDIS_REPLY_STATUS);
+    assert(!strcmp(r->str, expected));
+    freeReplyObject(r);
+}
+
+static void bytes(int key, unsigned version, char *data) {
+    memset(data, key^version, 128);
+    memcpy(data, &key, sizeof key);
+    memcpy(data+4, &version, sizeof version);
+}
+
+static void verify_blob(redisReply *r, int key, unsigned version) {
+    char data[128];
+    bytes(key, version, data);
+    assert(r->type == REDIS_REPLY_STRING && r->len == sizeof data);
+    assert(!memcmp(r->str, data, sizeof data));
+}
+
+static void verify_number(redisReply *r, unsigned n) {
+    char word[16];
+    int size = snprintf(word, sizeof word, "%u", n);
+    assert(r->type == REDIS_REPLY_STRING && r->len == (size_t)size);
+    assert(!memcmp(r->str, word, size));
+}
+
+typedef struct { int key; unsigned version; int write; } Request;
+
+static void queue(redisContext *c, Request q, int stage) {
+    int k = q.key;
+    char data[128];
+    if (flow == LIMITER) {
+        assert(redisAppendCommand(c, "MULTI") == REDIS_OK);
+        assert(redisAppendCommand(c, "INCR quota") == REDIS_OK);
+        assert(redisAppendCommand(c, "EXPIRE quota 3600 NX") == REDIS_OK);
+        assert(redisAppendCommand(c, "EXEC") == REDIS_OK);
+    } else if (stage == 0) {
+        bytes(k, 0, data);
+        if (flow == PROFILE)
+            assert(redisAppendCommand(c, "HSET u:%08d name %b views 0", k, data, sizeof data) == REDIS_OK);
+        else
+            assert(redisAppendCommand(c, "SET u:%08d %b EX 3600", k, data, sizeof data) == REDIS_OK);
+    } else if (flow == PROFILE) {
+        if (q.write)
+            assert(redisAppendCommand(c, "HINCRBY u:%08d views 1", k) == REDIS_OK);
+        else
+            assert(redisAppendCommand(c, "HMGET u:%08d name views absent", k) == REDIS_OK);
+    } else if (stage == 2) {
+        assert(redisAppendCommand(c, "GET u:%08d", k) == REDIS_OK);
+    } else if (flow == LISTING) {
+        assert(redisAppendCommand(c, "MGET u:%08d u:%08d missing u:%08d u:%08d u:%08d u:%08d u:%08d",
+                                  k,k+1,k+2,k+3,k+4,k+5,k) == REDIS_OK);
+    } else if (q.write) {
+        bytes(k, q.version, data);
+        assert(redisAppendCommand(c, "SET u:%08d %b XX EX 3600 GET", k, data, sizeof data) == REDIS_OK);
+    } else {
+        assert(redisAppendCommand(c, "GETEX u:%08d EX 3600", k) == REDIS_OK);
+    }
+}
+
+static void verify(redisContext *c, Request q, int stage, int lane, int index) {
+    if (flow == LIMITER) {
+        status(c, "OK");
+        status(c, "QUEUED");
+        status(c, "QUEUED");
+        redisReply *r = next(c, REDIS_REPLY_ARRAY);
+        assert(r->elements == 2 && r->element[0]->type == REDIS_REPLY_INTEGER);
+        long long seq = r->element[0]->integer;
+        assert(seq > 0 && seq <= LANES*OPS);
+        assert(r->element[1]->type == REDIS_REPLY_INTEGER && r->element[1]->integer == (seq == 1));
+        observed[lane][index] = (int)seq;
+        freeReplyObject(r);
+    } else if (flow == PROFILE && (stage == 0 || q.write)) {
+        redisReply *r = next(c, REDIS_REPLY_INTEGER);
+        assert(r->integer == (stage == 0 ? 2 : q.version));
+        freeReplyObject(r);
+    } else if (stage == 0) {
+        status(c, "OK");
+    } else if (flow == PROFILE) {
+        redisReply *r = next(c, REDIS_REPLY_ARRAY);
+        assert(r->elements == 3 && r->element[2]->type == REDIS_REPLY_NIL);
+        verify_blob(r->element[0], q.key, 0);
+        verify_number(r->element[1], q.version);
+        freeReplyObject(r);
+    } else if (flow == LISTING && stage == 1) {
+        redisReply *r = next(c, REDIS_REPLY_ARRAY);
+        assert(r->elements == 8 && r->element[2]->type == REDIS_REPLY_NIL);
+        for (int j = 0; j < 6; j++) verify_blob(r->element[j+(j>=2)], q.key+j, 0);
+        verify_blob(r->element[7], q.key, 0);
+        freeReplyObject(r);
+    } else {
+        redisReply *r = next(c, REDIS_REPLY_STRING);
+        verify_blob(r, q.key, q.version-q.write);
+        freeReplyObject(r);
+    }
+}
+
+static void *run(void *ptr) {
+    int lane = *(int *)ptr;
+    struct timeval timeout = {5, 0};
+    redisContext *c = redisConnectWithTimeout("127.0.0.1", port, timeout);
+    assert(c && !c->err && redisSetTimeout(c, timeout) == REDIS_OK);
+    unsigned version[KEYS] = {0};
+    uint32_t rng = seed*LANES+lane+1;
+    for (int stage = 0; stage < 3; stage++) {
+        int n = stage == 1 ? OPS : flow == LIMITER ? 0 : KEYS;
+        int width = stage == 1 ? depth : WIDTH;
+        pthread_barrier_wait(&phase);
+        if (stage == 1) {
+            cpu_start[lane] = stamp(cpu);
+            start[lane] = stamp(CLOCK_MONOTONIC);
+        }
+        for (int i = 0; i < n; i += width) {
+            uint64_t t = stamp(CLOCK_MONOTONIC);
+            Request pending[WIDTH];
+            for (int j = 0; j < width; j++) {
+                int k = i+j, write = 0;
+                if (stage == 1) {
+                    k = draw(&rng)%(flow == LISTING ? KEYS-5 : KEYS);
+                    write = (flow == PROFILE || flow == SESSION) && draw(&rng)%5 == 0;
+                    version[k] += write;
+                }
+                pending[j] = (Request){lane*KEYS+k, version[k], write};
+                queue(c, pending[j], stage);
+            }
+            for (int j = 0; j < width; j++) verify(c, pending[j], stage, lane, i+j);
+            if (stage == 1) latency[(lane*OPS+i)/width] = stamp(CLOCK_MONOTONIC)-t;
+        }
+        if (stage == 1) {
+            finish[lane] = stamp(CLOCK_MONOTONIC);
+            cpu_end[lane] = stamp(cpu);
+        }
+    }
+    redisFree(c);
+    return NULL;
+}
+
+static int compare(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x>y)-(x<y);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 6);
+    port = atoi(argv[1]);
+    flow = atoi(argv[2]);
+    depth = atoi(argv[3]);
+    seed = atoi(argv[4]);
+    assert(flow >= SESSION && flow <= LIMITER && (depth == 1 || depth == WIDTH));
+    assert(!clock_getcpuclockid(atoi(argv[5]), &cpu));
+    assert(!pthread_barrier_init(&phase, NULL, LANES));
+    pthread_t threads[LANES];
+    int id[LANES];
+    for (int j = 0; j < LANES; j++) {
+        id[j] = j;
+        assert(!pthread_create(&threads[j], NULL, run, &id[j]));
+    }
+    for (int j = 0; j < LANES; j++) assert(!pthread_join(threads[j], NULL));
+    uint64_t lo = start[0], hi = finish[0], a = cpu_start[0], b = cpu_end[0];
+    static unsigned char seen[LANES*OPS+1];
+    for (int j = 0; j < LANES; j++) {
+        if (start[j] < lo) lo = start[j];
+        if (finish[j] > hi) hi = finish[j];
+        if (cpu_start[j] < a) a = cpu_start[j];
+        if (cpu_end[j] > b) b = cpu_end[j];
+        if (flow == LIMITER)
+            for (int i = 0; i < OPS; i++) {
+                int seq = observed[j][i];
+                assert(!seen[seq]);
+                seen[seq] = 1;
+                if (i) assert(observed[j][i-1] < seq);
+            }
+    }
+    size_t n = LANES*OPS/depth;
+    qsort(latency, n, sizeof(*latency), compare);
+    printf("%d %llu %llu %llu %llu\n", LANES*OPS, (unsigned long long)(hi-lo),
+           (unsigned long long)latency[n/2], (unsigned long long)latency[n*99/100],
+           (unsigned long long)(b-a));
+}
