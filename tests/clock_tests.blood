@@ -15,3 +15,45 @@ test "a refusal keeps an age of zero when the clock is set back" {
         assert s.who.log.len() == 1 && s.who.log[0].times == 2
     }
 }
+
+test "quiet expiry rotates through due databases and stops when done" {
+    provide { std.sys.Random.Live } {
+        let s = new_state(std.crypto.SipKey.random()?, NONE, false, move "")
+        assert lapse_alarm(s,10) == 0
+        for db in [0u64,3] {
+            turn_to(mut s.k,db)
+            for i in 0u64..300 {
+                let k=[(i%256).to_u8(),(i/256).to_u8()]
+                store_text_at(mut s.k,NONE,k,b"v",100,10,.Automatic)
+            }
+        }
+        turn_to(mut s.k,1)
+        assert lapse_alarm(s,10) == 100
+        s.r.feeding=true
+        assert lapse_alarm(s,101) == 0
+        look_for_lapsed(mut s,101)
+        s.r.feeding=false
+        s.c.on=true
+        assert lapse_alarm(s,101) == 0
+        look_for_lapsed(mut s,101)
+        s.c.on=false
+        s.k.naps=true
+        assert lapse_alarm(s,101) == 0
+        look_for_lapsed(mut s,101)
+        s.k.naps=false
+        s.k.decides=false
+        assert lapse_alarm(s,101) == 0
+        look_for_lapsed(mut s,101)
+        s.k.decides=true
+        assert all_rows(s.k) == 600
+        look_for_lapsed(mut s,101)
+        assert rows_in(s.k,0) == 44 && rows_in(s.k,3) == 300
+        look_for_lapsed(mut s,101)
+        assert all_rows(s.k) == 344
+        look_for_lapsed(mut s,111)
+        assert rows_in(s.k,3) == 44
+        for i in 1u64..8 { look_for_lapsed(mut s,111+10*i) }
+        assert s.k.db == 1 && all_rows(s.k) == 0
+        assert s.k.tallies.lapsed == 600 && lapse_alarm(s,200) == 0
+    }
+}
