@@ -133,3 +133,5 @@ BLOCKS=5. The separate ARM ordering test checks GET, conditional SET,
 sequence numbers, fragmented requests and TCP half-close with multiple
 batches outstanding. Ten targeted Blood tests passed on the ARM trial
 server covering slow readers, partial pipelines, accounting and logging.
+
+[Follow-up measuring CPU per SET and varying the active key set](set-cpu.md)
