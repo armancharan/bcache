@@ -367,7 +367,7 @@ priv fn lift_lapsed(mut s: Keyspace, key: [u8], now: u64, mut v: std.Vec<Aside>)
     let .Some(h) = dated_at(s, key) else { return }
     let set = kind(s, seek(s.cache, key)) == SET
     let from = v.len()
-    for (_, stamp, name) in lapsed_fields(s, h, now) {
+    for (_, stamp, name) in lapsed_fields(s, h, date_now(s,now)) {
         let value = owned(value_in(s, h, find(s, h, name)))
         v.push(Aside { key: owned(key), h, name: move name, value: move value, stamp })
     }
@@ -409,7 +409,8 @@ priv fn put_back(mut s: Keyspace, v: std.Vec<Aside>) {
 }
 
 /// The date, the stamp and the name of each member whose time has come, in the order in which they stand.
-priv fn lapsed_fields(s: Keyspace, h: At<Hashes>, now: u64) -> std.Vec<(u64,u64,std.Vec<u8>)> {
+/// The cutoff is absolute. COPY and MOVE pass NONE to collect all dates.
+priv fn lapsed_fields(s: Keyspace, h: At<Hashes>, cutoff: u64) -> std.Vec<(u64,u64,std.Vec<u8>)> {
     let v = std.Vec.new<(u64,u64,std.Vec<u8>)>()
     let q = dates_of(s, h)
     if q == NONE { return v }
@@ -417,7 +418,7 @@ priv fn lapsed_fields(s: Keyspace, h: At<Hashes>, now: u64) -> std.Vec<(u64,u64,
     let i = place_from(s, h, 0, 0, j)
     while j != NONE {
         let stamp = date_stamp(s.dates.held[q].column, j)
-        if date_in(stamp) < date_now(s,now) { v.push((date_in(stamp), stamp, owned(name_in(s, h, i)))) }
+        if date_in(stamp) < cutoff { v.push((date_in(stamp), stamp, owned(name_in(s, h, i)))) }
         let next = next_dated(s.dates.held[q].column, j + 1)
         i = place_from(s, h, i, j, next)
         j = next
@@ -444,7 +445,7 @@ priv fn fade_key(mut s: Keyspace, key: [u8], last: bool, now: u64) {
     let .Some(h) = dated_at(s,key) else { return }
     let q=dates_of(s,h)
     if s.dates.held[q].first >= date_now(s,now) { return }
-    let due=lapsed_fields(s,h,now)
+    let due=lapsed_fields(s,h,date_now(s,now))
     s.dates.held[q].first=first_after(s,q,date_now(s,now))
     // The one that lapsed first goes first, and of those with one date the one that got it last.
     due.sort_by(|x: (u64,u64,std.Vec<u8>), y: (u64,u64,std.Vec<u8>)| -> std.Ordering {
