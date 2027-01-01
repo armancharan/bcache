@@ -1,0 +1,140 @@
+// Linux application-client sample. Each worker owns a disjoint key range,
+// so every reply has an unambiguous expected value despite concurrency.
+#ifdef NDEBUG
+#error assertions required
+#endif
+#include <assert.h>
+#include <hiredis.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+enum { CLIENTS=32, KEYS=2048, OPS=4096, MAX_PIPE=16 };
+static pthread_barrier_t ready;
+static int port, depth;
+static unsigned seed;
+static uint64_t begin[CLIENTS], end[CLIENTS], latency[CLIENTS*OPS];
+
+static uint64_t ns(void) {
+    struct timespec t;
+    assert(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static uint32_t draw(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return *state = x;
+}
+
+typedef struct { int op, id; unsigned version; } Request;
+enum { HIT, MISS, WRITE };
+
+static size_t payload(Request r, char *dst) {
+    size_t size = (size_t[]){64, 128, 256, 1024}[(r.id+r.version)%4];
+    memset(dst, r.id ^ r.version, size);
+    memcpy(dst, &r.id, sizeof r.id);
+    memcpy(dst+sizeof r.id, &r.version, sizeof r.version);
+    return size;
+}
+
+static void append(redisContext *c, Request r) {
+    char k[32], data[1024];
+    int len = snprintf(k, sizeof k, "%s:%011d", r.op == MISS ? "miss" : "user", r.id);
+    assert(len == 16);
+    if (r.op == WRITE) {
+        size_t n = payload(r, data);
+        assert(redisAppendCommand(c, "SET %s %b EX 3600", k, data, n) == REDIS_OK);
+    } else {
+        assert(redisAppendCommand(c, "GET %s", k) == REDIS_OK);
+    }
+}
+
+static void verify(redisContext *c, Request r) {
+    void *raw = NULL;
+    assert(redisGetReply(c, &raw) == REDIS_OK && raw);
+    redisReply *v = raw;
+    if (r.op == WRITE) {
+        assert(v->type == REDIS_REPLY_STATUS && v->len == 2 && !memcmp(v->str, "OK", 2));
+    } else if (r.op == MISS) {
+        assert(v->type == REDIS_REPLY_NIL);
+    } else {
+        char data[1024];
+        size_t n = payload(r, data);
+        assert(v->type == REDIS_REPLY_STRING && v->len == n && !memcmp(v->str, data, n));
+    }
+    freeReplyObject(v);
+}
+
+static void *worker(void *arg) {
+    int lane = *(int *)arg;
+    struct timeval timeout = {5, 0};
+    redisContext *c = redisConnectWithTimeout("127.0.0.1", port, timeout);
+    assert(c && !c->err && redisSetTimeout(c, timeout) == REDIS_OK);
+    uint32_t rng = 1 + seed * CLIENTS + lane;
+    unsigned version[KEYS] = {0};
+    Request pending[MAX_PIPE];
+    for (int phase = 0; phase < 3; phase++) {
+        int n = phase == 1 ? OPS : KEYS;
+        int width = phase == 1 ? depth : MAX_PIPE;
+        pthread_barrier_wait(&ready);
+        if (phase == 1) begin[lane] = ns();
+        for (int i = 0; i < n; i += width) {
+            uint64_t start = ns();
+            for (int j = 0; j < width; j++) {
+                int k = i+j, op = phase ? HIT : WRITE;
+                if (phase == 1) {
+                    unsigned p = draw(&rng)%10;
+                    op = p < 8 ? HIT : p == 8 ? MISS : WRITE;
+                    // 80% of requests target the hottest eighth of the lane.
+                    int hot = draw(&rng)%5 != 0;
+                    k = hot ? (int)(draw(&rng)%256) : 256 + (int)(draw(&rng)%(KEYS-256));
+                    if (op == WRITE) version[k]++;
+                }
+                pending[j] = (Request){op, lane*KEYS+k, version[k]};
+                append(c, pending[j]);
+            }
+            for (int j = 0; j < width; j++) verify(c, pending[j]);
+            if (phase == 1) latency[(lane*OPS+i)/width] = ns()-start;
+        }
+        if (phase == 1) end[lane] = ns();
+    }
+    redisFree(c);
+    return NULL;
+}
+
+static int compare(const void *l, const void *r) {
+    uint64_t x = *(const uint64_t *)l, y = *(const uint64_t *)r;
+    return (x > y) - (x < y);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 4);
+    port = atoi(argv[1]);
+    depth = atoi(argv[2]);
+    seed = atoi(argv[3]);
+    assert(depth == 1 || depth == MAX_PIPE);
+    pthread_t threads[CLIENTS];
+    int ids[CLIENTS];
+    assert(!pthread_barrier_init(&ready, NULL, CLIENTS));
+    for (int j = 0; j < CLIENTS; j++) {
+        ids[j] = j;
+        assert(!pthread_create(&threads[j], NULL, worker, &ids[j]));
+    }
+    for (int j = 0; j < CLIENTS; j++) assert(!pthread_join(threads[j], NULL));
+    uint64_t a = begin[0], b = end[0];
+    for (int j = 1; j < CLIENTS; j++) {
+        if (begin[j] < a) a = begin[j];
+        if (end[j] > b) b = end[j];
+    }
+    size_t count = CLIENTS*OPS/depth;
+    qsort(latency, count, sizeof(*latency), compare);
+    printf("%d %llu %llu %llu\n", CLIENTS*OPS, (unsigned long long)(b-a),
+           (unsigned long long)latency[count/2], (unsigned long long)latency[count*99/100]);
+    return 0;
+}
