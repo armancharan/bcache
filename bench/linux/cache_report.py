@@ -18,13 +18,16 @@ cases = sorted({k for k, _, _ in rows})
 hosts = sorted({host for _, host, _ in rows}, reverse=True)
 candidate = sys.argv[2]
 reference = sys.argv[3] if len(sys.argv) > 3 else "redis"
+blocks = int(sys.argv[4]) if len(sys.argv) > 4 else 5
+if blocks not in (5, 9):
+    raise ValueError("expected five or nine blocks")
 if len(cases) != 18 or not hosts or candidate == reference:
     raise ValueError("expected all 18 cases and a distinct candidate")
 
 
 def metrics(case, host):
     a, b = [rows[case, host, name] for name in (candidate, reference)]
-    if set(a) != set(b) or set(a) != set(range(5)):
+    if set(a) != set(b) or set(a) != set(range(blocks)):
         raise ValueError(f"incomplete blocks for {host} {case}")
     speed, rss, p99 = [median(x[j] for x in a.values())/median(x[j] for x in b.values())
                        for j in range(3)]
@@ -39,7 +42,7 @@ for case in cases:
     cells = []
     for h in hosts:
         speed, rss, _, wins = metrics(case, h)
-        cells.append(f"{speed:.3f}× | {rss:.1%} | {wins}/5 |")
+        cells.append(f"{speed:.3f}× | {rss:.1%} | {wins}/{blocks} |")
     print(f"| {size} | {'yes' if ex else 'no'} | {cmd.upper()} | {depth} |", *cells)
 
 for host in hosts:
@@ -51,7 +54,7 @@ for host in hosts:
 for label, check in [
     ("Faster and smaller", lambda s, r, p, w: s > 1 and r < 1),
     ("At least 2× and smaller", lambda s, r, p, w: s >= 2 and r < 1),
-    ("Conservative", lambda s, r, p, w: s >= 1.05 and r < 1 and p <= 1 and w >= 4),
+    ("Conservative", lambda s, r, p, w: s >= 1.05 and r < 1 and p <= 1 and 5*w >= 4*blocks),
 ]:
     print(label, *[f"{'+'.join(group)} {sum(all(check(*metrics(k, h)) for h in group) for k in cases)}/18"
                    for group in [[h] for h in hosts] + [hosts]])
