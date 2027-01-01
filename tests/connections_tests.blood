@@ -1,5 +1,5 @@
 // How clients come, stay and go: 128 are served, 128 more wait up to 0.4 seconds for a place, and clients
-// that stop reading cannot keep theirs. Every test has a bcache of its own that holds one large value.
+// that stop reading after a protocol error or EOF cannot keep theirs. Every test has a bcache of its own that holds one large value.
 namespace bcache.connections;
 
 priv const SLOTS: u64 = 128
@@ -258,6 +258,34 @@ test "clients that never read give up their places after closing their side" {
     }
 }
 
+test "a paused pipeline notices a later half-close or protocol error" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let quiet = fill(port,SLOTS-2)?
+            let a = bcache.client.connect_small(port)?
+            let b = bcache.client.connect_small(port)?
+            bcache.client.send(a,get(30))?
+            bcache.client.send(b,get(30))?
+            // Inspect the valid input first. Both events must invalidate that result.
+            assert !welcome(port,750)?
+            bcache.client.finish(a)
+            bcache.client.send(b,BROKEN.tail)?
+            let start = ms()
+            let next: Vec<bcache.client.Client> = Vec.new()
+            while next.len() < 2 && ms()-start < 26000 {
+                let c = bcache.client.connect(port)?
+                if bcache.client.ping(mut c,750) { next.push(c) } else { bcache.client.close(c) }
+            }
+            assert next.len() == 2
+            assert ms()-start >= 8000
+            bcache.client.close(a)
+            bcache.client.close(b)
+            drop_all(next)
+            drop_all(quiet)
+        })?
+    }
+}
+
 test "slow readers get every reply after a protocol error" {
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
         served(|port: u64, pid: i32| -> () {
@@ -427,6 +455,36 @@ test "a reader that falls behind gets each reply once and in order" {
                 assert reply.to_str()? == bcache.client.bulk(std.text.repeat("${got%10}",30000))
             }
             assert bcache.client.ping(mut c,5000)
+        })?
+    }
+}
+
+test "a full server keeps an open slow reader past the closing deadline" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        served(|port: u64, pid: i32| -> () {
+            let c = bcache.client.connect_small(port)?
+            // Admission retries must not execute the middle command to find
+            // out whether the rest of this pipeline contains a protocol error.
+            bcache.client.send(c,get(40))?
+            bcache.client.send(c,bcache.client.frame("INCR progress"))?
+            bcache.client.send(c,get(40))?
+            let quiet = fill(port,SLOTS-1)?
+            for _ in 0..7 { assert !welcome(port,750)? }
+            bcache.client.expect(mut quiet[0],[("EXISTS progress",":0\r\n")])?
+            pause(21000)
+            assert !welcome(port,750)?
+            let expected = replies(1)
+            for i in 0..80 {
+                if i == 40 {
+                    let once = bcache.client.read(mut c)?
+                    assert once.to_str()? == ":1\r\n"
+                }
+                let reply = bcache.client.read(mut c)?
+                assert reply.to_str()? == expected
+            }
+            assert bcache.client.ping(mut c,5000)
+            bcache.client.close(c)
+            drop_all(quiet)
         })?
     }
 }

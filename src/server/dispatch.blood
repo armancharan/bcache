@@ -750,6 +750,23 @@ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: 
     pos
 }
 
+// A stalled reader need not run ahead just because another connection wants
+// its slot. Check a bounded suffix with independent parser state. Uncertain
+// cases retain the paced execution path, which alone can close the client.
+priv fn open_pipeline(d: [u8], s: State) -> bool {
+    if d.len() == 0 || d.len() > 16384 { return false }
+    let x=bcache.net.parse()
+    let pos=0u64
+    while pos < d.len() {
+        if d[pos] != '*' { return false }
+        let found=try { read_framed(d,pos,mut x,s)? } catch { _ => return false }
+        let .Some(end)=found else { return false }
+        if x.args.len() > 0 && eq(arg(d,x.args,0),"quit") { return false }
+        pos=end
+    }
+    true
+}
+
 /// Consume complete commands until the client pauses or needs more input.
 priv fn run_all(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 needs { Lua, Outside } fails { Garbled } {
     let pos: u64 = 0
