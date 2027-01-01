@@ -26,16 +26,19 @@ def container(image, binary, options, args):
         docker("rm", "-f", cid)
 
 
-def test(image, label, mib, size, seed):
+def test(image, label, mib, size, seed, rate=0):
     budget = str(mib)+"m"
     options = ["--network", "none", "--cpuset-cpus", "1", "--memory", budget,
                "--memory-swap", budget]
     args = ["--bind", "127.0.0.1", "--port", "6379", "--save", ""]
-    print("start", label, mib, size, seed, flush=True)
+    tag = "paced" if rate else "sessions"
+    print("start", label, mib, size, seed, tag, rate, flush=True)
     with container(image, label, options, args) as s:
         docker("start", s)
         share = ["--network", "container:"+s, "--pid", "container:"+s, "--cpuset-cpus", "0,2"]
         args = ["6379", "4", "16", str(seed), "1", str(size)]
+        if rate:
+            args = ["6379", "5", "1", str(seed), "1", str(size), str(rate)]
         with container(image, "flows", share, args) as c:
             maximum, swap = docker("exec", s, "cat", "/sys/fs/cgroup/memory.max",
                                    "/sys/fs/cgroup/memory.swap.max").split()
@@ -45,19 +48,39 @@ def test(image, label, mib, size, seed):
             state = json.loads(docker("inspect", "-f", "{{json .State}}", s))
             if state["OOMKilled"]:
                 assert rc and state["ExitCode"] == 137
-                print("oom", label, mib, size, seed, flush=True)
+                print("oom", label, mib, size, seed, tag, rate, flush=True)
                 return
             assert rc == 0 and state["Running"], (state, docker("logs", c)[-200:])
-            n, elapsed, p50, p99, cpu = map(int, docker("logs", c).split())
-            assert n == 262144 and elapsed > p99 >= p50 > 0 and cpu > 0
+            n, elapsed, p50, p99, cpu, *extra = map(int, docker("logs", c).split())
+            assert elapsed > p99 >= p50 > 0 and cpu > 0
+            if rate:
+                service, lag = extra
+                assert n == 524288 and elapsed >= (n-1)*1000000000//rate
+                assert 0 < service <= p99 and 0 <= lag <= p99
+            else:
+                assert n == 262144 and not extra
             peak = int(docker("exec", s, "cat", "/sys/fs/cgroup/memory.peak"))
+            if rate:
+                print("paced", label, mib, size, seed, rate, peak, elapsed, p50, p99, cpu,
+                      service, lag, flush=True)
+                return
             print("verified", label, mib, size, seed, peak, elapsed, p50, p99, cpu, flush=True)
 
 
 if __name__ == "__main__":
     image = docker("image", "inspect", "debian:trixie-slim", "--format", "{{.Id}}")
     print(image, flush=True)
-    for seed in range(9214, 9214+int(sys.argv[1])):
+    blocks = int(sys.argv[1])
+    assert blocks > 0 and len(sys.argv) in (2, 3)
+    if len(sys.argv) == 3:
+        assert sys.argv[2] == "paced"
+        for seed in range(8121, 8121+blocks):
+            rng = random.Random(seed)
+            for rate in rng.sample([32000, 64000, 96000], 3):
+                for label in rng.sample(["bcache", "redis-server"], 2):
+                    test(image, label, 256, 917504, seed, rate)
+        sys.exit()
+    for seed in range(9214, 9214+blocks):
         rng = random.Random(seed)
         cases = [(256, 786432), (256, 1048576), (320, 1048576)]
         for budget, size in rng.sample(cases, len(cases)):
