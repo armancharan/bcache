@@ -18,15 +18,11 @@ priv struct Linger { on: i32, seconds: i32 }
 @derive(Copy) @repr(C)
 priv struct Limit { cur: u64, max: u64 }
 
-// What macOS reports about a process of ours. Times are in ticks, which `Timebase` turns into nanoseconds.
 @derive(Copy) @repr(C)
-priv struct Usage { id0: u64, id1: u64, user: u64, system: u64, idle: u64, interrupts: u64, pageins: u64, wired: u64, resident: u64, footprint: u64, began: u64, ended: u64 }
-@derive(Copy) @repr(C)
-priv struct Timebase { numer: u32, denom: u32 }
+priv struct Usage { resident: u64, footprint: u64, cpu_ns: u64 }
 
 pub extern service Sys {
-    fn usage(pid: i32, flavor: i32, mut r: Usage) -> i32 = "proc_pid_rusage";
-    fn timebase(mut t: Timebase) -> i32 = "mach_timebase_info";
+    fn usage(pid: i32, mut r: Usage) -> i32 = "bc_process_sample";
     fn poll(mut fds: One, n: std.ffi.CNfds, wait: i32) -> i32 fails { std.os.Errno } = "poll";
     fn close(fd: i32) -> i32 = "close";
     fn kill(pid: i32, sig: i32) -> i32 = "kill";
@@ -176,16 +172,19 @@ pub fn launch_redis(options: str) -> Server needs { std.os.Libc, Sys, std.sys.Pr
 
 // The memory a running process holds, in bytes, and the processor time it has used, in seconds.
 pub fn spent(pid: i32) -> (u64,f64) needs { Sys } fails { Lost } {
-    let u = Usage { id0: 0, id1: 0, user: 0, system: 0, idle: 0, interrupts: 0, pageins: 0, wired: 0, resident: 0, footprint: 0, began: 0, ended: 0 }
-    let t = Timebase { numer: 0, denom: 0 }
-    if Sys.usage(pid,0,mut u) != 0 || Sys.timebase(mut t) != 0 || t.denom == 0 { fail Lost.NoServer { why: "the system gave no usage" } }
-    (u.resident,(u.user+u.system).to_f64()*t.numer.to_f64()/t.denom.to_f64()/1000000000.0)
+    let u = sample(pid)?
+    (u.resident,u.cpu_ns.to_f64()/1000000000.0)
 }
-// The memory a running process is charged with, as macOS's Activity Monitor and `footprint` show it.
+// macOS physical footprint or Linux anonymous memory plus swap. The RSS
+// comparison in spent() includes resident file-backed pages on both systems.
 pub fn footprint(pid: i32) -> u64 needs { Sys } fails { Lost } {
-    let u = Usage { id0: 0, id1: 0, user: 0, system: 0, idle: 0, interrupts: 0, pageins: 0, wired: 0, resident: 0, footprint: 0, began: 0, ended: 0 }
-    if Sys.usage(pid,0,mut u) != 0 { fail Lost.NoServer { why: "the system gave no usage" } }
+    let u = sample(pid)?
     u.footprint
+}
+priv fn sample(pid: i32) -> Usage needs { Sys } fails { Lost } {
+    let u = Usage { resident: 0, footprint: 0, cpu_ns: 0 }
+    if Sys.usage(pid,mut u) != 0 { fail Lost.NoServer { why: "the system gave no usage" } }
+    u
 }
 pub fn stop(move s: Server) needs { std.sys.Process, Sys } {
     let Server { port: _, held, pid: _, shell } = move s
