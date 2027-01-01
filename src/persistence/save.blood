@@ -182,17 +182,14 @@ priv fn run_log(mut s: State, now: u64, look: |mut State, u64| -> bool) -> bool 
     begin_loading(mut s,s.save.size)
     s.k.limit=NONE
     s.k.evicts=false
-    let base=s.k.base
-    s.k.base=0
     s.fx.replaying=true
     let good=load(mut s,look)
     end_loading(mut s)
     s.fx.replaying=false
-    base=s.k.base
     if !good { return false }
     s.fx.db=s.client.db
     s.client.db=0
-    settle_dates(mut s,base,now)
+    settle_dates(mut s,now)
     s.save.root=s.save.size
     s.save.synced=now
     // The last server may have stopped before it synced what was just read.
@@ -201,7 +198,7 @@ priv fn run_log(mut s: State, now: u64, look: |mut State, u64| -> bool) -> bool 
     true
 }
 // Dates in a log are times of day. A key whose date passed meanwhile lapses like any other.
-priv fn settle_dates(mut s: State, base: u64, now: u64) {
+priv fn settle_dates(mut s: State, now: u64) {
     let seen=first_use(s.k,now)
     for db in 0..shelves(s.k) {
         turn_to(mut s.k,db)
@@ -209,12 +206,9 @@ priv fn settle_dates(mut s: State, base: u64, now: u64) {
         s.k.next=NONE
         for i in 0..s.k.cache.rows.len() {
             let at=expiry(s.k,i)
-            let local=if at == 0 { 0 } else if at <= base { 1 } else { at-base }
-            date_row(mut s.k.cache,i,local)
             s.k.cache.rows[i].seen=seen
-            due(mut s.k,local)
+            due(mut s.k,at)
         }
-        localize_dates(mut s.k,base)
     }
     turn_to(mut s.k,0)
 }

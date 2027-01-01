@@ -205,7 +205,7 @@ priv fn msetex(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.byte
         let value = arg(d,a,j+1)
         // store already looks up the key. Only inspect the old value when
         // preserving a deadline, reporting a change, or expiring a key.
-        if !keep && !notices && now < s.k.floor {
+        if !keep && !notices && date_now(s.k,now) < s.k.floor {
             store(mut s.k,k,value,due_at,now)
         } else {
             let row = if keep { live(mut s.k,k,now) } else { quietly(mut s.k,k,now) }
@@ -426,7 +426,7 @@ priv fn lapse_moment(keys: Keyspace, command: str, unit: TimeUnit, word: [u8], n
     let latest = expiry_limit(keys, now, is_date)
     if time <= 0 || time > latest / scale { fail Refused { reply: "-ERR invalid expire time in '${command}' command\r\n" } }
     let millis = (time * scale).to_u64()
-    if !is_date { now + millis } else if millis > keys.base { millis - keys.base } else { 1 }
+    if is_date { millis } else { date_now(keys,now) + millis }
 }
 
 priv fn reply_number(mut out: std.bytes.Bytes, s: State, number: Number) needs { Lua } {
@@ -468,7 +468,7 @@ priv fn run_increx(args: Args, mut s: State, mut out: std.bytes.Bytes, now: u64)
         .At { due } => due,
         .AtUnlessSet { due } => if had == 0 { due } else { had },
     }
-    let has_passed = due != had && due != 0 && due <= now && !s.k.applying
+    let has_passed = due != had && due != 0 && due <= date_now(s.k,now) && !s.k.applying
     if has_passed {
         s.k.tallies.lapsed += 1
         if row != NONE { drop(mut s.k, key) }

@@ -49,7 +49,8 @@ priv struct Keyspace {
     priv next: u64, // as `floor`, for the entries that a sweep in progress has checked
     priv set_limits: SetLimits,
     priv wall: u64, // the time of day in microseconds
-    priv base: u64, // what to add to a deadline to get its time of day
+    priv base: u64, // estimate for reporting monotonic network timestamps
+    priv calendar: u64, // wall milliseconds frozen for the current command or script
     priv life: u32, priv most: u32, priv pack: u64, priv wide: u64, priv zset_most: u64, priv zset_long: u64, priv senders: std.Vec<u64>, priv sweep_at: u64,
     // edits counts changes to collections, dirty those to text, dates and whole keys.
     priv edits: u64, priv dirty: u64, priv watched: std.SecureMap<std.Vec<u8>, Watched>,
@@ -166,7 +167,7 @@ priv fn new_keyspace(seed: std.crypto.SipKey, limit: u64, evicts: bool) -> Keysp
         blessed: new_table(seed, 0), barred: false, policy: Policy.Recent,
         chance: std.rand.seeded(std.crypto.SipKey.hash13(seed, b"chance")),
         hunt: 0, rolls: 0, cursor: 0, swept: 0, next: NONE, floor: NONE,
-        wall: 0, base: 0, life: LIFE, most: NAMES, pack: PACK, wide: CHUNK_BYTES,
+        wall: 0, base: 0, calendar: 0, life: LIFE, most: NAMES, pack: PACK, wide: CHUNK_BYTES,
         set_limits: SetLimits { integers: 512, packed: 128, bytes: 64 },
         zset_most: 128, zset_long: 64,
         senders: std.Vec.new<u64>(), sweep_at: NONE, hears: 0, news: std.Vec.new<News>()
@@ -313,7 +314,7 @@ priv fn serve(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Byt
     let whole=s.fx.on && !s.tx.whole && marks_groups(s)
     if whole { pass_on(mut s) }
     let from=s.fx.out.len()
-    if s.k.dates.soonest <= now {
+    if s.k.dates.soonest <= date_now(s.k,now) {
         if !s.k.decides || (s.k.naps && !fades_all(name)) {
             // A follower takes nothing away before its leader says so, and does not show it either.
             if passes_over(name) || (!s.k.decides && n > 2 && fields_named(name,d,a,n) is .Some(_)) { let w=keys_of(name,d,a,n,x.step); let i=w.first; while i != 0 { lift_lapsed(mut s.k,key(d,a,i),now,mut aside); i=next_key(w.end,w.step,i) } }
@@ -382,7 +383,7 @@ priv fn serve(d: [u8], a: Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Byt
 priv fn tell_time(mut s: Keyspace) -> u64 needs { bcache.net.Mac } {
     let now = bcache.net.ms()
     s.wall = bcache.net.wall()
-    // Rounded up, so a key never shows more time than its date allows.
+    s.calendar = s.wall / 1000
     s.base = bcache.net.rebase(s.base, (s.wall + 999) / 1000, now)
     now
 }
@@ -595,7 +596,7 @@ priv fn between_inputs(mut s: State, mut net: bcache.net.Net) needs { Lua, Outsi
 /// Takes away what lapsed, and what no longer fits.
 priv fn clear_away(mut s: State, now: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac } {
     // Keys that are on their way here may get later dates yet.
-    if soonest_field(s.k) <= now && !importing(s) { fade_all(mut s.k, now) }
+    if soonest_field(s.k) <= date_now(s.k,now) && !importing(s) { fade_all(mut s.k, now) }
     if s.k.sweep_at <= now { sweep_senders(mut s.k, now) }
     look_for_lapsed(mut s, now)
     lapse_lent(mut s, now)
@@ -930,7 +931,7 @@ priv fn soonest(s: State, now: u64) -> u64 {
     let pace = if sending(s) { 1 } else { pace_of(s) }
     if s.c.on { at = earlier_of(at, now + pace) }
     // Fields and members leave when their time is up although no command comes: those that are due at once, others up to a tenth of a second late.
-    let field = soonest_field(s.k)
+    let field = timer_for_date(s.k,soonest_field(s.k),now)
     if field != NONE && s.k.decides && !s.k.naps {
         let due = if field <= now { if s.k.veil.len() > 0 { now + 100 } else { now + 1 } } else if field < now + 100 { now + 100 } else { field }
         if due > now + LONG_NAP { due = now + LONG_NAP }
@@ -944,7 +945,8 @@ priv fn soonest(s: State, now: u64) -> u64 {
     at = earlier_of(at, lapse_alarm(s, now))
     if s.x.idle > 0 || s.x.normal.hard > 0 || s.x.normal.soft > 0 { at = earlier_of(at, s.x.looked + 1000) }
     if s.r.lent_at != NONE {
-        let due = if s.r.lent_at <= now { now + 1 } else if s.r.lent_at > now + LONG_NAP { now + LONG_NAP } else { s.r.lent_at }
+        let check = timer_for_date(s.k,s.r.lent_at,now)
+        let due = if check <= now { now + 1 } else { check }
         at = earlier_of(at, due)
     }
     at = earlier_of(at, rest_alarm(s, now))
@@ -1243,6 +1245,7 @@ priv fn check_loaded(good: bool, s: State, net: bcache.net.Net) needs { std.os.L
 /// Sets the dates by the time of day that was read last, and gives the moment that is now.
 priv fn start_clock(mut k: Keyspace) -> u64 needs { bcache.net.Mac } {
     let now = bcache.net.ms()
+    k.calendar = k.wall / 1000
     k.base = bcache.net.rebase(k.base, (k.wall + 999) / 1000, now)
     now
 }

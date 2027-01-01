@@ -89,7 +89,7 @@ priv fn tell_faded(mut s: Keyspace, set: bool, key: [u8], name: [u8]) {
 // Finds lapsed keys although no command comes, while someone listens for them: a part of the keys at a time, all of them within five seconds.
 priv const LOOKS: u64 = 20000
 priv fn look_for_lapsed(mut s: State, now: u64) {
-    if (s.k.hears&TELL_LAPSED == 0 && !s.k.traced) || now < lowest_floor(s.k) || now < s.n.later || !s.k.decides || s.k.naps { return }
+    if (s.k.hears&TELL_LAPSED == 0 && !s.k.traced) || date_now(s.k,now) < lowest_floor(s.k) || now < s.n.later || !s.k.decides || s.k.naps { return }
     let home=s.k.db
     let most=0u64
     for i in 0..shelves(s.k) {
@@ -105,7 +105,7 @@ priv fn look_for_lapsed(mut s: State, now: u64) {
 }
 priv fn lapse_alarm(s: State, now: u64) -> u64 {
     if (s.k.hears&TELL_LAPSED == 0 && !s.k.traced) || !s.k.decides || s.k.naps { return 0 }
-    let floor=lowest_floor(s.k)
+    let floor=timer_for_date(s.k,lowest_floor(s.k),now)
     if floor == NONE { return 0 }
     let at=if floor > s.n.later { floor } else { s.n.later }
     if at <= now { now+1 } else if at > now+LONG_NAP { now+LONG_NAP } else { at }

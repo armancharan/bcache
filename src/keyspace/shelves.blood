@@ -78,7 +78,7 @@ priv fn look_away(mut s: Keyspace) {
 priv fn fade_all(mut s: Keyspace, now: u64) {
     if s.others.len() == 0 { fade(mut s,now); return }
     let home=s.db
-    for i in 0..shelves(s) { if i == s.db || s.others[i].dates.soonest <= now { turn_to(mut s,i); fade(mut s,now) } }
+    for i in 0..shelves(s) { if i == s.db || s.others[i].dates.soonest <= date_now(s,now) { turn_to(mut s,i); fade(mut s,now) } }
     turn_to(mut s,home)
     look_away(mut s)
 }
@@ -88,7 +88,7 @@ priv fn sweep_some(mut s: Keyspace, count: u64, now: u64) {
     if s.others.len() == 0 { return }
     s.spin += 1
     let i=s.spin%s.others.len()
-    if i == s.db || s.others[i].floor > now || s.others[i].cache.rows.len() == 0 { return }
+    if i == s.db || s.others[i].floor > date_now(s,now) || s.others[i].cache.rows.len() == 0 { return }
     let home=s.db
     turn_to(mut s,i)
     sweep(mut s,count,now)
@@ -144,7 +144,7 @@ priv fn carry_over(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.By
     let k=key(d,a,1)
     if live(mut s.k,k,now) == NONE { count(mut out,0); return }
     turn_to(mut s.k,to)
-    if s.k.dates.soonest <= now { fade_key(mut s.k,k,true,now) }
+    if s.k.dates.soonest <= date_now(s.k,now) { fade_key(mut s.k,k,true,now) }
     if s.k.walk.cursor > s.k.cache.rows.len() { s.k.walk.cursor=s.k.cache.rows.len() }
     let there=live(mut s.k,k,now)
     turn_to(mut s.k,home)

@@ -171,7 +171,7 @@ priv fn put_key(mut b: std.bytes.Bytes, mut s: State, k: [u8], again: bool, now:
         // RESTORE REPLACE preserves a previous blessing, even after CLEAR or delete and recreate.
         if again && !blessed(s.k,k) { deletion(mut b,k) }
         array(mut b,if again { 6 } else { 5 })
-        word(mut b,"RESTORE"); bulk(mut b,k); word(mut b,"${at_wall(s.k,expiry(s.k,r))}"); bulk(mut b,e.view_of())
+        word(mut b,"RESTORE"); bulk(mut b,k); word(mut b,"${expiry(s.k,r)}"); bulk(mut b,e.view_of())
         if again { word(mut b,"REPLACE") }
         word(mut b,"ABSTTL")
     } else {

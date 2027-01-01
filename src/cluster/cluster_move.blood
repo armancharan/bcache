@@ -89,7 +89,7 @@ priv fn restore_commands(mut s: State, m: Move, mut out: std.bytes.Bytes, now: u
         put_payload(mut e,s,r)
         if e.len() > MAX_VALUE { say_fault(mut out,"a key is too large to be moved"); return .None }
         array(mut commands,if m.replace { 5 } else { 4 })
-        word(mut commands,if s.c.on { "RESTORE-ASKING" } else { "RESTORE" }); bulk(mut commands,m.keys[i]); word(mut commands,"${if expiry(s.k,r) == 0 { 0 } else if expiry(s.k,r) > now { expiry(s.k,r)-now } else { 1 }}"); bulk(mut commands,e.view_of())
+        word(mut commands,if s.c.on { "RESTORE-ASKING" } else { "RESTORE" }); bulk(mut commands,m.keys[i]); word(mut commands,"${if expiry(s.k,r) == 0 { 0 } else if expiry(s.k,r) > date_now(s.k,now) { expiry(s.k,r)-date_now(s.k,now) } else { 1 }}"); bulk(mut commands,e.view_of())
         if m.replace { word(mut commands,"REPLACE") }
         sent.push(i)
     }

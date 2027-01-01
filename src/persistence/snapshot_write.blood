@@ -105,7 +105,7 @@ priv fn put_member_values(mut out: std.bytes.Bytes, s: Keyspace, h: At<Hashes>, 
             if due != 0 && due < least { least=due }
         }
         if least == NONE { least=0 }
-        out.push_u64_le(day_number(s,least))
+        out.push_u64_le(least)
     }
     put_len(mut out,total)
     for j in 0..total {
@@ -113,14 +113,12 @@ priv fn put_member_values(mut out: std.bytes.Bytes, s: Keyspace, h: At<Hashes>, 
         let name=member_in(s,h,spot(spots,j),mut digits)
         if dated {
             let due=date_at(s,h,j)
-            put_len(mut out,if due == 0 { 0 } else { day_number(s,due)-day_number(s,least)+1 })
+            put_len(mut out,if due == 0 { 0 } else { due-least+1 })
         }
         put_text(mut out,name)
         if hash { put_text(mut out,value_in(s,h,spot(spots,j))) }
     }
 }
-// A deadline as a time of day in ms, no later than Redis takes.
-priv fn day_number(s: Keyspace, expiry: u64) -> u64 { if expiry > LONGEST.to_u64()-s.base { LONGEST.to_u64() } else { expiry+s.base } }
 
 // ---- streams
 

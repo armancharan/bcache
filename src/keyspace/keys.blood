@@ -26,7 +26,7 @@ priv fn accepts_expiry(flags: ExpiryFlags, old: u64, new: u64) -> bool {
 /// Deadlines are signed Unix milliseconds. Check the remaining range
 /// before converting seconds to milliseconds or adding a relative time.
 priv fn expiry_limit(keys: Keyspace, now: u64, absolute: bool) -> i64 {
-    if absolute { i64.MAX } else { i64.MAX - (keys.base + now).to_i64() }
+    if absolute { i64.MAX } else { i64.MAX - date_now(keys,now).to_i64() }
 }
 
 /// absolute: the argument is a time of day; otherwise it counts from now.
@@ -65,8 +65,8 @@ priv fn expire(d: [u8], a: Vec<u64>, n: u64, name: str, unit: i64, absolute: boo
     }
     let old = date_of(s.cache,i)
     // A deadline at or before now deletes the key, so its exact value only matters to GT and LT.
-    let new: u64 = if t <= 0 { 0 } else if !absolute { now + (t * unit).to_u64() }
-        else if (t * unit).to_u64() <= now + s.base && !s.applying { 0 } else if (t * unit).to_u64() <= s.base { 1 } else { (t * unit).to_u64() - s.base }
+    let new: u64 = if t <= 0 { 0 } else if !absolute { date_now(s,now) + (t * unit).to_u64() }
+        else if (t * unit).to_u64() <= date_now(s,now) && !s.applying { 0 } else { (t * unit).to_u64() }
     if !accepts_expiry(flags, old, new) {
         out.push_str(":0\r\n")
         return
@@ -125,15 +125,14 @@ priv fn lapse_of(key: [u8], mut k: Keyspace, mut out: std.bytes.Bytes, now: u64)
 /// `EXPIRETIME` and `PEXPIRETIME`. unit: how many milliseconds the reply counts as one.
 priv fn lapse_date(key: [u8], unit: u64, mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
     let .Some(due) = lapse_of(key, mut k, mut out, now) else { return }
-    // From May 2033, the longest EX and PX end on a date too large for a reply: the largest integer then.
-    let date = std.num.min(due + k.base, i64.MAX.to_u64())
-    count(mut out, rounded_to(date, unit))
+    count(mut out, rounded_to(due, unit))
 }
 
 /// `TTL` and `PTTL`.
 priv fn time_left(key: [u8], unit: u64, mut k: Keyspace, mut out: std.bytes.Bytes, now: u64) {
     let .Some(due) = lapse_of(key, mut k, mut out, now) else { return }
-    count(mut out, rounded_to(if due > now { due - now } else { 0 }, unit))
+    let time = date_now(k,now)
+    count(mut out, rounded_to(if due > time { due - time } else { 0 }, unit))
 }
 
 /// Milliseconds in a larger unit, rounded to the nearest.

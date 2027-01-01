@@ -25,18 +25,17 @@ priv fn removal(mut out: std.bytes.Bytes, s: State, key: [u8]) {
     if knob_text(s,row_of("lazyfree-lazy-server-del")) != "yes" { deletion(mut out,key); return }
     array(mut out,2); word(mut out,"UNLINK"); bulk(mut out,key)
 }
-priv fn dated(mut out: std.bytes.Bytes, s: Keyspace, key: [u8], expiry: u64) {
-    dated_prefix(mut out,s,key,expiry,3)
+priv fn dated(mut out: std.bytes.Bytes, key: [u8], expiry: u64) {
+    dated_prefix(mut out,key,expiry,3)
 }
-priv fn dated_prefix(mut out: std.bytes.Bytes, s: Keyspace, key: [u8], expiry: u64, words: u64) {
+priv fn dated_prefix(mut out: std.bytes.Bytes, key: [u8], expiry: u64, words: u64) {
     array(mut out,words)
-    word(mut out,"PEXPIREAT"); bulk(mut out,key); bulk(mut out,day_of(s,expiry).view_of())
+    word(mut out,"PEXPIREAT"); bulk(mut out,key); bulk(mut out,day_of(expiry).view_of())
 }
 // A deadline as a time of day in ms.
-priv fn day_of(s: Keyspace, expiry: u64) -> std.bytes.Bytes {
-    let last: u64 = 9223372036854775807
+priv fn day_of(expiry: u64) -> std.bytes.Bytes {
     let t=std.bytes.Bytes.with_capacity(20)
-    t.push_u64(if expiry > last-s.base { last } else { expiry+s.base })
+    t.push_u64(expiry)
     t
 }
 
@@ -69,7 +68,7 @@ priv fn portion(s: Keyspace, i: u64, from: u64, mut out: std.bytes.Bytes) -> u64
     if next != NONE { return next }
     let due = expiry(s, i)
     // SET has its date with it.
-    if due != 0 && sort != TEXT { dated(mut out, s, key, due) }
+    if due != 0 && sort != TEXT { dated(mut out, key, due) }
     NONE
 }
 priv fn text_portion(s: Keyspace, i: u64, key: [u8], mut out: std.bytes.Bytes) -> u64 {
@@ -80,7 +79,7 @@ priv fn text_portion(s: Keyspace, i: u64, key: [u8], mut out: std.bytes.Bytes) -
     bulk(mut out, value_of(s.cache, i))
     if due != 0 {
         word(mut out, "PXAT")
-        bulk(mut out, day_of(s, due).view_of())
+        bulk(mut out, day_of(due).view_of())
     }
     NONE
 }
@@ -182,7 +181,7 @@ priv fn exactly(s: Keyspace, key: [u8], mut out: std.bytes.Bytes) {
     let v=std.bytes.Bytes.new()
     put_value_of(mut v,s,i,false)
     restoring(mut out,key,mut v,version_of(s,i))
-    if expiry(s,i) != 0 { dated(mut out,s,key,expiry(s,i)) }
+    if expiry(s,i) != 0 { dated(mut out,key,expiry(s,i)) }
     blessing(s,key,mut out)
 }
 
@@ -314,9 +313,9 @@ priv fn effect(name: str, d: [u8], a: std.Vec<u64>, n: u64, s: State, mut out: s
         "expire" | "pexpire" | "expireat" | "pexpireat" | "getex" | "persist" => {
             if i == NONE { deletion(mut out,k) }
             else if expiry(s.k,i) == 0 { array(mut out,2); word(mut out,"PERSIST"); bulk(mut out,k) }
-            else if name == "getex" || name == "persist" { dated(mut out,s.k,k,expiry(s.k,i)) }
+            else if name == "getex" || name == "persist" { dated(mut out,k,expiry(s.k,i)) }
             else {
-                dated_prefix(mut out,s.k,k,expiry(s.k,i),n)
+                dated_prefix(mut out,k,expiry(s.k,i),n)
                 for j in 3..n { bulk(mut out,arg(d,a,j)) }
             }
         }

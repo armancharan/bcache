@@ -62,7 +62,7 @@ priv fn looked_up(mut s: Keyspace, pattern: [u8], member: [u8], now: u64, mut v:
     k.push_bytes(pattern[0..star])
     k.push_bytes(member)
     k.push_bytes(pattern[star+1..(if arrow == NONE { pattern.len() } else { arrow })])
-    if s.dates.soonest <= now { fade_key(mut s,k,true,now) }
+    if s.dates.soonest <= date_now(s,now) { fade_key(mut s,k,true,now) }
     let i=live(mut s,k,now)
     if i == NONE { tell(mut s,TELL_MISS,"keymiss",k) }
     if i == NONE || kind(s,i) != (if arrow == NONE { TEXT } else { HASH }) { value_skip(mut v); return }
