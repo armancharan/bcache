@@ -117,3 +117,5 @@ blood test -k 'plain GET and SET' -k 'MSET expires' -k 'string commands match Re
 ```
 
 Use BLOCKS=3 for the ARM server trial. Replay used seven blocks on x86 only.
+
+See [pipelined SET trials](pipeline-set.md) for the follow-up with fixed CPU placement.
