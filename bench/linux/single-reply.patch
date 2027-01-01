@@ -1,0 +1,48 @@
+diff --git a/src/network/net.blood b/src/network/net.blood
+index 3ef8e58..ff2b285 100644
+--- a/src/network/net.blood
++++ b/src/network/net.blood
+@@ -1767,9 +1767,11 @@ pub fn rechecking(t: Net) -> bool {
+ pub fn checked_pipeline(mut t: Net) { let i=t.cur; t.slots[i].checked=true }
+
+ // Sends the replies in p and forgets the `used` bytes of input that they answer. CLOSE means a protocol error.
+-pub fn reply(mut t: Net, used: u64, mut x: Parse, mut p: std.bytes.Bytes) needs { Mac, std.os.Libc } {
++pub fn reply(mut t: Net, used: u64, mut x: Parse, mut p: std.bytes.Bytes, single: bool) needs { Mac, std.os.Libc } {
+     let i = t.cur
+-    if used == CLOSE || !keep_ready(mut t,i,p.view_of()) { send_or_queue(mut t,i,mut p) }
++    // Test immediate publication for one command. send_or_queue still
++    // respects earlier replies, persistence holds and partial writes.
++    if used == CLOSE || (LINUX && single && p.len() > 0) || !keep_ready(mut t,i,p.view_of()) { send_or_queue(mut t,i,mut p) }
+     if t.slots[i].fd < 0 { return }
+     // Commands before a protocol error already ran, so their replies go out before the close.
+     if used == CLOSE { give_up(mut t,i); return }
+diff --git a/src/server/main.blood b/src/server/main.blood
+index 33124b4..7ec5f7e 100644
+--- a/src/server/main.blood
++++ b/src/server/main.blood
+@@ -483,7 +483,7 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
+                     bcache.net.wait_local(mut net,Begin.local_pipe(),Begin.local_deadline())
+                     parse.need=bcache.net.input(net).len()+1
+                 }
+-                bcache.net.reply(mut net,0,mut parse,mut out)
++                bcache.net.reply(mut net,0,mut parse,mut out,false)
+                 continue
+             }
+         }
+@@ -729,6 +729,7 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
+             local_frame(bcache.net.input(net),visibility == 2,s)
+         } else { Begin.local_revoke(); (0u64,0u64) }
+     } else { (0u64,0u64) }
++    let before_commands=s.f.piped
+     let used = if local_result == -2 {
+         bcache.net.wait_local(mut net,Begin.local_pipe(),Begin.local_deadline())
+         // Keep the complete control frame without scheduling an immediate retry.
+@@ -777,7 +778,7 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
+         bcache.net.park(mut net, s.b.parked)
+         s.b.parked = 0
+     }
+-    bcache.net.reply(mut net, used, mut parse, mut out)
++    bcache.net.reply(mut net, used, mut parse, mut out, s.f.piped > before_commands && s.f.piped-before_commands == 1)
+     deliver(mut s, mut net)
+     pub_soon(mut s, mut net, now)
+     if replicating(s) || s.c.jobs.len() > 0 { bcache.net.rounds(mut net, true) }
