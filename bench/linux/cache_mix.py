@@ -62,7 +62,7 @@ def prepare(block, length, expiry):
     return seed, traces, state
 
 
-def check(binary, seed, traces, state, expiry):
+def check(binary, seed, traces, state, expiry, *, cpu=False):
     with server(binary) as (a, b):
         os.sched_setaffinity(a.pid, {peer})
         a.socket.setblocking(True)
@@ -75,9 +75,16 @@ def check(binary, seed, traces, state, expiry):
         for cmd, width, n, req, rep in traces:
             assert len(req) % n == len(rep) % n == 0
             lat = (ct.c_uint64 * n)()
+            if cpu:
+                stats = Path(f"/proc/{a.pid}/schedstat")
+                before = int(stats.read_text().split()[0])
             elapsed = lib.trace(a.socket.fileno(), n, req, len(req)//n, rep, len(rep)//n, lat)
+            if cpu:
+                runtime = int(stats.read_text().split()[0]) - before
+                assert runtime > 0
             assert elapsed and all(lat), (binary, cmd, width)
-            yield cmd, width, n*width, elapsed, sorted(lat)[n*99//100], rss(a.pid)
+            sample = cmd, width, n*width, elapsed, sorted(lat)[n*99//100], rss(a.pid)
+            yield (*sample, runtime) if cpu else sample
         for off in range(0, size, 128):
             exchange(b, b"".join(gets[off:off+128]), b"".join(map(bulk, state[off:off+128])))
         for k in names[::4096]:
@@ -109,19 +116,20 @@ def replay(traces):
                 yield cmd, width, n*width, elapsed, sorted(lat)[n*99//100]
 
 
-if os.getenv("CACHE_REPLAY") == "1":
-    modes = {"candidate": "./bcache", "redis": modes["redis"], "replay": None}
+if __name__ == "__main__":
+    if os.getenv("CACHE_REPLAY") == "1":
+        modes = {"candidate": "./bcache", "redis": modes["redis"], "replay": None}
 
 
-for block in range(int(os.getenv("BLOCKS", "5"))):
-    rng = random.Random(921 + block)
-    for length, expiry in rng.sample([(8, False), (128, False), (128, True)], 3):
-        data = prepare(block, length, expiry)
-        for mode in rng.sample(list(modes), len(modes)):
-            if mode == "replay":
-                for row in replay(data[1]):
-                    print("transport", block, length, int(expiry), *row, flush=True)
-                continue
-            for row in list(check(modes[mode], *data, expiry)):
-                print("cache", block, mode, length, int(expiry), *row, flush=True)
-        del data
+    for block in range(int(os.getenv("BLOCKS", "5"))):
+        rng = random.Random(921 + block)
+        for length, expiry in rng.sample([(8, False), (128, False), (128, True)], 3):
+            data = prepare(block, length, expiry)
+            for mode in rng.sample(list(modes), len(modes)):
+                if mode == "replay":
+                    for row in replay(data[1]):
+                        print("transport", block, length, int(expiry), *row, flush=True)
+                    continue
+                for row in list(check(modes[mode], *data, expiry)):
+                    print("cache", block, mode, length, int(expiry), *row, flush=True)
+            del data
