@@ -5,6 +5,13 @@ namespace bcache;
 // round while other clients are told that the server is busy.
 
 extern service Lua {
+    // Command dispatch already carries this native service. These operations use no Lua state.
+    fn decimal_parse(s: [u8], mut x: IncrementFloat) -> i32 = "bc_decimal_parse";
+    fn decimal_limit(sign: i32, mut x: IncrementFloat) = "bc_decimal_limit";
+    fn decimal_finite(mut x: IncrementFloat) -> i32 = "bc_decimal_finite";
+    fn decimal_less(mut x: IncrementFloat, mut y: IncrementFloat) -> i32 = "bc_decimal_less";
+    fn decimal_add(mut x: IncrementFloat, mut y: IncrementFloat, subtract: i32) = "bc_decimal_add";
+    fn decimal_show(mut x: IncrementFloat, mut out: [u8]) -> i32 = "bc_decimal_show";
     fn open(kind: i32, old: i32) -> i32 = "bc_lua_open";
     fn close(id: i32) = "bc_lua_close";
     fn compile(id: i32, code: [u8], kind: i32) -> i32 = "bc_lua_compile";

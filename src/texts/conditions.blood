@@ -221,8 +221,8 @@ priv fn msetex(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.byte
 
 // ---- INCREX
 
-priv fn float_reply(mut out: std.bytes.Bytes, s: State, x: f64) {
-    double_reply(mut out, s.client.proto, float_text(x).view_of())
+priv fn float_reply(mut out: std.bytes.Bytes, s: State, x: IncrementFloat) needs { Lua } {
+    double_reply(mut out, s.client.proto, wide_text(x).view_of())
 }
 /// The words of one command: its bytes, and where each word begins and ends.
 priv struct Args {
@@ -239,13 +239,13 @@ priv fn Args.word(args: Args, i: u64) -> [u8] from { args } {
 priv struct Refused { priv reply: str }
 
 @derive(Copy)
-priv enum Number { Whole(i64), Decimal(f64) }
+priv enum Number { Whole(i64), Decimal(IncrementFloat) }
 
 /// What `INCREX` adds, and the range in which the sum has to stay.
 @derive(Copy)
 priv enum Increx.Step {
     Whole { by: i64, low: i64, high: i64 },
-    Decimal { by: f64, low: f64, high: f64 },
+    Decimal { by: IncrementFloat, low: IncrementFloat, high: IncrementFloat },
 }
 
 /// What becomes of the moment at which the key lapses.
@@ -315,7 +315,7 @@ priv fn read_moment(keys: Keyspace, command: str, unit: TimeUnit, word: [u8], no
 }
 
 /// `INCREX key [BYINT n | BYFLOAT x] [LBOUND x] [UBOUND x] [SATURATE] [ENX] [EX s | PX ms | EXAT s | PXAT ms | PERSIST]`
-priv fn Increx.parse(args: Args, keys: Keyspace, now: u64) -> Increx fails { Refused } {
+priv fn Increx.parse(args: Args, keys: Keyspace, now: u64) -> Increx needs { Lua } fails { Refused } {
     let step: Option<Increx.Step> = .None
     let low: Option<u64> = .None
     let high: Option<u64> = .None
@@ -359,19 +359,19 @@ priv fn Increx.Step.whole(word: [u8]) -> Increx.Step fails { Refused } {
     .Whole { by, low: i64.MIN, high: i64.MAX }
 }
 
-priv fn Increx.Step.decimal(word: [u8]) -> Increx.Step fails { Refused } {
-    let .Some(by) = float(word) else { fail Refused { reply: "-ERR Increment is not a valid float\r\n" } }
-    if !is_finite(by) { fail Refused { reply: "-ERR BYFLOAT increment cannot be Infinity\r\n" } }
-    .Decimal { by, low: -f64.MAX, high: f64.MAX }
+priv fn Increx.Step.decimal(word: [u8]) -> Increx.Step needs { Lua } fails { Refused } {
+    let .Some(by) = increment_float(word) else { fail Refused { reply: "-ERR Increment is not a valid float\r\n" } }
+    if !finite_wide(by) { fail Refused { reply: "-ERR BYFLOAT increment cannot be Infinity\r\n" } }
+    .Decimal { by, low: wide_limit(-1), high: wide_limit(1) }
 }
 
 /// The same step with the bounds that stand at these words.
-priv fn Increx.Step.within(step: Increx.Step, args: Args, low_at: Option<u64>, high_at: Option<u64>) -> Increx.Step fails { Refused } {
+priv fn Increx.Step.within(step: Increx.Step, args: Args, low_at: Option<u64>, high_at: Option<u64>) -> Increx.Step needs { Lua } fails { Refused } {
     let bounded: Increx.Step = match step {
         .Whole { by, low, high } => .Whole { by, low: whole_bound("LBOUND", args, low_at, low)?, high: whole_bound("UBOUND", args, high_at, high)? }
         .Decimal { by, low, high } => .Decimal { by, low: decimal_bound("LBOUND", args, low_at, low)?, high: decimal_bound("UBOUND", args, high_at, high)? }
     }
-    let empty = match bounded { .Whole { low, high, .. } => low > high, .Decimal { low, high, .. } => low > high }
+    let empty = match bounded { .Whole { low, high, .. } => low > high, .Decimal { low, high, .. } => wide_less(high,low) }
     if empty { fail Refused { reply: "-ERR LBOUND can't be greater than UBOUND\r\n" } }
     bounded
 }
@@ -382,14 +382,14 @@ priv fn whole_bound(name: str, args: Args, at: Option<u64>, otherwise: i64) -> i
     bound
 }
 
-priv fn decimal_bound(name: str, args: Args, at: Option<u64>, otherwise: f64) -> f64 fails { Refused } {
+priv fn decimal_bound(name: str, args: Args, at: Option<u64>, otherwise: IncrementFloat) -> IncrementFloat needs { Lua } fails { Refused } {
     let .Some(i) = at else { return otherwise }
-    let .Some(bound) = float(args.word(i)) else { fail Refused { reply: "-ERR ${name} is not a valid float\r\n" } }
+    let .Some(bound) = increment_float(args.word(i)) else { fail Refused { reply: "-ERR ${name} is not a valid float\r\n" } }
     bound
 }
 
 /// Adds the step to what the key holds, or to zero when there is no key.
-priv fn Increx.Step.add_to(step: Increx.Step, held: Option<[u8]>, saturates: bool) -> Outcome fails { Refused } {
+priv fn Increx.Step.add_to(step: Increx.Step, held: Option<[u8]>, saturates: bool) -> Outcome needs { Lua } fails { Refused } {
     match step {
         .Whole { by, low, high } => {
             let number: Option<i64> = match held { .Some(text) => int(text), .None => .Some(0) }
@@ -404,15 +404,16 @@ priv fn Increx.Step.add_to(step: Increx.Step, held: Option<[u8]>, saturates: boo
             .Moved { value: .Whole(new), by: .Whole(by) }
         }
         .Decimal { by, low, high } => {
-            let number: Option<f64> = match held { .Some(text) => float(text), .None => .Some(0.0) }
+            let number: Option<IncrementFloat> = match held { .Some(text) => increment_float(text), .None => .Some(wide_zero()) }
             let .Some(old) = number else { fail Refused { reply: NOT_FLOAT } }
-            if !is_finite(old) { fail Refused { reply: "-ERR value cannot be Infinity\r\n" } }
-            let sum = old + by
-            let inside = is_finite(sum) && low <= sum && sum <= high
-            if !inside && !saturates { return .Stayed { value: .Decimal(old), by: .Decimal(0.0) } }
-            let new = if inside { sum } else if !is_finite(sum) { if by >= 0.0 { high } else { low } } else if sum > high { high } else { low }
-            if !is_finite(new - old) { fail Refused { reply: "-ERR applied increment would be Infinity\r\n" } }
-            .Moved { value: .Decimal(new), by: .Decimal(new - old) }
+            if !finite_wide(old) { fail Refused { reply: "-ERR value cannot be Infinity\r\n" } }
+            let sum = wide_sum(old,by,false)
+            let inside = finite_wide(sum) && !wide_less(sum,low) && !wide_less(high,sum)
+            if !inside && !saturates { return .Stayed { value: .Decimal(old), by: .Decimal(wide_zero()) } }
+            let new = if inside { sum } else if !finite_wide(sum) { if !wide_less(by,wide_zero()) { high } else { low } } else if wide_less(high,sum) { high } else { low }
+            let delta = wide_sum(new,old,true)
+            if !finite_wide(delta) { fail Refused { reply: "-ERR applied increment would be Infinity\r\n" } }
+            .Moved { value: .Decimal(new), by: .Decimal(delta) }
         }
     }
 }
@@ -428,25 +429,25 @@ priv fn lapse_moment(keys: Keyspace, command: str, unit: TimeUnit, word: [u8], n
     if !is_date { now + millis } else if millis > keys.base { millis - keys.base } else { 1 }
 }
 
-priv fn reply_number(mut out: std.bytes.Bytes, s: State, number: Number) {
+priv fn reply_number(mut out: std.bytes.Bytes, s: State, number: Number) needs { Lua } {
     match number {
         .Whole(x) => integer(mut out, x),
         .Decimal(x) => float_reply(mut out, s, x),
     }
 }
 
-priv fn Number.text(number: Number) -> std.bytes.Bytes {
+priv fn Number.text(number: Number) -> std.bytes.Bytes needs { Lua } {
     match number {
         .Whole(x) => { let text = std.bytes.Bytes.new(); text.push_i64(x); text }
-        .Decimal(x) => float_text(x),
+        .Decimal(x) => wide_text(x),
     }
 }
 
-priv fn increx(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) {
+priv fn increx(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua } {
     try { run_increx(Args { bytes: d, ends: a, count: n }, mut s, mut out, now)? } catch { Refused { reply } => out.push_str(reply) }
 }
 
-priv fn run_increx(args: Args, mut s: State, mut out: std.bytes.Bytes, now: u64) fails { Refused } {
+priv fn run_increx(args: Args, mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua } fails { Refused } {
     let command = Increx.parse(args, s.k, now)?
     let key = args.word(1)
     let row = live(mut s.k, key, now)
@@ -477,8 +478,6 @@ priv fn run_increx(args: Args, mut s: State, mut out: std.bytes.Bytes, now: u64)
     store_text(mut s.k, key, value.text().view_of(), due, now, form)
 }
 
-priv fn is_finite(x: f64) -> bool { x - x == 0.0 }
-/// `new - old`, unless that is out of range.
 priv fn difference(new: i64, old: i64) -> Option<i64> {
     if (old < 0 && new > i64.MAX + old) || (old >= 0 && new < i64.MIN + old) { return .None }
     .Some(new - old)

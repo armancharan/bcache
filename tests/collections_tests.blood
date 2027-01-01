@@ -872,7 +872,9 @@ test "Redis decimal limits apply to increments and sorted set weights" {
                 ("ZINTERSTORE out 1 seed WEIGHTS 1.${long}", ":1\r\n"),
                 ("ZINTERSTORE out 1 seed WEIGHTS 1e309", "-ERR weight value is not a float\r\n"),
                 ("ZSCORE out x", "$$1\r\n1\r\n"),
-                ("INCRBYFLOAT strict 1e-330", "-ERR value is not a valid float\r\n"),
+                // Redis increments use native long double. Linux supports smaller exponents.
+                ("INCRBYFLOAT strict 1e-330", if std.os.linux() { "$$1\r\n0\r\n" } else { "-ERR value is not a valid float\r\n" }),
+                ("INCRBYFLOAT strict 1e-6000", "-ERR value is not a valid float\r\n"),
             ] {
                 let label = bcache.client.short(command)
                 bcache.client.same(label, bcache.client.ask(mut p.theirs, command)?, expected)
