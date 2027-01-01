@@ -43,6 +43,7 @@ bcache starts as `redis-server` does, with a configuration file, `-` for the sta
 - `BC_SAVE` names a log in the format of bcache. While it is set, the file or the command line can only end that log, with `appendonly no`. `BC_SNAPSHOT` stands for `dir` and `dbfilename`, and each counts until a line sets it.
 - After `rename-command`, the old name is unknown at once. In Redis a client that has just used the new name can still use the old one. A server where `CLUSTER` has another name can still be given slots, which fails in Redis. Neither can give slots away then.
 - With `requirepass` and an ACL file that does not name the user `default`, bcache asks for the password. Redis lets everybody in.
+- Linux requires numeric zone IDs on IPv6 loopback, for example `::1%1`. Link-local addresses also accept interface names. bcache stores link-local scope IDs in 16 bits and refuses larger ones on Linux.
 - `bind` with a dash and no address after it is refused, and more blanks than one between addresses mean nothing. In `CONFIG SET bind`, Redis takes either as every IPv4 address.
 - `CONFIG SET bind` keeps the addresses that stay open and opens new ones first, so clients can connect all the time. Redis closes all, and opens again.
 - With `cluster-enabled yes`, the start needs `tls-cluster yes` or `cluster-bus-port-protected-mode no`, as in Redis. Without TLS nothing proves who a server is, so only trusted machines should reach the port for servers.
