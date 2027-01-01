@@ -16,10 +16,17 @@ Both tables show medians of five runs per server with `redis-benchmark`, one key
 
 Each cell shows **bcache / Redis 8.12.2**.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="charts/speed-dark.svg">
-  <img alt="macOS throughput and p99 for seven commands. Exact figures follow." src="charts/speed-light.svg">
-</picture>
+```text
+macOS   Pipeline 16      Throughput relative to Redis
+Redis   ████████████████             1.00×
+SET     ██████████████████████▊      1.42×
+GET     ██████████████████▏          1.13×
+INCR    ██████████████████▉          1.18×
+LPUSH   █████████████████████▍       1.34×
+SADD    ████████████████████▉        1.30×
+HSET    ██████████████████████████▎  1.64×
+ZADD    ███████████████████████████▌ 1.72×
+```
 
 | Command | Pipeline 16, k req/s | One at a time, k req/s | One at a time, p99 ms |
 |---|---:|---:|---:|
@@ -53,10 +60,19 @@ With **256 independent clients** alternating GET and SET on distinct keys, one o
 
 ## Memory
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="charts/memory-dark.svg">
-  <img alt="Bar chart of the memory of bcache as a share of that of Redis, from 49% when empty to 99.6% with 10,000-byte values. The table below has the figures." src="charts/memory-light.svg">
-</picture>
+```text
+macOS             Memory relative to Redis, lower is better
+Redis             ████████████████████████  100%
+Empty             ████████████             50.0%
+Strings 100 B     ████████████████▋        69.1%
+Strings 10 KB     ███████████████████████▉ 99.7%
+Hashes 6 B        █████████████████▉       74.6%
+Strings 1 KB      ██████████████████████▎  92.5%
+Strings 3 B       ██████████████████████   91.9%
+Hashes 100 B      ██████████████████▋      77.8%
+Sorted set        ███████████████████▉     82.8%
+List              ████████████████████     83.5%
+```
 
 | Memory | bcache | Redis 8.12.2 |
 |---|---|---|
