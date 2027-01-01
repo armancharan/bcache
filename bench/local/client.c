@@ -283,12 +283,22 @@ static int live(void) {
              atomic_load(&q->until_ms);
 }
 #ifdef HAS_CELLS
+// Compare Clang's inline CMPXCHG16B with the CPU-dispatched atomic load
+// from GNU libatomic. Keep grant checks and the publishing CAS identical.
+#if defined(__linux__) && defined(__x86_64__) && defined(BC_DISPATCH_LOAD)
+extern Cell load16(const volatile void *, int) __asm__("__atomic_load_16");
+static inline Cell snapshot(_Atomic Cell *slot) {
+  return load16(slot, __ATOMIC_SEQ_CST);
+}
+#else
+static inline Cell snapshot(_Atomic Cell *slot) { return atomic_load(slot); }
+#endif
 // IDs are scoped to this launcher and mapping. No slot reuse.
 static inline int get8(uint64_t id, uint64_t *value) {
   unsigned long index = id - base_id;
   if (!registry || index >= registry->count || !live())
     return 0;
-  Cell image = atomic_load(&registry->cells[index]);
+  Cell image = snapshot(&registry->cells[index]);
   if (!(image & PRESENT))
     return 0;
   *value = image >> 64;
@@ -337,7 +347,16 @@ static inline int set8(uint64_t id, uint64_t value) {
   if (!registry || index >= registry->count || !live())
     return 0;
   _Atomic Cell *slot = &registry->cells[index];
-  Cell prior = atomic_load(slot);
+#if defined(BC_SET_GUESS) && defined(__x86_64__) && defined(__linux__)
+  // Only the full CAS below can authorize a write. Even a torn guess
+  // cannot commit against a different cell or release its staging area.
+  uint64_t low, high;
+  __asm__ volatile("movq (%2), %0; movq 8(%2), %1"
+                   : "=&r"(low), "=&r"(high) : "r"(slot) : "memory");
+  Cell prior = ((Cell)high << 64) | low;
+#else
+  Cell prior = snapshot(slot);
+#endif
   if (!(prior & OWNED))
     return 0;
   Cell next = ((Cell)value << 64) | ((uint64_t)prior & ~(uint64_t)EXTERNAL) |
@@ -361,7 +380,7 @@ int registered_set_bytes(uint64_t id, const unsigned char *p, unsigned len) {
   if (!live() || revision == (UINT64_MAX >> (2 * FIELD_BITS)))
     return 0;
   _Atomic Cell *slot = &registry->cells[index];
-  Cell prior = atomic_load(slot);
+  Cell prior = snapshot(slot);
   if (!(prior & OWNED))
     return 0;
   uint64_t grant = (uint64_t)prior & ~UINT64_C(15);
@@ -802,7 +821,7 @@ int registered_bytes(uint64_t id, unsigned char *dst, unsigned cap) {
   uint64_t index = id - base_id;
   if (!pool || index >= registry->count || !live())
     return -1;
-  Cell image = atomic_load(&registry->cells[index]);
+  Cell image = snapshot(&registry->cells[index]);
   for (;;) {
     uint64_t ref = image >> 64;
     if (image & PRESENT) {
@@ -841,7 +860,7 @@ int registered_bytes(uint64_t id, unsigned char *dst, unsigned cap) {
       memcpy(dst + i, &v, len - i);
     }
     atomic_thread_fence(memory_order_acquire);
-    Cell after = atomic_load(&registry->cells[index]);
+    Cell after = snapshot(&registry->cells[index]);
     if (((after ^ image) & (EXTERNAL | CHANGED)) ||
         (uint64_t)(after >> 64) != ref) {
       // An idle drain can move an unchanged value during the copy.

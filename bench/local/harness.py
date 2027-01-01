@@ -127,7 +127,14 @@ def usage(a):
 def exchange(a, data, reply):
     a = getattr(a, "normal", a)
     a.socket.sendall(data)
-    assert a.socket.recv(len(reply), socket.MSG_WAITALL) == reply
+    # Timeout sockets can return a short read even with MSG_WAITALL.
+    received = bytearray()
+    while len(received) < len(reply):
+        part = a.socket.recv(len(reply) - len(received), socket.MSG_WAITALL)
+        if not part:
+            raise EOFError("incomplete reply")
+        received.extend(part)
+    assert received == reply
 
 
 @contextlib.contextmanager
