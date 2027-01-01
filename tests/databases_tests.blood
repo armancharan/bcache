@@ -195,7 +195,7 @@ test "a slow script that changes databases stays apart from what others write me
 
 // What the server at a port of its own says before it ends, or in half a second.
 fn sayings(settings: str) -> str needs { std.sys.Process } {
-    std.text.trim(bcache.client.run("BC_PORT=$$((20000+$$$$%20000)) ${settings} perl -e 'alarm 3; exec @ARGV' ${bcache.client.BCACHE} 2>&1 >/dev/null"))
+    std.text.trim(bcache.client.run("BC_PORT=$$((20000+$$$$%20000)) ${settings} exec perl -e 'alarm 3; exec @ARGV' ${bcache.client.BCACHE} 2>&1 >/dev/null"))
 }
 test "a server with too few databases says so, and calls nothing damaged" {
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {

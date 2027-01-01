@@ -416,11 +416,18 @@ test "a torn vote line is refused on restart" {
             let _ = bcache.client.run("sed -e '/^vars /d' -e 's/ :/ 127.0.0.1:/' ${dir}/n0 > ${dir}/n1; printf 'vars currentEpoch 10 last' >> ${dir}/n1")
             let back=begin_as(kind,dir,1)?
             defer bcache.client.stop(move back)
+            // The supervising shell can defer waitpid until its stdin closes.
+            // Linux kill(pid,0) still succeeds for an exited zombie.
+            let exited=false
             for _ in 0..200 {
-                if bcache.client.Sys.kill(back.pid,0) != 0 { break }
+                exited=bcache.client.Sys.kill(back.pid,0) != 0
+                if !exited && std.os.linux() {
+                    exited=std.text.starts_with(bcache.client.run("ps -o stat= -p ${back.pid}"),"Z")
+                }
+                if exited { break }
                 std.sys.Clock.sleep(std.time.millis(10))
             }
-            assert bcache.client.Sys.kill(back.pid,0) != 0
+            assert exited && !bcache.client.listens(back.port)
             if kind == "r" { assert std.text.contains(bcache.client.run("cat ${dir}/redis1.log"), "corrupted cluster config file") }
             else { assert std.text.contains(bcache.client.run("cat ${dir}/err"), "n1 is not the file of a cluster, or is damaged") }
         }

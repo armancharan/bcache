@@ -463,7 +463,13 @@ test "a full cache still lets readers wait, but not with much to remember" {
             let x = side(port)?
             let v = std.text.repeat("v",100000)
             for i in 0u64..20 { let _ = bcache.client.ask(mut x.asker,"SET k${i} ${v}")? }
-            for i in 0u64..2000 { let _ = bcache.client.ask(mut x.asker,"SET s${i} v")? }
+            // Smaller entries can leave room after 2,000 writes. Establish
+            // the precondition explicitly, with a bound for a broken limit.
+            for i in 0u64..10000 {
+                let reply = bcache.client.ask(mut x.asker,"SET s${i} v")?
+                if std.text.starts_with(reply,"-OOM") { break }
+                assert reply == "+OK\r\n"
+            }
             assert std.text.starts_with(bcache.client.ask(mut x.asker,"SET more v")?,"-OOM")
             let c = bcache.client.connect(port)?
             let long = std.text.repeat("n",20000)
