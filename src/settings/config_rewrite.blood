@@ -199,12 +199,7 @@ priv fn plain_value(name: str, count: u64, v: [u8]) -> Option<str> {
     if facts.usual == "yes" || facts.usual == "no" { return if eq(v, "yes") { .Some("yes") } else if eq(v, "no") { .Some("no") } else { .None } }
     if facts.kind == .Size { return filed_size(name, facts.low, facts.high, v) }
     if facts.kind == .Octal {
-        let x = 0u64
-        for c in v {
-            if c < '0' || c > '7' || x > 100000 { return .None }
-            x = 8 * x + (c - '0').to_u64()
-        }
-        return .Some(octal(x))
+        return try { .Some(octal_text(facts.high,v)?) } catch { Unfit { .. } => .None }
     }
     if facts.kind == .Word && !(int(letters(facts.usual).view_of()) is .Some(_)) { return .Some(std.text.lower(text)) }
     if int(v) is .Some(x) && x >= facts.low && x <= facts.high { .Some("${x}") } else { .None }
