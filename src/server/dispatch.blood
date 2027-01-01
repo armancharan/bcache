@@ -601,59 +601,67 @@ priv fn string_time(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, read:
 /// plain GET/SET unless a key expires. Discard hints after any removal.
 priv struct Probes { next: u64, left: u64, width: u64, count: u64, offset: u64, size: u64, rows: [u64;32] }
 priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u64, mut hints: Probes) {
+    probe_group(t,d,pos,offset,size,width,32,mut hints)
+}
+
+// Keep the results at the end so both widths use rows[32-left].
+// Callers check the input bounds and validate every frame before use.
+@inline(always)
+priv fn probe_group(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u64, span: u64, mut hints: Probes) {
+    let base=32-span
     let mask=t.slots.len()-1
     let hashes=[0u32;32]
-    for j in 0..32 {
+    for j in 0..span {
         let at=pos+width*j+offset
         let hash=marked(t,d[at..at+size])
         hashes[j]=hash
-        hints.rows[j]=t.slots[hash.to_u64()&mask].to_u64()
+        hints.rows[base+j]=t.slots[hash.to_u64()&mask].to_u64()
     }
-    for j in 0..32 {
-        let x=hints.rows[j]
+    for j in 0..span {
+        let x=hints.rows[base+j]
         let hash=hashes[j].to_u64()
         let at=hash&mask
         while x != 0 && (x^hash)&~mask != 0 {
             at=(at+1)&mask
             x=t.slots[at].to_u64()
         }
-        hints.rows[j]=x&mask
+        hints.rows[base+j]=x&mask
     }
-    for j in 0..32 {
-        let row=hints.rows[j]
-        if row != 0 && head_of(t.rows[row-1].tag) != size { hints.rows[j]=0 }
+    for j in 0..span {
+        let row=hints.rows[base+j]
+        if row != 0 && head_of(t.rows[row-1].tag) != size { hints.rows[base+j]=0 }
     }
     if size >= 8 && size <= 16 {
         // Head and tail cover the whole name. Gather before branching
         // on any comparison so independent page loads can overlap.
         let first=[0u64;32]
         let last=[0u64;32]
-        for j in 0..32 {
-            let row=hints.rows[j]
+        for j in 0..span {
+            let row=hints.rows[base+j]
             if row != 0 {
                 let name=name_of(t,row-1)
                 first[j]=std.bytes.load_u64_le(name,0)
                 last[j]=std.bytes.load_u64_le(name,size-8)
             }
         }
-        for j in 0..32 {
-            let row=hints.rows[j]
+        for j in 0..span {
+            let row=hints.rows[base+j]
             let at=pos+width*j+offset
             if row != 0 && first[j] == std.bytes.load_u64_le(d,at)
-                && last[j] == std.bytes.load_u64_le(d,at+size-8) { hints.rows[j]=row-1 }
-            else { hints.rows[j]=seek_marked(t,d[at..at+size],hashes[j]) }
+                && last[j] == std.bytes.load_u64_le(d,at+size-8) { hints.rows[base+j]=row-1 }
+            else { hints.rows[base+j]=seek_marked(t,d[at..at+size],hashes[j]) }
         }
     } else {
-        for j in 0..32 {
-            let row=hints.rows[j]
+        for j in 0..span {
+            let row=hints.rows[base+j]
             let at=pos+width*j+offset
             let k=d[at..at+size]
-            if row != 0 && name_of(t,row-1) == k { hints.rows[j]=row-1 }
-            else { hints.rows[j]=seek_marked(t,k,hashes[j]) }
+            if row != 0 && name_of(t,row-1) == k { hints.rows[base+j]=row-1 }
+            else { hints.rows[base+j]=seek_marked(t,k,hashes[j]) }
         }
     }
     hints.count=t.rows.len()
-    hints.left=32
+    hints.left=span
     hints.next=pos
     hints.width=width
     hints.offset=offset
@@ -827,6 +835,11 @@ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: 
                         continue
                     }
                 }
+            } else if hints.left == 0 && read && width <= 256 && pos+8*width <= d.len()
+                && s.k.cache.rows.len() >= 1024 && !s.o.hot.on && s.o.slower != 0
+                && d[pos..k0] == d[pos+width..k0+width]
+                && d[pos..k0] == d[pos+7*width..k0+7*width] {
+                probe_group(s.k.cache,d,pos,k0-pos,k.len(),width,8,mut hints)
             }
             if hints.left > 0 {
                 let row=hints.rows[32-hints.left]
