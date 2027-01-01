@@ -1,4 +1,4 @@
-"""Compare native decimal increments and persisted values over loopback TCP."""
+"""Compare native decimal increments and stored values over loopback TCP."""
 import os
 import shutil
 from harness import server
