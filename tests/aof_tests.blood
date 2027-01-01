@@ -785,7 +785,7 @@ test "a server that follows another keeps files of what it is told, and of a who
             let all = whole(b.port)?
             bcache.save.crash(b)
             assert faults(two) == ""
-            assert std.text.trim_view(bcache.client.run("cat ${two}/appendonlydir/*.incr.aof | tr -d '\\r\\n' | grep -a -c -F '*1$$5MULTI*3$$5RPUSH$$4both$$11*2$$4INCR$$5both2*1$$4EXEC'")) == "1"
+            assert std.text.trim_view(bcache.client.run("export LC_ALL=C; cat ${two}/appendonlydir/*.incr.aof | tr -d '\\r\\n' | grep -a -c -F '*1$$5MULTI*3$$5RPUSH$$4both$$11*2$$4INCR$$5both2*1$$4EXEC'")) == "1"
             for reader in [Maker.Bcache,Maker.Redis] {
                 let to = copied(two)
                 let s = started(reader,to,"")?
