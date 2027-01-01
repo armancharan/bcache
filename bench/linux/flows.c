@@ -13,7 +13,7 @@
 #include <time.h>
 
 enum { LANES = 8, KEYS = 65536/LANES, OPS = 262144/LANES, WIDTH = 16 };
-enum { SESSION, PROFILE, LISTING, LIMITER };
+enum { SESSION, PROFILE, LISTING, LIMITER, CHURN };
 static int flow, depth, port;
 static unsigned seed;
 static clockid_t cpu;
@@ -141,11 +141,109 @@ static void verify(redisContext *c, Request q, int stage, int lane, int index) {
     }
 }
 
+// Each lane owns its sessions. Rotating a key is a pair of ordinary
+// commands sent together. No cross-client atomicity is assumed.
+enum { FILL, REFRESH, ABSENT, UPDATE, ROTATE, CHECK };
+typedef struct { unsigned generation, revision, renewed; } Session;
+typedef struct { int key, action; Session state; } Event;
+static int population;
+
+static void issue(redisContext *c, Event e) {
+    unsigned g = e.state.generation;
+    int k = e.key;
+    if (e.action == REFRESH) {
+        assert(redisAppendCommand(c, "GETEX session:%08d:%08u EX 3600", k, g) == REDIS_OK);
+    } else if (e.action == ABSENT) {
+        assert(redisAppendCommand(c, "GETEX session:%08d:%08u EX 3600", k, g+1) == REDIS_OK);
+    } else if (e.action == CHECK) {
+        assert(redisAppendCommand(c, "GET session:%08d:%08u", k, g) == REDIS_OK);
+        assert(redisAppendCommand(c, "PTTL session:%08d:%08u", k, g) == REDIS_OK);
+    } else {
+        char data[128];
+        bytes(k, e.state.revision, data);
+        if (e.action == ROTATE)
+            assert(redisAppendCommand(c, "DEL session:%08d:%08u", k, g-1) == REDIS_OK);
+        const char *fmt = e.action == FILL ? "SET session:%08d:%08u %b NX EX 1800" :
+                          e.action == UPDATE ? "SET session:%08d:%08u %b XX EX 3600 GET" :
+                          "SET session:%08d:%08u %b NX EX 3600";
+        assert(redisAppendCommand(c, fmt, k, g, data, sizeof data) == REDIS_OK);
+    }
+}
+
+static void confirm(redisContext *c, Event e) {
+    if (e.action == ROTATE || e.action == FILL) {
+        if (e.action == ROTATE) {
+            redisReply *r = next(c, REDIS_REPLY_INTEGER);
+            assert(r->integer == 1);
+            freeReplyObject(r);
+        }
+        status(c, "OK");
+    } else if (e.action == ABSENT) {
+        freeReplyObject(next(c, REDIS_REPLY_NIL));
+    } else {
+        redisReply *r = next(c, REDIS_REPLY_STRING);
+        verify_blob(r, e.key, e.state.revision - (e.action == UPDATE));
+        freeReplyObject(r);
+        if (e.action == CHECK) {
+            r = next(c, REDIS_REPLY_INTEGER);
+            long long ttl = e.state.renewed ? 3600000 : 1800000;
+            assert(r->integer > ttl-120000 && r->integer <= ttl);
+            freeReplyObject(r);
+        }
+    }
+}
+
+static void churn(redisContext *c, int lane) {
+    int count = population/LANES;
+    Session *sessions = calloc(count, sizeof *sessions);
+    assert(sessions);
+    uint32_t rng = seed*LANES+lane+1;
+    for (int stage = 0; stage < 3; stage++) {
+        int n = stage == 1 ? OPS : count;
+        int width = stage == 1 ? depth : WIDTH;
+        pthread_barrier_wait(&phase);
+        if (stage == 1) {
+            cpu_start[lane] = stamp(cpu);
+            start[lane] = stamp(CLOCK_MONOTONIC);
+        }
+        for (int i = 0; i < n; i += width) {
+            uint64_t t = stamp(CLOCK_MONOTONIC);
+            Event pending[WIDTH];
+            for (int j = 0; j < width; j++) {
+                int k = i+j, action = stage ? CHECK : FILL;
+                if (stage == 1) {
+                    int hot = draw(&rng)%5 != 0;
+                    k = hot ? draw(&rng)%(count/8) : count/8+draw(&rng)%(count-count/8);
+                    unsigned op = draw(&rng)%10;
+                    action = op < 7 ? REFRESH : op == 7 ? ABSENT : op == 8 ? UPDATE : ROTATE;
+                    if (action == ROTATE) sessions[k].generation++;
+                    if (action == ROTATE || action == UPDATE) sessions[k].revision++;
+                    if (action != ABSENT) sessions[k].renewed = 1;
+                }
+                pending[j] = (Event){lane*count+k, action, sessions[k]};
+                issue(c, pending[j]);
+            }
+            for (int j = 0; j < width; j++) confirm(c, pending[j]);
+            if (stage == 1) latency[(lane*OPS+i)/width] = stamp(CLOCK_MONOTONIC)-t;
+        }
+        if (stage == 1) {
+            finish[lane] = stamp(CLOCK_MONOTONIC);
+            cpu_end[lane] = stamp(cpu);
+        }
+    }
+    free(sessions);
+}
+
 static void *run(void *ptr) {
     int lane = *(int *)ptr;
     struct timeval timeout = {5, 0};
     redisContext *c = redisConnectWithTimeout("127.0.0.1", port, timeout);
     assert(c && !c->err && redisSetTimeout(c, timeout) == REDIS_OK);
+    if (flow == CHURN) {
+        churn(c, lane);
+        redisFree(c);
+        return NULL;
+    }
     unsigned version[KEYS] = {0};
     uint32_t rng = seed*LANES+lane+1;
     for (int stage = 0; stage < 3; stage++) {
@@ -187,12 +285,17 @@ static int compare(const void *a, const void *b) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 6);
+    assert(argc == 6 || argc == 7);
     port = atoi(argv[1]);
     flow = atoi(argv[2]);
     depth = atoi(argv[3]);
     seed = atoi(argv[4]);
-    assert(flow >= SESSION && flow <= LIMITER && (depth == 1 || depth == WIDTH));
+    assert(argc == (flow == CHURN ? 7 : 6));
+    if (flow == CHURN) {
+        population = atoi(argv[6]);
+        assert(population > 0 && population <= 2097152 && population%(LANES*WIDTH) == 0);
+    }
+    assert(flow >= SESSION && flow <= CHURN && (depth == 1 || depth == WIDTH));
     assert(!clock_getcpuclockid(atoi(argv[5]), &cpu));
     assert(!pthread_barrier_init(&phase, NULL, LANES));
     pthread_t threads[LANES];
