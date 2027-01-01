@@ -638,6 +638,51 @@ priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u
     hints.size=size
 }
 
+// Consume only the prefix of a probed group that can overwrite in place.
+// No row allocations, removals, rehash steps or keyspace callbacks.
+// The caller has parsed and counted the first SET. A different frame or
+// storage shape resumes ordinary dispatch at exactly that command.
+priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hints: Probes,
+    mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64, start_time: u64) -> u64 {
+    let width=hints.width
+    let total=k1-k0+v1-v0
+    let tag=tagged(k1-k0,TEXT)
+    let seen=tick(now).to_u32()
+    let begin=start_time
+    let id=s.commands.set_id
+    let n=0u64
+    while n < 32 {
+        let i=hints.rows[n]
+        if i == NONE || s.k.cache.rows[i].tag != tag || s.k.cache.rows[i].len.to_u64() != total
+            || s.k.cache.rows[i].spot.room.to_u64() > 2*total+16 { break }
+        let off=n*width
+        // The key and value can be arbitrary binary data. Compare everything else.
+        if n != 0 && (d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]
+            || d[v1+off] != '\r' || d[v1+off+1] != '\n') { break }
+        let spot=s.k.cache.rows[i].spot
+        write_entry(mut s.k.cache.pages,spot,k1-k0,d[v0+off..v1+off])
+        s.k.cache.rows[i].seen=seen
+        let end=std.perf.now_ns()
+        s.o.clock=end
+        let took=if end > begin { end-begin } else { 0 }
+        string_time(d,pos+off,k0+off,k1+off,v0+off,v1+off,false,id,mut a,mut s,took,5,false)
+        begin=end
+        n+=1
+    }
+    if n > 0 {
+        // Copy identical replies together, including a short final prefix.
+        let replies=b"+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
+        let left=n
+        while left >= 8 { out.push_bytes(replies); left-=8 }
+        if left > 0 { out.push_bytes(replies[0..5*left]) }
+        s.k.dirty+=n
+        s.k.tallies.found+=n
+        s.f.piped+=n-1
+        if s.k.used > s.f.peak { new_peak(mut s) }
+    }
+    n
+}
+
 /// Handle a run of complete plain GET and SET frames. Recheck the memory
 /// budget after every operation. Any other command ends the run.
 priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 {
@@ -677,10 +722,23 @@ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: 
             if hints.left == 0 && width <= 256 && pos+32*width <= d.len()
                 && s.k.cache.rows.len() >= 1024 && !s.o.hot.on && s.o.slower != 0
                 && d[pos..k0] == d[pos+width..k0+width]
-                && d[pos..k0] == d[pos+31*width..k0+31*width] {
+                && d[pos..k0] == d[pos+31*width..k0+31*width]
+                && (read || d[k0..k1] != d[k0+width..k1+width]) {
                 // These are speculative reads only. Each frame must still parse
                 // and match the probed key range before consuming a result.
                 probe_rows(s.k.cache,d,pos,k0-pos,k.len(),width,mut hints)
+                if !read && out.len()+160 <= PAUSE && s.k.cache.dated == 0 && s.k.cache.oldslots.len() == 0
+                    && s.k.cache.forms.len() == 0 && !s.k.traced && s.k.watched.len() == 0
+                    && s.k.lapsed.len() == 0 && s.k.faded.len() == 0 && !counts_uses(s.k.policy) {
+                    let n=overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time)
+                    if n > 0 {
+                        pos+=width*n
+                        hints.next=pos
+                        hints.left-=n
+                        last=NONE
+                        continue
+                    }
+                }
             }
             if hints.left > 0 {
                 let row=hints.rows[32-hints.left]

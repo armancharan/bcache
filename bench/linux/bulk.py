@@ -12,8 +12,19 @@ from harness import bulk, exchange, frame, key, ok, server, val
 if not __debug__:
     raise RuntimeError("requires assertions")
 lib = ct.CDLL("./point.so")
+placement = os.getenv("BULK_CPUS")
+if placement:
+    client_cpu, server_cpu = map(int, placement.split(","))
+    assert client_cpu != server_cpu
+    assert {client_cpu, server_cpu} <= os.sched_getaffinity(0)
+    os.sched_setaffinity(0, {client_cpu})
 servers = {"base": "./base", "candidate": "./bcache", "redis": shutil.which("redis-server")}
-if os.getenv("BULK_FLOOR"):
+set_trial = os.getenv("SET_TRIAL")
+if set_trial:
+    servers["replay"] = None
+    if os.getenv("SET_COMPARE"):
+        servers["prefix"] = "./prefix"
+elif os.getenv("BULK_FLOOR"):
     servers = {"redis": servers["redis"], "replay": None}
 size = int(os.getenv("KEYSPACE", "262144"))
 assert size >= 1024 and size % 256 == 0
@@ -63,6 +74,9 @@ def traces(block):
     state = initial.copy()
     cases = [(op, w, d) for w, d in [(32, size), (256, size), (1024, size), (256, 256)]
              for op in ("mget", "mset", "get", "set")]
+    if set_trial:
+        cases = [case for case in cases if case[0] == "set"]
+        cases.append(("set", 256, 1))
     for op, w, domain in rng.sample(cases, len(cases)):
         count = max(256, 65536 // w)
         req, rep, touched = [], [], set()
@@ -95,11 +109,37 @@ def traces(block):
             checks.append((b"".join(get+keys[i] for i in batch), b"".join(state[i] for i in batch)))
         yield (op, w, domain, count, b"".join(req), b"".join(rep), checks)
 
+    if set_trial:
+        # Disjoint shapes after the primary runs. Sixteen warmups cover
+        # the complete 1024-key working set before timed overwrites.
+        w, count = 256, 256
+        for op in ("wide", "mixed", "insert"):
+            req, final = [], {}
+            domain = (count+16)*w if op == "insert" else 1024
+            order = list(range(domain))
+            rng.shuffle(order)
+            for j in range((count+16)*w):
+                i = order[j % domain] + (size if op == "insert" else 0)
+                length = 8 if op == "insert" or (op == "mixed" and j%2) else 64
+                final[i] = bulk(rng.randbytes(length))
+                req.append(put + bulk(key(i)) + final[i])
+            checks = []
+            changed = sorted(final)
+            for off in range(0, len(changed), 256):
+                batch = changed[off:off+256]
+                checks.append((b"".join(get+bulk(key(i)) for i in batch), b"".join(final[i] for i in batch)))
+            yield (op, w, domain, count, b"".join(req), ok*w*(count+16), checks)
+
+
+def place_peer():
+    if placement:
+        os.sched_setaffinity(0, {server_cpu})
+
 
 def replay(block, cases):
     # An optimistic transport reference. No parsing, storage or scheduling
     # via the server event loop. The responding thread already knows every byte.
-    with socket.socket() as listener, ThreadPoolExecutor(1) as pool:
+    with socket.socket() as listener, ThreadPoolExecutor(1, initializer=place_peer) as pool:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         with socket.create_connection(listener.getsockname()) as client, listener.accept()[0] as peer:
@@ -130,6 +170,9 @@ for block in range(int(os.getenv("BLOCKS", "7"))):
             replay(block, cases)
             continue
         with server(servers[mode]) as (a, b):
+            if placement:
+                os.sched_setaffinity(a.pid, {server_cpu})
+                assert os.sched_getaffinity(a.pid) == {server_cpu}
             s = a.socket
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             for start in range(0, size, 256):
