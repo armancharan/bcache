@@ -21,7 +21,7 @@ extern service Disk {
     fn getcwd(mut out: [u8]) -> u64 = "getcwd";
     fn nap(us: u32) -> i32 = "usleep";
     // See unshared.blood.
-    fn regions(pid: i32, what: i32, from: u64, mut found: [u8]) -> i32 = "proc_pidinfo";
+    fn regions(pid: i32, what: i32, from: u64, mut found: [u8]) -> i32 = "bc_process_region";
     fn own_number() -> i32 = "getpid";
 }
 // Makes what was written to a file last. Apart from the rest so that tests can make it fail.
