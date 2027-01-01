@@ -600,16 +600,16 @@ priv fn string_time(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, read:
 /// a write may move the backing pages. A live row number stays valid across
 /// plain GET/SET unless a key expires. Discard hints after any removal.
 priv struct Probes { next: u64, left: u64, width: u64, count: u64, offset: u64, size: u64, rows: [u64;32] }
-priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u64, span: u64, mut hints: Probes) {
+priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u64, mut hints: Probes) {
     let mask=t.slots.len()-1
     let hashes=[0u32;32]
-    for j in 0..span {
+    for j in 0..32 {
         let at=pos+width*j+offset
         let hash=marked(t,d[at..at+size])
         hashes[j]=hash
         hints.rows[j]=t.slots[hash.to_u64()&mask].to_u64()
     }
-    for j in 0..span {
+    for j in 0..32 {
         let x=hints.rows[j]
         let hash=hashes[j].to_u64()
         let at=hash&mask
@@ -619,7 +619,7 @@ priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u
         }
         hints.rows[j]=x&mask
     }
-    for j in 0..span {
+    for j in 0..32 {
         let row=hints.rows[j]
         if row != 0 && head_of(t.rows[row-1].tag) != size { hints.rows[j]=0 }
     }
@@ -628,7 +628,7 @@ priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u
         // on any comparison so independent page loads can overlap.
         let first=[0u64;32]
         let last=[0u64;32]
-        for j in 0..span {
+        for j in 0..32 {
             let row=hints.rows[j]
             if row != 0 {
                 let name=name_of(t,row-1)
@@ -636,7 +636,7 @@ priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u
                 last[j]=std.bytes.load_u64_le(name,size-8)
             }
         }
-        for j in 0..span {
+        for j in 0..32 {
             let row=hints.rows[j]
             let at=pos+width*j+offset
             if row != 0 && first[j] == std.bytes.load_u64_le(d,at)
@@ -644,7 +644,7 @@ priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u
             else { hints.rows[j]=seek_marked(t,d[at..at+size],hashes[j]) }
         }
     } else {
-        for j in 0..span {
+        for j in 0..32 {
             let row=hints.rows[j]
             let at=pos+width*j+offset
             let k=d[at..at+size]
@@ -653,7 +653,7 @@ priv fn probe_rows(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: u
         }
     }
     hints.count=t.rows.len()
-    hints.left=span
+    hints.left=32
     hints.next=pos
     hints.width=width
     hints.offset=offset
@@ -671,8 +671,7 @@ priv fn can_overwrite(s: State) -> bool {
 // existing live deadlines. A different option, time or shape stops the run.
 priv fn renew_run(d: [u8], pos: u64, width: u64, mut a: Vec<u64>, mut s: State,
     mut out: std.bytes.Bytes, now: u64) -> u64 {
-    let span=if pos+32*width <= d.len() { 32u64 } else { 16u64 }
-    if width > 256 || pos+span*width > d.len() || out.len()+160 > PAUSE
+    if width > 256 || pos+32*width > d.len() || out.len()+160 > PAUSE
         || s.k.cache.dated == 0 || s.k.cache.rows.len() < 1024 || s.o.hot.on
         || s.o.slower == 0 || full(s.k) || !can_overwrite(s) || !plain_strings(s,now)
         || !eq(arg(d,a,0),"set") { return 0 }
@@ -685,11 +684,11 @@ priv fn renew_run(d: [u8], pos: u64, width: u64, mut a: Vec<u64>, mut s: State,
     let k1=a[3]
     let v0=a[4]
     let v1=a[5]
-    if d[pos..k0] != d[pos+width..k0+width] || d[pos..k0] != d[pos+(span-1)*width..k0+(span-1)*width]
+    if d[pos..k0] != d[pos+width..k0+width] || d[pos..k0] != d[pos+31*width..k0+31*width]
         || d[k0..k1] == d[k0+width..k1+width] { return 0 }
     let start_time=begins(s)
     let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
-    probe_rows(s.k.cache,d,pos,k0-pos,k1-k0,width,span,mut hints)
+    probe_rows(s.k.cache,d,pos,k0-pos,k1-k0,width,mut hints)
     overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time,deadline)
 }
 
@@ -706,7 +705,7 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
     let begin=start_time
     let id=s.commands.set_id
     let n=0u64
-    while n < hints.left {
+    while n < 32 {
         let i=hints.rows[n]
         if i == NONE || s.k.cache.rows[i].tag != tag || s.k.cache.rows[i].len.to_u64() != total
             || s.k.cache.rows[i].spot.room.to_u64() > 2*total+16 { break }
@@ -754,7 +753,6 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
 priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64) -> u64 {
     let pos=start
     let hints=Probes { next: 0, left: 0, width: 0, count: 0, offset: 0, size: 0, rows: [0u64;32] }
-    let span=32u64
     let last=NONE
     let prev=0u64
     let prev_end=0u64
@@ -786,15 +784,14 @@ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: 
         } else {
             let width=v1+2-pos
             if hints.next != pos || hints.width != width || hints.offset != k0-pos || hints.size != k.len() { hints.left=0 }
-            if hints.left == 0 { span=if pos+32*width <= d.len() { 32 } else { 16 } }
-            if hints.left == 0 && width <= 256 && pos+span*width <= d.len()
+            if hints.left == 0 && width <= 256 && pos+32*width <= d.len()
                 && s.k.cache.rows.len() >= 1024 && !s.o.hot.on && s.o.slower != 0
                 && d[pos..k0] == d[pos+width..k0+width]
-                && d[pos..k0] == d[pos+(span-1)*width..k0+(span-1)*width]
+                && d[pos..k0] == d[pos+31*width..k0+31*width]
                 && (read || d[k0..k1] != d[k0+width..k1+width]) {
                 // These are speculative reads only. Each frame must still parse
                 // and match the probed key range before consuming a result.
-                probe_rows(s.k.cache,d,pos,k0-pos,k.len(),width,span,mut hints)
+                probe_rows(s.k.cache,d,pos,k0-pos,k.len(),width,mut hints)
                 if !read && out.len()+160 <= PAUSE && s.k.cache.dated == 0 && can_overwrite(s) {
                     let n=overwrite_run(d,pos,k0,k1,v0,v1,hints,mut a,mut s,mut out,now,start_time,0)
                     if n > 0 {
@@ -807,7 +804,7 @@ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: 
                 }
             }
             if hints.left > 0 {
-                let row=hints.rows[span-hints.left]
+                let row=hints.rows[32-hints.left]
                 hints.left -= 1
                 hints.next += width
                 // A missing key may have been created since the probe.
