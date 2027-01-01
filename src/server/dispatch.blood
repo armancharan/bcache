@@ -714,11 +714,19 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
         if n != 0 && (d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]
             || d[v1+off] != '\r' || d[v1+off+1] != '\n') { break }
         if deadline != 0 {
-            if date_of(s.k.cache,i) <= now || d[v1+off..pos+width+off] != d[v1..pos+width] { break }
-            date_row(mut s.k.cache,i,deadline)
-            due(mut s.k,deadline)
-            s.client.last=id+1
-            s.k.old=false
+            let was=date_of(s.k.cache,i)
+            if was <= now || d[v1+off..pos+width+off] != d[v1..pos+width] { break }
+            // Both dates are nonzero. The row already has storage and the
+            // live count cannot change. Re-read was on every repeated key.
+            if was != deadline {
+                s.k.cache.dues=s.k.cache.dues.wrapping_add(deadline).wrapping_sub(was)
+                s.k.cache.dates[i]=deadline
+            }
+            if n == 0 {
+                due(mut s.k,deadline)
+                s.client.last=id+1
+                s.k.old=false
+            }
         }
         let spot=s.k.cache.rows[i].spot
         write_entry(mut s.k.cache.pages,spot,k1-k0,d[v0+off..v1+off])
