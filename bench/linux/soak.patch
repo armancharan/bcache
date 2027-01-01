@@ -1,0 +1,216 @@
+--- a/bench/linux/cache_client.c
++++ b/bench/linux/cache_client.c
+@@ -21,18 +21,7 @@
+ #define WINDOWS 1
+ #endif
+ _Static_assert(WINDOWS >= 1 && WINDOWS <= 64, "bound client memory");
+-#ifndef POPULATION
+-#define POPULATION 65536
+-#endif
+-#ifndef PERIOD_COMMANDS
+-#define PERIOD_COMMANDS 131072
+-#endif
+-// Every key belongs to one lane. Setup and verification use full batches.
+-_Static_assert(POPULATION >= 512 && POPULATION <= 2097152 && POPULATION%(16*LANES)==0,
+-               "invalid lane size");
+-_Static_assert(PERIOD_COMMANDS >= 512 && PERIOD_COMMANDS <= 524288 && PERIOD_COMMANDS%(16*LANES)==0,
+-               "invalid command count");
+-enum { CLIENTS=LANES, KEYS=POPULATION/CLIENTS, PERIOD_OPS=PERIOD_COMMANDS/CLIENTS,
++enum { CLIENTS=LANES, KEYS=65536/CLIENTS, PERIOD_OPS=4194304/CLIENTS,
+        OPS=PERIOD_OPS*WINDOWS, MAX_PIPE=16 };
+ static clockid_t server_clock;
+ static int measure_cpu;
+@@ -51,9 +40,65 @@
+ // reply is late the next request retains its original due time.
+ static unsigned rate;
+ static int jitter;
+-static uint64_t epoch, *delays, *totals;
+-static uint64_t begin[CLIENTS], end[CLIENTS], latency[CLIENTS*OPS];
++static uint64_t epoch;
++static uint64_t begin[CLIENTS], end[CLIENTS];
+
++
++// Each worker updates private counters. Bound memory by the number of
++// windows and clients, without a sort or synchronization during service.
++// Exact microsecond bins up to 1 ms, then 100 us bins up to 101 ms.
++// Counts beyond the last bin and per-window maxima stay visible.
++enum { BINS=2001 };
++typedef struct {
++    uint32_t bin[BINS];
++    uint64_t worst;
++} Hist;
++typedef struct { Hist lag, service, total; } Stats;
++static Stats windows[CLIENTS][WINDOWS];
++
++static void add(Hist *h, uint64_t value) {
++    uint64_t index = value < 1000000 ? value/1000 : 1000+(value-1000000)/100000;
++    h->bin[index < BINS ? index : BINS-1]++;
++    if (value > h->worst) h->worst = value;
++}
++
++static void merge(Hist *dst, const Hist *src) {
++    for (int i=0; i<BINS; i++) dst->bin[i]+=src->bin[i];
++    if (src->worst > dst->worst) dst->worst=src->worst;
++}
++
++static uint64_t quantile(const Hist *h, uint64_t count, unsigned permille) {
++    uint64_t rank=count*permille/1000;
++    for (unsigned i=0; i<BINS-1; i++) {
++        if (h->bin[i] > rank) return i < 1000 ? i*1000 : 1000000+(i-1000)*100000;
++        rank-=h->bin[i];
++    }
++    // This percentile fell in the overflow bin. Do not invent a value.
++    return UINT64_MAX;
++}
++
++static void describe(const Hist *h, uint64_t count) {
++    uint64_t n=0, slow=0;
++    for (int i=0; i<BINS; i++) {
++        n+=h->bin[i];
++        if (i>=1000) slow+=h->bin[i];
++    }
++    assert(n==count);
++    printf(" %llu %llu %llu %llu %llu %u",
++           (unsigned long long)quantile(h,n,500),
++           (unsigned long long)quantile(h,n,990),
++           (unsigned long long)quantile(h,n,999),
++           (unsigned long long)h->worst, (unsigned long long)slow, h->bin[BINS-1]);
++}
++
++static void report(int id, const Stats *s, unsigned count) {
++    printf("sample %d %u", id, count);
++    describe(&s->lag, count);
++    describe(&s->service, count);
++    describe(&s->total, count);
++    putchar('\n');
++}
++
+ static uint64_t ns(void) {
+     struct timespec t;
+     assert(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+@@ -170,13 +215,11 @@
+             for (int j = 0; j < width; j++) verify(c, pending[j]);
+             if (phase == 1) {
+                 uint64_t done = ns();
+-                size_t slot = (lane*OPS+i)/width;
+-                latency[slot] = done-start;
+-                if (rate) {
+-                    assert(start >= due);
+-                    delays[slot] = start-due;
+-                    totals[slot] = done-due;
+-                }
++                Stats *w=&windows[lane][i/PERIOD_OPS];
++                assert(start >= due && done >= start);
++                add(&w->lag,start-due);
++                add(&w->service,done-start);
++                add(&w->total,done-due);
+             }
+         }
+         if (phase == 1) end[lane] = ns();
+@@ -184,29 +227,10 @@
+     }
+     redisFree(c);
+     return NULL;
+-}
+-
+-static int compare(const void *l, const void *r) {
+-    uint64_t x = *(const uint64_t *)l, y = *(const uint64_t *)r;
+-    return (x > y) - (x < y);
+ }
+
+-#if WINDOWS > 1
+-// Group by scheduled slot, including late completions in their original
+-// window. Analyze only after all workers exit. The global sort below
+-// still covers the entire run.
+-static uint64_t window_p99(const uint64_t *samples, int window) {
+-    static uint64_t scratch[CLIENTS*PERIOD_OPS];
+-    for (int lane = 0; lane < CLIENTS; lane++)
+-        memcpy(scratch+lane*PERIOD_OPS, samples+lane*OPS+window*PERIOD_OPS,
+-               PERIOD_OPS*sizeof(*samples));
+-    qsort(scratch, CLIENTS*PERIOD_OPS, sizeof(*samples), compare);
+-    return scratch[CLIENTS*PERIOD_OPS*99/100];
+-}
+-#endif
+-
+ int main(int argc, char **argv) {
+-    assert(argc >= 4 && argc <= 6);
++    assert(argc == 6);
+     if (argc >= 5) {
+         int pid = atoi(argv[4]);
+         assert(pid > 0 && clock_getcpuclockid(pid, &server_clock) == 0);
+@@ -220,9 +244,7 @@
+         rate = atoi(argv[5]);
+         jitter = getenv("JITTER") && !strcmp(getenv("JITTER"), "1");
+         assert(depth == 1 && rate >= 1000 && rate <= 1000000);
+-        delays = calloc(CLIENTS*OPS, sizeof *delays);
+-        totals = calloc(CLIENTS*OPS, sizeof *totals);
+-        assert(delays && totals);
++        assert(jitter);
+     }
+     pthread_t threads[CLIENTS];
+     int ids[CLIENTS];
+@@ -232,42 +254,30 @@
+         assert(!pthread_create(&threads[j], NULL, worker, &ids[j]));
+     }
+     for (int j = 0; j < CLIENTS; j++) assert(!pthread_join(threads[j], NULL));
+-    uint64_t a = begin[0], b = end[0];
+-    for (int j = 1; j < CLIENTS; j++) {
+-        if (begin[j] < a) a = begin[j];
+-        if (end[j] > b) b = end[j];
+-    }
+-#if WINDOWS > 1
+-    assert(rate && depth == 1);
+-    for (int w = 0; w < WINDOWS; w++)
+-        printf("window %d %llu %llu %llu\n", w,
+-               (unsigned long long)window_p99(delays, w),
+-               (unsigned long long)window_p99(latency, w),
+-               (unsigned long long)window_p99(totals, w));
+-#endif
+-    if (rate) a = epoch;
+-    size_t count = CLIENTS*OPS/depth;
+-    qsort(latency, count, sizeof(*latency), compare);
+-    printf("%d %llu %llu %llu", CLIENTS*OPS, (unsigned long long)(b-a),
+-           (unsigned long long)latency[count/2], (unsigned long long)latency[count*99/100]);
+-    if (measure_cpu) {
+-        uint64_t lo = first_cpu[0], hi = last_cpu[0];
+-        for (int j = 1; j < CLIENTS; j++) {
+-            if (first_cpu[j] < lo) lo = first_cpu[j];
+-            if (last_cpu[j] > hi) hi = last_cpu[j];
++    uint64_t b=end[0], lo=first_cpu[0], hi=last_cpu[0];
++    Stats all={0};
++    for (int w=0; w<WINDOWS; w++) {
++        Stats part={0};
++        for (int i=0; i<CLIENTS; i++) {
++            Stats *s=&windows[i][w];
++            merge(&part.lag,&s->lag);
++            merge(&part.service,&s->service);
++            merge(&part.total,&s->total);
+         }
+-        assert(hi > lo);
+-        printf(" %llu", (unsigned long long)(hi-lo));
++        merge(&all.lag,&part.lag);
++        merge(&all.service,&part.service);
++        merge(&all.total,&part.total);
++        report(w,&part,CLIENTS*PERIOD_OPS);
+     }
+-    if (rate) {
+-        qsort(delays, count, sizeof(*delays), compare);
+-        qsort(totals, count, sizeof(*totals), compare);
+-        printf(" %llu %llu %llu %llu", (unsigned long long)delays[count*99/100],
+-               (unsigned long long)totals[count/2], (unsigned long long)totals[count*99/100],
+-               (unsigned long long)totals[count*999/1000]);
+-        free(delays);
+-        free(totals);
++    report(-1,&all,CLIENTS*OPS);
++    for (int i=0; i<CLIENTS; i++) {
++        assert(begin[i]>=epoch);
++        if (end[i]>b) b=end[i];
++        if (first_cpu[i]<lo) lo=first_cpu[i];
++        if (last_cpu[i]>hi) hi=last_cpu[i];
+     }
+-    putchar('\n');
++    assert(hi>lo && b>epoch);
++    printf("done %d %llu %llu\n", CLIENTS*OPS, (unsigned long long)(b-epoch),
++           (unsigned long long)(hi-lo));
+     return 0;
+ }
