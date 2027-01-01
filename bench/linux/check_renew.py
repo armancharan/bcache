@@ -1,5 +1,6 @@
 """Check pipelined expiry refreshes against an independent expected state."""
 import os
+import re
 import shutil
 import time
 
@@ -14,6 +15,24 @@ def check(binary):
         for start in range(0, 8192, 256):
             exchange(a, b"".join(frame(b"SET", key(i), val(i), b"EX", b"3600")
                                  for i in range(start, start+256)), ok*256)
+        # Eight distinct keys per 32 writes. Repeated rows must contribute
+        # once each to the sum of deadlines, even across fallback boundaries.
+        for i in (2051, 2079):
+            assert a(f"PERSIST {key(i).decode()}") == b":1"
+        updates = [key(2048 + (j//32)*8 + j%8) for j in range(512)]
+        exchange(a, b"".join(frame(b"SET", k, val(j), b"EX", b"7200")
+                             for j, k in enumerate(updates)), ok*512)
+        for k, j in {k: j for j, k in enumerate(updates)}.items():
+            exchange(b, frame(b"GET", k), bulk(val(j)))
+            assert 7190 < int(b(("TTL", k.decode()))[1:]) <= 7200
+        info = b("INFO keyspace")
+        match = re.search(rb"db0:keys=8192,expires=8192,avg_ttl=(\d+)", info)
+        assert match, info
+        if binary != shutil.which("redis-server"):
+            # bcache reports the exact mean in ms. Redis uses sampling.
+            mean = 3600000 + 3600000*128//8192
+            assert mean-10000 <= int(match[1]) <= mean, info
+
         # A same-width option change can mean seconds or milliseconds.
         # Check every switch point, including both sides of the group.
         for j in range(34):
