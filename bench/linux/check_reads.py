@@ -29,6 +29,32 @@ def check(r):
         sample[1:4] = [b"missing", b"hash", sample[0]]
         for n in (7, 8, 9, 16, 31, 32, 33, 36):
             assert r.mget(sample[:n]) == [values.get(k) for k in sample[:n]]
+    # Equal-width runs may include an intervening write, a wrong type or
+    # a lazy removal that moves the row at the end of the table.
+    assert r.select(1)
+    for length in (1, 7, 8, 9, 15, 16, 17, 64):
+        names = [bytes([i])*length for i in range(40)]
+        assert r.mset(dict(zip(names, names)))
+        assert r.delete(names[1]) == 1
+        assert r.hset(names[1], "field", "value") == 1
+        assert r.pexpire(names[0], 5)
+        time.sleep(.015)
+        for n in (7, 8, 9, 15, 16, 31, 32, 33):
+            p = r.pipeline(transaction=False)
+            for name in names[:n]:
+                p.get(name)
+            answers = p.execute(raise_on_error=False)
+            assert answers[0] is None and isinstance(answers[1], redis.ResponseError)
+            assert answers[2:] == names[2:n]
+            p = r.pipeline(transaction=False)
+            for name in names[2:7]:
+                p.get(name)
+            p.set(names[0], names[3])
+            for name in (names[0], names[3], names[0]):
+                p.get(name)
+            assert p.execute() == names[2:7]+[True]+[names[3]]*3
+            assert r.delete(names[0]) == 1
+    assert r.select(0)
     for k in fields:
         assert r.get(k) == fields[k]
     assert r.delete(*keys[64::2]) == len(keys[64::2])
