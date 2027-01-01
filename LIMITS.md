@@ -184,6 +184,7 @@ A list in a single packed block reports `listpack`. Other lists report `quicklis
 
 ## Sorting, places and estimates
 
+- `KEYS` and the `SCAN` family compare bracket ranges in the native C `char` order, like Redis. Binary ranges crossing 0x80 can select different names on ARM64 Linux and x86-64. Other matchers, including ACL patterns, retain signed byte order.
 - For `SSCAN`, bcache uses `set-max-intset-entries`, `set-max-listpack-entries` and `set-max-listpack-value` to decide when to start paging a set. These settings do not change its physical storage. A set of 300 integers at default settings returns in one page and in the order of its numbers, as in Redis. For a set that is paged the order, cursors and page sizes can differ. Iterate until the cursor returns to zero.
 - Use a single score for lexicographic ranges in a sorted set. With unequal scores, the two servers select the same members only while the set has kept to 128 members of up to 64 bytes. In larger sets Redis starts from a place that depends on chance.
 - `SORT` with `ALPHA` compares bytes. Redis follows the language settings of its system.

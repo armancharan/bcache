@@ -5,6 +5,7 @@ namespace bcache;
 // round while other clients are told that the server is busy.
 
 extern service Lua {
+    fn signed_char() -> i32 = "bc_process_signed_char";
     // Command dispatch already carries this native service. These operations use no Lua state.
     fn decimal_millis(mut x: IncrementFloat) -> i64 = "bc_decimal_millis";
     fn decimal_parse(s: [u8], mut x: IncrementFloat) -> i32 = "bc_decimal_parse";

@@ -12,23 +12,24 @@ priv const WHOLE: u64 = 128
 // A step ends early when its reply reaches this size.
 priv const STEP_BYTES: u64 = 268435456
 
-// The byte order of patterns puts 128 to 255 before 0, as Redis does.
-priv fn ordered(c: u8) -> u8 { c^128 }
+// SCAN and KEYS use the target C char order once per command.
+// XOR maps signed byte order to unsigned comparisons.
+priv fn range_mask() -> u8 needs { Lua } { if Lua.signed_char() != 0 { 128 } else { 0 } }
 @inline(always)
 priv fn same_glob_byte(a: u8, b: u8, folds: bool) -> bool {
     a == b || (folds && lower(a) == lower(b))
 }
-priv fn within(c: u8, a: u8, b: u8, folds: bool) -> bool {
+priv fn within(c: u8, a: u8, b: u8, folds: bool, mask: u8) -> bool {
     // Redis orders the original endpoints before folding. The folded range can be empty.
-    let (start,end)=if ordered(a) <= ordered(b) { (a,b) } else { (b,a) }
-    let x=ordered(if folds { lower(c) } else { c })
-    let low=ordered(if folds { lower(start) } else { start })
-    let high=ordered(if folds { lower(end) } else { end })
+    let (start,end)=if (a^mask) <= (b^mask) { (a,b) } else { (b,a) }
+    let x=(if folds { lower(c) } else { c })^mask
+    let low=(if folds { lower(start) } else { start })^mask
+    let high=(if folds { lower(end) } else { end })^mask
     x >= low && x <= high
 }
 // Matches one byte against the pattern element at j. Returns where the next element starts, or NONE.
 @inline(always)
-priv fn element(p: [u8], j: u64, c: u8, folds: bool) -> u64 {
+priv fn element(p: [u8], j: u64, c: u8, folds: bool, mask: u8) -> u64 {
     let end=p.len()
     let first=p[j]
     if first == 63 { return j+1 }
@@ -40,7 +41,7 @@ priv fn element(p: [u8], j: u64, c: u8, folds: bool) -> u64 {
     let hit=false
     while i < end && p[i] != 93 {
         if p[i] == 92 && i+1 < end { if p[i+1] == c { hit=true }; i += 2 }
-        else if i+2 < end && p[i+1] == 45 { if within(c,p[i],p[i+2],folds) { hit=true }; i += 3 }
+        else if i+2 < end && p[i+1] == 45 { if within(c,p[i],p[i+2],folds,mask) { hit=true }; i += 3 }
         else { if same_glob_byte(p[i],c,folds) { hit=true }; i += 1 }
     }
     if hit == inverted { return NONE }
@@ -50,7 +51,9 @@ priv fn element(p: [u8], j: u64, c: u8, folds: bool) -> u64 {
 // each other as one. Redis gives up after 1,000 with something behind them, and so finds nothing.
 priv const MOST_STARS: u64 = 1000
 priv fn matches(p: [u8], name: [u8]) -> bool { matches_glob(p,name,false) }
-priv fn matches_glob(p: [u8], name: [u8], folds: bool) -> bool {
+// Keep the established signed range order for other callers, including ACLs.
+priv fn matches_glob(p: [u8], name: [u8], folds: bool) -> bool { range_match(p,name,folds,128) }
+priv fn range_match(p: [u8], name: [u8], folds: bool, mask: u8) -> bool {
     if p.len() == 1 && p[0] == 42 { return true }
     if name.len() == 0 { return p.len() == 0 }
     let i=0u64
@@ -67,7 +70,7 @@ priv fn matches_glob(p: [u8], name: [u8], folds: bool) -> bool {
             if j == p.len() { return passed <= MOST_STARS+1 }
             continue
         }
-        let next=if j < p.len() { element(p,j,name[i],folds) } else { NONE }
+        let next=if j < p.len() { element(p,j,name[i],folds,mask) } else { NONE }
         if next != NONE { i += 1; j=next; continue }
         if star == NONE { return false }
         from += 1
@@ -81,11 +84,11 @@ priv fn matches_glob(p: [u8], name: [u8], folds: bool) -> bool {
 
 // What a walk was asked for. `pattern` is the position of the word, or 0 for every name.
 // `kind` is 255 for every type and 254 for one that does not exist.
-priv struct Walk { step: u64, pattern: u64, kind: u8, names: bool }
+priv struct Walk { step: u64, pattern: u64, kind: u8, names: bool, mask: u8 }
 priv const EVERY: u8 = 255
 priv const UNKNOWN: u8 = 254
-priv fn walk(name: str, d: [u8], a: std.Vec<u64>, n: u64, from: u64, mut out: std.bytes.Bytes) -> Option<Walk> {
-    let w=Walk { step: 10, pattern: 0, kind: EVERY, names: false }
+priv fn walk(name: str, d: [u8], a: std.Vec<u64>, n: u64, from: u64, mut out: std.bytes.Bytes) -> Option<Walk> needs { Lua } {
+    let w=Walk { step: 10, pattern: 0, kind: EVERY, names: false, mask: range_mask() }
     let j=from
     while j < n {
         let word=arg(d,a,j)
@@ -111,7 +114,7 @@ priv fn walk(name: str, d: [u8], a: std.Vec<u64>, n: u64, from: u64, mut out: st
     .Some(w)
 }
 priv fn chosen(w: Walk, d: [u8], a: std.Vec<u64>, name: [u8]) -> bool {
-    w.pattern == 0 || matches(arg(d,a,w.pattern),name)
+    w.pattern == 0 || range_match(arg(d,a,w.pattern),name,false,w.mask)
 }
 /// The bulk strings one step of a walk replies with, and their number.
 priv struct Gathered { names: std.bytes.Bytes, found: u64 }
@@ -132,7 +135,7 @@ priv fn walked(mut out: std.bytes.Bytes, left: u64, found: u64, names: std.bytes
 }
 
 // spares: lapsed keys are passed over and stay.
-priv fn scan(d: [u8], a: std.Vec<u64>, n: u64, spares: bool, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+priv fn scan(d: [u8], a: std.Vec<u64>, n: u64, spares: bool, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) needs { Lua } {
     let .Some(c) = unsigned_word(arg(d,a,1)) else { out.push_str(NOT_CURSOR); return }
     let .Some(w) = walk("scan",d,a,n,2,mut out) else { return }
     let i = start_at(c, s.cache.rows.len())
@@ -150,7 +153,7 @@ priv fn scan(d: [u8], a: std.Vec<u64>, n: u64, spares: bool, mut s: Keyspace, mu
     }
     walked(mut out, i, g.found, g.names)
 }
-priv fn members_scan(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+priv fn members_scan(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) needs { Lua } {
     let .Some(c) = unsigned_word(arg(d,a,2)) else { out.push_str(NOT_CURSOR); return }
     let want = match name { "hscan" => HASH, "sscan" => SET, _ => ZSET }
     let .Some(place) = open_any(mut s,key(d,a,1),want,now,mut out) else { return }
@@ -270,13 +273,14 @@ priv fn take_scored(z: Ranking, i: u64, w: Walk, d: [u8], a: std.Vec<u64>, mut g
     take_word(mut g, score_text(place_score(z,i)))
 }
 
-priv fn every_key(d: [u8], a: std.Vec<u64>, s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
+priv fn every_key(d: [u8], a: std.Vec<u64>, s: Keyspace, mut out: std.bytes.Bytes, now: u64) needs { Lua } {
     let pattern = arg(d,a,1)
+    let mask = range_mask()
     let g = gathered()
     for i in 0..s.cache.rows.len() {
         if (past_due(s, i, now) && !s.shows) || veiled(s,i) { continue }
         let name = name_of(s.cache,i)
-        if !matches(pattern,name) { continue }
+        if !range_match(pattern,name,false,mask) { continue }
         take_word(mut g, name)
         if huge(mut g.names,0) { out.push_bytes(g.names); return }
     }
