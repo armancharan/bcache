@@ -380,7 +380,9 @@ priv fn octal_text(high: i64, v: [u8]) -> str fails { Unfit } {
         if c < '0' || c > '7' || x > 100000 { fail Unfit { why: NOT_OCTAL } }
         x = 8 * x + (c - '0').to_i64()
     }
-    if v.len() == 0 { fail Unfit { why: NOT_OCTAL } }
+    // Redis on Linux treats a quoted empty mode like explicit zero.
+    // A missing argument is still rejected by the option parser.
+    if v.len() == 0 && !std.os.linux() { fail Unfit { why: NOT_OCTAL } }
     if x > high { fail Unfit { why: "argument must be between 0 and ${octal(high.to_u64())} inclusive" } }
     octal(x.to_u64())
 }
