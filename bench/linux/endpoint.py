@@ -34,7 +34,7 @@ def connect(port):
 
 
 @contextmanager
-def endpoint(name, count, window):
+def endpoint(name, count, window, router="./endpoint"):
     with workers(name, count) as entries, ExitStack() as stack:
         for j, (pid, _, _) in enumerate(entries):
             os.sched_setaffinity(pid, {cpus[j]})
@@ -50,7 +50,7 @@ def endpoint(name, count, window):
             s.setblocking(True)
         fds = [listener.fileno()] + [s.fileno() for s in streams]
         port = listener.getsockname()[1]
-        proc = subprocess.Popen(["./endpoint", str(fds[0]), str(window),
+        proc = subprocess.Popen([router, str(fds[0]), str(window),
                                  *map(str, fds[1:])], pass_fds=fds)
         stack.callback(proc.wait, 5)
         stack.callback(proc.terminate)
@@ -81,9 +81,9 @@ def trace(block, depth, ex):
     return seed, values, bytes(buf), size, cycle, rounds
 
 
-def run(name, count, window, depth, ex, data):
+def run(name, count, window, depth, ex, data, router):
     seed, values, buf, size, cycle, rounds = data
-    with endpoint(name, count, window) as (port, entries, gateway), ExitStack() as stack:
+    with endpoint(name, count, window, router) as (port, entries, gateway), ExitStack() as stack:
         control = stack.enter_context(connect(port))
         for i in range(0, len(keys), 256):
             exchange(control, b"".join(seed[i:i+256]), ok*256)
@@ -137,7 +137,14 @@ if __name__ == "__main__":
             modes = [(1, 0), (1, 8), (2, 1), (2, 8), (2, 64)]
             if len(cpus) >= 6:
                 modes.append((4, 8))
-            for count, window in rng.sample(modes, len(modes)):
+            variants = [(w, n, "./endpoint") for w, n in modes]
+            if os.getenv("COMPARE") == "1":
+                variants = [(1, 0, "./endpoint"), (1, 64, "./endpoint"),
+                            (2, 8, "./endpoint"), (2, 64, "./endpoint"),
+                            (2, 64, "./scalar")]
+                if len(cpus) >= 6:
+                    variants.append((4, 64, "./endpoint"))
+            for count, window, router in rng.sample(variants, len(variants)):
                 for name in rng.sample(["bcache", "redis"], 2):
-                    print("endpoint", block, name, count, window, depth, ex,
-                          *run(name, count, window, depth, ex, data), flush=True)
+                    print(router[2:], block, name, count, window, depth, ex,
+                          *run(name, count, window, depth, ex, data, router), flush=True)
