@@ -90,8 +90,13 @@ priv fn tell_faded(mut s: Keyspace, set: bool, key: [u8], name: [u8]) {
 // one due database a small turn every two milliseconds until caught up.
 // The same floor drives the alarm, so no deadline means no wake-up.
 priv const LOOKS: u64 = 20000
+// Keep the established timing of propagated deletions and slot transfers.
+// Observers still get the original active expiration behavior.
+priv fn quiet_expiry_blocked(s: State) -> bool {
+    s.k.hears&TELL_LAPSED == 0 && !s.k.traced && (s.c.on || replicating(s))
+}
 priv fn look_for_lapsed(mut s: State, now: u64) {
-    if date_now(s.k,now) < lowest_floor(s.k) || now < s.n.later || !s.k.decides || s.k.naps { return }
+    if date_now(s.k,now) < lowest_floor(s.k) || now < s.n.later || !s.k.decides || s.k.naps || quiet_expiry_blocked(s) { return }
     let home=s.k.db
     if s.k.hears&TELL_LAPSED == 0 && !s.k.traced {
         let total=shelves(s.k)
@@ -122,7 +127,7 @@ priv fn look_for_lapsed(mut s: State, now: u64) {
     s.n.later=now+if most > LOOKS { 100 } else { 10 }
 }
 priv fn lapse_alarm(s: State, now: u64) -> u64 {
-    if !s.k.decides || s.k.naps { return 0 }
+    if !s.k.decides || s.k.naps || quiet_expiry_blocked(s) { return 0 }
     let floor=timer_for_date(s.k,lowest_floor(s.k),now)
     if floor == NONE { return 0 }
     let at=if floor > s.n.later { floor } else { s.n.later }

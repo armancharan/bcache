@@ -29,6 +29,14 @@ test "quiet expiry rotates through due databases and stops when done" {
         }
         turn_to(mut s.k,1)
         assert lapse_alarm(s,10) == 100
+        s.r.feeding=true
+        assert lapse_alarm(s,101) == 0
+        look_for_lapsed(mut s,101)
+        s.r.feeding=false
+        s.c.on=true
+        assert lapse_alarm(s,101) == 0
+        look_for_lapsed(mut s,101)
+        s.c.on=false
         s.k.naps=true
         assert lapse_alarm(s,101) == 0
         look_for_lapsed(mut s,101)
