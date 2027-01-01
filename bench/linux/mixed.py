@@ -31,6 +31,10 @@ print("pin_all", pin_all, "jitter", jitter, "seed", seed, flush=True)
 rates = [int(x) for x in os.getenv("RATES", "").split()]
 assert all(3000 <= r <= 1000000 for r in rates)
 assert len(set(rates)) == len(rates)
+windows = int(os.getenv("WINDOWS", "1"))
+assert 1 <= windows <= 64
+if windows > 1:
+    assert os.getenv("PACED_ONLY") == "1"
 for block in range(int(os.getenv("BLOCKS", "7"))):
     rng = random.Random(314+seed+block)
     shapes = [(n, depth, 0) for n in (4, 32) for depth in (1, 16)]
@@ -49,9 +53,18 @@ for block in range(int(os.getenv("BLOCKS", "7"))):
                 raw = subprocess.check_output(
                     [f"./cache-{lanes}", str(a.port), str(depth), str(seed+block+1), str(a.pid)]
                     + ([str(rate)] if rate else []),
-                    timeout=60, text=True)
+                    timeout=60+(windows*131072//rate if rate else 0), text=True)
+                if windows > 1:
+                    lines = raw.splitlines()
+                    assert len(lines) == windows+1
+                    raw = lines[-1]
+                    for i, row in enumerate(lines[:-1]):
+                        tag, index, lag, service, total = row.split()
+                        assert tag == "window" and int(index) == i
+                        assert int(total) >= max(int(lag), int(service)) > 0
+                        print(tag, block, name, rate, i, lag, service, total, flush=True)
                 ops, elapsed, p50, p99, cpu, *schedule = map(int, raw.split())
-                assert ops == 131072 and elapsed > p99 >= p50 > 0 and cpu > 0
+                assert ops == windows*131072 and elapsed > p99 >= p50 > 0 and cpu > 0
                 assert b("DBSIZE") == b":65536"
                 assert 0 < int(b("TTL user:00000000000")[1:]) <= 3600
                 rss, pss = memory(a.pid)
