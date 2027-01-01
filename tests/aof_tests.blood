@@ -624,8 +624,10 @@ test "the single file of old versions is taken over as by Redis, whatever state 
 // ---- Settings, trouble and other servers ----
 
 // What a server that must not start prints.
-fn refusal(dir: str, settings: str) -> str needs { std.sys.Process } {
-    bcache.client.run("${bcache.client.in_folder(dir)} BC_PORT=$$((20000+$$$$%20000)) BC_APPENDONLY=yes ${settings} perl -e 'alarm 10; exec @ARGV' $$b 2>&1 >/dev/null; echo \"exit $$?\"")
+fn refusal(dir: str, settings: str) -> str needs { std.os.Libc, bcache.client.Sys, std.sys.Process, std.sys.Clock } fails { bcache.client.Lost } {
+    let (port, reservation) = bcache.client.spare_port()?
+    defer { let _ = bcache.client.Sys.close(reservation) }
+    bcache.client.run("${bcache.client.in_folder(dir)} BC_PORT=${port} BC_APPENDONLY=yes ${settings} perl -e 'alarm 10; exec @ARGV' $$b 2>&1 >/dev/null; echo \"exit $$?\"")
 }
 
 test "settings that cannot be are refused at the start, and so is a second server on the same folder" {
@@ -637,7 +639,7 @@ test "settings that cannot be are refused at the start, and so is a second serve
             ("BC_APPENDFSYNC=never","BC_APPENDFSYNC: argument(s) must be one of the following: "),("BC_AOF_LOAD_TRUNCATED=1","BC_AOF_LOAD_TRUNCATED: argument must be 'yes' or 'no'"),("BC_AUTO_AOF_REWRITE_PERCENTAGE=-1","BC_AUTO_AOF_REWRITE_PERCENTAGE: argument must be between 0 and 2147483647 inclusive"),
             ("BC_AUTO_AOF_REWRITE_MIN_SIZE=x","BC_AUTO_AOF_REWRITE_MIN_SIZE: argument must be a memory value"),("BC_BACKUP_SEALED_TTL=x","BC_BACKUP_SEALED_TTL: argument couldn't be parsed into an integer"),("BC_SAVE=log","BC_SAVE and BC_APPENDONLY cannot be used together"),
         ] {
-            let told = refusal(dir,settings)
+            let told = refusal(dir,settings)?
             if !std.text.starts_with(told,why) || !std.text.contains(told,"\nexit 1") { bcache.client.same(settings,told,"${why}...exit 1") }
         }
         let a = ours(dir,"BC_APPENDFILENAME=other BC_APPENDDIRNAME=there BC_AOF_REWRITE_CPULIST=0-1 BC_APPENDFSYNC=no BC_AUTO_AOF_REWRITE_MIN_SIZE=1mb BC_BACKUPDIRNAME=copies")?
@@ -649,7 +651,7 @@ test "settings that cannot be are refused at the start, and so is a second serve
         ])?
         // What looks like the torn end of a file may be a write of the other server that is still going on, so it is not cut off.
         let _ = bcache.client.run("cd ${dir}/there; printf '*2\\r\\n' >> other.1.incr.aof; cp other.1.incr.aof ../was")
-        assert std.text.contains(refusal(dir,"BC_APPENDFILENAME=other BC_APPENDDIRNAME=there"),"another server is using there")
+        assert std.text.contains(refusal(dir,"BC_APPENDFILENAME=other BC_APPENDDIRNAME=there")?,"another server is using there")
         bcache.client.same("the file in use",std.text.trim_view(bcache.client.run("cd ${dir}; cmp was there/other.1.incr.aof && echo same")),"same")
         bcache.client.same("names",std.text.trim_view(bcache.client.run("ls ${dir}/there;")),"other.1.base.rdb\nother.1.incr.aof\nother.manifest")
         bcache.client.expect(mut c,[("BACKUP START","+OK\r\n"),("BACKUP STATUS","*8")])?

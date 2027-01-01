@@ -919,7 +919,12 @@ test "fields that lapse while their hash is being copied stay away, and the othe
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
         let dir = folder()
         let during = 0u64
-        for round in 0u64..6 {
+        // Keep all six deadline patterns. Under load a complete rewrite
+        // can pass between observations. Allow one more cycle of the
+        // same patterns while requiring the original overlap count.
+        for attempt in 0u64..12 {
+            if attempt >= 6 && during > 5 { break }
+            let round = attempt%6
             let s = start(dir,"BC_SYNC=everysec BC_REWRITE=0")?
             defer bcache.client.stop(move s)
             let c = bcache.client.connect(s.port)?
@@ -940,8 +945,9 @@ test "fields that lapse while their hash is being copied stay away, and the othe
             for _ in 0..lapse.len() { let _ = bcache.client.read(mut c)? }
             for _ in 0..2000 {
                 if field_of(mut c,"aof_rewrites")? == "1" { break }
-                let left = bcache.client.ask(mut c,"HLEN k")?
-                if left != ":30000\r\n" && left != ":19980\r\n" { during+=1 }
+                let left = date(bcache.client.ask(mut c,"HLEN k")?)
+                assert left >= 19980 && left <= 30000
+                if left > 19980 && left < 30000 { during+=1 }
             }
             assert field_of(mut c,"aof_rewrites")? == "1"
             crash(s)

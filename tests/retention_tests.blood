@@ -26,14 +26,14 @@ test "a refused migration leaves the source and the target unchanged" {
 }
 
 test "an unreadable manifest cannot be replaced by a new base" {
-    provide { std.sys.SystemProcess } {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
         let dir = bcache.save.folder()
         // A loop gives an open error regardless of which account runs the test.
         let path = "${dir}/appendonlydir"
         let manifest = "appendonly.aof.manifest"
         let made = bcache.client.run("mkdir ${path} && cd ${path} && ln -s ${manifest} ${manifest} && echo sentinel > appendonly.aof.1.base.rdb && echo ready")
         assert std.text.trim_view(made) == "ready"
-        let answer = bcache.aof.refusal(dir, "")
+        let answer = bcache.aof.refusal(dir, "")?
         assert std.text.contains(answer, "cannot open appendonlydir/${manifest}")
         assert std.text.contains(answer, "exit 1")
         let after = bcache.client.run("cd ${path} && test -L ${manifest} && cat appendonly.aof.1.base.rdb")
