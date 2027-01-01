@@ -325,6 +325,8 @@ test "a server that starts to follow drops long searches, and mixes up no replie
             fill_long(mut b)?
             let other = "VSIM v VALUES 2 1 9 COUNT 7 TRUTH FILTER .n>5"
             let truth = bcache.client.ask(mut b,other)?
+            let first_truth = bcache.client.ask(mut b,long_ones(" NOTHREAD"))?
+            let cancelled = "-UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)\r\n"
             let cut = 0u64
             let observed_wait = 0u64
             for _ in 0u64..20 {
@@ -333,8 +335,17 @@ test "a server that starts to follow drops long searches, and mixes up no replie
                 if search_waits(mut b)? { observed_wait += 1 }
                 // The search may already have completed. REPLICAOF still must preserve reply order.
                 bcache.client.expect(mut b,[("REPLICAOF 127.0.0.1 1","+OK\r\n")])?
-                if std.text.starts_with(bcache.client.show(bcache.client.read(mut a)?.view_of()),"-UNBLOCKED") { cut += 1 }
-                bcache.client.same("the second search",bcache.client.show(bcache.client.read(mut a)?.view_of()),truth)
+                // INFO counts waiters, not which VSIM is waiting. A role change
+                // cancels at most one. Check the exact result in every other slot.
+                let first = bcache.client.show(bcache.client.read(mut a)?.view_of())
+                let second = bcache.client.show(bcache.client.read(mut a)?.view_of())
+                if first == cancelled {
+                    cut += 1
+                    bcache.client.same("after a cancelled search",second,truth)
+                } else {
+                    bcache.client.same("the first search",first,first_truth)
+                    if second != cancelled { bcache.client.same("the second search",second,truth) }
+                }
                 bcache.client.same("after both",bcache.client.show(bcache.client.read(mut a)?.view_of()),"$$5\r\nafter\r\n")
                 bcache.client.expect(mut b,[("REPLICAOF NO ONE","+OK\r\n")])?
                 bcache.client.close(a)
