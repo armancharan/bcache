@@ -1,0 +1,13 @@
+Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
+Target: x86_64-pc-linux-gnu
+Thread model: posix
+InstalledDir: /usr/lib/llvm-19/bin
+Ubuntu LLD 18.1.3 (compatible with GNU linkers)
+blood.tar.gz: OK
+ok: check
+ok: built bcache.main -> bcache
+2db6b1701499c6898828939e8ae7ec5e11b73f8783ab965f6b3153cc02edb8dd  bcache
+bcache: OK
+2db6b1701499c6898828939e8ae7ec5e11b73f8783ab965f6b3153cc02edb8dd  /usr/local/bin/bcache
+Graceful replacement preserved the update and deadline. Expired and deleted keys stayed absent.
+Recovered acknowledged data after SIGKILL with appendfsync always.
