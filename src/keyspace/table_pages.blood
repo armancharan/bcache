@@ -17,7 +17,14 @@ priv struct EntryPage { priv data: std.Vec<u8>, priv used: u64, priv live: u64 }
 priv struct EntryPages { priv all: std.Vec<EntryPage>, priv idle: std.Vec<u32>, priv tail: u64, priv bytes: u64 }
 /// Where an entry stands. room: how long it may grow there.
 @derive(Copy)
-priv struct EntrySpot { priv page: u32, priv at: u32, priv room: u32 }
+priv struct EntrySpot { priv page: u32, priv at: u16, priv room: u16 }
+// A shared page fits in 16 bits. A dedicated buffer always starts at
+// zero and already stores its full capacity, including after a resize.
+priv const DEDICATED_ROOM: u16 = 65535
+@inline(always)
+priv fn entry_room(p: EntryPages, spot: EntrySpot) -> u64 {
+    if is_long(spot) { p.all[spot.page.to_u64()].data.cap() } else { spot.room.to_u64() }
+}
 
 /// What has an entry: a row of a table, or a small collection. No room means that there is none.
 priv trait Entered {
@@ -28,10 +35,10 @@ priv trait Entered {
 priv fn no_spot() -> EntrySpot { EntrySpot { page: 0, at: 0, room: 0 } }
 
 priv fn no_pages() -> EntryPages { EntryPages { all: std.Vec.new<EntryPage>(), idle: std.Vec.new<u32>(), tail: NONE, bytes: 0 } }
-priv fn is_long(spot: EntrySpot) -> bool { spot.room.to_u64() > SHORT_MOST }
+priv fn is_long(spot: EntrySpot) -> bool { spot.room == DEDICATED_ROOM }
 /// What an entry takes, for the memory count.
-priv fn spot_bytes(spot: EntrySpot) -> u64 {
-    if spot.room == 0 { 0 } else if is_long(spot) { block(spot.room.to_u64()) } else { spot.room.to_u64()+PAGE_HEAD }
+priv fn spot_bytes(p: EntryPages, spot: EntrySpot) -> u64 {
+    if spot.room == 0 { 0 } else if is_long(spot) { block(entry_room(p,spot)) } else { spot.room.to_u64()+PAGE_HEAD }
 }
 @inline(always)
 priv fn entry_view<T: Entered>(p: EntryPages, x: T) -> [u8] from { p } {
@@ -83,15 +90,14 @@ priv fn reserve_short(mut p: EntryPages, row: u64, room: u64) -> EntrySpot {
     p.all[q].data.put_u32_le(at-PAGE_HEAD,row.to_u32())
     p.all[q].used=at+room
     p.all[q].live += room+PAGE_HEAD
-    EntrySpot { page: q.to_u32(), at: at.to_u32(), room: room.to_u32() }
+    EntrySpot { page: q.to_u32(), at: at.to_u16(), room: room.to_u16() }
 }
 priv fn place_long(mut p: EntryPages, name: [u8], value: [u8], room: u64) -> EntrySpot {
     let data=std.Vec.with_capacity<u8>(room)
     data.push_bytes(name)
     data.push_bytes(value)
-    let room=data.cap().to_u32()
     let page=add_page(mut p,EntryPage { data: move data, used: 0, live: 0 })
-    EntrySpot { page: page.to_u32(), at: 0, room }
+    EntrySpot { page: page.to_u32(), at: 0, room: DEDICATED_ROOM }
 }
 /// Gives the newest entry on a page more room where it stands. False when it is not the newest, or the page is full.
 priv fn stretch(mut p: EntryPages, mut spot: EntrySpot, room: u64) -> bool {
@@ -100,7 +106,7 @@ priv fn stretch(mut p: EntryPages, mut spot: EntrySpot, room: u64) -> bool {
     if is_long(spot) || room > SHORT_MOST || at+spot.room.to_u64() != p.all[q].used || at+room > p.all[q].data.len() { return false }
     p.all[q].used=at+room
     p.all[q].live += room-spot.room.to_u64()
-    spot.room=room.to_u32()
+    spot.room=room.to_u16()
     true
 }
 /// Gives back the spot of an entry that has gone or moved. Every row must be in its place.
@@ -136,7 +142,7 @@ priv fn vacate<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, q: u64) {
             p.all[to].live += size
             let room=T.spot(rows[row]).room
             let len=T.len(rows[row])
-            T.stand(mut rows[row],EntrySpot { page: to.to_u32(), at: (from+PAGE_HEAD).to_u32(), room },len)
+            T.stand(mut rows[row],EntrySpot { page: to.to_u32(), at: (from+PAGE_HEAD).to_u16(), room },len)
         }
         at += size
     }
@@ -164,7 +170,7 @@ priv fn open_gap<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, i: u64, fr
         if spot.room != 0 { free_spot(mut p,mut rows,spot) }
         return
     }
-    let room=spot.room.to_u64()
+    let room=entry_room(p,spot)
     if room != 0 && room <= 2*need+32 && (need <= room || stretch(mut p,mut spot,need)) {
         let q=spot.page.to_u64()
         let at=spot.at.to_u64()
@@ -200,9 +206,8 @@ priv fn reserve(mut p: EntryPages, row: u64, need: u64, room: u64) -> EntrySpot 
     if room <= SHORT_MOST { return reserve_short(mut p,row,room) }
     let data=std.Vec.with_capacity<u8>(room)
     data.resize_u8(need,0)
-    let room=data.cap().to_u32()
     let page=add_page(mut p,EntryPage { data: move data, used: 0, live: 0 })
-    EntrySpot { page: page.to_u32(), at: 0, room }
+    EntrySpot { page: page.to_u32(), at: 0, room: DEDICATED_ROOM }
 }
 /// Writes bytes at a place in an entry.
 @inline

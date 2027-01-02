@@ -428,3 +428,26 @@ test "batched probes compare the whole key on a slot collision" {
         }
     }
 }
+
+test "shared offsets fit and dedicated entries keep their full capacity through growth" {
+    provide { std.sys.Random.Live } {
+        assert PAGE_MOST <= 65535 && SHORT_MOST < DEDICATED_ROOM.to_u64()
+        let t = new_table(std.crypto.SipKey.random()?,0)
+        let small = std.Vec.filled<u8>(SHORT_MOST-1,42)
+        let i = insert(mut t,b"x",small,0,0,TEXT)
+        assert !is_long(t.rows[i].spot) && entry_bytes(t,i) == SHORT_MOST+PAGE_HEAD
+        patch(mut t,i,small.len(),b"a")
+        assert is_long(t.rows[i].spot)
+        for n in [65534u64,65535,65536,131073] {
+            patch(mut t,i,n,b"z")
+            let value=value_of(t,i)
+            assert value.len() == n+1 && value[n] == 122 && value[small.len()] == 97
+            let cap=t.pages.all[t.rows[i].spot.page.to_u64()].data.cap()
+            assert cap >= n+2 && entry_bytes(t,i) == block(cap)
+        }
+        refill(mut t,i,b"ok")
+        assert value_of(t,i) == b"ok" && !is_long(t.rows[i].spot)
+        remove(mut t,i)
+        count_pages(t.pages,t.rows)
+    }
+}

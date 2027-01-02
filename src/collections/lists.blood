@@ -348,7 +348,7 @@ priv fn length(s: Keyspace, h: At<Lists>) -> u64 {
     if lacks(h) { 0 } else if s.lists[h.at].big == 0 { s.lists[h.at].count.to_u64() } else { s.chains[list_chain(s,h)].len }
 }
 priv fn list_bytes(s: Keyspace, h: At<Lists>) -> u64 {
-    if s.lists[h.at].big == 0 { spot_bytes(s.lists[h.at].spot) } else { HOLD+s.chains[list_chain(s,h)].bytes }
+    if s.lists[h.at].big == 0 { spot_bytes(s.list_pages,s.lists[h.at].spot) } else { HOLD+s.chains[list_chain(s,h)].bytes }
 }
 /// Whether all items are in one packed block.
 priv fn list_packed(s: Keyspace, h: At<Lists>) -> bool {

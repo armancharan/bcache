@@ -37,7 +37,7 @@ priv fn new_hash() -> Hash { Hash { spot: no_spot(), len: 0, edits: 0, count: 0,
 
 priv fn hash_bytes(s: Keyspace, h: At<Hashes>) -> u64 {
     let b=s.hashes[h.at].big.to_u64()
-    let own=if b == 0 { spot_bytes(s.hashes[h.at].spot) } else { s.bigs[b-1].bytes }
+    let own=if b == 0 { spot_bytes(s.hash_pages,s.hashes[h.at].spot) } else { s.bigs[b-1].bytes }
     if is_dated(s,h) { own+dates_bytes(s,h) } else { own }
 }
 /// Count an edit and charge the difference in the part that changed.

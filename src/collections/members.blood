@@ -223,7 +223,7 @@ priv fn place_member(mut p: EntryPages, name: [u8], value: [u8]) -> MemberRow {
         return MemberRow { mark: 0, page: page.to_u32(), at: 0, len: OWN_PAGE }
     }
     let m=stand_member(mut p,len)
-    let spot=EntrySpot { page: m.page, at: m.at.to_u32(), room: 0 }
+    let spot=EntrySpot { page: m.page, at: m.at, room: 0 }
     let from=write_packed(mut p,spot,0,name)
     if value.len() > 0 { write_entry(mut p,spot,from,value) }
     m
