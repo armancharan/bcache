@@ -5,6 +5,7 @@ PYTHONPATH=bench/local BCACHE=./bcache REDIS_SERVER=$(which redis-server) \
 """
 
 import os
+import socket
 import tempfile
 import time
 from contextlib import nullcontext
@@ -139,6 +140,40 @@ def run(binary, log, replica):
                 check(a, "restart")
 
 
+def backlog(binary):
+    # A live replica needs the whole transaction even when the backlog can
+    # only retain part of its last SET. Request the oldest remaining byte.
+    room = 16384
+    extra = AOF + ["--repl-backlog-size", str(room)]
+    script = """
+for i=1,8 do
+    redis.set_repl(i%2+1)
+    redis.call('SET','large',ARGV[1]..i)
+end
+return 1
+"""
+    value = "0123456789abcdef" * 4096
+    with tempfile.TemporaryDirectory() as folder:
+        with server(binary, folder=folder, extra=extra) as (a, raw):
+            with server(binary, extra=["--replicaof", "127.0.0.1", str(a.port)]) as (b, _):
+                barrier(a, b, "start")
+                assert a(["EVAL", script, "0", value]) == b":1"
+                barrier(a, b, "finish")
+                assert b("GET large") == value.encode() + b"7"
+                info = dict(row.split(b":", 1) for row in a("INFO replication").splitlines()
+                            if b":" in row)
+                start = info[b"repl_backlog_first_byte_offset"]
+                length = int(info[b"repl_backlog_histlen"])
+                tail = (frame(b"SET", b"large", value.encode() + b"7") + frame(b"EXEC")
+                        + frame(b"SET", b"finish", b"yes"))
+                assert room <= length <= 2 * room
+                exchange(raw, frame(b"PSYNC", info[b"master_replid"], start),
+                         b"+CONTINUE\r\n" + tail[-length:])
+                raw.socket.shutdown(socket.SHUT_RDWR)
+        with server(binary, folder=folder, extra=extra) as (a, _):
+            assert a("GET large") == value.encode() + b"8"
+
+
 def retire_backlog(binary):
     # BC_SAVE normally uses one checksummed record instead of MULTI. Let the
     # last replica leave and the backlog retire between slices of one script.
@@ -172,5 +207,6 @@ if __name__ == "__main__":
     for binary in (os.environ["REDIS_SERVER"], os.environ["BCACHE"]):
         for config in [(True, True), (True, False), (False, True)]:
             run(binary, *config)
+    backlog(os.environ["BCACHE"])
     retire_backlog(os.environ["BCACHE"])
     print("Lua propagation OK")
