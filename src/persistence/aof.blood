@@ -642,6 +642,23 @@ priv fn spans(name: str, d: [u8], a: std.Vec<u64>, n: u64) -> bool {
 
 // ---- writing, between two rounds
 
+// Everysec pipelines often contain only canonical SETs. Stop at the
+// first different frame and leave the suffix to the normal counter.
+priv fn count_set_prefix(d: [u8]) -> u64 {
+    let at=0u64
+    let commands=0u64
+    // Both arguments may contain delimiters or entire RESP frames.
+    while at < d.len() && d[at..d.len()].starts_with(b"*3\r\n\x243\r\nSET\r\n") {
+        let (_,key_end)=string_bulk(d,at+13,NONE)
+        if key_end == 0 { break }
+        let (_,value_end)=string_bulk(d,key_end+2,NONE)
+        if value_end == 0 { break }
+        commands+=1
+        at=value_end+2
+    }
+    commands+logged_commands(d[at..d.len()])
+}
+
 // Moves what commands did since the last time into the buffer of the log. False when it is not well formed.
 priv fn gather_effects(mut s: State) -> bool needs { std.os.Libc } {
     pass_on(mut s)
@@ -667,7 +684,7 @@ priv fn gather_effects(mut s: State) -> bool needs { std.os.Libc } {
     let d=if s.fx.messages { kept.view_of() } else { effects }
     if d.len() == 0 { return true }
     if s.aof.yes && !s.r.feeding && !follows(s) {
-        s.r.offset += logged_commands(d)
+        s.r.offset += if s.save.sync == Sync.Second { count_set_prefix(d) } else { logged_commands(d) }
     }
     if s.save.plain {
         if s.aof.stamps && s.k.wall/1000000 != s.aof.stamped { s.aof.stamped=s.k.wall/1000000; put_stamp(mut s.save.held,s.aof.stamped) }
