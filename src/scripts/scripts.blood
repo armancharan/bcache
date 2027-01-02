@@ -273,18 +273,22 @@ priv fn finish_group(mut s: State, from: u64) {
     if s.fx.routes.len() == 0 { together(mut s.fx.out,from); return }
     s.fx.journal.push_bytes(s.fx.out.view_range(s.save.told,from))
     let base=s.fx.journal.len()
-    let stream=std.bytes.Bytes.new()
+    // After copying each log span, compact replica bytes toward the front.
+    // The write cursor never passes the next unread byte.
+    let kept=from
     let pos=from
     let routes=std.mem.replace(mut s.fx.routes,std.Vec.new<Route>())
     for r in routes {
         s.fx.journal.push_bytes(s.fx.out.view_range(pos,if r.log { r.end } else { r.start }))
-        stream.push_bytes(s.fx.out.view_range(pos,if r.log { r.start } else { r.end }))
+        let n=(if r.log { r.start } else { r.end })-pos
+        if kept != pos && n != 0 { s.fx.out.copy_within(kept,pos,n) }
+        kept += n
         pos=r.end
     }
     s.fx.journal.push_bytes(s.fx.out.view_range(pos,s.fx.out.len()))
-    stream.push_bytes(s.fx.out.view_range(pos,s.fx.out.len()))
-    s.fx.out.truncate(from)
-    s.fx.out.push_bytes(stream.view_of())
+    let tail=s.fx.out.len()-pos
+    if kept != pos && tail != 0 { s.fx.out.copy_within(kept,pos,tail) }
+    s.fx.out.truncate(kept+tail)
     together(mut s.fx.out,from)
     together(mut s.fx.journal,base)
     s.save.told=s.fx.out.len()
