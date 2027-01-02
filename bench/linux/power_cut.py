@@ -179,6 +179,27 @@ def replacement(binary, stub):
         print("staged AOF replacement through FACK OK", flush=True)
 
 
+def export_error(binary, stub):
+    # A failed one-off export must not take down a memory-only primary.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        live = root / "live"
+        live.mkdir()
+        with patch.dict(os.environ, LD_PRELOAD=str(stub)), server(binary, folder=live) as (c, _):
+            write(c, "always")
+            (root / "after").touch()
+            assert c("BGREWRITEAOF").startswith(b"+")
+            until(lambda: "E" in events(root))
+            assert b"aof_last_bgrewrite_status:err" in c("INFO persistence")
+            assert c("MGET a b c") == EXPECTED
+            (root / "inject").unlink()
+            assert c("BGREWRITEAOF").startswith(b"+")
+            until(lambda: complete(c))
+        with server(binary, folder=live, extra=AOF) as (c, _):
+            assert c("MGET a b c") == EXPECTED
+        print("memory-only export failure and retry OK", flush=True)
+
+
 def error(binary, stub, when):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -221,5 +242,6 @@ if __name__ == "__main__":
                 for policy in ("always", "everysec", "no"):
                     cuts(os.environ[name], policy, so, name == "BCACHE")
         replacement(candidate, so)
+        export_error(candidate, so)
         for phase in ("inject", "after"):
             error(candidate, so, phase)

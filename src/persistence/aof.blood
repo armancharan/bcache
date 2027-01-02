@@ -955,12 +955,21 @@ priv fn end_rewrite(mut s: State, why: str, now: u64) needs { std.os.Libc, Disk,
     l.first += 1
     let name = base_file(s, l.first)
     let path = "" // where the commands since the base are, when they had no place in the manifest
-    if publish_rewrite(mut s, mut l, raw, name, waited, mut path) != 0 {
-        // The manifest does not know these names, so nothing is lost with them.
-        away(raw)
-        away(file_in(s, name))
-        if waited && path != "" { away(path) }
+    let result = publish_rewrite(mut s, mut l, raw, name, waited, mut path)
+    if result != 0 {
+        if result > 0 {
+            // Nothing in the manifest refers to the unpublished files.
+            away(raw)
+            away(file_in(s, name))
+            if waited && path != "" { away(path) }
+        } else {
+            // A one-off export has no live stream. Preserve both generations
+            // and reread the visible manifest before choosing any more names.
+            say_files("cannot sync exported manifest: ${reason(-result)}")
+            s.aof.list = no_listing()
+        }
         let _ = failed_rewrite(mut s, true)
+        if result < 0 { leave_folder(mut s) }
         backup_lost(mut s, "AOFRW failed to persist files")
         return
     }
@@ -977,6 +986,7 @@ priv fn publish_rewrite(mut s: State, mut l: Listing, raw: str, name: str, waite
         return code
     }
     retire_files(mut l, name, s.aof.stand)
+    if !s.aof.yes { return put_listing(s.aof.folder,listing_name(s),l) }
     keep_listing(s, l)
 }
 
@@ -1084,11 +1094,12 @@ priv fn turn_files_off(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive,
     cancel_local_log_waits(mut s)
 }
 // Says in the manifest where the stream of changes ends.
-priv fn mark_end(mut s: State) needs { std.os.Libc, Drive, bcache.net.Mac, Twin } {
+priv fn mark_end(mut s: State) needs { std.os.Libc, Drive, bcache.net.Mac } {
     let at=s.aof.list.rows.len()
     if s.aof.stand != Stand.On || !s.save.on || at == 0 { return }
     s.aof.list.rows[at-1].end=.Some(s.r.offset.to_i64())
-    let _ = keep_listing(s,s.aof.list)
+    // End offsets do not change which files are live.
+    if put_listing(s.aof.folder,listing_name(s),s.aof.list) != 0 { say_files("cannot persist final AOF offset") }
 }
 // BGREWRITEAOF for these files, when it cannot start at once. False when it can.
 priv fn rewrite_waits(mut s: State, mut out: std.bytes.Bytes) -> bool {
