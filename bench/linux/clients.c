@@ -21,11 +21,15 @@ static uint64_t now(void) {
   return t.tv_sec * 1000000000ull + t.tv_nsec;
 }
 typedef struct {
+#ifdef SYNC_FLOOR
+  char request[2048], reply[128];
+#else
   char request[96], reply[32];
+#endif
   int len, want;
 } Op;
 static void exchange(int fd, Op *op) {
-  char buf[32];
+  char buf[sizeof op->reply];
   assert(send(fd, op->request, op->len, MSG_NOSIGNAL) == op->len);
   assert(recv(fd, buf, op->want, MSG_WAITALL) == op->want);
   assert(!memcmp(buf, op->reply, op->want));
@@ -42,6 +46,21 @@ static void *client(void *arg) {
   unsigned v = id;
   for (int j = -1; j <= n; j++) {
     Op *o = &ops[j + 1];
+#ifdef SYNC_FLOOR
+    // Sixteen changing values per connection. Check the first after timing.
+    if (j < n) {
+      v++;
+      for (int k = 0; k < 16; k++) {
+        o->len += sprintf(o->request + o->len,
+                          "*3\r\n$3\r\nSET\r\n$12\r\nkey:%08d\r\n$64\r\n%064x\r\n",
+                          id * 16 + k, v);
+        o->want += sprintf(o->reply + o->want, "+OK\r\n");
+      }
+    } else {
+      o->len = sprintf(o->request, "*2\r\n$3\r\nGET\r\n$12\r\nkey:%08d\r\n", id * 16);
+      o->want = sprintf(o->reply, "$64\r\n%064x\r\n", v);
+    }
+#else
     if (j < 0 || (j < n && ((j + id) & 1))) {
       v += 65537;
       o->len = sprintf(o->request,
@@ -53,6 +72,7 @@ static void *client(void *arg) {
           sprintf(o->request, "*2\r\n$3\r\nGET\r\n$12\r\nkey:%08d\r\n", id);
       o->want = sprintf(o->reply, "$8\r\n%08x\r\n", v);
     }
+#endif
   }
   exchange(fd, ops);
   uint64_t *row = times + id * (n + 2);
