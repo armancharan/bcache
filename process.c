@@ -1,5 +1,8 @@
 // Target properties, allocator maintenance and integration test measurements. The snapshot path
 // already reads Linux smaps_rollup directly in unshared.blood.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <limits.h>
@@ -157,7 +160,26 @@ int bc_process_sample(int pid, struct usage_sample *out) {
 }
 // The test linker retains the macOS-only branch even on Linux.
 int bc_process_region(int pid, int flavor, uint64_t start, void *buf, size_t n) {
+    (void)pid; (void)flavor; (void)start; (void)buf; (void)n;
     errno = ENOSYS;
     return -1;
 }
 #endif
+
+// Start writeback of complete MiB ranges while a full copy is arriving.
+// No WAIT flags. Only the final fdatasync and directory sync commit the copy.
+int32_t bc_stage_writeback(int32_t fd, uint64_t before, uint64_t after) {
+#if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
+    const uint64_t step = 1024 * 1024;
+    uint64_t start = before - before % step;
+    uint64_t end = after - after % step;
+    if (end > start && sync_file_range(fd, start, end - start, SYNC_FILE_RANGE_WRITE) < 0) {
+        // Unsupported or sandboxed hints fall back to the ordinary final sync.
+        if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP &&
+            errno != EPERM && errno != EACCES && errno != EINTR) return errno;
+    }
+#else
+    (void)fd; (void)before; (void)after;
+#endif
+    return 0;
+}

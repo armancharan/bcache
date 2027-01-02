@@ -596,7 +596,7 @@ priv fn read_more(mut r: Reader) -> bool needs { std.os.Libc } {
     true
 }
 // What a record in the file said.
-priv enum Told { Nothing, Blessed, Due { at: u64 }, Idle { seconds: u64 }, Uses { n: u64 }, Database { n: u64 }, Stream { n: u64 }, Memory { n: u64 }, Shape { id: u64, names: Words }, Key { name: std.Vec<u8>, made: Made }, Library { code: std.Vec<u8> }, Over }
+priv enum Told { Nothing, Blessed, Due { at: u64 }, Idle { seconds: u64 }, Uses { n: u64 }, Database { n: u64 }, Stream { n: u64 }, Memory { n: u64 }, Shape { id: u64, names: Words }, Key { name: std.Vec<u8>, made: Made, text: Option<std.Vec<u8>> }, Library { code: std.Vec<u8> }, Over }
 priv fn read_record(v: [u8], mut c: Cur, shapes: Shapes) -> Told {
     let what=one(v,mut c)
     if stopped(c) { return Told.Nothing }
@@ -625,9 +625,15 @@ priv fn read_record(v: [u8], mut c: Cur, shapes: Shapes) -> Told {
     }
     let name=text_of(v,mut c)
     let made=new_made()
-    if !stopped(c) { read_value(v,mut c,what,name,shapes,mut made) }
+    // A string is already the complete value. Avoid assembling a SET
+    // only to parse and execute it again while loading the snapshot.
+    let text: Option<std.Vec<u8>> = .None
+    if !stopped(c) {
+        if what == T_STRING { text = .Some(text_of(v,mut c)) }
+        else { read_value(v,mut c,what,name,shapes,mut made) }
+    }
     if c.lacks != "" { let t=std.bytes.Bytes.new(); quote(mut t,name,128); c.lacks="${c.lacks} at key '${t.to_str() ?? ""}'" }
-    Told.Key { name: move name, made: move made }
+    Told.Key { name: move name, made: move made, text: move text }
 }
 priv fn spoilt(tag: str, path: str, place: u64, what: str) -> bool needs { std.os.Libc } {
     bcache.net.say("${tag}: ${path} cannot be loaded, at byte ${place}: ${what}. Not starting, and the file is unchanged.\n")
@@ -724,7 +730,7 @@ priv fn take_record(v: [u8], mut g: Taking, mut s: State, now: u64) -> str needs
             let _ = g.shapes.places.put(id,g.shapes.names.len())
             g.shapes.names.push(move names)
         }
-        Told.Key { name, made } => {
+        Told.Key { name, made, text } => {
             if g.database >= s.k.databases { return "it holds keys in database ${g.database}, and BC_DATABASES allows ${s.k.databases}, counted from 0" }
             if s.dbg.loads > 0 { rest(s.dbg.loads) }
             if made.count == 0 { g.empty += 1 }
@@ -733,7 +739,9 @@ priv fn take_record(v: [u8], mut g: Taking, mut s: State, now: u64) -> str needs
             else if g.date != 0 && g.date < date_now(s.k,now) && !follows(s) { s.snap.late += 1 }
             else {
                 if seek(s.k.cache,name) != NONE { if !s.dbg.merges { return "a key is in it twice" }; drop(mut s.k,name) }
-                if !put_value(mut s,name,made,now) { return "it is damaged" }
+                if text is .Some(value) {
+                    store_text_at(mut s.k,NONE,name,value,0,now,.Automatic)
+                } else if !put_value(mut s,name,made,now) { return "it is damaged" }
                 let i=seek(s.k.cache,name)
                 if g.date != 0 {
                     expire_at(mut s.k, i, g.date)
@@ -741,7 +749,17 @@ priv fn take_record(v: [u8], mut g: Taking, mut s: State, now: u64) -> str needs
                 used_since(mut s.k,i,g.idle,g.uses,now)
                 if g.blessed { bless_key(mut s.k,name) }
                 s.snap.loaded += 1
-                if s.fx.on { aim(mut s); exactly(s.k,name,mut s.fx.out) }
+                if s.fx.on {
+                    aim(mut s)
+                    // The replacement log starts empty. SET includes the
+                    // absolute deadline and needs no preceding DEL.
+                    if s.r.link == .Load && kind(s.k,i) == TEXT {
+                        let _ = text_portion(s.k,i,name,mut s.fx.out)
+                        if g.blessed { blessing(s.k,name,mut s.fx.out) }
+                    } else {
+                        exactly(s.k,name,mut s.fx.out)
+                    }
+                }
             }
             g.date=0
             g.idle=NONE

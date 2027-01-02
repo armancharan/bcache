@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from unittest.mock import patch
 
-from harness import conn, frame, read, server
+from harness import bulk, conn, exchange, frame, read, server
 
 if not __debug__:
     raise RuntimeError("requires assertions")
@@ -139,6 +139,42 @@ def trial(binary, native, mode, retry, reference=False):
                 assert c("MGET old a b") == (NEW if retry else OLD)
 
 
+def string_recovery(binary, redis):
+    # Redis can store the same logical string raw, as an integer or compressed.
+    # Check the absolute expiry and binary payload after replay in both engines.
+    values = [(b"", b""), (b"integer", b"-32768"), (b"literal", b"0007"),
+              (b"key\x00\r\n", bytes(range(256))), (b"large", b"abcd\xff" * 262144)]
+    deadline = str(int(time.time() * 1000) + 600000).encode()
+    opts = ["--appendonly", "yes", "--appendfsync", "everysec"]
+    primary = ["--repl-diskless-sync", "no", "--repl-diskless-sync-delay", "0"]
+
+    def check(c):
+        assert c("SELECT 0") == b"+OK"
+        assert c("GET integer") == b"other"
+        assert c("SELECT 3") == b"+OK"
+        for k, v in values:
+            exchange(c, frame(b"GET", k), bulk(v))
+        assert c("PEXPIRETIME large") == b":" + deadline
+        assert c("PTTL literal") == b":-1"
+
+    with tempfile.TemporaryDirectory() as folder, server(redis, extra=primary) as (a, _):
+        assert a("SET integer other") == b"+OK"
+        assert a("SELECT 3") == b"+OK"
+        for k, v in values:
+            exchange(a, frame(b"SET", k, v), b"+OK\r\n")
+        exchange(a, frame(b"PEXPIREAT", b"large", deadline), b":1\r\n")
+        with server(binary, folder=folder, extra=opts) as (b, _):
+            assert b("SELECT 3") == b"+OK"
+            assert b("LPUSH literal stale") == b":1"
+            assert b(f"REPLICAOF 127.0.0.1 {a.port}") == b"+OK"
+            until(lambda: b"master_link_status:up" in b("INFO replication"))
+            check(b)
+            os.kill(b.pid, signal.SIGKILL)
+        for engine in (binary, redis):
+            with server(engine, folder=folder, extra=opts) as (c, _):
+                check(c)
+
+
 def acknowledgements(binary):
     with server(binary) as (c, _):
         first, last = transfer(False)
@@ -203,6 +239,7 @@ if __name__ == "__main__":
         for mode in ("none", "aof", "log"):
             for retry in (False, True):
                 trial(os.environ["BCACHE"], native, mode, retry)
+    string_recovery(os.environ["BCACHE"], os.environ["REDIS_SERVER"])
     acknowledgements(os.environ["BCACHE"])
     cluster_cut(os.environ["BCACHE"])
     print("full sync integrity OK")
