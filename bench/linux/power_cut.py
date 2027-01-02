@@ -272,6 +272,25 @@ def group_commit(binary, stub, fail):
         print("two readiness snapshots, one sync, ordered replies and replay OK", flush=True)
 
 
+def everysec_offsets(binary):
+    """Count binary SETs once, including across policy changes and DB framing."""
+    with server(binary, extra=AOF + ["--appendfsync", "everysec"]) as (c, _):
+        key = b"k\0" * 64
+        value = frame(b"SELECT", b"9") + b"\0\r\n" * 64
+        assert c("SET anchor 1") == b"+OK"
+        for i, policy in enumerate(("everysec", "always", "everysec")):
+            assert c("CONFIG SET appendfsync " + policy) == b"+OK"
+            batch = frame(b"SET", key, value) + frame(b"SET", b"", b"")
+            batch += frame(b"SET", key, b"bad", b"NX") + frame(b"DEL", b"anchor")
+            batch += frame(b"SELECT", str(i + 1).encode()) + frame(b"SET", b"anchor", b"1")
+            exchange(c, batch, b"+OK\r\n+OK\r\n$-1\r\n:1\r\n+OK\r\n+OK\r\n")
+            assert c("ROLE")[1] == b":" + str(1 + 4 * (i + 1)).encode()
+            assert c("WAITAOF 1 0 5000") == [b":1", b":0"]
+        assert c("SELECT 0") == b"+OK"
+        exchange(c, frame(b"GET", key), bulk(value))
+        print("mixed everysec offsets and policy changes OK", flush=True)
+
+
 def always_pipeline(binary, stub, fail):
     """Hold the sync result and check both reply release and the actual log."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -313,6 +332,8 @@ def always_pipeline(binary, stub, fail):
             tail = frame(b"GET", keys[0]) + frame(b"SET", keys[0], b"no", b"NX")
             tail += frame(b"set", b"lower", b"case") + frame(b"SET", b"after", b"ok")
             exchange(c, batch[-1:] + tail, b"+OK\r\n" + bulk(values[0]) + b"$-1\r\n+OK\r\n+OK\r\n")
+            # SELECT and a rejected NX do not advance the command offset.
+            assert c("ROLE")[1] == b":" + str(len(keys) + len(writes) + 2).encode()
             state = list(projections(root))[-1][-1]
             expected = seed + batch + frame(b"SET", b"lower", b"case") + frame(b"SET", b"after", b"ok")
             assert any(data.endswith(expected) for data in state.values())
@@ -384,6 +405,7 @@ if __name__ == "__main__":
             group_commit(candidate, so, fail)
             always_pipeline(candidate, so, fail)
             overlap(candidate, so, fail)
+        everysec_offsets(candidate)
         replacement(candidate, so)
         export_error(candidate, so)
         for phase in ("inject", "after"):
