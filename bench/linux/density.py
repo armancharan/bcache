@@ -37,6 +37,9 @@ def run(label, binary, kind, keys, fields, seed):
                 loaded = sample()
                 n, elapsed, cpu, p99 = map(int, p.stdout.readline().split())
                 mixed = sample()
+                if key_sweep:
+                    costs = list(map(int, p.stdout.readline().split()))
+                    assert len(costs) == 4 and min(costs) > 0
                 assert p.wait(timeout=120) == 0
             finally:
                 if p.poll() is None:
@@ -44,7 +47,10 @@ def run(label, binary, kind, keys, fields, seed):
         assert n == 262144 and elapsed > p99 > 0 and cpu > 0
         info = dict(row.split(b":",1) for row in c("INFO stats").splitlines() if b":" in row)
         assert int(info[b"evicted_keys"]) == int(info[b"expired_keys"]) == 0
-        if kind == 2:
+        if key_sweep:
+            assert c("DBSIZE") == b":0"
+            print("lifecycle", seed, label, kind, keys, fields, *costs, flush=True)
+        elif kind == 2:
             assert 0 < int(c("TTL obj:00000000")[1:]) <= 3600
         print("density", seed, label, kind, keys, fields, empty, loaded, mixed,
               n, elapsed, cpu, p99, flush=True)
@@ -57,7 +63,11 @@ programs = {name: shutil.which("redis-server") if name == "redis" else "./"+name
 cases = [(k, 393216 if k < 2 else 196608 if k == 2 else 49152, 1) for k in range(4)]
 cases += [(k, 98304, 8) for k in range(4, 8)]
 cases += [(k, 768, 1024) for k in range(4, 7)]
-if os.getenv("COMPACT_SWEEP") == "1":
+key_sweep = os.getenv("KEY_SWEEP") == "1"
+if key_sweep:
+    cases = [(k, n, 1) for k in (0, 1) for n in (131072, 196608, 393216, 524288)]
+    cases += [(k, 98304, 8) for k in range(4, 9)]
+elif os.getenv("COMPACT_SWEEP") == "1":
     cases = [(0, 393216, 1)] + [(k, 98304, 8) for k in range(4, 8)]
     cases += [(5, 12288, 64), (5, 6144, 128),
               (8, 98304, 8), (8, 24576, 64), (8, 12288, 128), (8, 3072, 512),
