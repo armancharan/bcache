@@ -2,6 +2,8 @@
 
 Settings, saving, replication and use from Blood. The [README](README.md) shows how to build and start the server.
 
+On Linux, [try a local container and verify recovery](examples/linux/README.md) with Docker and redis-cli.
+
 ## How it starts
 
 With no arguments or `BC_*` settings, bcache listens on `127.0.0.1:16380`, uses a 2 GiB memory limit and saves nothing to disk. **A configuration file or command-line settings change those defaults.** Redis-style startup defaults to port 6379, all interfaces, protected mode, no memory limit and scheduled snapshots. Set `bind` explicitly.
