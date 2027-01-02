@@ -12,10 +12,13 @@ priv const MERCATOR: f64 = 20037726.37
 priv const DEGREE: f64 = 0.017453292519943295
 priv const FINEST: u64 = 26
 
-// a*b+c, rounded once. Positions keep every digit that Redis gives on this processor.
+// Default Redis builds contract a*b+c on AArch64. Baseline x86-64
+// rounds the product before adding. Even a last-bit difference becomes
+// visible in GEOPOS and WITHCOORD replies.
 priv fn halves(a: f64) -> (f64,f64) { let t=134217729.0*a; let high=t-(t-a); (high,a-high) }
-priv fn fused(a: f64, b: f64, c: f64) -> f64 {
+priv fn geo_sum(a: f64, b: f64, c: f64) -> f64 {
     let p=a*b
+    if std.os.host_cpu() is .X86_64 { return p+c }
     let (a1,a2)=halves(a)
     let (b1,b2)=halves(b)
     let low=((a1*b1-p)+a1*b2+a2*b1)+a2*b2
@@ -55,15 +58,26 @@ priv fn area_of(q: Square) -> Area {
     let after_y=((y+1)&4294967295).to_f64()
     let after_x=((x+1)&4294967295).to_f64()
     Area {
-        west: fused(x.to_f64()/size,360.0,0.0-LONG_MOST), east: fused(after_x/size,360.0,0.0-LONG_MOST),
-        south: fused(y.to_f64()/size,LAT_MOST+LAT_MOST,0.0-LAT_MOST), north: fused(after_y/size,LAT_MOST+LAT_MOST,0.0-LAT_MOST),
+        west: geo_sum(x.to_f64()/size,360.0,0.0-LONG_MOST), east: geo_sum(after_x/size,360.0,0.0-LONG_MOST),
+        south: geo_sum(y.to_f64()/size,LAT_MOST+LAT_MOST,0.0-LAT_MOST), north: geo_sum(after_y/size,LAT_MOST+LAT_MOST,0.0-LAT_MOST),
     }
 }
 @derive(Copy)
 priv struct Place { long: f64, lat: f64 }
 priv fn held(x: f64, most: f64) -> f64 { if x > most { most } else if x < 0.0-most { 0.0-most } else { x } }
 // A score of an ordinary sorted set may be anything.
-priv fn as_bits(x: f64) -> u64 { if !(x > 0.0) { 0 } else if x >= 18446744073709551616.0 { NONE } else { x.to_u64() } }
+priv fn as_bits(x: f64) -> u64 {
+    if x >= 0.0 && x < 18446744073709551616.0 { return x.to_u64() }
+    // Non-GEO sorted sets may contain negative scores or infinities.
+    // Model the observed conversions explicitly. Avoid an out-of-range
+    // float cast, whose result depends on the native Redis build.
+    if std.os.host_cpu() is .X86_64 {
+        if x <= -9223372036854775808.0 || x >= 18446744073709551616.0 { return 9223372036854775808 }
+        if x <= -1.0 { return NONE-((0.0-x).to_u64()-1) }
+        return 0
+    }
+    if x > 0.0 { NONE } else { 0 }
+}
 priv fn spot_of(score: f64) -> Place {
     let a=area_of(Square { bits: as_bits(score), step: FINEST, none: false })
     Place { long: held((a.west+a.east)/2.0,LONG_MOST), lat: held((a.south+a.north)/2.0,LAT_MOST) }
@@ -88,7 +102,7 @@ priv fn distance(a: Place, b: Place) -> f64 {
     let from=a.lat*DEGREE
     let to=b.lat*DEGREE
     let u=((to-from)/2.0).sin()
-    2.0*EARTH*fused(u,u,from.cos()*to.cos()*v*v).sqrt().asin()
+    2.0*EARTH*geo_sum(u,u,from.cos()*to.cos()*v*v).sqrt().asin()
 }
 /// How far a search reaches from its middle, in the unit of the request.
 @derive(Copy)
