@@ -195,7 +195,8 @@ priv fn read_listing(d: [u8], mut l: Listing) -> (u64,str) {
     if line == 0 { return (0,"Found an empty AOF manifest") }
     (0,"")
 }
-// Puts a file in the place of another one, so that at any point one of them is there. The answer is the error, or 0.
+// Positive errno before rename permits rollback. Negative errno after
+// rename means either generation may survive and neither may be deleted.
 priv fn put_listing(folder: str, name: str, l: Listing) -> i32 needs { std.os.Libc, Drive, bcache.net.Mac } {
     let new="${folder}/temp-${name}"
     let t=listing_text(l)
@@ -205,19 +206,25 @@ priv fn put_listing(folder: str, name: str, l: Listing) -> i32 needs { std.os.Li
         let (_,e)=pour(fd,t.view_of())
         if e != 0 { fail std.os.Errno { code: e } }
         Drive.sync(fd)?
+        // The new manifest must never reach disk ahead of the names it needs.
+        folder_to_disk(new)?
         std.os.Libc.rename(new,"${folder}/${name}")?
-        // It is in place now, so an error from here on takes nothing back.
-        try { folder_to_disk("${folder}/${name}")?; () } catch { std.os.Errno { code: c } => say_files("cannot sync the folder ${folder}: ${reason(c)}") }
-        0i32
+        try { folder_to_disk(new)?; 0i32 } catch { std.os.Errno { code: c } => -c }
     } catch { std.os.Errno { code: c } => c }
     if fd >= 0 {
         let _ = bcache.net.Mac.close(fd)
-        if code != 0 { away(new) }
+        if code > 0 { away(new) }
     }
     code
 }
-priv fn keep_listing(s: State, l: Listing) -> i32 needs { std.os.Libc, Drive, bcache.net.Mac } {
+priv fn keep_listing(s: State, l: Listing) -> i32 needs { std.os.Libc, Drive, bcache.net.Mac, Twin } {
     let code=put_listing(s.aof.folder,listing_name(s),l)
+    if code < 0 {
+        // Rolling back would unlink the new files under a visible manifest.
+        // Continuing could acknowledge writes to a generation lost on reboot.
+        say_files("cannot sync ${s.aof.folder} after manifest rename: ${reason(-code)}. Stopping with both generations intact")
+        Twin.leave(1)
+    }
     if code != 0 { say_files("cannot write the manifest in ${s.aof.folder}: ${reason(code)}") }
     code
 }
@@ -226,17 +233,20 @@ priv fn sweep_files(mut s: State) needs { std.os.Libc, Drive, bcache.net.Mac } {
     if s.aof.list.past.len() == 0 || says_yes(s,"aof-disable-auto-gc") { return }
     for p in s.aof.list.past { away(file_in(s,p.name)) }
     s.aof.list.past.clear()
-    let _ = keep_listing(s,s.aof.list)
+    // Both manifests name the same live generation. Only history differs.
+    if put_listing(s.aof.folder,listing_name(s),s.aof.list) != 0 { say_files("cannot persist AOF history cleanup") }
 }
 
 // ---- the folder
 
 // Makes a folder unless it is there. The answer is the error, or 0.
-priv fn make_folder(path: str) -> i32 needs { std.os.Libc, Disk } {
-    try { new_folder(path)?; 0i32 } catch { std.os.Errno { code } => {
+priv fn make_folder(path: str) -> i32 needs { std.os.Libc, Disk, bcache.net.Mac } {
+    try { new_folder(path)?; () } catch { std.os.Errno { code } => {
         if code != std.os.EEXIST { return code }
-        try { let _ = std.os.list_dir(path)?; 0i32 } catch { std.os.Errno { code: c } => c }
+        try { let _ = std.os.list_dir(path)?; () } catch { std.os.Errno { code: c } => return c }
     } }
+    // An earlier process may have died between mkdir and the parent sync.
+    try { folder_to_disk(real(path)?)?; 0i32 } catch { std.os.Errno { code } => code }
 }
 priv fn files_of(path: str) -> std.Vec<str> needs { std.os.Libc } {
     let v=std.Vec.new<str>()
@@ -245,13 +255,15 @@ priv fn files_of(path: str) -> std.Vec<str> needs { std.os.Libc } {
     v
 }
 // The manifest goes first, so that a folder with one always has the files it names, whenever a crash comes.
-priv fn remove_listing(path: str, manifest: str) needs { std.os.Libc, bcache.net.Mac } {
-    away("${path}/${manifest}")
-    try { folder_to_disk("${path}/${manifest}")?; () } catch { std.os.Errno { code: _ } => () }
+priv fn remove_listing(path: str, manifest: str) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    let name="${path}/${manifest}"
+    try { std.os.Libc.unlink(name)?; () } catch { std.os.Errno { code } => { if code != std.os.ENOENT { return false } } }
+    try { folder_to_disk(name)?; true } catch { std.os.Errno { code: _ } => false }
 }
-priv fn empty_folder(path: str, manifest: str) needs { std.os.Libc, bcache.net.Mac } {
-    remove_listing(path,manifest)
+priv fn empty_folder(path: str, manifest: str) -> bool needs { std.os.Libc, bcache.net.Mac } {
+    if !remove_listing(path,manifest) { return false }
     for name in files_of(path) { away("${path}/${name}") }
+    true
 }
 // Has the folder ready, for this server alone. Two servers that write to the same files would spoil them.
 priv fn enter_folder(mut s: State) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
@@ -308,7 +320,7 @@ priv fn learn_files(mut s: State) -> bool needs { std.os.Libc, Disk, bcache.net.
 }
 priv fn empty_listing(l: Listing) -> bool { l.base.len() == 0 && l.rows.len() == 0 }
 
-priv fn adopt_old_file(mut s: State) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+priv fn adopt_old_file(mut s: State) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
     // One old file, from before there were folders, becomes the first base file.
     let recorded=s.aof.list.base.len() == 1 && s.aof.list.past.len()+s.aof.list.rows.len() == 0
     if empty_listing(s.aof.list) || (recorded && s.aof.list.base[0].name == s.aof.name && size_at(file_in(s,s.aof.name)) < 0) {
@@ -325,7 +337,7 @@ priv fn adopt_old_file(mut s: State) -> bool needs { std.os.Libc, Disk, Drive, b
 }
 
 // Loads the files and opens the last one. False, with the reason printed, when the server must not start.
-priv fn begin_files(mut s: State, now: u64, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
+priv fn begin_files(mut s: State, now: u64, look: |mut State, u64| -> bool) -> bool needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
     s.save.plain=true
     // Before anything is read: what looks like a torn end may be a write of another server that is still going on.
     if !enter_folder(mut s) { return false }
@@ -363,7 +375,7 @@ priv fn first_base(mut s: State, now: u64) -> i32 needs { std.os.Libc, Disk, Dri
 priv fn base_file(s: State, seq: u64) -> str { "${s.aof.name}.${seq}.base.${if s.aof.plain { "aof" } else { "rdb" }}" }
 priv fn row_name(s: State, seq: u64) -> str { "${s.aof.name}.${seq}.incr.aof" }
 // Opens the last of the files to go on writing, or a new one.
-priv fn open_last(mut s: State) -> i32 needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+priv fn open_last(mut s: State) -> i32 needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
     if s.aof.list.rows.len() == 0 {
         s.aof.list.last += 1
         let seq=s.aof.list.last
@@ -681,7 +693,7 @@ priv fn settle_file(mut s: State, now: u64) -> i32 needs { std.os.Libc, Disk, Dr
 // Whether a copy of the process is at work, one of which is enough.
 priv fn twin_out(s: State) -> bool { s.aof.child != 0 || s.snap.child != 0 || s.r.twins.len() > 0 }
 // Goes on with a new file. The one before gets no more commands.
-priv fn next_row(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+priv fn next_row(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
     let old=settle_file(mut s,now)
     // A suspect segment may still have an unwritten tail. Keep it on
     // this descriptor for retry, including any partially written record.
@@ -703,7 +715,7 @@ priv fn next_row(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Driv
     }
     open_next(mut s,now)
 }
-priv fn open_next(mut s: State, now: u64) -> bool needs { std.os.Libc, Drive, bcache.net.Mac } {
+priv fn open_next(mut s: State, now: u64) -> bool needs { std.os.Libc, Drive, bcache.net.Mac, Twin } {
     let seq=s.aof.list.last+1
     let name=row_name(s,seq)
     let fd=try { open_row(file_in(s,name),true)? } catch { std.os.Errno { code } => { say_files("cannot make ${file_in(s,name)}: ${reason(code)}"); return false } }
@@ -743,7 +755,7 @@ priv fn ready_folder(mut s: State) -> bool needs { std.os.Libc, Disk, bcache.net
 }
 
 // While the child writes the base, later commands must go to a separate log.
-priv fn open_rewrite_log(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+priv fn open_rewrite_log(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
     pass_on(mut s)
     if s.aof.stand == Stand.On { return next_row(mut s,now) }
     else if s.aof.stand == Stand.Waiting {
@@ -927,7 +939,7 @@ priv fn retire_files(mut l: Listing, name: str, stand: Stand) {
 }
 
 // Puts the new base file in its place, or takes back what the rewrite began when `why` says that it failed.
-priv fn end_rewrite(mut s: State, why: str, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+priv fn end_rewrite(mut s: State, why: str, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
     let raw = raw_base(s)
     let wall = bcache.net.wall()
     s.copy.took = gone_by(wall, s.copy.began) / 1000
@@ -943,12 +955,21 @@ priv fn end_rewrite(mut s: State, why: str, now: u64) needs { std.os.Libc, Disk,
     l.first += 1
     let name = base_file(s, l.first)
     let path = "" // where the commands since the base are, when they had no place in the manifest
-    if publish_rewrite(mut s, mut l, raw, name, waited, mut path) != 0 {
-        // The manifest does not know these names, so nothing is lost with them.
-        away(raw)
-        away(file_in(s, name))
-        if waited && path != "" { away(path) }
+    let result = publish_rewrite(mut s, mut l, raw, name, waited, mut path)
+    if result != 0 {
+        if result > 0 {
+            // Nothing in the manifest refers to the unpublished files.
+            away(raw)
+            away(file_in(s, name))
+            if waited && path != "" { away(path) }
+        } else {
+            // A one-off export has no live stream. Preserve both generations
+            // and reread the visible manifest before choosing any more names.
+            say_files("cannot sync exported manifest: ${reason(-result)}")
+            s.aof.list = no_listing()
+        }
         let _ = failed_rewrite(mut s, true)
+        if result < 0 { leave_folder(mut s) }
         backup_lost(mut s, "AOFRW failed to persist files")
         return
     }
@@ -958,18 +979,19 @@ priv fn end_rewrite(mut s: State, why: str, now: u64) needs { std.os.Libc, Disk,
 }
 
 /// Renames the new files to their places and writes the manifest that names them. The answer is the error, or 0.
-priv fn publish_rewrite(mut s: State, mut l: Listing, raw: str, name: str, waited: bool, mut path: str) -> i32 needs { std.os.Libc, Drive, bcache.net.Mac } {
+priv fn publish_rewrite(mut s: State, mut l: Listing, raw: str, name: str, waited: bool, mut path: str) -> i32 needs { std.os.Libc, Drive, bcache.net.Mac, Twin } {
     let code = place_rewrite(mut s, mut l, raw, name, waited, mut path)
     if code != 0 {
         say_files("cannot put ${name} in its place: ${reason(code)}")
         return code
     }
     retire_files(mut l, name, s.aof.stand)
+    if !s.aof.yes { return put_listing(s.aof.folder,listing_name(s),l) }
     keep_listing(s, l)
 }
 
 /// Goes on with the manifest of a finished rewrite, which is on the disk.
-priv fn adopt_rewrite(mut s: State, name: str, waited: bool, path: str) needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+priv fn adopt_rewrite(mut s: State, name: str, waited: bool, path: str) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
     if s.aof.stand != Stand.Off {
         if waited {
             s.save.path = path.clone()
@@ -1062,8 +1084,7 @@ priv fn turn_files_off(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive,
     s.aof.stand=Stand.Off
     s.aof.wanted=false
     // Remove only our temporary log, while the folder is still locked.
-    if s.backup.owned && s.aof.guard >= 0 && s.aof.guarded == "${here()}/${s.aof.folder}" {
-        remove_listing(s.aof.folder,listing_name(s))
+    if s.backup.owned && s.aof.guard >= 0 && s.aof.guarded == "${here()}/${s.aof.folder}" && remove_listing(s.aof.folder,listing_name(s)) {
         for p in s.aof.list.base { away(file_in(s,p.name)) }
         for p in s.aof.list.rows { away(file_in(s,p.name)) }
         for p in s.aof.list.past { away(file_in(s,p.name)) }
@@ -1077,7 +1098,8 @@ priv fn mark_end(mut s: State) needs { std.os.Libc, Drive, bcache.net.Mac } {
     let at=s.aof.list.rows.len()
     if s.aof.stand != Stand.On || !s.save.on || at == 0 { return }
     s.aof.list.rows[at-1].end=.Some(s.r.offset.to_i64())
-    let _ = keep_listing(s,s.aof.list)
+    // End offsets do not change which files are live.
+    if put_listing(s.aof.folder,listing_name(s),s.aof.list) != 0 { say_files("cannot persist final AOF offset") }
 }
 // BGREWRITEAOF for these files, when it cannot start at once. False when it can.
 priv fn rewrite_waits(mut s: State, mut out: std.bytes.Bytes) -> bool {
