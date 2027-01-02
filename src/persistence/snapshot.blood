@@ -289,10 +289,6 @@ priv fn keep_nothing(mut s: State, now: u64) needs { std.os.Libc, Disk, bcache.n
 }
 
 priv fn snapshotting(mut s: State, now: u64) needs { std.os.Libc, Disk, bcache.net.Mac, Twin } {
-    if s.r.part {
-        s.r.part = false
-        tell_log(s, WARNING, "replication: the leader was lost half way, so this server leads with only a part of the data\n")
-    }
     if snapshot_alarm(s) == 0 || now < s.snap.look { return }
     if s.snap.child != 0 && !reap_save(mut s, now) { return }
     s.snap.look = now + 500

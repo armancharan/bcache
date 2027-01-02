@@ -86,7 +86,6 @@ priv struct Replication {
     priv db: u64, // the database that the stream is at
     priv missing: u64, // a database that the log or the stream uses and this server does not have, or NONE
     priv fulls: u64, priv parts: u64, priv refused: u64,
-    priv part: bool, // it leads with a part of the data, and that is not said yet
     priv strict: bool, priv quorum: u64, priv slack: u64, // min-replicas-to-write, and min-replicas-max-lag in seconds
     // repl-timeout, repl-ping-replica-period and repl-backlog-ttl in ms. rank: replica-priority. told_ip, told_port: how it calls itself.
     priv silence: u64, priv beat: u64, priv keep: u64, priv rank: u64, priv hidden: bool, priv told_ip: str, priv told_port: u64,
@@ -109,7 +108,7 @@ priv fn new_replication(seed: std.crypto.SipKey) -> Replication {
         current_sync_attempts: 0, total_sync_attempts: 0,
         link_up_second: 0, disconnect_second: 0, disconnected_seconds: 0,
         applying: false, cut: false, said: "", known: false, ack: false, wanted: false, looked: 0, greets: 0, foreign: false, from: 0, rest: 0, load: std.Vec.new<Taking>(), db: 0, missing: NONE, fulls: 0, parts: 0, refused: 0,
-        part: false, strict: false, quorum: 0, slack: 10, silence: 60000, beat: 10000, keep: 3600000, rank: 100, hidden: false, told_ip: "", told_port: 0,
+        strict: false, quorum: 0, slack: 10, silence: 60000, beat: 10000, keep: 3600000, rank: 100, hidden: false, told_ip: "", told_port: 0,
         loose: false, lent: std.SecureMap.with_key<std.Vec<u8>, u64>(seed), lent_at: NONE, evicts: false, panics: false, broken: false, refusals: 0,
     }
 }
@@ -476,7 +475,7 @@ priv fn replicaof(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.Byt
     }
     if eq(arg(d, a, 1), "no") && eq(arg(d, a, 2), "one") {
         if follows(s) {
-            if !s.r.filled { s.r.part = true }
+            if !s.r.filled { out.push_str(LOADING); return }
             lead(mut s)
         }
         out.push_str("+OK\r\n")
@@ -551,6 +550,7 @@ priv fn follow_server(mut s: State, host: str, port: u64, now: u64) {
 
 /// Stops following: from here on this server's own commands make the history.
 priv fn lead(mut s: State) {
+    if !s.r.filled { return }
     dismiss_peers(mut s)
     finish_disconnect(mut s)
     s.r.host = ""
@@ -568,7 +568,6 @@ priv fn lead(mut s: State) {
     s.r.stream = new_stream_name(mut s.k)
     s.fx.db = NONE // the log and the stream may be at different ones
     s.r.known = false
-    s.r.filled = true
     s.r.alone = s.k.wall / 1000
     retune(mut s)
 }
@@ -1332,7 +1331,7 @@ priv fn framed(d: [u8], pos: u64, mut a: std.Vec<u64>) -> Framing {
 priv fn unended(len: u64) -> Framing { if len > LINE { .Broken } else { .Short { need: 0 } } }
 
 /// Takes in what came from the server this one follows.
-priv fn hear(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+priv fn hear(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
     let wall = s.k.wall / 1000
     s.r.heard = wall
     note_copy_input(mut s.r, net, wall)
@@ -1344,7 +1343,7 @@ priv fn hear(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outsi
         bcache.net.eaten(mut net, 0, v.len() + 1)
         return
     }
-    let pos = if s.r.link == .Reply || s.r.link == .File { replication_header(v, mut s, mut net) } else { 0u64 }
+    let pos = if s.r.link == .Reply || s.r.link == .File { replication_header(v, mut s, mut net, now) } else { 0u64 }
     if pos == NONE { return }
     if s.r.link == .Load {
         pos = receive_snapshot(v, pos, mut s, mut net, now)
@@ -1354,7 +1353,7 @@ priv fn hear(mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outsi
 }
 
 /// Return the first data byte, or NONE if the handshake stopped or needs more input.
-priv fn replication_header(v: [u8], mut s: State, mut net: bcache.net.Net) -> u64 needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+priv fn replication_header(v: [u8], mut s: State, mut net: bcache.net.Net, now: u64) -> u64 needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
     let pos = 0u64
     while s.r.link == .Reply || s.r.link == .File {
         let e = ending(v, pos)
@@ -1367,7 +1366,7 @@ priv fn replication_header(v: [u8], mut s: State, mut net: bcache.net.Net) -> u6
             return NONE
         }
         let line = v[pos..e]
-        if s.r.link == .File { return snapshot_header(v, pos, e, mut s, mut net) }
+        if s.r.link == .File { return snapshot_header(v, pos, e, mut s, mut net, now) }
         pos = e + 2
         let words_in = std.text.split(line.to_str() ?? "?", " ")
         if words_in[0] == "+FULLRESYNC" && words_in.len() == 3 {
@@ -1386,6 +1385,10 @@ priv fn replication_header(v: [u8], mut s: State, mut net: bcache.net.Net) -> u6
             let input = bcache.net.flow(net).copied_in
             s.r.progress = CopyProgress { total: NONE, base: input, input, second: s.k.wall / 1000000 }
         } else if words_in[0] == "+CONTINUE" {
+            if !s.r.filled || !s.r.known {
+                refuse(mut s, mut net, "cannot resume without a complete replication history")
+                return NONE
+            }
             handed_over(mut s)
             if words_in.len() > 1 && words_in[1] != s.r.stream {
                 s.r.before = s.r.stream.clone()
@@ -1412,7 +1415,7 @@ priv fn replication_header(v: [u8], mut s: State, mut net: bcache.net.Net) -> u6
 }
 
 /// An empty bcache snapshot introduces a walk. Other snapshots arrive as RDB records.
-priv fn snapshot_header(v: [u8], pos: u64, e: u64, mut s: State, mut net: bcache.net.Net) -> u64 needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+priv fn snapshot_header(v: [u8], pos: u64, e: u64, mut s: State, mut net: bcache.net.Net, now: u64) -> u64 needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
     let line = v[pos..e]
     let file = empty_file()
     let end = e + 2 + file.len()
@@ -1424,21 +1427,26 @@ priv fn snapshot_header(v: [u8], pos: u64, e: u64, mut s: State, mut net: bcache
     // The read containing the header may already contain part of the body.
     s.r.progress.total = size
     s.r.progress.base = s.r.progress.input - (v.len() - (e + 2))
+    let walk = false
     if size == file.len() {
         if v.len() < end {
             bcache.net.eaten(mut net, pos, end - pos)
             return NONE
         }
-        if v[e + 2..end] == file.view_of() {
-            s.r.foreign = false
-            // The empty file introduces the walk and is not part of its payload.
-            s.r.progress.total = 0
-            s.r.progress.base += file.len()
-            begin_filling(mut s)
-            return end
-        }
+        walk = v[e + 2..end] == file.view_of()
+    }
+    if !stage_copy(mut s, now) {
+        refuse(mut s, mut net, "cannot stage the full copy while the log is busy or unavailable")
+        return NONE
     }
     begin_filling(mut s)
+    if walk {
+        s.r.foreign = false
+        // The empty file introduces the walk and is not part of its payload.
+        s.r.progress.total = 0
+        s.r.progress.base += file.len()
+        return end
+    }
     s.r.foreign = true
     s.r.link = .Load
     s.r.rest = size
@@ -1448,7 +1456,7 @@ priv fn snapshot_header(v: [u8], pos: u64, e: u64, mut s: State, mut net: bcache
 }
 
 /// Resume a snapshot at the next record. NONE means the stream cannot run this turn.
-priv fn receive_snapshot(v: [u8], start: u64, mut s: State, mut net: bcache.net.Net, now: u64) -> u64 needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+priv fn receive_snapshot(v: [u8], start: u64, mut s: State, mut net: bcache.net.Net, now: u64) -> u64 needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
     let pos = start
     let g = s.r.load.pop() ?? new_taking(s)
     let end = if v.len() - pos > s.r.rest { pos + s.r.rest } else { v.len() }
@@ -1472,12 +1480,15 @@ priv fn receive_snapshot(v: [u8], start: u64, mut s: State, mut net: bcache.net.
     turn_to(mut s.k, 0)
     s.r.db = g.stream
     s.r.offset = s.r.from
-    go_live(mut s)
+    if !complete_copy(mut s, now) {
+        refuse(mut s, mut net, "could not install the full copy")
+        return NONE
+    }
     pos
 }
 
 /// Forward complete commands and hold a transaction until EXEC arrives.
-priv fn receive_stream(v: [u8], start: u64, mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, std.os.Libc, bcache.net.Mac } {
+priv fn receive_stream(v: [u8], start: u64, mut s: State, mut net: bcache.net.Net, now: u64) needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
     let pos = start
     let need = 0u64
     let a = std.Vec.new<u64>()
@@ -1551,12 +1562,23 @@ priv fn begin_filling(mut s: State) needs { Lua, Outside } {
     s.r.ring.clear()
     s.r.link = .Fill
     retune(mut s)
-    let had = all_rows(s.k) > 0
     clear_all(mut s.k)
     s.r.db = 0
-    if had && s.fx.on { emptied(mut s) }
-    if s.l.libs.len() > 0 { flush_libraries(mut s) }
+    // Earlier AOF segments can still contain keys and libraries, even if
+    // this replica was empty when its last incremental file was replaced.
+    if s.save.plain && s.save.on { emptied(mut s) }
+    if s.l.libs.len() > 0 || (s.save.plain && s.save.on) { flush_libraries(mut s) }
     touched_all(mut s, NONE)
+}
+
+/// Only an RDB validated through its end or the end of a native walk can
+/// publish a replacement. A transport reconnect cannot make a partial copy live.
+priv fn complete_copy(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if s.save.on && !install_copy(mut s, now) { return false }
+    s.r.filled = true
+    if s.save.on { landed(mut s) }
+    go_live(mut s)
+    true
 }
 
 /// Mark the copy complete and enable forwarding.
@@ -1565,14 +1587,13 @@ priv fn go_live(mut s: State) {
     s.r.link_up_second = s.k.wall / 1000000
     s.r.link = .Live
     s.r.known = true
-    s.r.filled = true
     s.r.feeding = true
     s.r.said = ""
     retune(mut s)
 }
 
 /// Runs one command of the stream, or all of a transaction.
-priv fn take_in(d: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool needs { Lua, Outside, std.os.Libc } {
+priv fn take_in(d: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) -> bool needs { Lua, Outside, std.os.Libc, Disk, Drive, bcache.net.Mac } {
     let a = std.Vec.new<u64>()
     let pos: u64 = 0
     let from = s.fx.out.len()
@@ -1617,12 +1638,12 @@ priv fn take_in(d: [u8], mut s: State, mut out: std.bytes.Bytes, now: u64) -> bo
             "replconf" => {
                 if n == 4 && eq(arg(d, a, 1), "bcache") && s.r.link == .Fill {
                     let at = int(arg(d, a, 3)) ?? -1
-                    good = at >= 0
+                    // A walk ends outside a transaction, in the history it began in.
+                    good = at >= 0 && at.to_u64() >= s.r.from && same(arg(d, a, 2), s.r.stream) && pos == d.len() && !s.tx.whole
                     if good {
-                        s.r.stream = arg(d, a, 2).to_str() ?? ""
                         s.r.offset = at.to_u64()
                         s.r.ring.clear()
-                        go_live(mut s)
+                        good = complete_copy(mut s, now)
                     }
                 } else if n == 3 && eq(arg(d, a, 1), "getack") {
                     s.r.ack = true

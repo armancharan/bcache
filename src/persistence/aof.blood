@@ -765,7 +765,7 @@ priv fn open_rewrite_log(mut s: State, now: u64) -> bool needs { std.os.Libc, Di
 
 // Begins a rewrite: new commands go to a new file, and a copy of the process writes what is stored now.
 priv fn rewrite_files(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
-    if twin_out(s) || s.backup.stand == Phase.Snapshotting || s.backup.stand == Phase.Incrementing { return false }
+    if !s.r.filled || twin_out(s) || s.backup.stand == Phase.Snapshotting || s.backup.stand == Phase.Incrementing { return false }
     s.aof.look=now+20
     if !ready_folder(mut s) || !open_rewrite_log(mut s,now) { return failed_rewrite(mut s,false) }
     let raw=raw_base(s)
@@ -870,7 +870,7 @@ priv fn has_grown(s: State) -> bool {
 
 // Looks after the files between two rounds: the copy of the process, BACKUP, and rewrites that are due.
 priv fn tend_files(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac, Twin } {
-    if s.save.on && !s.save.plain { return }
+    if !s.r.filled || (s.save.on && !s.save.plain) { return }
     if s.aof.child != 0 && now >= s.aof.look { reap_rewrite(mut s,now) }
     tend_backup(mut s,now)
     if backing_up(s) || twin_out(s) { if s.aof.look <= now { s.aof.look=now+20 }; return }
