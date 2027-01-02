@@ -140,3 +140,23 @@ Each paced row gives server, limit in MiB, initial count, seed, rate,
 peak bytes, elapsed ns, scheduled p50 and p99, server CPU ns, then p99
 service and p99 start delay in ns. The two component percentiles do
 not sum to the end-to-end percentile. A killed server has no latency.
+
+## What if two clients rotate the same identifier?
+
+The throughput workload above uses independent keys. For a change of
+identifier alone, `RENAMENX old new` moves the value and its existing
+deadline in one command. An occupied destination returns zero and
+leaves both entries intact. If two requests race from one source to
+different free destinations, one succeeds and the other gets a
+missing-key error. A transaction that watched the original key before
+the move must abort instead of writing a stale copy back.
+
+[The redis-py check](check_flows.py) exercises those outcomes on
+standalone servers. It also sends a rename, verifies the effect from
+another connection, and disconnects without consuming the reply.
+Retrying against the absent source produces the same missing-key error
+as a lost race. That error alone cannot establish who won. The test
+checks the destination value and deadline using unique test keys.
+Applications that reuse identifiers or permit concurrent revocation
+need their own reconciliation rules. This check covers neither
+failover nor atomic updates to additional records.
