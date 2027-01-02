@@ -1,0 +1,324 @@
+--- a/bench/linux/flows.c
++++ b/bench/linux/flows.c
+@@ -246,99 +246,120 @@
+     return (i*LANES+lane)*1000000000ULL/rate;
+ }
+
++// This client is only for repeated paced trials in one server process.
++static void report(void);
+ static void paced(redisContext *c, int lane) {
+     int count = population/LANES;
+     Session *sessions = calloc(count, sizeof *sessions);
+     assert(sessions);
+     uint32_t rng = seed*LANES+lane+1;
+     int first = lane*count;
++    uint64_t *deadline = calloc(count, sizeof *deadline);
++    assert(deadline);
+     for (int i = 0; i < count; i += WIDTH) {
++        uint64_t due = stamp(CLOCK_REALTIME)/1000000+1800000;
++        for (int j = i; j < i+WIDTH; j++) deadline[j] = due;
+         for (int j = i; j < i+WIDTH; j++)
+             issue(c, (Event){first+j, FILL, sessions[j]});
+         for (int j = i; j < i+WIDTH; j++) status(c, "OK");
+     }
+-    pthread_barrier_wait(&phase);
+-    if (!lane) {
+-        epoch = stamp(CLOCK_MONOTONIC)+3000000000ULL;
+-        wall = stamp(CLOCK_REALTIME)+3000000000ULL;
+-    }
+-    pthread_barrier_wait(&phase);
+-    for (int i = 0; i < expires; i += WIDTH) {
+-        for (int j = i; j < i+WIDTH; j++) {
+-            // Give the server 50 ms between expiry and scheduled refill.
+-            uint64_t ms = (wall+offset(lane,j*8))/1000000-50;
+-            assert(redisAppendCommand(c, "PEXPIREAT session:%08d:%08u %lld",
+-                                      first+j, 0u, (long long)ms) == REDIS_OK);
+-        }
+-        for (int j = 0; j < WIDTH; j++) {
+-            redisReply *r = next(c, REDIS_REPLY_INTEGER);
+-            assert(r->integer == 1);
++    for (unsigned round = 0; round < 12; round++) {
++        pthread_barrier_wait(&phase);
++        if (!lane) {
++            epoch = stamp(CLOCK_MONOTONIC)+3000000000ULL;
++            wall = stamp(CLOCK_REALTIME)+3000000000ULL;
++        }
++        pthread_barrier_wait(&phase);
++        for (int i = 0; i < expires; i += WIDTH) {
++            for (int j = i; j < i+WIDTH; j++) {
++                // Give the server 50 ms between expiry and scheduled refill.
++                uint64_t ms = (wall+offset(lane,j*8))/1000000-50;
++                assert(redisAppendCommand(c, "PEXPIREAT session:%08d:%08u %lld",
++                                          first+j, round, (long long)ms) == REDIS_OK);
++            }
++            for (int j = 0; j < WIDTH; j++) {
++                redisReply *r = next(c, REDIS_REPLY_INTEGER);
++                assert(r->integer == 1);
++                freeReplyObject(r);
++            }
++        }
++        pthread_barrier_wait(&phase);
++        assert(stamp(CLOCK_MONOTONIC)+100000000 < epoch);
++        start[lane] = epoch;
++        for (int i = 0; i < arrivals; i++) {
++            uint64_t due = epoch+offset(lane,i);
++            if (stamp(CLOCK_MONOTONIC) < due) {
++                struct timespec ts = {due/1000000000, due%1000000000};
++                assert(!clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL));
++            }
++            if (!i) cpu_start[lane] = stamp(cpu);
++            uint64_t sent = stamp(CLOCK_MONOTONIC);
++            int k, action;
++            if (i%8 == 0) {
++                k = i/8;
++                sessions[k].generation = round+1;
++                sessions[k].revision = round+1;
++                action = FILL;
++            } else {
++                int hot = draw(&rng)%5 != 0;
++                int active = count-expires;
++                k = expires+(hot ? draw(&rng)%(active/8) :
++                             active/8+draw(&rng)%(active-active/8));
++                unsigned op = draw(&rng)%7;
++                action = op < 5 ? REFRESH : op == 5 ? ABSENT : UPDATE;
++                if (action == UPDATE) sessions[k].revision++;
++                if (action != ABSENT) sessions[k].renewed = 1;
++            }
++            Event e = {first+k, action, sessions[k]};
++            if (action != ABSENT)
++                deadline[k] = stamp(CLOCK_REALTIME)/1000000+(action == FILL ? 1800000 : 3600000);
++            issue(c,e);
++            confirm(c,e);
++            uint64_t end = stamp(CLOCK_MONOTONIC);
++            int pos = lane*arrivals+i;
++            total[pos] = end-due;
++            lag[pos] = sent-due;
++            service[pos] = end-sent;
++        }
++        finish[lane] = stamp(CLOCK_MONOTONIC);
++        cpu_end[lane] = stamp(cpu);
++        pthread_barrier_wait(&phase);
++        for (int i = 0; i < count; i += WIDTH) {
++            for (int j = i; j < i+WIDTH; j++) {
++                if (j < expires)
++                    assert(redisAppendCommand(c,"GET session:%08d:%08u",first+j,round) == REDIS_OK);
++                unsigned g = sessions[j].generation;
++                assert(redisAppendCommand(c,"GET session:%08d:%08u",first+j,g) == REDIS_OK);
++                assert(redisAppendCommand(c,"PEXPIRETIME session:%08d:%08u",first+j,g) == REDIS_OK);
++            }
++            for (int j = i; j < i+WIDTH; j++) {
++                if (j < expires) freeReplyObject(next(c, REDIS_REPLY_NIL));
++                redisReply *r = next(c, REDIS_REPLY_STRING);
++                verify_blob(r, first+j, sessions[j].revision);
++                freeReplyObject(r);
++                r = next(c, REDIS_REPLY_INTEGER);
++                assert(llabs(r->integer-(long long)deadline[j]) < 2000);
++                freeReplyObject(r);
++            }
++        }
++        pthread_barrier_wait(&phase);
++        if (!lane) {
++            redisReply *r = redisCommand(c, "DBSIZE");
++            assert(r && r->type == REDIS_REPLY_INTEGER && r->integer == population);
+             freeReplyObject(r);
+-        }
+-    }
+-    pthread_barrier_wait(&phase);
+-    assert(stamp(CLOCK_MONOTONIC)+100000000 < epoch);
+-    start[lane] = epoch;
+-    for (int i = 0; i < arrivals; i++) {
+-        uint64_t due = epoch+offset(lane,i);
+-        if (stamp(CLOCK_MONOTONIC) < due) {
+-            struct timespec ts = {due/1000000000, due%1000000000};
+-            assert(!clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL));
+-        }
+-        if (!i) cpu_start[lane] = stamp(cpu);
+-        uint64_t sent = stamp(CLOCK_MONOTONIC);
+-        int k, action;
+-        if (i%8 == 0) {
+-            k = i/8;
+-            sessions[k].generation = 1;
+-            sessions[k].revision = 1;
+-            action = FILL;
+-        } else {
+-            int hot = draw(&rng)%5 != 0;
+-            int active = count-expires;
+-            k = expires+(hot ? draw(&rng)%(active/8) :
+-                         active/8+draw(&rng)%(active-active/8));
+-            unsigned op = draw(&rng)%7;
+-            action = op < 5 ? REFRESH : op == 5 ? ABSENT : UPDATE;
+-            if (action == UPDATE) sessions[k].revision++;
+-            if (action != ABSENT) sessions[k].renewed = 1;
+-        }
+-        Event e = {first+k, action, sessions[k]};
+-        issue(c,e);
+-        confirm(c,e);
+-        uint64_t end = stamp(CLOCK_MONOTONIC);
+-        int pos = lane*arrivals+i;
+-        total[pos] = end-due;
+-        lag[pos] = sent-due;
+-        service[pos] = end-sent;
+-    }
+-    finish[lane] = stamp(CLOCK_MONOTONIC);
+-    cpu_end[lane] = stamp(cpu);
+-    pthread_barrier_wait(&phase);
+-    for (int i = 0; i < count; i += WIDTH) {
+-        for (int j = i; j < i+WIDTH; j++) {
+-            if (j < expires)
+-                assert(redisAppendCommand(c,"GET session:%08d:%08u",first+j,0u) == REDIS_OK);
+-            issue(c, (Event){first+j, CHECK, sessions[j]});
+-        }
+-        for (int j = i; j < i+WIDTH; j++) {
+-            if (j < expires) freeReplyObject(next(c, REDIS_REPLY_NIL));
+-            confirm(c, (Event){first+j, CHECK, sessions[j]});
+-        }
+-    }
+-    pthread_barrier_wait(&phase);
+-    if (!lane) {
+-        redisReply *r = redisCommand(c, "DBSIZE");
+-        assert(r && r->type == REDIS_REPLY_INTEGER && r->integer == population);
+-        freeReplyObject(r);
+-        r = redisCommand(c, "INFO stats");
+-        assert(r && r->type == REDIS_REPLY_STRING);
+-        assert(strstr(r->str, "\r\nevicted_keys:0\r\n"));
+-        char expected[64];
+-        snprintf(expected, sizeof expected, "\r\nexpired_keys:%d\r\n", expires*LANES);
+-        assert(strstr(r->str, expected));
+-        freeReplyObject(r);
+-    }
++            r = redisCommand(c, "INFO stats");
++            assert(r && r->type == REDIS_REPLY_STRING);
++            assert(strstr(r->str, "\r\nevicted_keys:0\r\n"));
++            char expected[64];
++            snprintf(expected, sizeof expected, "\r\nexpired_keys:%u\r\n", expires*LANES*(round+1));
++            assert(strstr(r->str, expected));
++            freeReplyObject(r);
++            report();
++            fflush(stdout);
++        }
++        pthread_barrier_wait(&phase);
++    }
++    free(deadline);
+     free(sessions);
+ }
+
+@@ -423,6 +444,7 @@
+         assert(!pthread_create(&threads[j], NULL, run, &id[j]));
+     }
+     for (int j = 0; j < LANES; j++) assert(!pthread_join(threads[j], NULL));
++    if (flow == PACED) return 0;
+     uint64_t lo = start[0], hi = finish[0], a = cpu_start[0], b = cpu_end[0];
+     static unsigned char seen[LANES*OPS+1];
+     for (int j = 0; j < LANES; j++) {
+@@ -438,20 +460,27 @@
+                 if (i) assert(observed[j][i-1] < seq);
+             }
+     }
+-    if (flow == PACED) {
+-        int n = LANES*arrivals;
+-        qsort(total, n, sizeof(*total), compare);
+-        qsort(service, n, sizeof(*service), compare);
+-        qsort(lag, n, sizeof(*lag), compare);
+-        printf("%d %llu %llu %llu %llu %llu %llu\n", n, (unsigned long long)(hi-lo),
+-               (unsigned long long)total[n/2], (unsigned long long)total[n*99/100],
+-               (unsigned long long)(b-a), (unsigned long long)service[n*99/100],
+-               (unsigned long long)lag[n*99/100]);
+-        return 0;
+-    }
+     size_t n = LANES*OPS/depth;
+     qsort(latency, n, sizeof(*latency), compare);
+     printf("%d %llu %llu %llu %llu\n", LANES*OPS, (unsigned long long)(hi-lo),
+            (unsigned long long)latency[n/2], (unsigned long long)latency[n*99/100],
+            (unsigned long long)(b-a));
+ }
++
++static void report(void) {
++    uint64_t lo = start[0], hi = finish[0], a = cpu_start[0], b = cpu_end[0];
++    for (int j = 0; j < LANES; j++) {
++        if (start[j] < lo) lo = start[j];
++        if (finish[j] > hi) hi = finish[j];
++        if (cpu_start[j] < a) a = cpu_start[j];
++        if (cpu_end[j] > b) b = cpu_end[j];
++    }
++    int n = LANES*arrivals;
++    qsort(total, n, sizeof(*total), compare);
++    qsort(service, n, sizeof(*service), compare);
++    qsort(lag, n, sizeof(*lag), compare);
++    printf("%d %llu %llu %llu %llu %llu %llu\n", n, (unsigned long long)(hi-lo),
++           (unsigned long long)total[n/2], (unsigned long long)total[n*99/100],
++           (unsigned long long)(b-a), (unsigned long long)service[n*99/100],
++           (unsigned long long)lag[n*99/100]);
++}
+--- a/bench/linux/session_cap.py
++++ b/bench/linux/session_cap.py
+@@ -2,9 +2,7 @@
+ import json
+ from pathlib import Path
+ from contextlib import contextmanager
+-import random
+ import subprocess
+-import sys
+
+ if not __debug__:
+     raise RuntimeError("assertions required")
+@@ -44,21 +42,22 @@
+                                    "/sys/fs/cgroup/memory.swap.max").split()
+             assert int(maximum) == mib*1048576 and swap == "0"
+             docker("start", c)
+-            rc = int(docker("wait", c, timeout=180))
++            rc = int(docker("wait", c, timeout=960))
+             state = json.loads(docker("inspect", "-f", "{{json .State}}", s))
+             if state["OOMKilled"]:
++                print("completed", len(docker("logs", c).splitlines()), flush=True)
+                 assert rc and state["ExitCode"] == 137
+                 print("oom", label, mib, size, seed, tag, rate, flush=True)
+                 return
+             assert rc == 0 and state["Running"], (state, docker("logs", c)[-200:])
+-            n, elapsed, p50, p99, cpu, *extra = map(int, docker("logs", c).split())
+-            assert elapsed > p99 >= p50 > 0 and cpu > 0
+-            if rate:
+-                service, lag = extra
++            rows = docker("logs", c).splitlines()
++            assert len(rows) == 12
++            for index, line in enumerate(rows, 1):
++                n, elapsed, p50, p99, cpu, service, lag = map(int, line.split())
++                assert elapsed > p99 >= p50 > 0 and cpu > 0
+                 assert n == requests and elapsed >= (n-1)*1000000000//rate
+                 assert 0 < service <= p99 and 0 <= lag <= p99
+-            else:
+-                assert n == 262144 and not extra
++                print("window", label, mib, seed, index, line, flush=True)
+             peak = int(docker("exec", s, "cat", "/sys/fs/cgroup/memory.peak"))
+             if rate:
+                 print("paced", label, mib, size, seed, rate, peak, elapsed, p50, p99, cpu,
+@@ -70,25 +69,8 @@
+ if __name__ == "__main__":
+     image = docker("image", "inspect", "debian:trixie-slim", "--format", "{{.Id}}")
+     print(image, flush=True)
+-    blocks = int(sys.argv[1])
+-    assert blocks > 0 and len(sys.argv) in (2, 3)
+-    if len(sys.argv) == 3:
+-        assert sys.argv[2] in ("paced", "refill")
+-        if sys.argv[2] == "paced":
+-            first, size, requests = 8121, 917504, 524288
+-            cases = [(256, rate) for rate in (32000, 64000, 96000)]
+-        else:
+-            first, size, requests = 8321, 1000064, 2097152
+-            cases = [(mib, 48000) for mib in (224, 256, 320)]
+-        for seed in range(first, first+blocks):
+-            rng = random.Random(seed)
+-            for mib, rate in rng.sample(cases, len(cases)):
+-                for label in rng.sample(["bcache", "redis-server"], 2):
+-                    test(image, label, mib, size, seed, rate, requests)
+-        sys.exit()
+-    for seed in range(9214, 9214+blocks):
+-        rng = random.Random(seed)
+-        cases = [(256, 786432), (256, 1048576), (320, 1048576)]
+-        for budget, size in rng.sample(cases, len(cases)):
+-            for label in rng.sample(["bcache", "redis-server"], 2):
+-                test(image, label, budget, size, seed)
++    for seed in (8751, 8752):
++        order = ["bcache", "redis-server"] if seed == 8751 else ["redis-server", "bcache"]
++        for label in order:
++            test(image, label, 320, 1000064, seed, 48000, 2097152)
++        test(image, "bcache", 224, 1000064, seed, 48000, 2097152)
