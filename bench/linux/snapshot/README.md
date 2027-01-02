@@ -71,3 +71,42 @@ The bcache executable came from [a54aa96](https://github.com/armancharan/bcache/
 Redis used jemalloc 5.3.0. This is a scoped recovery check. Before
 considering a migration, rehearse your actual data types, a write
 freeze and a verified restore on isolated copies.
+
+## Can a Django cart survive the handoff?
+
+The [Django trial](https://github.com/armancharan/bcache/actions/runs/53323329629)
+ran twice with Django 5.2.20 and redis-py 6.4.0. First Redis 8.12.2
+handled all three stages. Then the [same bcache build](../pinned/rc2/README.md)
+handled the middle stage. Both passed.
+
+1. Two clients create separate carts on Redis. Redis saves and stops.
+2. The middle server loads the snapshot. One client adds an item and
+   rotates its session key. The other logs out. A third cart expires.
+   The middle server saves the remaining cart and stops.
+3. Redis reloads the new snapshot. The current cookie returns two items
+   with the original absolute expiry from stage two. The old, logged-out
+   and expired cookies each return empty carts. Final logout removes the
+   last session.
+
+Use the isolated environment above with Python 3.12. Run from the
+repository root with Redis 8.12.2 on PATH.
+
+```sh
+python3 -m pip install Django==5.2.20 redis==6.4.0
+BIN="$PWD/bcache" python3 bench/linux/snapshot/cart.py
+```
+
+Look for both lines and a successful exit.
+
+```text
+cart round trip OK redis-server
+cart round trip OK bcache
+```
+
+Django's test client exercises the view and session middleware in
+process. Its built-in RedisCache talks to a real server over loopback
+TCP. No HTTP listener or browser is involved. This uses generated data,
+one application process and an offline handoff. Cache-only sessions can
+be lost if the cache is cleared or entries are evicted. This check
+doesn't exercise concurrent writers or establish a production cutover
+procedure.
