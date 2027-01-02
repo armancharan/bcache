@@ -217,3 +217,107 @@ COMPACT_SWEEP=1 BLOCKS=5 SEED=9107 BUILDS="base integers bcache redis" python3 b
 ```
 
 Kinds 8, 9 and 10 in the output are local, wide and sparse IDs respectively.
+
+## Per-key metadata on Linux
+
+[Native x86-64 measurements](https://github.com/armancharan/bcache/actions/runs/53239390496)
+on an AMD EPYC 9V74, Ubuntu 24.04 GitHub runner. Five shuffled
+blocks per case. Base is 72cddb2, B is fabbbfe and R is Redis 8.12.2
+with jemalloc 5.3.0. Each row compares the same contents and seed over
+loopback TCP. As above, one traffic connection, depth 64, 262,144 timed
+commands, four reads per update, complete readback. Each collection has
+eight elements, with 98,304 keys per case. Counts on other rows are keys.
+
+The first three numbers are median total RSS in MiB after loading. The
+first percentage is the difference between B and R. Rates are millions
+of commands per second. Batch p99 is in microseconds. The last two
+columns compare B with base using unrounded medians.
+
+```text
+Case             Base     B     R  vs Redis   B/R rate  B/R p99   Δrate   Δp99
+counter/131072  14.21 13.45 15.05  -10.6%  0.86/0.79   93/107   +5.6%  -4.9%
+counter/196608  18.03 16.50 19.36  -14.8%  0.77/0.81  110/101   -2.0%  +5.5%
+counter/393216  28.76 25.44 30.55  -16.7%  0.74/0.78  106/109   -0.3%  +0.1%
+counter/524288  35.19 31.41 35.75  -12.2%  0.71/0.64  111/163   +0.2%  +0.0%
+hash/8          36.75 36.34 38.55   -5.7%  0.52/0.59  143/134   -1.9%  +0.8%
+intset/8        18.02 17.73 15.61  +13.5%  0.57/0.67  139/117   -3.9%  -0.8%
+list/8          29.38 29.54 28.42   +3.9%  0.55/0.62  142/126   +0.9%  +0.8%
+set/8           23.92 23.53 22.46   +4.7%  0.54/0.61  147/134   +1.9%  -1.5%
+str16/131072    15.52 15.09 17.53  -13.9%  0.86/0.76   92/112   +0.5%  +0.1%
+str16/196608    19.33 18.64 23.20  -19.6%  0.81/0.79   98/101   -1.3%  -0.1%
+str16/393216    31.19 29.75 37.79  -21.3%  0.74/0.75  106/119   -0.7%  +1.2%
+str16/524288    39.79 37.85 45.93  -17.6%  0.72/0.61  108/166   +0.8%  -2.4%
+zset/8          24.81 24.38 23.84   +2.3%  0.52/0.58  153/143   +3.1%  +0.7%
+```
+
+Packing both lengths for shared entries removes four bytes per row.
+Dedicated entries take their length from the owning buffer. RSS also
+depends on table capacity, allocator size classes and page residency.
+The maxmemory charge remains an estimate. For 393,216 short strings,
+raw names and values take 10.5 MiB. With the observed 7.27 MiB empty
+RSS unchanged, half of Redis's loaded RSS would leave about 3.0 bytes
+per key for all metadata and slack. This is a budget for this dataset,
+not a universal lower bound.
+
+An [earlier Xeon experiment](https://github.com/armancharan/bcache/actions/runs/53236474855)
+compared the first packed-row build (d58b7a9) with a variant that
+recomputed hashes on demand. For 393,216
+short strings it saved another 7.1% of loaded RSS, at the cost of
+19.7% more CPU per load command and 19.9% more per deletion relative
+to B. For the same number of counters, it saved only 0.7% and raised
+deletion CPU by 24.1%. The final build retains the cached hashes.
+
+To reproduce the three main builds, use a disposable checkout at fabbbfe
+and follow the setup above through compilation of the density client.
+
+```sh
+git restore --source=72cddb2 -- src tests
+blood check .
+blood --frozen build --release bcache.main -o base
+git restore --source=fabbbfe -- src tests
+blood check .
+blood --frozen build --release bcache.main -o bcache
+KEY_SWEEP=1 BLOCKS=5 SEED=6709 BUILDS="base bcache redis" python3 bench/linux/density.py
+```
+
+Each lifecycle line records seed, build, kind, keys, elements per key,
+load elapsed and server CPU ns, then delete elapsed and server CPU ns.
+After readback the client deletes all keys in a seeded permutation and
+checks each reply and the final empty database. The reported loaded RSS
+does not measure transient peaks or allocator retention after deletion.
+
+
+### SET latency check
+
+The first packed-row prototype increased plain SET batch p99 at depth
+256 by 17.1% over the parent. A [21-block repeat](https://github.com/armancharan/bcache/actions/runs/53238400636)
+on an AMD EPYC 7763 still showed +13.0%. The final version reuses the
+already checked key length and compares the two lengths and type in
+one check. The final comparison above uses another host, so compare
+the two builds within each run.
+
+The final run used 50 clients issuing 128-byte SETs over loopback TCP
+to 65,536 keys, with identical traffic per block. Over 21 new blocks
+at depth 256, the median plain rate was 7.499 vs 7.012 million/s for
+base and 1.818 for Redis. Batch p99 was 2.50 vs 2.86 and 9.83 ms.
+B improved throughput over base in 20 blocks and p99 in 17. With EX
+3600 the rate improved 1.8% over base. Expiring batch p99 fell 0.9%
+by separate medians but rose 2.6% by median paired change. At depth
+one, throughput was 145k vs 144k and 133k/s. These results do not
+establish a general reduction in tail latency.
+
+The mixed cases have their own tradeoffs. Median throughput changed
+−3.9% to +5.6% against base. Load CPU per command changed −3.0%
+to +2.0%. Shuffled deletion CPU per key rose 15.2% for 393,216
+counters (+5.9% by paired changes) and 12.9% for lists (+10.6%
+paired). The reported memory savings do not imply cheaper deletes.
+
+For the SET traces, use the three binaries above with the Linux
+service driver. The run used blocks 26 through 46. The following
+commands create a temporary copy of the driver with that seed offset.
+
+```sh
+clang-19 -O3 -Wall -Wextra -Werror -fPIC -shared bench/linux/service.c -o service.so
+sed 's/in range(int(os.getenv("BLOCKS", "5")))/in range(26,26+int(os.getenv("BLOCKS", "5")))/' bench/linux/inprocess.py > bench/linux/repeat_rows.py
+BLOCKS=21 MODES="base bcache redis" python3 bench/linux/repeat_rows.py
+```
