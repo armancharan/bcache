@@ -92,7 +92,6 @@ priv fn spell_out(mut s: Keyspace, h: At<Hashes>, move layout: SetLayout) {
         for i in 0..members(s,h) {
             let digits=no_digits()
             pack(mut flat,member_in(s,h,i,mut digits))
-            pack(mut flat,b"")
         }
         let len=s.hashes[h.at].len.to_u64()
         hash_gap(mut s,h,0,len,flat.len())

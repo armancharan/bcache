@@ -142,3 +142,78 @@ blood --frozen build --release bcache.main -o bcache
 BLOCKS=5 SEED=7411 python3 bench/linux/density.py
 BLOCKS=5 SEED=8051 MEMBER_SWEEP=1 BUILDS="parent bcache redis" python3 bench/linux/density.py
 ```
+
+## Compact sets on Linux
+
+[Five shuffled blocks on an Intel Xeon 6975P-C](https://github.com/armancharan/bcache/actions/runs/53233227470)
+on an Ubuntu 24.04 GitHub runner with Redis 8.12.2 and jemalloc 5.3.0.
+Same single loopback TCP traffic connection, pipeline depth 64, 262,144
+timed commands per sample and 80/20 mix as above. Each server in a block
+gets the same seed and operations. After the timer, the driver checks
+membership and SCARD for every set. The four RSS columns are total
+loaded MiB, including startup. Smaller B/R means less memory relative to
+Redis. Rates are millions of commands per second, p99 is microseconds
+per batch. Deltas compare B to base using unrounded medians.
+
+- Base is dc365ff.
+- Int adds one-byte signed members and bounded dense bitmaps (37d9a8f).
+- B also omits empty values from packed text sets (d145834).
+- R is Redis. The tested trees acac7df and 736a64b match Int and B
+  byte for byte after consolidating experimental commits.
+
+```text
+Case              Base    Int      B      R    B/R  B/R rate  B/R p99  Δrate    Δp99
+counter          28.75  28.82  28.92  30.58  0.946  0.76/0.75  104/107   -0.6%   -0.1%
+hash 8           36.90  36.89  36.96  38.64  0.956  0.57/0.62  138/125   -3.6%   -0.7%
+list 8           29.37  29.49  29.61  28.41  1.042  0.59/0.63  134/122   -4.3%   +2.5%
+local IDs 128    11.93  10.45  10.62  13.20  0.805  0.68/0.64  123/127   +0.0%   -1.0%
+local IDs 512    11.26   8.68   8.76  12.70  0.690  0.71/0.63  114/131   +5.5%   -6.0%
+local IDs 64     13.00  11.57  11.67  13.74  0.849  0.67/0.64  124/125   +1.5%   -5.3%
+local IDs 8      18.75  18.01  18.18  15.68  1.159  0.65/0.66  126/116   +1.1%   +1.4%
+sorted set 8     24.88  24.82  24.96  23.94  1.042  0.58/0.58  137/131   -2.6%   +1.2%
+sparse IDs 128   21.28  21.29  21.39  24.52  0.873  0.62/0.59  141/147   -0.6%   +4.1%
+text set 128     16.04  16.08  15.38  18.23  0.843  0.61/0.55  131/148   +6.9%   -7.7%
+text set 64      16.49  16.65  15.91  18.50  0.860  0.63/0.59  126/132   +3.4%   -3.8%
+text set 8       24.80  24.89  24.16  22.52  1.073  0.61/0.63  132/123   +0.9%   -1.2%
+wide IDs 128     21.26  11.09  11.28  24.55  0.459  0.69/0.59  122/146  +10.0%  -12.0%
+wide IDs 512     21.86   8.73   8.82  24.16  0.365  0.71/0.58  115/168  +14.2%  -16.8%
+```
+
+Only the two wide-ID cases fell below half of Redis's loaded RSS.
+After updates, the 512-member wide case used 8.82 MiB vs 29.80 MiB.
+Wide IDs cover a contiguous range starting at 5,000,000,000 plus
+4,096 times the key index. Local IDs start at zero. Sparse IDs are
+1,000,000,007 apart. Insertion permutes positions by multiplying by 73
+modulo set size. Each of the 64-, 128- and 512-member integer cases
+holds 1,572,864 members in total. All text sets hold 786,432 members.
+Eight-element cases and counters use the same key counts as above.
+
+Run-to-run timing varied. Comparing throughput within each matched seed
+then taking the median gives −0.3% for hashes and −0.2% for lists,
+versus −3.6% and −4.3% when comparing separate medians. The paired
+change for sparse integers was −1.4% with +3.3% batch p99. Both wide
+cases improved throughput versus base in every block. These rates include
+driver work. The timed mix does not measure enumeration, promotion,
+persistence, or single-request latency.
+
+On a separate ARM64 Linux container with libc Redis, three blocks gave
+7.01 vs 18.04 MiB at 512 wide IDs and 9.45 vs 18.80 MiB at 128.
+The sparse case used 19.63 vs 18.83 MiB. Timing was unstable there.
+
+To repeat on a disposable checkout of d145834, follow the setup at the
+top of this file through compilation of the density client. Then run
+
+```sh
+git restore --source=dc365ff -- src tests
+blood check .
+blood --frozen build --release bcache.main -o base
+git restore --source=37d9a8f -- src tests
+blood check .
+blood --frozen build --release bcache.main -o integers
+git restore --source=d145834 -- src tests
+blood check .
+blood --frozen build --release bcache.main -o bcache
+COMPACT_SWEEP=1 BLOCKS=5 SEED=9107 BUILDS="base integers bcache redis" python3 bench/linux/density.py
+```
+
+Kinds 8, 9 and 10 in the output are local, wide and sparse IDs respectively.

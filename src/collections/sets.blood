@@ -118,7 +118,7 @@ priv fn sread(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out
         }
     }
 }
-/// Write every member in the order the set is read. Packed members have an empty value each, which takes one byte.
+/// Write every member in the order the set is read.
 priv fn send_members(mut out: std.bytes.Bytes, s: Keyspace, h: At<Hashes>, mark: u64) {
     if is_numeric(s, h) {
         let flat = hash_flat(s, h)
@@ -146,7 +146,7 @@ priv fn send_members(mut out: std.bytes.Bytes, s: Keyspace, h: At<Hashes>, mark:
         while at < flat.len() {
             bulk(mut out, body(flat, at))
             if huge(mut out, mark) { return }
-            at = past(flat, at) + 1
+            at = past(flat, at)
         }
     } else {
         for i in 0..members(s, h) {
@@ -263,10 +263,10 @@ priv fn combine(op: SetOp, s: Keyspace, sets: std.Vec<At<Hashes>>) -> Names {
     }
 }
 
-/// The place after a member that has just been read. Its empty value takes one byte when packed.
+/// The place after a member that has just been read.
 @inline
 priv fn after_member(s: Keyspace, h: At<Hashes>, i: u64, name: [u8]) -> u64 {
-    if s.hashes[h.at].big != 0 || is_numeric(s, h) { i + 1 } else { i + head_size(name.len()) + name.len() + 1 }
+    if s.hashes[h.at].big != 0 || is_numeric(s, h) { i + 1 } else { i + head_size(name.len()) + name.len() }
 }
 
 /// The members of the smallest set that all the others have.

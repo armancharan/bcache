@@ -174,7 +174,7 @@ priv fn members_scan(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: Keyspac
 priv fn hash_step(s: Keyspace, h: At<Hashes>, w: Walk, d: [u8], a: std.Vec<u64>, c: u64, mut g: Gathered) -> u64 {
     let values = !w.names
     if s.hashes[h.at].big == 0 {
-        packed_members(hash_flat(s, h), values, w, d, a, mut g)
+        packed_members(hash_flat(s, h), true, values, w, d, a, mut g)
         return 0
     }
     let len = members(s, h)
@@ -189,7 +189,7 @@ priv fn set_step(s: Keyspace, h: At<Hashes>, w: Walk, d: [u8], a: std.Vec<u64>, 
         return 0
     }
     if s.hashes[h.at].big == 0 {
-        packed_members(hash_flat(s, h), false, w, d, a, mut g)
+        packed_members(hash_flat(s, h), false, false, w, d, a, mut g)
         return 0
     }
     table_members(s, h, false, w, d, a, start_at(c, len), len, mut g)
@@ -209,7 +209,7 @@ priv fn integer_members(s: Keyspace, h: At<Hashes>, w: Walk, d: [u8], a: std.Vec
     }
 }
 // values: a hash gives each field with its value. A set has names only.
-priv fn packed_members(flat: [u8], values: bool, w: Walk, d: [u8], a: std.Vec<u64>, mut g: Gathered) {
+priv fn packed_members(flat: [u8], pairs: bool, values: bool, w: Walk, d: [u8], a: std.Vec<u64>, mut g: Gathered) {
     let at = 0u64
     while at < flat.len() {
         let member = body(flat,at)
@@ -218,7 +218,7 @@ priv fn packed_members(flat: [u8], values: bool, w: Walk, d: [u8], a: std.Vec<u6
             take_word(mut g, member)
             if values { take_word(mut g, body(flat,value)) }
         }
-        at = past(flat,value)
+        at = if pairs { past(flat,value) } else { value }
     }
 }
 priv fn packed_scores(flat: [u8], width: u64, w: Walk, d: [u8], a: std.Vec<u64>, mut g: Gathered) {
