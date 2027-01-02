@@ -72,7 +72,7 @@ priv fn clean_backup(mut s: State) -> Option<str> needs { Disk, std.os.Libc, bca
     if files_of(s.backup.folder).len() > 0 {
         let .Some(path) = backup_home(s) else { return .Some(BAD_BACKUP_FOLDER) }
         if s.backup.home != "" && path != s.backup.home { return .Some(BAD_BACKUP_FOLDER) }
-        empty_folder(path, listing_name(s))
+        if !empty_folder(path, listing_name(s)) { return .Some("Cannot remove backup manifest safely") }
     }
     forget_backup(mut s)
     .None
@@ -83,8 +83,7 @@ priv fn unpin_backup(mut s: State) needs { Disk, std.os.Libc, bcache.net.Mac } {
     let path = s.backup.home.clone()
     if path != "" {
         if backup_home(s) is .Some(home) {
-            if path == home {
-                if s.backup.listing != "" { remove_listing(path, s.backup.listing) }
+            if path == home && (s.backup.listing == "" || remove_listing(path, s.backup.listing)) {
                 if s.backup.row != "" { away("${path}/${s.backup.row}") }
                 if s.backup.base != "" { away("${path}/${s.backup.base}") }
             }
@@ -214,8 +213,9 @@ priv fn seal_backup(mut s: State, now: u64) -> Option<str> needs { std.os.Libc, 
     let l=no_listing()
     l.base.push(s.aof.list.base[0].clone())
     l.rows.push(s.aof.list.rows[at].clone())
-    if put_listing(s.backup.home,listing_name(s),l) != 0 { backup_failed(mut s,"failed to write backup manifest",now); return .Some("Can't write the backup manifest") }
-    s.backup.listing=listing_name(s)
+    let result=put_listing(s.backup.home,listing_name(s),l)
+    if result <= 0 { s.backup.listing=listing_name(s) }
+    if result != 0 { backup_failed(mut s,"failed to write backup manifest",now); return .Some("Can't write the backup manifest") }
     if s.aof.yes {
         if !next_row(mut s,now) { backup_failed(mut s,"failed to rotate live AOF after seal",now); return .Some("Can't rotate the live AOF after sealing the backup") }
         s.backup.stand=Phase.Sealed

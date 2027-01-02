@@ -79,7 +79,7 @@ test "a file is synced before the next one takes over, whatever appendfsync says
 
 // A healthy incremental file cannot vouch for an older file that failed to sync.
 test "rotating a failed AOF keeps writes blocked until its replacement is installed" {
-    provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live, Drive.Live } {
+    provide { Lua, Outside.Still, std.os.Libc, Disk, Twin, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live, Drive.Live } {
         let s = new_state(std.crypto.SipKey.random()?,NONE,false,move "")
         s.aof.folder = scratch()
         s.aof.yes = true
