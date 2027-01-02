@@ -1,0 +1,225 @@
+"""Replay durable projections of Linux AOF publications in isolated directories.
+
+PYTHONPATH=bench/local BCACHE=./bcache REDIS_SERVER=$(which redis-server) \
+    python3 bench/linux/power_cut.py
+
+Models loss of unsynced data and names, plus early persistence of a manifest
+rename. It does not model torn sectors, reordered device flushes or firmware.
+"""
+import os
+import signal
+import socket
+import subprocess
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+from full_sync import NIL, server, transfer, until
+from harness import frame, read
+
+MANIFEST = "appendonly.aof.manifest"
+AOF = ["--appendonly", "yes", "--auto-aof-rewrite-percentage", "0"]
+EXPECTED = [b"one", b"two", b"three"]
+
+
+def events(root):
+    return (root / "events").read_text().splitlines()
+
+
+def projections(root):
+    files, names = {}, {}
+    parent = False
+    for step, line in enumerate(events(root), 1):
+        kind, *args = line.split()
+        if kind == "F":
+            files[args[0]] = (root / args[1]).read_bytes()
+        elif kind == "D":
+            names = {name: ino for ino, name in (pair.split(":", 1) for pair in args)}
+        elif kind == "P":
+            parent = True
+        elif kind == "R":
+            # A manifest rename could reach storage before the next directory
+            # barrier, with only the previously synced segment names available.
+            early = dict(names, **{MANIFEST: args[0]})
+            yield step, "early", parent, image(early, files)
+        else:
+            raise AssertionError(line)
+        yield step, "synced", parent, image(names, files)
+
+
+def image(names, files):
+    # New, empty segments need no data blocks. Ignore unreferenced scratch files.
+    return {name: files.get(ino, b"") for name, ino in names.items()
+            if name.startswith("appendonly.aof.")}
+
+
+def replay(binary, state):
+    with tempfile.TemporaryDirectory() as dest:
+        folder = Path(dest) / "appendonlydir"
+        folder.mkdir()
+        for name, data in state.items():
+            (folder / name).write_bytes(data)
+        with server(binary, folder=dest, extra=AOF) as (c, _):
+            return c("MGET a b c")
+
+
+def complete(c):
+    info = c("INFO persistence")
+    return (b"aof_rewrite_in_progress:0" in info and
+            b"aof_rewrite_scheduled:0" in info and b"aof_last_bgrewrite_status:ok" in info)
+
+
+def write(c, mode):
+    assert c("SET a one") == b"+OK"
+    assert c("MULTI") == b"+OK"
+    assert c("SET b two") == b"+QUEUED"
+    assert c("SET c three") == b"+QUEUED"
+    assert c("EXEC") == [b"+OK", b"+OK"]
+    if mode == "everysec":
+        assert c("WAITAOF 1 0 5000") == [b":1", b":0"]
+
+
+def cuts(binary, mode, stub, required):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        live = root / "live"
+        live.mkdir()
+        with patch.dict(os.environ, LD_PRELOAD=str(stub)), \
+                server(binary, folder=live, extra=AOF + ["--appendfsync", mode]) as (c, _):
+            write(c, mode)
+            ack = len(events(root))
+            if mode != "no":
+                assert c("BGREWRITEAOF").startswith(b"+")
+                until(lambda: complete(c))
+            os.kill(c.pid, signal.SIGKILL)
+        states = list(projections(root))
+        durable = next(x for x in states if x[0] == ack and x[1] == "synced")
+        if mode == "no":
+            # Negative control. A normal reply alone need not imply durability.
+            got = replay(binary, durable[3])
+            print(binary, mode, "last synced image", got, flush=True)
+            if required:
+                assert got == [NIL] * 3
+            return
+        # Separate first-directory durability from the preexisting-directory case.
+        if not durable[2]:
+            # A lost directory entry yields an empty startup in this model.
+            with server(binary, extra=AOF) as (fresh, _):
+                assert fresh("MGET a b c") == [NIL] * 3
+        assert any(k == "early" and i > ack for i, k, _, _ in states)
+        checked, unsafe = set(), 0
+        for i, kind, _, data in states:
+            if i < ack:
+                continue
+            if MANIFEST not in data:
+                unsafe += 1
+                continue
+            refs = [row.split()[1].decode() for row in data[MANIFEST].splitlines()
+                    if b" type h" not in row]
+            if not refs or any(name not in data for name in refs):
+                unsafe += 1
+                continue
+            # An incomplete EXEC after the confirmed transaction must not
+            # erase the confirmed prefix or apply its queued overwrite.
+            if i == ack and kind == "synced":
+                torn = data.copy()
+                torn[refs[-1]] += frame(b"MULTI") + frame(b"SET", b"a", b"lost") + b"*1\r\n$4\r\nEX"
+                assert replay(binary, torn) == EXPECTED
+            identity = tuple(sorted(data.items()))
+            if identity not in checked:
+                assert replay(binary, data) == EXPECTED, (binary, mode, i, kind)
+                checked.add(identity)
+        print(binary, mode, "parent synced", durable[2], "restarted images", len(checked),
+              "missing references", unsafe, flush=True)
+        if required:
+            assert durable[2] and not unsafe and len(checked) >= 3
+
+
+def replacement(binary, stub):
+    """Cut immediately before/after installing a staged replica log."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        live = root / "live"
+        live.mkdir()
+        with patch.dict(os.environ, LD_PRELOAD=str(stub)), \
+                server(binary, folder=live, extra=AOF + ["--appendfsync", "always"]) as (c, _):
+            write(c, "always")
+            start = len(events(root))
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(5)
+                assert c(f"REPLICAOF 127.0.0.1 {listener.getsockname()[1]}") == b"+OK"
+                with listener.accept()[0] as peer, peer.makefile("rb") as stream:
+                    peer.settimeout(5)
+                    while read(stream)[0].lower() != b"psync":
+                        peer.sendall(b"+OK\r\n")
+                    prefix, last = transfer(False)
+                    peer.sendall(prefix)
+                    until(lambda: c("GET a").startswith(b"-LOADING"))
+                    peer.sendall(last)
+                    while True:
+                        ack = read(stream)
+                        if ack:
+                            break
+                    assert ack == [b"REPLCONF", b"ACK", b"7", b"FACK", b"7"]
+                    end = len(events(root))
+                    os.kill(c.pid, signal.SIGKILL)
+        seen = set()
+        for i, kind, parent, data in projections(root):
+            if i < start or i > end:
+                continue
+            assert parent
+            current = replay(binary, data)
+            assert current in (EXPECTED, [b"1", b"2", NIL]), (i, kind, current)
+            seen.add(tuple(current))
+            if i == end and kind == "synced":
+                assert current == [b"1", b"2", NIL]
+        assert len(seen) == 2 and events(root)[end-1].startswith("D ")
+        print("staged AOF replacement through FACK OK", flush=True)
+
+
+def error(binary, stub, when):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        live = root / "live"
+        live.mkdir()
+        with patch.dict(os.environ, LD_PRELOAD=str(stub)), \
+                server(binary, folder=live, extra=AOF + ["--appendfsync", "always"]) as (c, _):
+            write(c, "always")
+            old = (live / "appendonlydir" / MANIFEST).read_bytes()
+            (root / when).touch()
+            try:
+                reply = c("BGREWRITEAOF")
+            except (EOFError, ConnectionResetError):
+                reply = None
+            assert "E" in events(root)
+            if when == "after":
+                assert reply is None
+            else:
+                assert reply.startswith(b"-")
+                assert (live / "appendonlydir" / MANIFEST).read_bytes() == old
+                assert c("GET a") == b"one"
+                os.kill(c.pid, signal.SIGKILL)
+        # Both the visible and previous manifests must still be usable.
+        folder = live / "appendonlydir"
+        data = {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+        assert replay(binary, data) == EXPECTED
+        data[MANIFEST] = old
+        assert replay(binary, data) == EXPECTED
+        print("directory failure", when, "OK", flush=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        so = Path(tmp) / "trace.so"
+        subprocess.run([os.getenv("CC", "cc"), "-shared", "-fPIC", "-Wall", "-Werror",
+                        Path(__file__).with_suffix(".c"), "-o", so], check=True)
+        candidate = os.environ["BCACHE"]
+        for name in ("BASE", "REDIS_SERVER", "BCACHE"):
+            if name in os.environ:
+                for policy in ("always", "everysec", "no"):
+                    cuts(os.environ[name], policy, so, name == "BCACHE")
+        replacement(candidate, so)
+        for phase in ("inject", "after"):
+            error(candidate, so, phase)

@@ -292,6 +292,8 @@ The append-only files of Redis, `BC_APPENDONLY=yes` or `CONFIG SET appendonly ye
 - `aof_base_size` and `aof_current_size` begin at 66 in a new folder, where Redis says 0. `aof_rewrites_consecutive_failures` also counts rewrites that failed before the copy of the process was made.
 - With `aof-use-rdb-preamble no`, the names that `IDMP` gave to messages since deleted are written down. Redis leaves those out when it reads the file, as it does with its own.
 - A rewrite works on a copy of the process, as a background save does.
+- The AOF directory and segment names are synced before publishing a replacement manifest. If the live manifest has been renamed but the final directory sync fails, bcache stops without deleting either generation. Check the storage error and preserve the entire directory before restarting.
+- For local durability use `appendfsync always` with `no-appendfsync-on-rewrite no`, or check that `WAITAOF 1 0 <timeout-ms>` reports one local sync on the writing connection. With `everysec`, an ordinary write reply alone can precede that sync. A local sync does not ensure that a promoted replica has caught up.
 
 Snapshots, `BC_SNAPSHOT`:
 
@@ -306,7 +308,7 @@ Snapshots, `BC_SNAPSHOT`:
 
 Both:
 
-- A simulated sync failure followed by a failed rewrite kept the affected writes unconfirmed until a new base file was installed. Recovery after a real power cut or drive failure has not been tested. Keep an independent backup.
+- A simulated sync failure followed by a failed rewrite kept the affected writes unconfirmed until a new base file was installed. The Linux [power-cut model](bench/linux/power_cut.py) discards unsynced changes, tests an early manifest rename and injects directory sync failures. These checks assume the filesystem and device honour flushes. They do not cover torn sectors, physical power cuts or failed drives. Keep an independent backup.
 - `DEBUG LOADAOF` while a replica is receiving an initial copy ends that copy, and the replica asks for a new one.
 
 ## Replication
