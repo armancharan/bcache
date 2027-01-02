@@ -1,0 +1,2 @@
+Graceful replacement preserved the update and deadline. Expired and deleted keys stayed absent.
+Recovered acknowledged data after SIGKILL with appendfsync always.

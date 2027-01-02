@@ -1,0 +1,44 @@
+deadline_ms 1798901698584 seconds 3600
+offset_us bcache start 1798897945085908
+sample bcache start -3599853 20213760 18206720 39367505
+offset_us redis start 1798897945085908
+sample redis start -3599652 24756224 22256640 74690868
+offset_us bcache idle 1798897945085908
+sample bcache idle -1799999 20213760 18208768 39367505
+offset_us bcache refreshed 1798897945085908
+sample bcache refreshed -1799971 20213760 18208768 46644810
+offset_us redis idle 1798897945085909
+sample redis idle -1799970 25808896 23310336 2885010847
+offset_us redis refreshed 1798897945085908
+sample redis refreshed -1799932 25821184 23322624 2898181587
+offset_us bcache before 1798897945085908
+sample bcache before -4999 20213760 18208768 46644810
+offset_us redis before 1798897945085908
+sample redis before -4869 25821184 23322624 5858141132
+before_expiry [('bcache', b':1798901698584', [b'1798901693', b'830791']), ('redis', b':1798901698584', [b'1798901693', b'830858'])]
+edge_read bcache 6 6 b'$-1' [b'1798901698', b'590265'] b':-2' b':-2'
+offset_us bcache edge 1798897945085908
+sample bcache edge 7 20254720 18249728 73847538
+edge_read redis 7 7 b'$-1' [b'1798901698', b'591161'] b':-2' b':-2'
+offset_us redis edge 1798897945085908
+sample redis edge 7 25849856 23351296 5894928569
+offset_us bcache after1 1798897945085908
+sample bcache after1 1001 20254720 18249728 92521347
+dbsize bcache 1 :16384
+offset_us redis after1 1798897945085908
+sample redis after1 1002 26112000 23613440 5926515970
+dbsize redis 1 :16384
+offset_us bcache after10 1798897945085908
+sample bcache after10 10000 20254720 18249728 92645571
+dbsize bcache 10 :16384
+offset_us redis after10 1798897945085908
+sample redis after10 10001 24272896 21774336 5942437560
+dbsize redis 10 :16384
+offset_us bcache after60 1798897945085908
+sample bcache after60 60000 20254720 18249728 92753042
+dbsize bcache 60 :16384
+offset_us redis after60 1798897945085908
+sample redis after60 60001 24141824 21643264 6027567986
+dbsize redis 60 :16384
+verified bcache 49152 16384
+verified redis 49152 16384

@@ -1,3 +1,5 @@
+For the corrected build and remaining failures, see [RC2 qualification](rc2/README.md).
+
 # One Linux executable across the session trials
 
 The candidate is the Linux x86-64 executable from `be638490382ee2596117b1e2457cb48a5c523550`.

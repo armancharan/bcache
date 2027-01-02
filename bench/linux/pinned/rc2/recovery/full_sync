@@ -1,0 +1,24 @@
+/home/runner/work/_temp/redis-8.12.2/src/redis-server RDB none cut
+/home/runner/work/_temp/redis-8.12.2/src/redis-server RDB aof cut
+/home/runner/work/bcache/bcache/bcache RDB none cut
+/home/runner/work/bcache/bcache/bcache RDB none retry
+/home/runner/work/bcache/bcache/bcache RDB aof cut
+-9 b'replication: 127.0.0.1:36039: the connection was lost, or could not be made\n'
+/home/runner/work/bcache/bcache/bcache RDB aof retry
+-9 b'uld not be made\nreplication: 127.0.0.1:44265: cannot resume without a complete replication history\nreplication: 127.0.0.1:44265: the connection was lost, or could not be made\nreplication: 127.0.0.1:47723: sent a snapshot that cannot be taken in: its checksum does not match\nreplication: 127.0.0.1:47723: the connection was lost, or could not be made\n'
+/home/runner/work/bcache/bcache/bcache RDB log cut
+-9 b'replication: 127.0.0.1:51513: the connection was lost, or could not be made\n'
+/home/runner/work/bcache/bcache/bcache RDB log retry
+-9 b'uld not be made\nreplication: 127.0.0.1:58765: cannot resume without a complete replication history\nreplication: 127.0.0.1:58765: the connection was lost, or could not be made\nreplication: 127.0.0.1:51721: sent a snapshot that cannot be taken in: its checksum does not match\nreplication: 127.0.0.1:51721: the connection was lost, or could not be made\n'
+/home/runner/work/bcache/bcache/bcache walk none cut
+/home/runner/work/bcache/bcache/bcache walk none retry
+/home/runner/work/bcache/bcache/bcache walk aof cut
+-9 b'replication: 127.0.0.1:34613: the connection was lost, or could not be made\n'
+/home/runner/work/bcache/bcache/bcache walk aof retry
+-9 b'ot be made\nreplication: 127.0.0.1:59079: cannot resume without a complete replication history\nreplication: 127.0.0.1:59079: the connection was lost, or could not be made\nreplication: 127.0.0.1:51647: sent something this server cannot follow. Everything will be copied again\nreplication: 127.0.0.1:51647: the connection was lost, or could not be made\n'
+/home/runner/work/bcache/bcache/bcache walk log cut
+-9 b'replication: 127.0.0.1:59999: the connection was lost, or could not be made\n'
+/home/runner/work/bcache/bcache/bcache walk log retry
+-9 b'ot be made\nreplication: 127.0.0.1:51565: cannot resume without a complete replication history\nreplication: 127.0.0.1:51565: the connection was lost, or could not be made\nreplication: 127.0.0.1:40243: sent something this server cannot follow. Everything will be copied again\nreplication: 127.0.0.1:40243: the connection was lost, or could not be made\n'
+-9 b''
+full sync integrity OK

@@ -1,0 +1,8 @@
+-9 b''
+-9 b''
+-9 b'append-only files: cannot writeback appendonlydir: Input/output error. Writes are refused until this works.\nreplication: 127.0.0.1:32945: could not install the full copy\nreplication: 127.0.0.1:32945: the connection was lost, or could not be made\n'
+-9 b'append-only files: cannot writeback appendonlydir: No space left on device. Writes are refused until this works.\nreplication: 127.0.0.1:56345: could not install the full copy\nreplication: 127.0.0.1:56345: the connection was lost, or could not be made\n'
+ENOSYS OK
+EPERM OK
+EIO OK
+ENOSPC OK

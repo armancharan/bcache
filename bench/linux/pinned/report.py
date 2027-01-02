@@ -81,9 +81,9 @@ def capped(path, cases, first):
         print(*key, *(samples[key][i] or "OOM" for i in (first, first + 1)))
 
 
-def report(root):
+def report(root, digest=DIGEST):
     for job in ("tcp", "capacity", "repeat", "steady"):
-        assert (root / job / "binary").read_text().split() == [DIGEST, "bcache"], job
+        assert (root / job / "binary").read_text().split() == [digest, "bcache"], job
     for job, offset in (("tcp", 0), ("repeat", 200)):
         paired(root / job / "flows", ("session", "profile", "listing", "limiter"), 3301 + offset)
         paired(root / job / "sessions", ("65536", "1048576"), 4201 + offset)
