@@ -92,7 +92,8 @@ int main(int argc,char **argv) {
     kind=atoi(argv[3]); keys=atoi(argv[4]); fields=atoi(argv[5]);
     uint32_t seed=atoi(argv[6]);
     assert(seed && kind>=0 && kind<=LIST && keys>0 && keys<=1000000);
-    assert((fields==1 && kind<HASH) || (kind>=HASH && (fields==8 || fields==1024)));
+    assert((fields==1 && kind<HASH) || (kind>=HASH && (fields>=8 && fields<=8192)));
+    assert(keys<=2000000/fields);
     int count=keys*fields;
     assert(count%WIDTH==0 && count<=2000000);
     length=kind==SESSION?128:kind==LARGE?1024:16;

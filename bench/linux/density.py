@@ -57,6 +57,9 @@ programs = {name: shutil.which("redis-server") if name == "redis" else "./"+name
 cases = [(k, 393216 if k < 2 else 196608 if k == 2 else 49152, 1) for k in range(4)]
 cases += [(k, 98304, 8) for k in range(4, 8)]
 cases += [(k, 768, 1024) for k in range(4, 7)]
+if os.getenv("MEMBER_SWEEP") == "1":
+    sizes = [(768, 640), (512, 1024), (384, 1536), (192, 3072), (64, 8192)]
+    cases = [(k, keys, fields) for k in (4, 5) for keys, fields in sizes]
 for i in range(int(os.getenv("BLOCKS", "5"))):
     seed = int(os.getenv("SEED", "5137"))+i
     rng = random.Random(seed)

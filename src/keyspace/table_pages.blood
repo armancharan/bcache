@@ -53,19 +53,19 @@ priv fn add_page(mut p: EntryPages, move page: EntryPage) -> u64 {
         .None => { p.all.push(move page); p.all.len()-1 }
     }
 }
-// The page being filled, or a new one when it lacks the room. Pages grow with the table, up to PAGE_MOST.
+// The page being filled, or a new one when it lacks the room. Pages grow with the table, up to the caller's growth limit.
 @inline
-priv fn page_for(mut p: EntryPages, need: u64) -> u64 {
+priv fn page_for(mut p: EntryPages, need: u64, most: u64) -> u64 {
     if p.tail != NONE && p.all[p.tail].used+need <= p.all[p.tail].data.len() { return p.tail }
-    next_page(mut p,need)
+    next_page(mut p,need,most)
 }
-priv fn next_page(mut p: EntryPages, need: u64) -> u64 {
+priv fn next_page(mut p: EntryPages, need: u64, most: u64) -> u64 {
     if p.tail != NONE && p.all[p.tail].live == 0 {
         let q=p.tail
         let _ = drop_page(mut p,q)
         p.idle.push(q.to_u32())
     }
-    let size=std.num.max(need,std.num.min(PAGE_MOST,std.num.max(PAGE_LEAST,p.bytes)))
+    let size=std.num.max(need,std.num.min(most,std.num.max(PAGE_LEAST,p.bytes)))
     p.bytes += size
     p.tail=add_page(mut p,EntryPage { data: std.Vec.zeroed_u8(size), used: 0, live: 0 })
     p.tail
@@ -85,7 +85,7 @@ priv fn place_entry(mut p: EntryPages, row: u64, name: [u8], value: [u8], room: 
 }
 @inline
 priv fn reserve_short(mut p: EntryPages, row: u64, room: u64) -> EntrySpot {
-    let q=page_for(mut p,room+PAGE_HEAD)
+    let q=page_for(mut p,room+PAGE_HEAD,PAGE_MOST)
     let at=p.all[q].used+PAGE_HEAD
     p.all[q].data.put_u32_le(at-PAGE_HEAD,row.to_u32())
     p.all[q].used=at+room
@@ -135,7 +135,7 @@ priv fn vacate<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, q: u64) {
         let row=size
         if row_stands_at(rows,row,q,at) {
             size=T.spot(rows[row]).room.to_u64()+PAGE_HEAD
-            let to=page_for(mut p,size)
+            let to=page_for(mut p,size,PAGE_MOST)
             let from=p.all[to].used
             let _ = std.slice.copy_bytes(mut p.all[to].data[from..from+size],old.data[at..at+size])
             p.all[to].used += size
