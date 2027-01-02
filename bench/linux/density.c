@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/time.h>
 
 enum { COUNTER, SMALL, SESSION, LARGE, HASH, SET, ZSET, LIST };
 enum { WIDTH = 64, OPS = 262144 };
@@ -83,8 +84,9 @@ static void check(redisContext *c,int index,int rev,int fill,int write) {
 
 int main(int argc,char **argv) {
     assert(argc==7);
-    redisContext *c=redisConnect("127.0.0.1",atoi(argv[1]));
-    assert(c && !c->err);
+    struct timeval timeout={5,0};
+    redisContext *c=redisConnectWithTimeout("127.0.0.1",atoi(argv[1]),timeout);
+    assert(c && !c->err && redisSetTimeout(c,timeout)==REDIS_OK);
     clockid_t cpu;
     assert(!clock_getcpuclockid(atoi(argv[2]),&cpu));
     kind=atoi(argv[3]); keys=atoi(argv[4]); fields=atoi(argv[5]);
