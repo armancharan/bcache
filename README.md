@@ -2,7 +2,7 @@
 
 A Redis-compatible server, written in [Blood](https://blood-lang.org). Programs in any language can use it through a Redis client, and Blood programs can also [embed it](GUIDE.md#inside-a-blood-program). It keeps strings, hashes, lists, sets, sorted sets, streams and vectors in memory, and answers the same 316 commands as Redis 8.12.2, [with some differences](LIMITS.md). It can save to disk, replicate and run as a cluster, also together with Redis.
 
-**Early release for macOS.** Linux has been benchmarked on x86-64 runners and in an ARM64 VM. Testing across machines, beyond 20 minutes of continuous load and through a real power cut remains open. Nobody outside the project has audited the TLS code.
+**Early release for macOS.** Linux has been benchmarked on x86-64 runners and in an ARM64 VM. Testing across machines, beyond 20 minutes of continuous load and through a real power cut remains open. Nobody outside the project has audited the TLS code. The [Linux test suite still has failures](bench/linux/qualification.md).
 
 [Speed](#speed) · [Memory](#memory) · [Run it](#run-it) · [Settings](#settings) · [Features](#features) · [Commands](#commands)
 
@@ -10,24 +10,50 @@ A Redis-compatible server, written in [Blood](https://blood-lang.org). Programs 
 
 ### Linux TCP · random cache traffic
 
-With 65,536 keys and 128-byte values, the largest gain came from batched
-writes. One request at a time was close to Redis. Each bar compares median
-throughput with Redis 8.12.2 on the same AMD EPYC 9V74 runner.
+With 50 connections and 256 commands per pipeline, bcache handled
+**8.74 million SETs/s** against Redis 8.12.2’s **2.55 million** while
+using **21% less resident memory**. With one outstanding command per
+connection, bcache was about 2–3% slower and still used less memory.
 
 ```text
-One connection       Throughput                    RSS vs Redis
-Redis                ██████████             1.00×       100%
-GET           × 1    ██████████▌            1.05×        83%
-SET           × 1    ██████████▋            1.07×        83%
-Mixed         × 16   ███████████            1.10×        83%
-SET with EX   × 256  ███████████████▎       1.53×        80%
-SET           × 256  ████████████████████████▎ 2.42×     83%
+Linux TCP         Throughput relative to Redis         RSS
+Redis             ████████                     1.00×  100%
+
+1 connection
+GET      × 1      ████████▍                    1.05×   83%
+SET      × 1      ████████▌                    1.06×   83%
+Mixed    × 16     ████████▌                    1.06×   83%
+SET      × 256    ████████████████████▋        2.58×   83%
+SET EX   × 256    ██████████████████████████▍  3.30×   79%
+
+50 connections
+GET      × 1      ███████▊                     0.97×   79%
+SET      × 1      ███████▊                     0.98×   79%
+GET      × 16     ████████▌                    1.07×   79%
+SET      × 16     ████████▊                    1.09×   79%
+GET      × 256    ███████████████▍             1.93×   79%
+SET      × 256    ███████████████████████████▌ 3.43×   79%
 ```
 
-Mixed batches contain 14 GETs and two SETs. EX refreshes a one-hour
-expiry. RSS measures resident server memory after each case. Five runs
-on loopback with persistence off. [All 18 cases on both Linux hosts](bench/linux/cache.md)
-and [deeper pipelines with multiple batches in flight](bench/linux/locality.md).
+Each row compares five-run medians on the same AMD EPYC 9V45 runner
+with 65,536 keys, 128-byte values, loopback TCP and persistence off.
+The multiplier after a command gives pipeline depth. RSS is total server
+resident memory after the case, relative to Redis. Lower is better for RSS.
+
+The single connection used a reply-checking client with 12-byte keys.
+Mixed batches contain 14 GETs and two SETs. EX refreshes a one-hour expiry.
+The 50-connection test used `redis-benchmark` with 16-byte keys.
+[Full Linux results, latency, ARM64 and limitations](bench/linux/milestone.md)
+· [Earlier memory locality experiments](bench/linux/locality.md)
+
+### Mixed traffic with 32 hiredis clients
+
+With hot and cold keys, misses, changing value sizes and expiry,
+bcache handled **127,300 commands/s** against Redis’s **122,400** on
+a Xeon 8573C at depth one. At depth 16 it handled **1.13 million/s**
+against **862,400**. Server RSS was about 17% lower. In the ARM64 VM,
+depth-one p99 was worse at 573 µs against 398 µs.
+[Workload, latency and memory on both hosts](bench/linux/application.md)
 
 ### Earlier single-key measurements
 
