@@ -88,3 +88,55 @@ mkdir -p bin
 cp ./bcache ./flows "$(command -v redis-server)" bin/
 python3 bench/linux/session_cap.py 3
 ```
+
+## What happens when sessions expire under load?
+
+The paced trial starts with all keys present. Eight hiredis connections
+each own a disjoint range. Every eighth request creates a replacement
+under a new identifier. The old key's absolute deadline is 50 ms
+before the scheduled replacement. Other requests randomly choose
+GETEX refreshes, missing GETEX reads and conditional updates in a
+5 to 1 to 1 ratio. All requests use Linux TCP with one outstanding per
+connection. Each lane works through late arrivals without dropping any.
+Latency starts at the intended arrival, including time spent waiting
+on a previous reply or the client scheduler.
+
+After the timed window, the client checks every value and remaining
+lifetime, the absence of every retired key, exact database size,
+expiration count and zero evictions. The server runs on CPU 1 with
+the clients on CPUs 0 and 2. Measurements include loopback scheduling.
+The cgroup limit covers only the server. Persistence is off.
+
+On a [Xeon 6975P-C](https://github.com/armancharan/bcache/actions/runs/53220383148)
+with server revision 2dd423c and Redis 8.12.2 with jemalloc, both
+trials at 1,000,064 initial sessions and 48,000 scheduled requests/s
+completed on bcache under 224, 256 and 320 MiB. Redis completed both
+trials at 320 MiB and was OOM-killed in both at each smaller limit.
+At 320 MiB median cgroup peaks were 201 and 300 MiB respectively,
+with scheduled p99 of 141 and 383 µs. The window covered 2,097,152
+requests over about 44 seconds, including 262,144 replacements.
+An [earlier EPYC run](https://github.com/armancharan/bcache/actions/runs/53218647174)
+on 9e5f537 found the same capacity boundary in three trials. It used
+almost a full CPU per server at this rate. Neither run establishes
+long-term capacity or a safe production limit.
+
+With 917,504 initial sessions and a 256 MiB limit, both servers
+completed all three rates on the Xeon. At 96,000 requests/s, Redis
+had lower p99 at 155 µs against 263 µs for bcache. On an
+[earlier EPYC 9V74](https://github.com/armancharan/bcache/actions/runs/53217196285)
+both accumulated over one second of p99 delay at the same offered
+rate. Each rate runs for 524,288 requests. Replay on the target host.
+
+Build the current flows.c as [above](#reproduce), copy the three
+executables into bin and use a disposable Docker host as described
+there. These commands intentionally allow Linux to kill a test server.
+
+```sh
+python3 bench/linux/session_cap.py 2 paced
+python3 bench/linux/session_cap.py 2 refill
+```
+
+Each paced row gives server, limit in MiB, initial count, seed, rate,
+peak bytes, elapsed ns, scheduled p50 and p99, server CPU ns, then p99
+service and p99 start delay in ns. The two component percentiles do
+not sum to the end-to-end percentile. A killed server has no latency.
