@@ -463,7 +463,7 @@ priv fn tend(mut s: State, mut net: bcache.net.Net, pace: i64) -> bool needs { s
     if s.r.waits > 0 { settle_waits(mut s); deliver(mut s,mut net) }
     let good=steady(mut s)
     bcache.net.settle(mut net,good && s.save.held.len() == 0)
-    if !s.l.busy && !s.save.plain { rewriting(mut s,now) }
+    if s.r.filled && !s.l.busy && !s.save.plain { rewriting(mut s,now) }
     bcache.net.bound(mut net,if pace >= 0 { pace } else if s.copy.busy { 0 } else if s.save.error != 0 { RETRY.to_i64() } else if s.save.dirty && s.save.sync == Sync.Second && !calm_now(s) { until(s.save.synced+RETRY,bcache.net.ms()) } else { -1 })
     true
 }
@@ -536,6 +536,7 @@ priv fn sync_file(mut s: State, now: u64) -> bool needs { std.os.Libc, Drive, bc
 }
 // Everything so far is on the disk.
 priv fn landed(mut s: State) {
+    if !s.r.filled { return }
     // Commands without a base file are worth nothing after a restart.
     if s.save.plain && s.aof.stand != Stand.On { return }
     s.save.safe=s.save.records

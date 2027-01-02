@@ -421,6 +421,7 @@ priv fn cluster_failover(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out
         say_fault(mut out, "I'm a replica but my master is unknown to me")
         return
     }
+    if !s.r.filled { out.push_str(LOADING); return }
     if how == "" && (s.c.nodes[i].health is .Failed(_) || s.c.nodes[i].call.id == 0) {
         say_fault(mut out, "Master is down or failed, please use CLUSTER FAILOVER FORCE")
         return
@@ -431,6 +432,7 @@ priv fn cluster_failover(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out
         return
     }
     if how == "takeover" {
+        if !s.r.known { out.push_str(LOADING); return }
         raise_epoch(mut s)
         replace_leader(mut s, i)
     } else {
@@ -475,6 +477,7 @@ priv fn cluster_reset(d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut out: s
         return
     }
     if !leading(s) {
+        if !s.r.filled { out.push_str(LOADING); return }
         s.c.nodes[0].slave = false
         s.c.nodes[0].leader = ""
         lead(mut s)

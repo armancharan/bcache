@@ -208,7 +208,14 @@ test "a leader that says its stream is nowhere is left, and does no harm" {
             let _ = bcache.client.ask(mut c,"REPLICAOF 127.0.0.1 ${old.port}")?
             std.sys.Clock.sleep(std.time.millis(700))
             assert bcache.replication.info(mut c,"master_link_status")? == "down"
-            bcache.client.expect(mut c,[("REPLICAOF NO ONE","+OK\r\n"),("EXISTS a",":0\r\n"),("SET b 1","+OK\r\n")])?
+            // A rejected header leaves the previous dataset intact. Once
+            // a walk has begun, a bad completion must keep the replica fenced.
+            if place == "-5" {
+                bcache.client.expect(mut c,[("REPLICAOF NO ONE","+OK\r\n"),("EXISTS a",":0\r\n"),("SET b 1","+OK\r\n")])?
+            } else {
+                bcache.client.expect(mut c,[("REPLICAOF NO ONE","-LOADING"),("EXISTS a","-LOADING")])?
+                assert bcache.replication.info(mut c,"role")? == "slave"
+            }
             bcache.client.close(c)
         }
     }

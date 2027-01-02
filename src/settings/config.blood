@@ -424,6 +424,7 @@ priv fn persistence_setting(mut s: State, name: str, v: [u8], change: bool) -> s
                 if eq(v, "no") { return "BC_SAVE decides this at the start" }
                 return ""
             }
+            if !s.r.filled && eq(v, "yes") != s.aof.yes { return "full synchronization in progress" }
             if change { s.aof.yes = eq(v, "yes") }
         }
         _ => return FIXED,

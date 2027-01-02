@@ -186,3 +186,21 @@ test "a failed AOF seek releases the file descriptor" {
         assert next == first
     }
 }
+
+test "a failed full copy sync cannot publish or promote its prefix" {
+    provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir=scratch()
+        let s=state_on("${dir}/log",Sync.Always)?
+        provide { Drive.Live } { assert stage_copy(mut s,2000) }
+        let _ = bcache.client.run("cp '${dir}/log' '${dir}/prior'")
+        begin_filling(mut s)
+        s.r.host="leader"
+        s.save.held=words(["SET","partial","yes"])
+        provide { Drive.Broken } { assert !complete_copy(mut s,3000) }
+        assert !s.r.filled
+        lead(mut s)
+        assert follows(s)
+        assert std.text.trim_view(bcache.client.run("cmp '${dir}/prior' '${dir}/log' && echo intact")) == "intact"
+        let _ = bcache.client.run("rm -rf '${dir}'")
+    }
+}

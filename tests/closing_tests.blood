@@ -7,12 +7,20 @@ const WRONG: [str; 40] = [
     "FAILOVER FORCE","FAILOVER FORCE FORCE","FAILOVER TIMEOUT 5 TIMEOUT 5","PSYNC x 1 FAILOVER","WAITAOF","WAITAOF 0 0","WAITAOF 2 0 0","WAITAOF x 0 0","WAITAOF -1 0 0","WAITAOF 0 x 0","WAITAOF 0 -1 0","WAITAOF 0 0 x","WAITAOF 0 0 -1","WAITAOF 1 0 0",
     "WAITAOF 0 0 0","WAITAOF 0 1 10","SET a b","WAITAOF 0 1 10","MULTI","WAITAOF 0 3 0","EXEC","MULTI","SHUTDOWN","EXEC","CONFIG GET shutdown-timeout","CONFIG SET shutdown-timeout -1","CONFIG SET shutdown-timeout x"]
 
-// A client that says it follows and never tells how far it is.
+// A replica that acknowledges the initial copy and then stops reporting progress.
 fn silent(port: u64) -> bcache.client.Client needs { std.os.Libc, bcache.client.Sys, std.sys.Clock, std.test.Asserts } fails { bcache.client.Lost } {
     let f = bcache.client.connect(port)?
     let _ = bcache.client.ask(mut f,"REPLCONF listening-port 9 capa bcache")?
     bcache.client.send(f,bcache.client.frame("PSYNC ? -1"))?
     let c = bcache.client.connect(port)?
+    bcache.client.more(mut f,5000)?
+    let id = bcache.client.told(mut c,"master_replid")?
+    let offset = bcache.client.told(mut c,"master_repl_offset")?
+    let end = bcache.client.frame("REPLCONF BCACHE ${id} ${offset}")
+    while std.bytes.find(f.buf.view_of(),0,f.buf.len(),end.view_of()) >= f.buf.len() {
+        bcache.client.more(mut f,5000)?
+    }
+    bcache.client.send(f,bcache.client.frame("REPLCONF ACK ${offset}"))?
     bcache.client.until(mut c,"INFO replication","state=online")?
     bcache.client.close(c)
     f

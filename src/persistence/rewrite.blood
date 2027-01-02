@@ -293,3 +293,55 @@ priv fn ask_rewrite(mut s: State, mut out: std.bytes.Bytes) {
     s.copy.wanted=true
     out.push_str(if s.tx.whole { "+Background append only file rewriting scheduled\r\n" } else { "+Background append only file rewriting started\r\n" })
 }
+
+// Full synchronization streams into a sibling of the active log. Its name
+// stays out of the AOF manifest. A crash before rename reopens the old file.
+// Use the existing rewrite scratch names only while those writers are idle.
+priv fn staged_log(s: State) -> str {
+    if s.save.plain { passing_file(s) } else { fresh(s) }
+}
+
+priv fn stage_copy(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if backing_up(s) || s.aof.child != 0 || s.aof.stand == Stand.Waiting || (s.copy.busy && !s.copy.away) { return false }
+    if !s.save.on { return true }
+    if settle_file(mut s,now) != 0 || s.aof.doubt { return false }
+    let temp = staged_log(s)
+    // A hand-written AOF manifest can name a scratch file as live data.
+    if s.save.plain {
+        for p in s.aof.list.rows { if file_in(s,p.name) == temp { return false } }
+        for p in s.aof.list.base { if file_in(s,p.name) == temp { return false } }
+    }
+    let fd = -1i32
+    let code = try {
+        away(temp)
+        fd = open_file(temp,std.os.O_EXCL)?
+        std.os.Libc.flock(fd,ALONE)?
+        let given=mode(s.save.fd)?
+        Disk.fchmod(fd,given)?
+        0i32
+    } catch { std.os.Errno { code: c } => c }
+    if code != 0 {
+        if fd >= 0 { let _ = bcache.net.Mac.close(fd); away(temp) }
+        tell_log(s,WARNING,"replication: cannot stage log: ${reason(code)}\n")
+        return false
+    }
+    let path=s.save.path.clone()
+    let _ = bcache.net.Mac.close(s.save.fd)
+    hold_file(mut s,fd,path,now)
+    if !s.save.plain { s.save.held.push_str(MAGIC) }
+    true
+}
+
+priv fn install_copy(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if settle_file(mut s,now) != 0 { return false }
+    try {
+        std.os.Libc.rename(staged_log(s),s.save.path)?
+        folder_to_disk(s.save.path)?
+    } catch { std.os.Errno { code } => {
+        tell_log(s,WARNING,"replication: cannot publish log: ${reason(code)}\n")
+        s.r.broken=true
+        return false
+    } }
+    if !s.save.plain { s.save.root=s.save.size }
+    true
+}
