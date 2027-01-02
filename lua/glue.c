@@ -400,7 +400,11 @@ static int take_words(lua_State *L) {
             double v = lua_tonumber(L, j); long long w = 0;
             int whole = v > -9223372036854775808.0/2 && v < 9223372036854775807.0/2 && (double)(w = (long long)v) == v;
             Text b = {0};
-            if (whole) say_number(&b, w); else say_double(e, &b, v);
+            /* Lua command arguments are strings. Preserve the sign bit of
+             * NaN here, without changing RESP double reply formatting. */
+            if (whole) say_number(&b, w);
+            else if (isnan(v)) say(&b, signbit(v) ? "-nan" : "nan");
+            else say_double(e, &b, v);
             add_word(e, b.p, b.n); free(b.p);
         } else {
             size_t len; const char *p = lua_tolstring(L, j, &len);
