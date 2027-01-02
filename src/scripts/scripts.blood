@@ -84,6 +84,7 @@ priv struct Served {
 // me: its client while it is set aside, own: what that one is to hear after the reply. tail: effects of what it did so far. partial, rest: the reply to EXEC before it, and what comes after it.
 // forms: what HIMPORT PREPARE named in it, or outside it while `swapped`.
 priv struct Scripts {
+    priv parked: std.Vec<Route>,
     priv lua: i32, priv known: std.SecureMap<std.Vec<u8>, Known>, priv recent: std.Vec<std.Vec<u8>>, priv uses: u64,
     priv library: i32, priv libs: std.Vec<Library>, priv functions: std.SecureMap<std.Vec<u8>, Function>, priv loading: std.Vec<Function>,
     priv slow: u64,
@@ -94,7 +95,7 @@ priv struct Scripts {
 }
 priv fn new_scripts(seed: std.crypto.SipKey) -> Scripts {
     Scripts {
-        lua: -1, known: std.SecureMap.with_key<std.Vec<u8>, Known>(seed), recent: std.Vec.new<std.Vec<u8>>(), uses: 0,
+        parked: std.Vec.new<Route>(), lua: -1, known: std.SecureMap.with_key<std.Vec<u8>, Known>(seed), recent: std.Vec.new<std.Vec<u8>>(), uses: 0,
         library: -1, libs: std.Vec.new<Library>(), functions: std.SecureMap.with_key<std.Vec<u8>, Function>(seed), loading: std.Vec.new<Function>(),
         slow: 5000,
         on: false, inside: false, busy: false, killed: false, dirty: false, late: false, took: 0, eval: true, reads: false, loose: false, spread: false,
@@ -238,7 +239,7 @@ priv fn inner(engine: i32, mut s: State, mut out: std.bytes.Bytes) -> bool needs
         if !s.l.swapped && eq(arg(text[0..len],ends,0),"himport") { std.mem.swap(mut s.tx.forms,mut s.l.forms); s.l.swapped=true }
         let now=s.l.now
         let _ = run(text[0..len],ends,n,mut s,mut out,now)
-        if s.l.repl != 3 && untold(s) { pass_on(mut s); s.fx.out.truncate(mark); s.fx.db=aimed }
+        if s.l.repl != 3 { route_effects(mut s,mark,aimed) }
         s.l.inside=false
         s.client.proto=proto
         s.client.last=last
@@ -248,8 +249,57 @@ priv fn inner(engine: i32, mut s: State, mut out: std.bytes.Bytes) -> bool needs
     if ends.len() <= 65536 { std.mem.swap(mut ends,mut s.l.ends) }
     good
 }
-// Whether redis.set_repl keeps changes from everyone who would hear of them.
-priv fn untold(s: State) -> bool { (s.l.repl&1 == 0 || !s.save.on) && (s.l.repl&2 == 0 || !s.r.feeding) }
+// Record exceptions at command boundaries, after random choices and dates have
+// become replayable commands. A SELECT seen by only one side cannot be reused.
+priv fn route_effects(mut s: State, mark: u64, aimed: u64) {
+    pass_on(mut s)
+    let end=s.fx.out.len()
+    if end == mark { return }
+    let log=s.l.repl&1 != 0 && s.save.on
+    let feed=s.l.repl&2 != 0 && s.r.feeding && !follows(s)
+    if !log && !feed { s.fx.out.truncate(mark); s.fx.db=aimed; return }
+    if !s.save.on || !s.r.feeding || follows(s) { return }
+    if s.fx.db != aimed { s.fx.db=NONE }
+    let n=s.fx.routes.len()
+    if n > 0 && s.fx.routes[n-1].end == mark && s.fx.routes[n-1].log == log {
+        s.fx.routes[n-1].end=end
+    } else { s.fx.routes.push(Route { start: mark, end, log }) }
+}
+
+// Only the outermost script or EXEC knows the whole atomic group. Keep out in
+// replica coordinates for WAIT and the backlog. told skips the prefix already
+// copied to journal, even if this group contributed no replica bytes.
+priv fn finish_group(mut s: State, from: u64) {
+    if s.fx.routes.len() == 0 { together(mut s.fx.out,from); return }
+    s.fx.journal.push_bytes(s.fx.out.view_range(s.save.told,from))
+    let base=s.fx.journal.len()
+    // After copying each log span, compact replica bytes toward the front.
+    // The write cursor never passes the next unread byte.
+    let kept=from
+    let pos=from
+    let routes=std.mem.replace(mut s.fx.routes,std.Vec.new<Route>())
+    for r in routes {
+        s.fx.journal.push_bytes(s.fx.out.view_range(pos,if r.log { r.end } else { r.start }))
+        let n=(if r.log { r.start } else { r.end })-pos
+        if kept != pos && n != 0 { s.fx.out.copy_within(kept,pos,n) }
+        kept += n
+        pos=r.end
+    }
+    s.fx.journal.push_bytes(s.fx.out.view_range(pos,s.fx.out.len()))
+    let tail=s.fx.out.len()-pos
+    if kept != pos && tail != 0 { s.fx.out.copy_within(kept,pos,tail) }
+    s.fx.out.truncate(kept+tail)
+    together(mut s.fx.out,from)
+    together(mut s.fx.journal,base)
+    s.save.told=s.fx.out.len()
+}
+
+priv fn shift_routes(mut s: State, old: u64, new: u64) {
+    for i in 0..s.fx.routes.len() {
+        s.fx.routes[i].start=s.fx.routes[i].start-old+new
+        s.fx.routes[i].end=s.fx.routes[i].end-old+new
+    }
+}
 
 // Whether a command cannot be sent by a script, whatever its rights.
 priv fn never_inside(name: str, x: Spec, sub: [u8]) -> bool {
@@ -450,7 +500,7 @@ priv fn run_code(name: str, d: [u8], a: std.Vec<u64>, n: u64, mut s: State, mut 
     let aimed=s.fx.db
     if run_script(engine,k,label.view_of(),mut s,mut out,now) {
         Lua.tidy(engine)
-        if marks_groups(s) && !s.tx.whole && s.fx.out.len() > mark { together(mut s.fx.out,mark) }
+        if marks_groups(s) && !s.tx.whole && s.fx.out.len() > mark { finish_group(mut s,mark) }
         return
     }
     s.l.words=no_words()
@@ -585,6 +635,8 @@ priv fn set_aside(mut s: State, mark: u64, aimed: u64, now: u64) {
         if !s.l.going && aimed != NONE { s.l.tail.push_bytes(words(["SELECT","${aimed}"]).view_of()) }
         s.l.aimed=s.fx.db
     }
+    if !s.l.going { shift_routes(mut s,mark,s.l.tail.len()) }
+    std.mem.swap(mut s.l.parked,mut s.fx.routes)
     if s.l.going { std.mem.swap(mut s.l.tail,mut s.fx.out) }
     else { s.l.tail.push_bytes(s.fx.out.view_range(mark,s.fx.out.len())); s.fx.out.truncate(mark) }
     s.fx.db=aimed
@@ -611,6 +663,7 @@ priv fn go_on(mut s: State, mut net: bcache.net.Net) needs { std.sys.Fs, Lua, Ou
     std.mem.swap(mut others,mut s.fx.out)
     std.mem.swap(mut s.fx.out,mut s.l.tail)
     let aimed=s.fx.db
+    std.mem.swap(mut s.l.parked,mut s.fx.routes)
     s.fx.db=s.l.aimed
     if s.l.swapped { std.mem.swap(mut s.tx.forms,mut s.l.forms) }
     s.o.clock=0
@@ -641,12 +694,16 @@ priv fn go_on(mut s: State, mut net: bcache.net.Net) needs { std.sys.Fs, Lua, Ou
     let done=!s.l.busy
     if done {
         pass_on(mut s)
-        if marks_groups(s) && s.fx.out.len() > 0 { together(mut s.fx.out,0) }
+        let from=others.len()
+        shift_routes(mut s,0,from)
         others.push_bytes(s.fx.out.view_of())
         if s.fx.out.len() > 0 { aimed=s.fx.db }
+        std.mem.swap(mut others,mut s.fx.out)
+        // The backlog may have retired while parked. BC_SAVE still needs
+        // its projection even though subsequent commands need no grouping.
+        if s.fx.routes.len() > 0 || (marks_groups(s) && s.fx.out.len() > from) { finish_group(mut s,from) }
         s.fx.messages=true // there may be some
-    }
-    std.mem.swap(mut others,mut s.fx.out)
+    } else { std.mem.swap(mut others,mut s.fx.out) }
     s.fx.db=aimed
     let doubt=s.fx.wrote
     let own=if done { take_own(mut s) } else { no_news() }

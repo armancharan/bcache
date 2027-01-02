@@ -10,7 +10,7 @@ namespace bcache;
 // what it could not write, and a later sync does not say so, so only a new log ends this. name: the file as BC_SAVE gives it. path: the file
 // itself, with no links on the way, so that a rewrite replaces the file and not a link to it.
 // plain: commands go to the append-only files of Redis (aof.blood) as they are, without records. tag: what messages start with.
-// told: how much of the effects of this round is in `held` or written already.
+// told: how much of the effects of this round is in `journal`, in `held` or written already.
 extern service Disk {
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
     fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate";
@@ -573,7 +573,7 @@ priv fn save_info(s: State, mut t: std.bytes.Bytes) {
     line_of(mut t,"aof_current_size",s.save.size+s.aof.rest)
     line_of(mut t,"aof_base_size",s.save.root)
     line_of(mut t,"aof_pending_rewrite",if wanted { 1 } else { 0 })
-    line_of(mut t,"aof_buffer_length",s.save.held.len()+s.fx.out.len()-s.save.told)
+    line_of(mut t,"aof_buffer_length",s.save.held.len()+s.fx.journal.len()+s.fx.out.len()-s.save.told)
     // Syncs are done between rounds, so none is ever pending or late.
     line_of(mut t,"aof_pending_bio_fsync",0)
     line_of(mut t,"aof_delayed_fsync",0)

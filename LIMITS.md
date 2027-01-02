@@ -132,7 +132,7 @@ bcache counts commands, failures, errors, key lookups, expirations, evictions an
 
 - The memory that Lua takes is not part of `used_memory` and has no limit of its own, so a script that builds large tables can take all the memory of the machine. `INFO memory` shows it as `used_memory_vm_total`.
 - Of what scripts ran with `EVAL`, the last 500 stay known to `EVALSHA`, as in Redis. `SCRIPT LOAD` keeps them until `SCRIPT FLUSH`.
-- `redis.set_repl` with only `REPL_AOF` or only `REPL_REPLICA` acts as `REPL_ALL`.
+- `redis.set_repl` selects which incremental writes go to the append-only log and to replicas. A later snapshot, full synchronization or log rewrite can include the current values of keys whose writes were suppressed.
 - `redis.log` writes warnings to the standard error, and leaves the other levels out.
 - `redis.REDIS_VERSION` is `8.12.2`, the version whose behaviour scripts get.
 - While a slow script is set aside, the log is not rewritten, no snapshot starts, and no new follower gets its copy. All of it goes on once the script ends.

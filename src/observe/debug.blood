@@ -698,6 +698,7 @@ priv fn replay_log(mut s: State, mut out: std.bytes.Bytes, now: u64) needs { Lua
     s.client.db=home
     turn_to(mut s.k,home)
     s.fx.out.clear()
+    s.fx.journal.clear()
     s.save.told=0
     retune(mut s)
     if !good { say_fault(mut out,wrong); return }

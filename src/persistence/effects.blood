@@ -6,16 +6,21 @@ namespace bcache;
 // being run. extra: what a command that chose at random reports itself. lost: keys that lapsed or
 // were evicted during the command. wrote: the current input changed something. replaying: the log is being read.
 priv struct Effects {
+    // Only scripts with distinct destinations need a log prefix separate from out.
+    priv journal: std.bytes.Bytes, priv routes: std.Vec<Route>,
     priv messages: bool, priv on: bool, priv out: std.bytes.Bytes, priv was: u64, priv edits: u64,
     priv extra: std.bytes.Bytes, priv lost: std.Vec<std.Vec<u8>>, priv wrote: bool, priv replaying: bool,
     priv db: u64, // the database that the last one was for
 }
 
+// A run of canonical commands sent only to the log (log=true) or only to replicas.
+priv struct Route { priv start: u64, priv end: u64, priv log: bool }
+
 priv const GROUP: u64 = 512 // the most members in one command
 priv const PIECE: u64 = 262144 // and about the most bytes
 
 priv fn new_effects() -> Effects {
-    Effects { messages: false, on: false, out: std.bytes.Bytes.new(), was: 0, edits: 0, extra: std.bytes.Bytes.new(), lost: std.Vec.new<std.Vec<u8>>(), wrote: false, replaying: false, db: 0 }
+    Effects { journal: std.bytes.Bytes.new(), routes: std.Vec.new<Route>(), messages: false, on: false, out: std.bytes.Bytes.new(), was: 0, edits: 0, extra: std.bytes.Bytes.new(), lost: std.Vec.new<std.Vec<u8>>(), wrote: false, replaying: false, db: 0 }
 }
 
 priv fn word(mut out: std.bytes.Bytes, w: str) { out.push_str("$$"); out.push_u64(w.len()); out.push_str("\r\n"); out.push_str(w); out.push_str("\r\n") }

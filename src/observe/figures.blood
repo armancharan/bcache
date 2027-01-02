@@ -457,7 +457,7 @@ priv fn memory_info(s: State, mut t: std.bytes.Bytes) needs { Lua, Outside } {
     // Every reply is a copy, so none keeps a value that others use too.
     line_of(mut t,"mem_clients_normal_shared",0)
     line_of(mut t,"mem_clients_normal_unshared",0)
-    line_of(mut t,"mem_aof_buffer",s.save.held.len()+s.fx.out.len()-s.save.told)
+    line_of(mut t,"mem_aof_buffer",s.save.held.len()+s.fx.journal.len()+s.fx.out.len()-s.save.told)
     line_of(mut t,"used_memory_hash_templates",0)
     line_text(mut t,"mem_allocator","libc")
     line_of(mut t,"mem_overhead_db_hashtable_rehashing",rehashing(s.k))

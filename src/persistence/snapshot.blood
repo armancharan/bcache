@@ -771,6 +771,7 @@ priv fn log_snapshot(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, 
     if s.snap.loaded == 0 && s.l.libs.len() == 0 { return true }
     let count=s.copy.count
     s.fx.out.clear()
+    s.fx.journal.clear()
     s.copy.wanted=true
     rewriting(mut s,now)
     while s.copy.busy { rewriting(mut s,now) }

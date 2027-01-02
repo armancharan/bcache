@@ -623,6 +623,7 @@ priv fn write_down(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside, 
         return
     }
     s.fx.out.clear()
+    s.fx.journal.clear()
     s.fx.messages = false
     s.save.told = 0
     if bcache.net.holds(net) {

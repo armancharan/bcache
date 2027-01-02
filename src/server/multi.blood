@@ -254,7 +254,7 @@ priv fn go_through(move x: Left, mut s: State, mut out: std.bytes.Bytes, now: u6
     s.tx.whole=false
     s.tx.part=0
     s.tx.room=MAX_REPLY
-    if !s.l.going && marks_groups(s) && s.fx.out.len() > before { together(mut s.fx.out,before) }
+    if !s.l.going && marks_groups(s) && s.fx.out.len() > before { finish_group(mut s,before) }
 }
 
 // EXEC with arguments: ends the transaction, whether or not one was begun.
