@@ -232,7 +232,10 @@ priv fn place_member(mut p: EntryPages, name: [u8], value: [u8]) -> MemberRow {
 @inline
 priv fn stand_member(mut p: EntryPages, len: u64) -> MemberRow {
     let room=std.num.max(len,GONE_SIZE)
-    let q=page_for(mut p,room)
+    // Each collection has its own unfinished page. Limit slack for small
+    // entries, but keep large pages when fewer than 16 entries would fit.
+    let most=if room <= 4088/16 { 4088u64 } else { PAGE_MOST }
+    let q=page_for(mut p,room,most)
     let at=p.all[q].used
     p.all[q].used += room
     p.all[q].live += room

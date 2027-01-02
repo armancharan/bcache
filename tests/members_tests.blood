@@ -84,3 +84,19 @@ fn count_member_pages(t: Members) {
     assert found == t.rows.count && bytes == t.pages.bytes
 }
 fn value_is(t: Members, i: u64, value: std.Vec<u8>) -> bool { member_value(t,i) == value }
+
+test "small members share compact pages while wide values still pack together" {
+    provide { std.sys.Random.Live } {
+        let t = new_members(std.crypto.SipKey.random()?,0)
+        for i in 0u64..1536 { let _ = insert_member(mut t,"field:${i}","abcdefghijklmnop") }
+        count_member_pages(t)
+        assert t.pages.bytes < 48*1024
+        let before = t.pages.bytes
+        let wide = std.Vec.filled<u8>(2048,42)
+        for i in 0u64..128 { let _ = insert_member(mut t,"wide:${i}",wide) }
+        assert t.pages.bytes-before < 320*1024
+        for i in 0u64..1200 { let j = seek_member(t,"field:${i}"); remove_member(mut t,j) }
+        for i in 0u64..128 { assert value_is(t,seek_member(t,"wide:${i}"),wide) }
+        count_member_pages(t)
+    }
+}
