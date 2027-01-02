@@ -110,6 +110,7 @@ int main(int argc,char **argv) {
     length=kind==SESSION?128:kind==LARGE?1024:16;
     int *versions=calloc(count,sizeof *versions);
     assert(versions);
+    uint64_t load_ns=0, load_cpu=0;
     for (int phase=0;phase<3;phase++) {
         int n=phase==1?OPS:count;
         uint64_t t=stamp(CLOCK_MONOTONIC), u=stamp(cpu);
@@ -131,6 +132,10 @@ int main(int argc,char **argv) {
             }
             for(int j=0;j<WIDTH;j++) check(c,idx[j],rev[j],phase==0,write[j]);
             if(phase==1) samples[i/WIDTH]=stamp(CLOCK_MONOTONIC)-start;
+        }
+        if(phase==0) {
+            load_ns=stamp(CLOCK_MONOTONIC)-t;
+            load_cpu=stamp(cpu)-u;
         }
         if(phase==1) {
             uint64_t elapsed=stamp(CLOCK_MONOTONIC)-t, used=stamp(cpu)-u;
@@ -156,6 +161,32 @@ int main(int argc,char **argv) {
                 freeReplyObject(r);
             }
         }
+    }
+    if (getenv("KEY_SWEEP") && !strcmp(getenv("KEY_SWEEP"),"1")) {
+        // Delete each key exactly once after readback, in a seeded shuffle.
+        assert(keys%WIDTH==0);
+        for(int i=0;i<keys;i++) versions[i]=i;
+        for(int i=keys-1;i>0;i--) {
+            seed^=seed<<13; seed^=seed>>17; seed^=seed<<5;
+            int j=seed%(i+1), tmp=versions[i];
+            versions[i]=versions[j];
+            versions[j]=tmp;
+        }
+        uint64_t t=stamp(CLOCK_MONOTONIC), u=stamp(cpu);
+        for(int i=0;i<keys;i+=WIDTH) {
+            for(int j=0;j<WIDTH;j++)
+                assert(redisAppendCommand(c,"DEL obj:%08d",versions[i+j])==REDIS_OK);
+            for(int j=0;j<WIDTH;j++) {
+                void *raw=NULL;
+                assert(redisGetReply(c,&raw)==REDIS_OK && raw);
+                redisReply *r=raw;
+                assert(r->type==REDIS_REPLY_INTEGER && r->integer==1);
+                freeReplyObject(r);
+            }
+        }
+        printf("%llu %llu %llu %llu\n",(unsigned long long)load_ns,
+               (unsigned long long)load_cpu,(unsigned long long)(stamp(CLOCK_MONOTONIC)-t),
+               (unsigned long long)(stamp(cpu)-u));
     }
     free(versions);
     redisFree(c);

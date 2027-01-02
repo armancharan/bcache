@@ -19,7 +19,7 @@ priv fn new_big(move table: Members, bytes: u64) -> Big { Big { table: move tabl
 
 priv impl Entered for Hash {
     fn spot(x: Hash) -> EntrySpot { x.spot }
-    fn len(x: Hash) -> u64 { x.len.to_u64() }
+    fn len(_p: EntryPages, x: Hash) -> u64 { x.len.to_u64() }
     fn stand(mut x: Hash, spot: EntrySpot, len: u64) { x.spot=spot; x.len=len.to_u32() }
 }
 /// The members of a packed hash or set.

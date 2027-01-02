@@ -291,7 +291,7 @@ priv fn store_text_at(mut s: Keyspace, row: u64, key: [u8], value: [u8], expiry:
         // An equal-length overwrite can keep the same allocation, tag and
         // memory charge. Preserve the normal change and eviction signals.
         if kind(s,i) == TEXT && expiry == 0 && date_of(s.cache,i) == 0
-            && s.cache.rows[i].len.to_u64() == key.len()+value.len()
+            && item_len(s.cache.pages,s.cache.rows[i]) == key.len()+value.len()
             && entry_room(s.cache.pages,s.cache.rows[i].spot) <= 2*(key.len()+value.len())+16 {
             mark_at(mut s,i)
             advance_table(mut s.cache)
@@ -304,7 +304,7 @@ priv fn store_text_at(mut s: Keyspace, row: u64, key: [u8], value: [u8], expiry:
         gone(mut s,i)
         refill(mut s.cache,i,value)
         date_row(mut s.cache,i,expiry)
-        s.cache.rows[i].tag=tagged(key.len(),TEXT)
+        change_kind(mut s.cache.rows[i],TEXT)
         replaced_now(mut s,i,now)
     }
     if !(form is .Automatic) { set_form(mut s.cache,i,form) }
@@ -340,7 +340,7 @@ priv fn move_key(mut s: Keyspace, from: [u8], to: [u8], now: u64) {
         refill(mut s.cache,j,value)
         date_row(mut s.cache,j,expiry)
         s.cache.rows[j].seen=seen
-        s.cache.rows[j].tag=tagged(to.len(),what)
+        change_kind(mut s.cache.rows[j],what)
     }
     set_form(mut s.cache,j,form)
     if (kind(s,j) == HASH || kind(s,j) == SET) && is_dated(s,slot<Hashes>(s,j)) { let q=dates_of(s,slot<Hashes>(s,j)); rename_dates(mut s,q,to) }
@@ -392,10 +392,9 @@ priv fn remake_any(mut s: Keyspace, i: u64, want: u8, now: u64) -> u64 {
     gone(mut s,i)
     let at=vacancy(mut s,want)
     if want == STREAM { s.streams[at].life=s.life; s.streams[at].most=s.most }
-    let head=head_of(s.cache.rows[i].tag)
     refill(mut s.cache,i,placed(at,want))
     date_row(mut s.cache,i,0)
-    s.cache.rows[i].tag=tagged(head,short_kind(want))
+    change_kind(mut s.cache.rows[i],short_kind(want))
     replaced_now(mut s,i,now)
     charge(mut s,weight(s,i))
     at

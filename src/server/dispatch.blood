@@ -629,7 +629,7 @@ priv fn probe_group(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: 
     }
     for j in 0..span {
         let row=hints.rows[base+j]
-        if row != 0 && head_of(t.rows[row-1].tag) != size { hints.rows[base+j]=0 }
+        if row != 0 && item_head(t.rows[row-1]) != size { hints.rows[base+j]=0 }
     }
     if size >= 8 && size <= 16 {
         // Head and tail cover the whole name. Gather before branching
@@ -639,7 +639,10 @@ priv fn probe_group(t: Table, d: [u8], pos: u64, offset: u64, size: u64, width: 
         for j in 0..span {
             let row=hints.rows[base+j]
             if row != 0 {
-                let name=name_of(t,row-1)
+                // The preceding pass checked the full name length.
+                let spot=t.rows[row-1].spot
+                let start=spot.at.to_u64()
+                let name=t.pages.all[spot.page.to_u64()].data[start..start+size]
                 first[j]=std.bytes.load_u64_le(name,0)
                 last[j]=std.bytes.load_u64_le(name,size-8)
             }
@@ -725,15 +728,20 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
     mut a: Vec<u64>, mut s: State, mut out: std.bytes.Bytes, now: u64, start_time: u64, deadline: u64) -> u64 {
     let width=hints.width
     let total=k1-k0+v1-v0
-    let tag=tagged(k1-k0,TEXT)
+    // Both callers limit frames to 256 bytes. A dedicated buffer (even
+    // after shrinking) has a room sentinel above the allowed slack and
+    // resumes ordinary dispatch. Compare both lengths and type together.
+    if total > SHORT_MOST { return 0 }
+    let packed=item_tag(no_spot(),k1-k0,total,TEXT)
     let seen=tick(now).to_u32()
     let begin=start_time
     let id=s.commands.set_id
     let n=0u64
     while n < 32 {
         let i=hints.rows[n]
-        if i == NONE || s.k.cache.rows[i].tag != tag || s.k.cache.rows[i].len.to_u64() != total
-            || entry_room(s.k.cache.pages,s.k.cache.rows[i].spot) > 2*total+16 { break }
+        if i == NONE || s.k.cache.rows[i].tag != packed { break }
+        let spot=s.k.cache.rows[i].spot
+        if spot.room.to_u64() > 2*total+16 { break }
         let off=n*width
         // The key and value can be arbitrary binary data. Compare everything else.
         if n != 0 && (d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]
@@ -753,7 +761,6 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
                 s.k.old=false
             }
         }
-        let spot=s.k.cache.rows[i].spot
         write_entry(mut s.k.cache.pages,spot,k1-k0,d[v0+off..v1+off])
         s.k.cache.rows[i].seen=seen
         let end=std.perf.now_ns()

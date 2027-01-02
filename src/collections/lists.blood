@@ -22,7 +22,7 @@ priv struct ListChain { first: ListBlock, ring: std.Vec<ListBlock>, head: u64, p
 priv struct List { priv spot: EntrySpot, priv len: u32, priv edits: u64, priv count: u32, priv big: u32 }
 priv impl Entered for List {
     fn spot(x: List) -> EntrySpot { x.spot }
-    fn len(x: List) -> u64 { x.len.to_u64() }
+    fn len(_p: EntryPages, x: List) -> u64 { x.len.to_u64() }
     fn stand(mut x: List, spot: EntrySpot, len: u64) { x.spot=spot; x.len=len.to_u32() }
 }
 /// Which end of a list a command works on.
