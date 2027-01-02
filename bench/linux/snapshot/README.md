@@ -110,3 +110,49 @@ one application process and an offline handoff. Cache-only sessions can
 be lost if the cache is cleared or entries are evicted. This check
 doesn't exercise concurrent writers or establish a production cutover
 procedure.
+
+## What changes with larger Django carts?
+
+On [one hosted Linux EPYC 9V74 runner](https://github.com/armancharan/bcache/actions/runs/53325710330),
+bcache used less server RSS in all 12 pairs. After traffic, the reduction
+was about 21% for a one-line cart, 13% for eight lines and 8% for 96.
+Median client latency changed by less than 2% in every row.
+For eight-line carts, bcache had higher p99 for both reads and edits
+in three of four pairs.
+
+Each cell below shows bcache followed by Redis 8.12.2. The table uses
+medians of four fresh processes per server. RSS comes from Linux
+smaps_rollup after loading and again after traffic, before verification.
+It excludes the Python process. Latency includes Django SessionStore
+construction, Python and loopback TCP.
+
+| Cart lines | Sample bytes | Loaded MiB | After MiB | Read p50 µs | Edit p50 µs |
+|---|---:|---:|---:|---:|---:|
+| 1 | 68 | 30.5 / 34.7 | 30.5 / 38.5 | 108 / 109 | 325 / 328 |
+| 8 | 209 | 49.3 / 52.9 | 49.3 / 56.6 | 109 / 110 | 330 / 331 |
+| 96 | 1,969 | 270.3 / 289.6 | 270.3 / 293.6 | 121 / 122 | 369 / 371 |
+
+The [client](cart_load.py) seeds 131,072 generated sessions through
+Django RedisCache with 64-byte keys. Sample bytes are STRLEN for the
+first value, which can differ from the average. One client runs 32,768
+random session accesses per trial. About one in five reads also
+increments a visit count and saves the session. The client checks owners
+and previous counts, then reads every cart back and checks all contents.
+The order of servers reverses between seeds. Client and server use
+separate physical cores. This serial workload does not measure concurrent
+capacity, request routing or browser latency.
+
+Recompute the [archived results](carts.txt), including p99 and paired
+counts, with Python 3.12. For a fresh run use the same isolated Django
+environment as above on Linux with two available cores.
+
+```bash
+python3 bench/linux/snapshot/cart_report.py
+set -o pipefail
+BIN="$PWD/bcache" python3 bench/linux/snapshot/cart_load.py | tee carts-local.txt
+python3 bench/linux/snapshot/cart_report.py carts-local.txt
+```
+
+The archived job checked the [RC2 executable](../pinned/rc2/README.md)
+before and after the trial. The report checks the sample layout and
+paired observations. Record your own binary digest separately.
