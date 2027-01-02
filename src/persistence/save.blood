@@ -459,11 +459,19 @@ priv fn tend(mut s: State, mut net: bcache.net.Net, pace: i64) -> bool needs { s
     s.save.told=0
     if s.save.syncing && (bcache.net.sync_done(net) || s.save.sync != Sync.Second) { finish_sync(mut s,now) }
     if (s.save.error == 0 || now >= s.save.retry) && ready_to_sync(mut s,now) {
-        if can_defer_sync(s,now) && bcache.net.start_sync(mut net,s.save.fd) {
+        let overlap=s.save.sync == Sync.Always && bcache.net.mixed_group(net) && s.save.dirty &&
+            s.save.plain && !s.save.folder && !s.aof.doubt && s.save.error == 0 &&
+            s.aof.stand == Stand.On && !twin_out(s) && !replicating(s) && !follows(s) && s.r.filled
+        if (overlap || can_defer_sync(s,now)) && bcache.net.start_sync(mut net,s.save.fd) {
             s.save.syncing=true
             s.save.started=std.perf.now_ns()
             s.save.synced=now
             s.save.through=s.save.records
+            if overlap {
+                bcache.net.release_reads(mut net)
+                finish_sync(mut s,now)
+                if s.save.error == 0 { landed(mut s) }
+            }
         } else { sync_log(mut s,now) }
     }
     if s.save.error != 0 && s.save.sync == Sync.Always {
@@ -509,13 +517,13 @@ priv fn can_defer_sync(s: State, now: u64) -> bool {
 priv fn finish_sync(mut s: State, now: u64) needs { std.os.Libc, bcache.net.Mac } {
     let code=bcache.net.Mac.sync_finish()
     s.save.syncing=false
-    spike_since(mut s,"aof-fsync",s.save.started)
+    spike_since(mut s,if s.save.sync == Sync.Always { "aof-fsync-always" } else { "aof-fsync" },s.save.started)
     if code != 0 {
         s.save.suspect=true
         failing(mut s,code,"sync",now)
         return
     }
-    s.save.spacing=sync_spacing(std.perf.now_ns()-s.save.started,true)
+    if s.save.sync == Sync.Second { s.save.spacing=sync_spacing(std.perf.now_ns()-s.save.started,true) }
     if s.save.through == s.save.records { s.save.dirty=false }
     if s.r.filled && s.aof.stand == Stand.On && !s.aof.doubt { s.save.safe=s.save.through }
 }

@@ -79,6 +79,7 @@ static int synced(int fd, int call) {
         errno = EIO;
         return -1;
     }
+    if (S_ISREG(st.st_mode)) pause_at("../hold-sync", "../before-sync");
     if (S_ISREG(st.st_mode) && !access("../fail-data", F_OK)) {
         record("X\n");
         errno = EIO;
