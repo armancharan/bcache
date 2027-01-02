@@ -653,8 +653,9 @@ test "slots move over TLS between servers of bcache and of Redis, and each clien
             bcache.client.ready(b.port)?
             let c = bcache.client.connect(a.port)?
             let d = bcache.client.connect(b.port)?
-            bcache.client.expect(mut c,[("CLUSTER ADDSLOTSRANGE 0 8191","+OK\r\n"),("CLUSTER MEET 127.0.0.1 ${y.port}","+OK\r\n")])?
+            // Assign the epoch while the node is still alone. MEET can finish before the next request.
             bcache.client.expect(mut d,[("CLUSTER SET-CONFIG-EPOCH 7","+OK\r\n"),("CLUSTER ADDSLOTSRANGE 8192 16383","+OK\r\n")])?
+            bcache.client.expect(mut c,[("CLUSTER ADDSLOTSRANGE 0 8191","+OK\r\n"),("CLUSTER MEET 127.0.0.1 ${y.port}","+OK\r\n")])?
             for port in [a.port,b.port] { assert "${theirs} is up: ${comes(port,"CLUSTER INFO","cluster_state:ok",3000)?}" == "${theirs} is up: true" }
             for i in 0..200u64 { let _ = bcache.client.ask(mut c,"SET {b}${i} ${i}")? }
             bcache.client.same("plain",bcache.client.ask(mut d,"GET b")?,"-MOVED 3300 127.0.0.1:${a.port}\r\n")
