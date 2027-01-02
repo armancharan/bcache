@@ -74,6 +74,76 @@ def watched(a, b):
     assert b.delete(key) == 1
 
 
+def rotate(a, b):
+    # For an identifier-only change, one RENAMENX keeps the value and
+    # absolute deadline. A destination collision and a lost race differ.
+    source = b"session:{user}:old"
+    targets = [b"session:{user}:a", b"session:{user}:b"]
+    value = bytes(range(128))
+
+    def attempt(client, target, gate=None):
+        if gate is not None:
+            gate.wait(timeout=5)
+        try:
+            return client.renamenx(source, target)
+        except redis.ResponseError as error:
+            if str(error) != "no such key":
+                raise
+            return None
+
+    assert a.set(source, value, ex=300)
+    deadline = a.pexpiretime(source)
+    assert b.set(targets[0], b"other", ex=60)
+    other_deadline = b.pexpiretime(targets[0])
+    assert not a.renamenx(source, targets[0])
+    assert b.mget(source, targets[0]) == [value, b"other"]
+    assert (b.pexpiretime(source), b.pexpiretime(targets[0])) == (deadline, other_deadline)
+    assert b.delete(targets[0]) == 1
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for _ in range(32):
+            gate = Barrier(2)
+            with a.pipeline() as tx:
+                tx.watch(source)
+                assert tx.get(source) == value
+                tasks = [pool.submit(attempt, client, target, gate)
+                         for client, target in zip((a, b), targets)]
+                result = [task.result(timeout=10) for task in tasks]
+                assert result in ([True, None], [None, True]), result
+                winner = result.index(True)
+                tx.multi()
+                tx.set(source, b"stale", ex=60)
+                try:
+                    tx.execute()
+                except redis.WatchError:
+                    pass
+                else:
+                    raise AssertionError("stale update recreated the old identifier")
+            assert b.mget(source, targets[winner], targets[1-winner]) == [None, value, None]
+            assert b.pexpiretime(targets[winner]) == deadline > 0
+            assert b.getex(source, ex=60) is None
+            assert b.renamenx(targets[winner], source)
+    # Drop a committed reply. The observer establishes that the server
+    # executed the request before the first client loses its connection.
+    conn = a.connection_pool.get_connection()
+    try:
+        conn.send_command("RENAMENX", source, targets[0])
+        until = time.monotonic()+5
+        while b.get(targets[0]) != value:
+            if time.monotonic() > until:
+                raise TimeoutError("rotation never became visible")
+            time.sleep(.001)
+    finally:
+        conn.disconnect()
+        a.connection_pool.release(conn)
+    assert attempt(a, targets[0]) is None
+    assert b.mget(source, *targets) == [None, value, None]
+    assert b.pexpiretime(targets[0]) == deadline
+    assert a.getdel(targets[0]) == value
+    assert attempt(b, targets[0]) is None
+    assert b.mget(source, *targets) == [None, None, None]
+
+
 def profile(a, b):
     key = b"profile:\x00"
     fields = {b"name": b"abc", b"visits": b"4", b"payload": bytes(range(256))}
@@ -140,7 +210,7 @@ def run(binary, protocol):
             return r
 
         a, b = connect(), connect()
-        for flow in (sessions, watched, profile, limiter):
+        for flow in (sessions, watched, rotate, profile, limiter):
             flow(a, b)
             assert a.dbsize() == b.dbsize() == 0
             print(binary, protocol, flow.__name__, "ok", flush=True)
