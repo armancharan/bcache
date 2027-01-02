@@ -647,6 +647,7 @@ test "SHUTDOWN waits for a first copy even on a cascading replica" {
                 bcache.client.expect(mut writer, [("SET late 1", "+OK\r\n")])?
                 if cascade { bcache.client.expect(mut writer, [("WAIT 1 3000", ":1\r\n")])? }
                 bcache.client.expect(mut c, [("GET late", "$$1\r\n1\r\n")])?
+                let target = bcache.client.counter(mut c, "master_repl_offset")?
                 assert std.text.contains(bcache.client.ask(mut c, "INFO replication")?, "state=send_bulk")
                 let x = bcache.client.connect(middle.port)?
                 defer bcache.client.close(x)
@@ -655,6 +656,12 @@ test "SHUTDOWN waits for a first copy even on a cascading replica" {
                 bcache.client.expect(mut c, [("SHUTDOWN ABORT", "+OK\r\n")])?
                 assert bcache.client.show(bcache.client.read(mut x)?.view_of()) == "-ERR Errors trying to SHUTDOWN. Check logs.\r\n"
                 bcache.follower_settings.until(mut r, "master_link_status", "up")?
+                // Link-up covers the snapshot. The SET was in the stream after it.
+                for _ in 0..300 {
+                    if bcache.client.counter(mut r, "slave_repl_offset")? >= target { break }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                assert bcache.client.counter(mut r, "slave_repl_offset")? >= target
                 bcache.client.expect(mut r, [("GET late", "$$1\r\n1\r\n")])?
             }
         }
