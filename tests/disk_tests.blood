@@ -207,9 +207,12 @@ test "a failed full copy sync cannot publish or promote its prefix" {
 
 test "only outstanding local confirmations bring the everysec sync forward" {
     provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live, Drive.Broken } {
-        assert sync_spacing(0) == 10
-        assert sync_spacing(8100001) == 82
-        assert sync_spacing(200000000) == 1000
+        assert sync_spacing(0,false) == 10
+        assert sync_spacing(8100001,false) == 82
+        assert sync_spacing(200000000,false) == 1000
+        assert sync_spacing(2500000,true) == 10
+        assert sync_spacing(8100001,true) == 33
+        assert sync_spacing(NONE,true) == 1000
         let dir=scratch()
         let s=state_on("${dir}/log",Sync.Second)?
         s.save.dirty=true

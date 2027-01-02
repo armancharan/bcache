@@ -61,12 +61,27 @@ static int synced(int fd, int call) {
         errno = EIO;
         return -1;
     }
+    if (S_ISREG(st.st_mode) && !access("../fail-data", F_OK)) {
+        record("X\n");
+        errno = EIO;
+        return -1;
+    }
     int rc = syscall(call, fd);
     if (rc) return rc;
     if (dir) directory();
     else if (S_ISDIR(st.st_mode) && matches(fd, ".") && !access("appendonlydir", F_OK))
         record("P\n");
-    else if (S_ISREG(st.st_mode)) contents(fd, st.st_ino);
+    else if (S_ISREG(st.st_mode)) {
+        contents(fd, st.st_ino);
+        // Hold the result after capturing exactly what this sync covered.
+        if (!access("../pause", F_OK)) {
+            if (rename("../pause", "../parked")) abort();
+            for (int i = 0; !access("../parked", F_OK); ++i) {
+                if (i >= 10000) abort();
+                usleep(1000);
+            }
+        }
+    }
     return 0;
 }
 int fsync(int fd) { return synced(fd, SYS_fsync); }

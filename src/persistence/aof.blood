@@ -681,6 +681,7 @@ priv fn gather_effects(mut s: State) -> bool needs { std.os.Libc } {
 priv fn put_stamp(mut out: std.bytes.Bytes, seconds: u64) { out.push_str("#TS:"); out.push_u64(seconds); out.push_str("\r\n") }
 // Writes and syncs all there is, whatever the settings say. The answer is the error, or 0.
 priv fn settle_file(mut s: State, now: u64) -> i32 needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
+    if s.save.syncing { finish_sync(mut s,now) }
     if !gather_effects(mut s) { return std.os.EIO }
     let (sync,calm)=(s.save.sync,s.aof.calm)
     s.save.sync=Sync.Always

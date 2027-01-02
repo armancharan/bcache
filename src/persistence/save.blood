@@ -38,6 +38,7 @@ priv struct Save {
     priv on: bool, priv name: str, priv path: str, priv fd: i32, priv sync: Sync,
     priv size: u64, priv held: std.bytes.Bytes, priv root: u64, priv least: u64,
     priv synced: u64, priv spacing: u64, priv dirty: bool, priv folder: bool, priv records: u64, priv safe: u64, priv reach: u64, priv error: i32, priv retry: u64, priv suspect: bool, priv said: u64,
+    priv syncing: bool, priv started: u64, priv through: u64,
     priv growth: u64, // auto-aof-rewrite-percentage
     priv plain: bool, priv tag: str, priv told: u64,
 }
@@ -55,7 +56,7 @@ priv const RETRY: u64 = 1000
 priv const ONCE: u64 = 1073741824 // macOS refuses to read or write 2 GB in one call
 
 priv fn new_save() -> Save {
-    Save { on: false, name: "", path: "", fd: -1, sync: Sync.Second, size: 0, held: std.bytes.Bytes.new(), root: 0, least: 67108864, synced: 0, spacing: sync_spacing(0), dirty: false, folder: false, records: 0, safe: 0, reach: 0, error: 0, retry: 0, suspect: false, said: 0, growth: 100, plain: false, tag: "BC_SAVE", told: 0 }
+    Save { on: false, name: "", path: "", fd: -1, sync: Sync.Second, size: 0, held: std.bytes.Bytes.new(), root: 0, least: 67108864, synced: 0, spacing: sync_spacing(0,false), syncing: false, started: 0, through: 0, dirty: false, folder: false, records: 0, safe: 0, reach: 0, error: 0, retry: 0, suspect: false, said: 0, growth: 100, plain: false, tag: "BC_SAVE", told: 0 }
 }
 priv fn reason(code: i32) -> str { std.os.Errno.message(std.os.Errno { code: code }) }
 
@@ -456,7 +457,15 @@ priv fn tend(mut s: State, mut net: bcache.net.Net, pace: i64) -> bool needs { s
         if s.fx.out.cap() > 4*PIECE { s.fx.out=std.bytes.Bytes.new() }
     }
     s.save.told=0
-    if s.save.error == 0 || now >= s.save.retry { put_down(mut s,now) }
+    if s.save.syncing && (bcache.net.sync_done(net) || s.save.sync != Sync.Second) { finish_sync(mut s,now) }
+    if (s.save.error == 0 || now >= s.save.retry) && ready_to_sync(mut s,now) {
+        if can_defer_sync(s,now) && bcache.net.start_sync(mut net,s.save.fd) {
+            s.save.syncing=true
+            s.save.started=std.perf.now_ns()
+            s.save.synced=now
+            s.save.through=s.save.records
+        } else { sync_log(mut s,now) }
+    }
     if s.save.error != 0 && s.save.sync == Sync.Always {
         bcache.net.say("${s.save.tag}: stopping, because ${if s.save.plain { "appendfsync" } else { "BC_SYNC" }} is always and a write was not saved.\n")
         return false
@@ -468,7 +477,7 @@ priv fn tend(mut s: State, mut net: bcache.net.Net, pace: i64) -> bool needs { s
     let delay = if pace >= 0 { pace } else if s.copy.busy { 0 } else { -1 }
     if s.save.error != 0 {
         if delay < 0 { delay = RETRY.to_i64() }
-    } else if s.save.dirty && s.save.sync == Sync.Second && !calm_now(s) {
+    } else if !s.save.syncing && s.save.dirty && s.save.sync == Sync.Second && !calm_now(s) {
         let due = until(sync_at(s),bcache.net.ms())
         if delay < 0 || due < delay { delay = due }
     }
@@ -481,8 +490,36 @@ priv fn until(at: u64, now: u64) -> i64 { if at > now { (at-now).to_i64() } else
 
 /// Writes what is held, and syncs the file when a sync is due.
 priv fn put_down(mut s: State, now: u64) needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
-    if s.save.held.len() > 0 && !write_held(mut s, now) { return }
-    if s.save.suspect || calm_now(s) { return }
+    if s.save.syncing { finish_sync(mut s,now) }
+    if ready_to_sync(mut s,now) { sync_log(mut s,now) }
+}
+priv fn ready_to_sync(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, bcache.net.Mac } {
+    if s.save.held.len() > 0 && !write_held(mut s,now) { return false }
+    !s.save.syncing && !s.save.suspect && !calm_now(s)
+}
+// Only ordinary primary AOF appends. Replication staging, directory
+// publication and recovery keep their synchronous barriers.
+priv fn can_defer_sync(s: State, now: u64) -> bool {
+    std.os.linux() && s.save.dirty && s.save.sync == Sync.Second && s.save.plain &&
+        s.save.error == 0 && !s.save.folder && !s.aof.doubt && s.aof.stand == Stand.On &&
+        s.r.filled && !follows(s) && now >= sync_at(s)
+}
+// Only records already written when the worker started are covered.
+// Later appends remain dirty even if the kernel happened to flush them.
+priv fn finish_sync(mut s: State, now: u64) needs { std.os.Libc, bcache.net.Mac } {
+    let code=bcache.net.Mac.sync_finish()
+    s.save.syncing=false
+    spike_since(mut s,"aof-fsync",s.save.started)
+    if code != 0 {
+        s.save.suspect=true
+        failing(mut s,code,"sync",now)
+        return
+    }
+    s.save.spacing=sync_spacing(std.perf.now_ns()-s.save.started,true)
+    if s.save.through == s.save.records { s.save.dirty=false }
+    if s.r.filled && s.aof.stand == Stand.On && !s.aof.doubt { s.save.safe=s.save.through }
+}
+priv fn sync_log(mut s: State, now: u64) needs { std.os.Libc, Drive, bcache.net.Mac } {
     if sync_due(s, now) && !sync_file(mut s, now) { return }
     // Syncing the current file cannot repair an earlier segment. Keep
     // the write error and the last confirmed offset until the new base lands.
@@ -542,11 +579,13 @@ priv fn sync_at(s: State) -> u64 {
     }
     s.save.synced + RETRY
 }
-// Ten times the last sync duration, rounded up to milliseconds, within 10..1000 ms.
-priv fn sync_spacing(ns: u64) -> u64 {
-    if ns >= 100000000 { return RETRY }
-    if ns <= 1000000 { return 10 }
-    (ns+99999)/100000
+// Aim for 10% occupancy when the event loop has to wait and 25% on
+// the worker. Round up to milliseconds and retain both deadline bounds.
+priv fn sync_spacing(ns: u64, background: bool) -> u64 {
+    let unit=if background { 250000u64 } else { 100000u64 }
+    if ns >= RETRY*unit { return RETRY }
+    if ns <= 10*unit { return 10 }
+    (ns+unit-1)/unit
 }
 priv fn sync_due(s: State, now: u64) -> bool {
     s.save.dirty && (s.save.sync == Sync.Always || s.save.error != 0 || (s.save.sync == Sync.Second && now >= sync_at(s)))
@@ -563,7 +602,7 @@ priv fn sync_file(mut s: State, now: u64) -> bool needs { std.os.Libc, Drive, bc
     }
     s.save.folder = false
     s.save.dirty = false
-    if s.save.sync == Sync.Second { s.save.spacing = sync_spacing(std.perf.now_ns()-start) }
+    if s.save.sync == Sync.Second { s.save.spacing = sync_spacing(std.perf.now_ns()-start,false) }
     s.save.synced = now
     true
 }
@@ -608,8 +647,7 @@ priv fn save_info(s: State, mut t: std.bytes.Bytes) {
     line_of(mut t,"aof_base_size",s.save.root)
     line_of(mut t,"aof_pending_rewrite",if wanted { 1 } else { 0 })
     line_of(mut t,"aof_buffer_length",s.save.held.len()+s.fx.journal.len()+s.fx.out.len()-s.save.told)
-    // Syncs are done between rounds, so none is ever pending or late.
-    line_of(mut t,"aof_pending_bio_fsync",0)
+    line_of(mut t,"aof_pending_bio_fsync",if s.save.syncing { 1 } else { 0 })
     line_of(mut t,"aof_delayed_fsync",0)
     if s.aof.yes { line_of(mut t, "aof_cmd_duration", s.aof.replay.micros) }
     filling_info(s,mut t)
