@@ -231,6 +231,44 @@ def error(binary, stub, when):
         print("directory failure", when, "OK", flush=True)
 
 
+def overlap(binary, stub, fail):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        live = root / "live"
+        live.mkdir()
+        parked = root / "parked"
+        with patch.dict(os.environ, LD_PRELOAD=str(stub)), server(
+                binary, folder=live, extra=AOF + ["--appendfsync", "everysec"]) as (a, b):
+            (root / "pause").touch()
+            try:
+                assert a("SET a one") == b"+OK"
+                a.socket.sendall(frame(b"WAITAOF", b"1", b"0", b"5000"))
+                until(parked.exists)
+                assert b"aof_pending_bio_fsync:1" in b("INFO persistence")
+                assert b("GET a") == b"one"
+                assert b("SET b two") == b"+OK"
+                assert b("WAITAOF 1 0 30") == [b":0", b":0"]
+                first = list(projections(root))[-1][-1]
+                if fail:
+                    (root / "fail-data").touch()
+            finally:
+                parked.unlink(missing_ok=True)
+            with a.socket.makefile("rb") as replies:
+                assert read(replies) == [b":1", b":0"]
+            if fail:
+                assert b("WAITAOF 1 0 1000") == [b":0", b":0"]
+                assert "X" in events(root)
+                assert b"aof_last_write_status:err" in b("INFO persistence")
+                assert b("SET c refused").startswith(b"-MISCONF")
+            else:
+                assert b("WAITAOF 1 0 5000") == [b":1", b":0"]
+                last = list(projections(root))[-1][-1]
+        assert replay(binary, first) == [b"one", NIL, NIL]
+        if not fail:
+            assert replay(binary, last) == [b"one", b"two", NIL]
+        print("overlapping sync, second sync failure", fail, "OK", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         so = Path(tmp) / "trace.so"
@@ -241,6 +279,8 @@ if __name__ == "__main__":
             if name in os.environ:
                 for policy in ("always", "everysec", "no"):
                     cuts(os.environ[name], policy, so, name == "BCACHE")
+        for fail in (False, True):
+            overlap(candidate, so, fail)
         replacement(candidate, so)
         export_error(candidate, so)
         for phase in ("inject", "after"):

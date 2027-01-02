@@ -60,7 +60,72 @@ int bc_ready_wait(int queue, uint64_t *buf, size_t words, int ms) {
     }
     return n;
 }
+// One standalone server, one outstanding fdatasync. The worker never
+// touches server memory. The main thread owns the fd until it consumes
+// the result, including before rotation and shutdown.
+#include <pthread.h>
+#include <sys/eventfd.h>
+#include <stdlib.h>
+
+static int request, completion = -1;
+
+static int post(int fd, uint64_t value) {
+    int rc;
+    do rc = eventfd_write(fd, value); while (rc && errno == EINTR);
+    return rc;
+}
+
+static uint64_t receive(int fd) {
+    uint64_t value;
+    while (eventfd_read(fd, &value)) if (errno != EINTR) abort();
+    return value;
+}
+
+static void *sync_loop(void *unused) {
+    (void)unused;
+    for (;;) {
+        int fd = (int)(receive(request) - 1);
+        int rc = fdatasync(fd) ? errno : 0;
+        if (post(completion, (uint64_t)rc + 1)) abort();
+    }
+    return NULL;
+}
+
+int bc_ready_sync_open(void) {
+    if (completion >= 0) return completion;
+    request = eventfd(0, EFD_CLOEXEC);
+    if (request < 0) return -1;
+    completion = eventfd(0, EFD_CLOEXEC);
+    if (completion >= 0) {
+        pthread_t thread;
+        pthread_attr_t attr;
+        if (!pthread_attr_init(&attr)) {
+            int ok = !pthread_attr_setstacksize(&attr, 128 * 1024) &&
+                     !pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) &&
+                     !pthread_create(&thread, &attr, sync_loop, NULL);
+            pthread_attr_destroy(&attr);
+            if (ok) return completion;
+        }
+        close(completion);
+        completion = -1;
+    }
+    close(request);
+    return -1;
+}
+
+int bc_ready_sync_start(int fd) {
+    return post(request, (uint64_t)fd + 1);
+}
+
+// Only read on readiness or when a synchronous barrier must join the job.
+// Exactly one job can be outstanding, so eventfd never sums two results.
+int bc_ready_sync_finish(void) {
+    return (int)(receive(completion) - 1);
+}
 #else
+int bc_ready_sync_open(void) { return -1; }
+int bc_ready_sync_start(int fd) { return -1; }
+int bc_ready_sync_finish(void) { return -1; }
 int bc_ready_signals(void) { return -1; }
 int bc_ready_signal(int fd) { return 0; }
 int bc_ready_open(void) { return -1; }
