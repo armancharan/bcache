@@ -27,6 +27,27 @@ blood test
 REDIS_SERVER=/path/to/redis-server blood test
 ```
 
+On Linux, check the test environment from the workspace root before a
+full run. Use the same unprivileged account and environment for both
+commands. Keep Redis 8.12.2 on PATH or export its absolute path in
+`REDIS_SERVER`.
+
+```sh
+export BCACHE="$PWD/bcache"
+python3 bench/linux/preflight.py && blood test
+```
+
+The optional check exercises IPv6 loopback, Unix sockets, netcat,
+lsof and the port-1 refusal that the suite expects. On Debian install
+`netcat-openbsd`, `lsof`, `openssl` and `ca-certificates`. A disposable
+Docker test environment can use `--network none --init` with
+`--sysctl net.ipv6.conf.lo.disable_ipv6=0`,
+`--sysctl net.ipv6.conf.all.disable_ipv6=0` and
+`--sysctl net.ipv4.ip_unprivileged_port_start=1024`. These settings
+apply inside the test container. The trial image is for running the
+server and client, and lacks the full toolchain. Passing the check
+does not establish server compatibility or run the optional TLS suite.
+
 The suite includes comparisons with real Redis servers, restart checks and tests of the embedded cache. The [compatibility helper](tests/compat_tests.blood) permits positive remaining lifetimes to differ by up to one second for `TTL` and 1,500 milliseconds for `PTTL`. On a busy Mac the test of slow readers can fail now and then. Passing tests do not establish identical behaviour for every combination of commands, options and data.
 
 From the workspace root, build the [scoreboard](bench/scoreboard/main.blood) to compare selected workloads. Use absolute paths for both servers and the directory containing `redis-cli` and `redis-benchmark`. The scoreboard starts servers in temporary directories.
