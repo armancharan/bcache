@@ -1,0 +1,257 @@
+query-v2 test scope=workspace
+bcache.a search of a vector set in small shares finds what it finds at once (depth 0, Direct) native
+  pass cases=8
+bcache.access.rules mean the same as in Redis (depth 0, Direct) native
+  pass cases=8
+bcache.aof.files cut short or with rubbish at the end start, are cut or are refused as by Redis (depth 0, Direct) native
+  pass cases=8
+bcache.aof.no acknowledged write is lost in ten crashes with appendfsync always, as both servers read the files (depth 0, Direct) native
+  pass cases=8
+bcache.aof.nor in ten more while backups are made (depth 0, Direct) native
+  pass cases=8
+bcache.aof.nor in ten more with the files being rewritten all the time (depth 0, Direct) native
+  pass cases=8
+bcache.aof.random commands, with rewrites, are read alike by both servers after each of thirty crashes (depth 0, Direct) native
+  pass cases=8
+bcache.blocking.random waits and writes match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.clients.CLIENT, CONFIG and MEMORY refuse what Redis refuses (depth 0, Direct) native
+  pass cases=8
+bcache.compat.BITFIELD, BITRANGEINTARRAY and LCS match Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.COPY answers as Redis does and leaves two separate keys (depth 0, Direct) native
+  pass cases=8
+bcache.compat.HyperLogLog matches Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.HyperLogLog matches Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.SORT matches Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.SORT matches Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.a full scan of a hash misses no field that stays (depth 0, Direct) native
+  pass cases=8
+bcache.compat.a full scan of a set misses no member that stays (depth 0, Direct) native
+  pass cases=8
+bcache.compat.a full scan of a sorted set misses no member that stays (depth 0, Direct) native
+  pass cases=8
+bcache.compat.a full scan of keys misses none that are overwritten meanwhile (depth 0, Direct) native
+  pass cases=8
+bcache.compat.a full scan of keys misses none that stay (depth 0, Direct) native
+  pass cases=8
+bcache.compat.arrays match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.arrays match Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.bits of texts answer as Redis does on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.bits of texts match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.blessings reach followers, the log, its rewrite and a snapshot (depth 0, Direct) native
+  pass cases=8
+bcache.compat.compressed bitmaps match Redis over random commands (depth 0, Direct) native
+  pass cases=8
+bcache.compat.compressed bitmaps reach followers, the log, its rewrite and a snapshot as they are (depth 0, Direct) native
+  pass cases=8
+bcache.compat.conditions, digests, MSETEX and INCREX match Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.dates of fields answer as Redis does on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.dates of fields match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.dates of members answer as Redis does on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.dates of members match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.geo commands match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.geo commands match Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.hash edge cases match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.hashes match Redis across 128 fields (depth 0, Direct) native
+  pass cases=8
+bcache.compat.keys keep and lose their blessing as in Redis, over random commands (depth 0, Direct) native
+  pass cases=8
+bcache.compat.large sorted sets made from others match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.large sorted sets match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.list edge cases match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.moves and prepared hashes match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.moves between lists match Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.moves between sorted sets match Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.random hash mixes match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.random list mixes match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.random mixes across the packed bounds match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.random mixes match Redis, RESP2 (depth 0, Direct) native
+  pass cases=8
+bcache.compat.random mixes match Redis, RESP3 (depth 0, Direct) native
+  pass cases=8
+bcache.compat.random name patterns match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.random set mixes match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.random sorted set mixes match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.random transactions match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.ranges by name match Redis whatever the scores and however the set was changed (depth 0, Direct) native
+  pass cases=8
+bcache.compat.searches in larger vector sets find about as much as those of Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.set edge cases match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.sets match Redis across 128 members (depth 0, Direct) native
+  pass cases=8
+bcache.compat.sets of any sizes combine as in Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.small sets of integers stay in order through every change (depth 0, Direct) native
+  pass cases=8
+bcache.compat.sorted set edge cases match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.sorted sets in name order match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.sorted sets made from others match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.sorted sets made from others match Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.sorted sets match Redis across 128 members (depth 0, Direct) native
+  pass cases=8
+bcache.compat.string commands match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.the regular expressions of ARGREP match those of Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.values and names of any length match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.compat.vector sets match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.compat.vector sets match Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.compat.vector sets of floats and of bits match Redis on edge cases (depth 0, Direct) native
+  pass cases=8
+bcache.databases.every database survives a restart, by the log, its rewrite, and a snapshot (depth 0, Direct) native
+  pass cases=8
+bcache.databases.followers have every database, from the first copy and after it (depth 0, Direct) native
+  pass cases=8
+bcache.databases.random commands in several databases answer as those of Redis (depth 0, Direct) native
+  pass cases=8
+bcache.dates stay with their fields whatever moves them (depth 0, Direct) native
+  pass cases=8
+bcache.debug.DEBUG answers wrong use as Redis does (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in bcache:bcache.client.same#c15889250d8c60752f33c9f11e29f6c2527f973ebc4778d0ed440e2e0502256a#b64eaa719445 (tests/client_tests.blood:552)
+"DEBUG HELP -> byte 3: 5\r\n+DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n+AOF-FLUSH-SLEEP <microsec>\r\n+    Server will sleep before flushing the AOF, this is used for testing.\r\n+AOF-F"… (len 225) != "DEBUG HELP -> byte 3: 9\r\n+DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n+AOF-FLUSH-SLEEP <microsec>\r\n+    Server will sleep before flushing the AOF, this is used for testing.\r\n+AOF-F"… (len 225)
+first diff at byte 22 (line 1, col 23)
+
+  rerun: blood test 'bcache.debug.DEBUG answers wrong use as Redis does' --engine native
+bcache.debug.DEBUG is for those whom the start allows (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in bcache:bcache.client.same#c15889250d8c60752f33c9f11e29f6c2527f973ebc4778d0ed440e2e0502256a#b64eaa719445 (tests/client_tests.blood:552)
+"DEBUG HELP -> byte 3: 5\r\n+DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n+AOF-FLUSH-SLEEP <microsec>\r\n+    Server will sleep before flushing the AOF, this is used for testing.\r\n+AOF-F"… (len 225) != "DEBUG HELP -> byte 3: 9\r\n+DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n+AOF-FLUSH-SLEEP <microsec>\r\n+    Server will sleep before flushing the AOF, this is used for testing.\r\n+AOF-F"… (len 225)
+first diff at byte 22 (line 1, col 23)
+
+  rerun: blood test 'bcache.debug.DEBUG is for those whom the start allows' --engine native
+bcache.debug.RELOAD and LOADAOF bring back what was there (depth 0, Direct) native
+  pass cases=8
+bcache.debug.a score of -0 and the form of a sorted set are as in Redis (depth 0, Direct) native
+  pass cases=8
+bcache.debug.digests are the same as in Redis for the same data (depth 0, Direct) native
+  pass cases=8
+bcache.debug.what lapsed goes only when it is asked for, and only that, as in Redis (depth 0, Direct) native
+  pass cases=8
+bcache.debugger.any orders in any order leave the same as in Redis (depth 0, Direct) native
+  pass cases=8
+bcache.memory.OBJECT tells how long ago or how often a key was used, as Redis does (depth 0, Direct) native
+  pass cases=8
+bcache.options.all other commands give the kind of reply that Redis gives, in RESP2 and RESP3 (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in bcache:bcache.options.all other commands give the kind of reply that Redis gives, in RESP2 and RESP3#3c6d542e9647 (tests/options_tests.blood:404)
+"MEMORY MALLOC-STATS in RESP3: text, in Redis verbatim
+" != ""
+
+  rerun: blood test 'bcache.options.all other commands give the kind of reply that Redis gives, in RESP2 and RESP3' --engine native
+bcache.parity.a server follows Redis through a cut and a crash, takes over, and Redis can follow it (depth 0, Direct) native
+  pass cases=8
+bcache.replication.a bcache server, one that follows it, and Redis hold what their leader holds, through broken connections (depth 0, Direct) native
+  pass cases=8
+bcache.save.a crash at a random moment of a long rewrite loses nothing, in thirty rounds (depth 0, Direct) native
+  pass cases=8
+bcache.save.a stream and its groups keep every change made while they are being copied (depth 0, Direct) native
+  pass cases=8
+bcache.save.no acknowledged write is lost in sixty crashes under load (depth 0, Direct) native
+  pass cases=8
+bcache.save.nor in sixty more with the log being rewritten all the time (depth 0, Direct) native
+  pass cases=8
+bcache.save.random commands, with rewrites between them, come back the same after each of forty crashes (depth 0, Direct) native
+  pass cases=8
+bcache.snapshot.damaged values are refused, or taken as Redis takes them (depth 0, Direct) native
+  pass cases=8
+bcache.starting.CONFIG REWRITE leaves the file that Redis leaves (depth 0, Direct) native
+  pass cases=8
+bcache.starting.CONFIG-REWRITE-FORCE-ALL writes every setting as Redis does (depth 0, Direct) native
+  pass cases=8
+bcache.starting.with config-rewrite-source-aware CONFIG REWRITE leaves out what the command line gave and what did not change, as Redis does (depth 0, Direct) native
+  pass cases=8
+bcache.starting.words that only ask are answered without a server (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in bcache:bcache.starting.words that only ask are answered without a server#14d18df64cb8 (tests/start_tests.blood:177)
+"1\n" != "[slow-clocksource]...OK\n[xen-clocksource]...OK\n[overcommit]...WARNING:\nMemory overcommit must be enabled! Without it, a background save or replication may fail under low memory condition. Being disabl"… (len 489)
+first diff at byte 0 (line 1, col 1)
+
+  rerun: blood test 'bcache.starting.words that only ask are answered without a server' --engine native
+bcache.streams.XINFO STREAM counts blocks and nodes as Redis does (depth 0, Direct) native
+  pass cases=8
+bcache.streams.adding and trimming match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.bad lines and settings of producers that name their messages match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.entries given back match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.groups match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.long random stream mixes match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.many groups and consumers come and go as in Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.names of messages lapse though no command comes, as in Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.other commands on streams match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.producers that name their messages match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.readers that claim match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.reading and deleting match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.replies with a limit on their size match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.streams with claims and names of producers match Redis in random mixes (depth 0, Direct) native
+  pass cases=8
+bcache.streams.streams with many emptied blocks match Redis (depth 0, Direct) native
+  pass cases=8
+bcache.streams.the names that Redis makes from messages of many lengths are ours too (depth 0, Direct) native
+  pass cases=8
+bcache.streams.transactions notice changes to a stream as Redis does (depth 0, Direct) native
+  pass cases=8
+bcache.tls_lines.bytes that are no TLS end their connection and nothing else (depth 0, Direct) native
+  pass cases=8
+bcache.tracking.random commands of six clients that keep copies tell the same as in Redis (depth 0, Direct) native
+  pass cases=8
+listed=0 picked=1366 executed=1366 passed=1362 failed=4 skipped=0 refused=0
+slowest tests 12:
+  85041 ms  bcache.compat.SORT matches Redis on edge cases
+  70289 ms  bcache.cluster.a server that was forgotten can come back after a minute, however often the others speak
+  63007 ms  bcache.compat.pubsub unread clients exceed the soft limit for sixty seconds
+  55189 ms  bcache.streams.transactions notice changes to a stream as Redis does
+  52398 ms  bcache.compat.moves between lists match Redis on edge cases
+  48754 ms  bcache.aof.random commands, with rewrites, are read alike by both servers after each of thirty crashes
+  39366 ms  bcache.save.a stream and its groups keep every change made while they are being copied
+  38463 ms  bcache.compat.moves and prepared hashes match Redis in random mixes
+  36547 ms  bcache.streams.reading and deleting match Redis
+  35222 ms  bcache.blocking.random waits and writes match Redis
+  34479 ms  bcache.aof.no acknowledged write is lost in ten crashes with appendfsync always, as both servers read the files
+  33722 ms  bcache.save.no acknowledged write is lost in sixty crashes under load

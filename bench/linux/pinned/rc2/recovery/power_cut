@@ -1,0 +1,34 @@
+-9 b''
+/home/runner/work/_temp/redis-8.12.2/src/redis-server always parent synced False restarted images 5 missing references 2
+-9 b''
+/home/runner/work/_temp/redis-8.12.2/src/redis-server everysec parent synced False restarted images 5 missing references 2
+-9 b''
+/home/runner/work/_temp/redis-8.12.2/src/redis-server no last synced image [b'$-1', b'$-1', b'$-1']
+-9 b''
+/home/runner/work/bcache/bcache/bcache always parent synced True restarted images 8 missing references 0
+-9 b''
+/home/runner/work/bcache/bcache/bcache everysec parent synced True restarted images 8 missing references 0
+-9 b''
+/home/runner/work/bcache/bcache/bcache no last synced image [b'$-1', b'$-1', b'$-1']
+two readiness snapshots, one sync, ordered replies and replay OK
+mixed sync failure False second writer True OK
+mixed sync failure False second writer False OK
+always pipeline sync, exact log and replay OK
+overlapping sync, second sync failure False OK
+group sync failure withheld both replies OK
+1 b'append-only files: cannot sync appendonlydir: Input/output error. Writes are refused until this works.\nappend-only files: stopping, because appendfsync is always and a write was not saved.\n'
+1 b'append-only files: cannot sync appendonlydir: Input/output error. Writes are refused until this works.\nappend-only files: stopping, because appendfsync is always and a write was not saved.\n'
+mixed sync failure True second writer True OK
+1 b'append-only files: cannot sync appendonlydir: Input/output error. Writes are refused until this works.\nappend-only files: stopping, because appendfsync is always and a write was not saved.\n'
+mixed sync failure True second writer False OK
+always failed sync withheld replies OK
+1 b'append-only files: cannot sync appendonlydir: Input/output error. Writes are refused until this works.\nappend-only files: stopping, because appendfsync is always and a write was not saved.\n'
+overlapping sync, second sync failure True OK
+mixed everysec offsets and policy changes OK
+-9 b''
+staged AOF replacement through FACK OK
+memory-only export failure and retry OK
+-9 b'append-only files: cannot write the manifest in appendonlydir: Input/output error\n'
+directory failure inject OK
+1 b'append-only files: cannot sync appendonlydir after manifest rename: Input/output error. Stopping with both generations intact\n'
+directory failure after OK
