@@ -451,3 +451,36 @@ test "shared offsets fit and dedicated entries keep their full capacity through 
         count_pages(t.pages,t.rows)
     }
 }
+
+test "shared row tags preserve name length, total length and kind at the page limit" {
+    assert SHORT_MOST <= 8191
+    let spot=EntrySpot { page: 0, at: 4, room: SHORT_MOST.to_u16() }
+    let pages=no_pages()
+    for kind in 0u8..8 {
+        for len in [0u64,1,13,4095,4096] {
+            for head in [0u64,len/2,len] {
+                let row=Item { spot, seen: 123, tag: item_tag(spot,head,len,kind) }
+                assert item_head(row) == head && item_len(pages,row) == len && kind_of(row.tag) == kind
+                change_kind(mut row,TEXT)
+                assert item_head(row) == head && item_len(pages,row) == len && kind_of(row.tag) == TEXT
+            }
+        }
+    }
+}
+
+test "a dedicated row can shrink below the page limit before moving back" {
+    provide { std.sys.Random.Live } {
+        let t=new_table(std.crypto.SipKey.random()?,0)
+        let wide=std.Vec.filled<u8>(4096,99)
+        let i=insert(mut t,b"k",wide,0,0,TEXT)
+        refill(mut t,i,wide[0..3800])
+        assert is_long(t.rows[i].spot) && value_of(t,i) == wide[0..3800]
+        patch(mut t,i,3800,b"z")
+        assert value_of(t,i).len() == 3801 && value_of(t,i)[3800] == 122
+        refill(mut t,i,b"")
+        assert !is_long(t.rows[i].spot) && value_of(t,i).len() == 0 && name_of(t,i) == b"k"
+        patch(mut t,i,4095,b"x")
+        assert is_long(t.rows[i].spot) && value_of(t,i)[4095] == 120
+        assert seek(t,b"k") == i
+    }
+}

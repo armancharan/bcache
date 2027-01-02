@@ -13,7 +13,7 @@ priv struct Zset { priv spot: EntrySpot, priv len: u32, priv edits: u64, priv co
 
 priv impl Entered for Zset {
     fn spot(x: Zset) -> EntrySpot { x.spot }
-    fn len(x: Zset) -> u64 { x.len.to_u64() }
+    fn len(_p: EntryPages, x: Zset) -> u64 { x.len.to_u64() }
     fn stand(mut x: Zset, spot: EntrySpot, len: u64) { x.spot=spot; x.len=len.to_u32() }
 }
 /// The members of a packed sorted set.

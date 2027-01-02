@@ -29,7 +29,7 @@ priv fn entry_room(p: EntryPages, spot: EntrySpot) -> u64 {
 /// What has an entry: a row of a table, or a small collection. No room means that there is none.
 priv trait Entered {
     fn spot(x: Self) -> EntrySpot
-    fn len(x: Self) -> u64
+    fn len(p: EntryPages, x: Self) -> u64
     fn stand(mut x: Self, spot: EntrySpot, len: u64)
 }
 priv fn no_spot() -> EntrySpot { EntrySpot { page: 0, at: 0, room: 0 } }
@@ -44,7 +44,7 @@ priv fn spot_bytes(p: EntryPages, spot: EntrySpot) -> u64 {
 priv fn entry_view<T: Entered>(p: EntryPages, x: T) -> [u8] from { p } {
     let spot=T.spot(x)
     if spot.room == 0 { return b"" }
-    p.all[spot.page.to_u64()].data[spot.at.to_u64()..spot.at.to_u64()+T.len(x)]
+    p.all[spot.page.to_u64()].data[spot.at.to_u64()..spot.at.to_u64()+T.len(p,x)]
 }
 
 priv fn add_page(mut p: EntryPages, move page: EntryPage) -> u64 {
@@ -141,7 +141,7 @@ priv fn vacate<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, q: u64) {
             p.all[to].used += size
             p.all[to].live += size
             let room=T.spot(rows[row]).room
-            let len=T.len(rows[row])
+            let len=T.len(p,rows[row])
             T.stand(mut rows[row],EntrySpot { page: to.to_u32(), at: (from+PAGE_HEAD).to_u16(), room },len)
         }
         at += size
@@ -163,7 +163,7 @@ priv fn renumber(mut p: EntryPages, spot: EntrySpot, row: u64) {
 /// The entry moves when it lacks the room, or has far too much.
 priv fn open_gap<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, i: u64, from: u64, to: u64, size: u64) {
     let spot=T.spot(rows[i])
-    let len=T.len(rows[i])
+    let len=T.len(p,rows[i])
     let need=len-(to-from)+size
     if need == 0 {
         T.stand(mut rows[i],no_spot(),0)
@@ -231,7 +231,7 @@ priv fn write_packed(mut p: EntryPages, spot: EntrySpot, at: u64, x: [u8]) -> u6
 }
 /// Puts bytes in place of all that an entry holds.
 priv fn fill_entry<T: Entered>(mut p: EntryPages, mut rows: std.Vec<T>, i: u64, x: [u8]) {
-    let len=T.len(rows[i])
+    let len=T.len(p,rows[i])
     open_gap(mut p,mut rows,i,0,len,x.len())
     if x.len() > 0 { write_entry(mut p,T.spot(rows[i]),0,x) }
 }

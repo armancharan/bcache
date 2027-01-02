@@ -5,19 +5,36 @@ namespace bcache;
 // and its value in one piece of memory. `slots` finds rows by a keyed hash of the name, so a client
 // cannot choose names that collide.
 
-// spot: where the name stands, with the value behind it (table_pages.blood). len: the length of both. tag: the length of the name and the kind of value, as kind*TAG plus the
-// length. A name takes up to 512 MB, one more than 29 bits can count, and there is room for kinds 0 to 6,
-// and for kind 7 with names up to 8 bytes shorter.
-priv struct Item { priv spot: EntrySpot, priv len: u32, priv seen: u32, priv tag: u32 }
+// A shared row packs the name and total length in two 13-bit fields.
+// Dedicated entries keep the full name length and use their buffer's length.
+// TAG leaves room for a 512 MiB name (eight bytes less for kind seven).
+priv struct Item { priv spot: EntrySpot, priv seen: u32, priv tag: u32 }
 priv impl Entered for Item {
     fn spot(x: Item) -> EntrySpot { x.spot }
-    fn len(x: Item) -> u64 { x.len.to_u64() }
-    fn stand(mut x: Item, spot: EntrySpot, len: u64) { x.spot=spot; x.len=len.to_u32() }
+    fn len(p: EntryPages, x: Item) -> u64 { item_len(p,x) }
+    fn stand(mut x: Item, spot: EntrySpot, len: u64) {
+        x.tag=item_tag(spot,item_head(x),len,kind_of(x.tag))
+        x.spot=spot
+    }
 }
 priv const TAG: u32 = 536870913
 priv fn tagged(head: u64, kind: u8) -> u32 { kind.to_u32()*TAG+head.to_u32() }
 priv fn head_of(tag: u32) -> u64 { (tag%TAG).to_u64() }
 priv fn kind_of(tag: u32) -> u8 { (tag/TAG).to_u8() }
+@inline(always)
+priv fn item_tag(spot: EntrySpot, head: u64, len: u64, kind: u8) -> u32 {
+    if is_long(spot) { tagged(head,kind) } else { tagged(head|(len<<13),kind) }
+}
+@inline(always)
+priv fn item_head(x: Item) -> u64 {
+    let n=head_of(x.tag)
+    if is_long(x.spot) { n } else { n&8191 }
+}
+@inline(always)
+priv fn item_len(p: EntryPages, x: Item) -> u64 {
+    if is_long(x.spot) { p.all[x.spot.page.to_u64()].data.len() } else { head_of(x.tag)>>13 }
+}
+priv fn change_kind(mut x: Item, kind: u8) { x.tag=tagged(head_of(x.tag),kind) }
 // marks: the hash of each row's name. slots: a power of two of them, each 0 when free. The low bits of
 // a hash say where to look first. A slot in use holds a row's number plus one in those bits, and the rest
 // of the hash above. A row sits in the first slot that was free from its place onwards.
@@ -170,12 +187,12 @@ priv fn marked(t: Table, name: [u8]) -> u32 { mark_of(t.seed,name) }
 @inline(always)
 priv fn name_of(t: Table, i: u64) -> [u8] from { t } {
     let at=t.rows[i].spot.at.to_u64()
-    t.pages.all[t.rows[i].spot.page.to_u64()].data[at..at+head_of(t.rows[i].tag)]
+    t.pages.all[t.rows[i].spot.page.to_u64()].data[at..at+item_head(t.rows[i])]
 }
 @inline(always)
 priv fn value_of(t: Table, i: u64) -> [u8] from { t } {
     let at=t.rows[i].spot.at.to_u64()
-    t.pages.all[t.rows[i].spot.page.to_u64()].data[at+head_of(t.rows[i].tag)..at+t.rows[i].len.to_u64()]
+    t.pages.all[t.rows[i].spot.page.to_u64()].data[at+item_head(t.rows[i])..at+item_len(t.pages,t.rows[i])]
 }
 // What a row's name and value take, for the memory count.
 priv fn entry_bytes(t: Table, i: u64) -> u64 { spot_bytes(t.pages,t.rows[i].spot) }
@@ -191,7 +208,7 @@ priv fn seek_marked(t: Table, name: [u8], h: u32) -> u64 {
         if x == 0 { break }
         if (x^h)&~last.to_u32() == 0 {
             let i=(x.to_u64()&last)-1
-            if head_of(t.rows[i].tag) == name.len() && name_of(t,i) == name { return i }
+            if item_head(t.rows[i]) == name.len() && name_of(t,i) == name { return i }
         }
         at=(at+1)&last
     }
@@ -203,7 +220,7 @@ priv fn seek_marked(t: Table, name: [u8], h: u32) -> u64 {
         if x == 0 { return NONE }
         if x != MOVED_SLOT && (x^h)&~last.to_u32() == 0 {
             let i=(x.to_u64()&last)-1
-            if head_of(t.rows[i].tag) == name.len() && name_of(t,i) == name { return i }
+            if item_head(t.rows[i]) == name.len() && name_of(t,i) == name { return i }
         }
         at=(at+1)&last
     }
@@ -241,7 +258,7 @@ priv fn insert(mut t: Table, name: [u8], value: [u8], expiry: u64, seen: u32, ki
     if t.slots.len()/4*3 < i+1 { grow_table(mut t,slots_for(i+1)) }
     let len=name.len()+value.len()
     let spot=place_entry(mut t.pages,i,name,value,len)
-    t.rows.push(Item { spot, len: len.to_u32(), seen, tag: tagged(name.len(),kind) })
+    t.rows.push(Item { spot, seen, tag: item_tag(spot,name.len(),len,kind) })
     t.marks.push(h)
     if t.chain.on { chain_in(mut t,i) }
     place_table(mut t,h,i)
@@ -308,7 +325,7 @@ priv fn remove(mut t: Table, i: u64) {
 // Replaces a row's value. Room that fits, with little to spare, is used again.
 priv fn refill(mut t: Table, i: u64, value: [u8]) {
     advance_table(mut t)
-    let head=head_of(t.rows[i].tag)
+    let head=item_head(t.rows[i])
     let need=head+value.len()
     let spot=t.rows[i].spot
     let room=entry_room(t.pages,spot)
@@ -325,19 +342,19 @@ priv fn refill(mut t: Table, i: u64, value: [u8]) {
         let at=spot.at.to_u64()
         let _ = std.slice.copy_bytes(mut t.pages.all[page].data[at+head..at+need],value)
     }
-    t.rows[i].len=need.to_u32()
+    t.rows[i].tag=item_tag(spot,head,need,kind_of(t.rows[i].tag))
 }
 priv fn move_entry(mut t: Table, i: u64, name: [u8], value: [u8], room: u64) {
     let was=t.rows[i].spot
     t.rows[i].spot=place_entry(mut t.pages,i,name,value,room)
-    t.rows[i].len=(name.len()+value.len()).to_u32()
+    t.rows[i].tag=item_tag(t.rows[i].spot,name.len(),name.len()+value.len(),kind_of(t.rows[i].tag))
     free_spot(mut t.pages,mut t.rows,was)
 }
 // Writes v over a row's value from a place in it. Zeros fill a gap before that place.
 priv fn patch(mut t: Table, i: u64, from: u64, v: [u8]) {
     advance_table(mut t)
-    let at=head_of(t.rows[i].tag)+from
-    let len=t.rows[i].len.to_u64()
+    let at=item_head(t.rows[i])+from
+    let len=item_len(t.pages,t.rows[i])
     let need=std.num.max(len,at+v.len())
     if is_long(t.rows[i].spot) { patch_long(mut t,i,at,v); return }
     if need <= t.rows[i].spot.room.to_u64() || stretch(mut t.pages,mut t.rows[i].spot,need) {
@@ -345,13 +362,13 @@ priv fn patch(mut t: Table, i: u64, from: u64, v: [u8]) {
         let page=t.rows[i].spot.page.to_u64()
         for j in len..at { t.pages.all[page].data[start+j]=0 }
         let _ = std.slice.copy_bytes(mut t.pages.all[page].data[start+at..start+at+v.len()],v)
-        t.rows[i].len=need.to_u32()
+        t.rows[i].tag=item_tag(t.rows[i].spot,at-from,need,kind_of(t.rows[i].tag))
         return
     }
     // A value that more than doubles gets the room that it needs and no more.
     let room=if need > 2*len { need } else { need+need/2 }
     if need <= SHORT_MOST { room=std.num.min(room,SHORT_MOST) }
-    let head=head_of(t.rows[i].tag)
+    let head=item_head(t.rows[i])
     let name=owned(name_of(t,i))
     let value=std.Vec.zeroed_u8(need-head)
     let _ = std.slice.copy_bytes(mut value[0..len-head],value_of(t,i))
@@ -372,7 +389,6 @@ priv fn patch_long(mut t: Table, i: u64, at: u64, v: [u8]) {
     let over=std.num.min(t.pages.all[page].data.len()-at,v.len())
     let _ = std.slice.copy_bytes(mut t.pages.all[page].data[at..at+over],v[0..over])
     t.pages.all[page].data.push_bytes(v[over..v.len()])
-    t.rows[i].len=t.pages.all[page].data.len().to_u32()
 }
 // Gives back the room of rows that have gone. The rows keep their order, which a scan depends on.
 priv fn shorten(mut t: Table) {
