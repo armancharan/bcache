@@ -698,6 +698,28 @@ priv fn hear_servers(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside
     bcache.net.alarm(mut net, soonest(s, now))
 }
 
+// A single ordinary GET can finish before a pending group of canonical
+// SETs to other keys. Reject unknown effects and bound the scan.
+priv fn independent_get(s: State, net: bcache.net.Net, now: u64) -> bool {
+    let d=bcache.net.input(net)
+    if !std.os.linux() || s.save.sync != Sync.Always || d.len() < 19 || d[8] != 'G' ||
+        !bcache.net.independent(net) || !logged_sets(s,now) || s.save.dirty || s.save.syncing ||
+        s.save.suspect || s.save.told != 0 || s.save.held.len() > 0 || s.aof.doubt ||
+        s.fx.messages || s.fx.journal.len() > 0 || s.fx.out.len() > 8192 ||
+        s.r.waits > 0 || replicating(s) || s.b.live > 0 { return false }
+    let (from,to)=single_string(d,longest(s.k))
+    if from == 0 { return false }
+    let log=s.fx.out.view_of()
+    let at=0u64
+    while at < log.len() {
+        let frame=log[at..log.len()]
+        let (k0,k1,end)=string_prefix(frame,NONE)
+        if end == 0 || frame[8] != 'S' || frame[k0..k1] == d[from..to] { return false }
+        at+=end
+    }
+    true
+}
+
 /// Runs what one client sent, and hands its reply over to be sent.
 priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.net.Parse, mut out: std.bytes.Bytes, prepared: bool, focused: u64, end: u64) needs { Lua, Outside, Begin, std.sys.ProcSys, std.sys.Fs, std.sys.Dns, std.os.Libc, Twin, Disk, Drive, bcache.net.Mac, std.sys.Env } fails { Stop } {
     // One large command or reply must not hold its memory for good.
@@ -709,8 +731,10 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
         bcache.net.checked_pipeline(mut net)
         return
     }
-    bcache.net.resume(mut net, mut parse)
     let now = tell_time(mut s.k)
+    let early=independent_get(s,net,now)
+    let mark=s.fx.out.len()
+    bcache.net.resume(mut net, mut parse)
     if s.c.on { take_marks(mut s, net, now) }
     if s.p.live > 0 { pub_before(mut s, mut out) }
     let local_result= -1i32
@@ -788,7 +812,10 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
         bcache.net.park(mut net, s.b.parked)
         s.b.parked = 0
     }
+    let release=early && !s.fx.wrote && used == bcache.net.input(net).len() &&
+        s.fx.out.len() == mark && bcache.net.independent(net)
     bcache.net.reply(mut net, used, mut parse, mut out)
+    if release { bcache.net.note_read(mut net) }
     deliver(mut s, mut net)
     pub_soon(mut s, mut net, now)
     if replicating(s) || s.c.jobs.len() > 0 { bcache.net.rounds(mut net, true) }

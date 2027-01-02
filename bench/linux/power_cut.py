@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from full_sync import NIL, server, transfer, until
-from harness import bulk, exchange, frame, read
+from harness import bulk, conn, exchange, frame, read
 
 MANIFEST = "appendonly.aof.manifest"
 AOF = ["--appendonly", "yes", "--auto-aof-rewrite-percentage", "0"]
@@ -272,6 +272,62 @@ def group_commit(binary, stub, fail):
         print("two readiness snapshots, one sync, ordered replies and replay OK", flush=True)
 
 
+def mixed_commit(binary, stub, fail, two):
+    """Pause before the syscall. Only an independent GET may finish early."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        live = root / "live"
+        live.mkdir()
+        captured, parked = root / "captured", root / "before-sync"
+        key = b"k\0\r\n"
+        other = key + b"x"
+        with patch.dict(os.environ, LD_PRELOAD=str(stub)), server(
+                binary, folder=live, extra=AOF + ["--appendfsync", "always"]) as (writer, reader):
+            same, mixed = conn(writer.port), conn(writer.port)
+            seed = frame(b"SET", key, b"old") + frame(b"SET", other, b"safe")
+            exchange(writer, seed, b"+OK\r\n" * 2)
+            for c in (reader, same, mixed):
+                assert c("PING") == b"+PONG"
+            (root / "hold-sync").touch()
+            (root / "snapshot").touch()
+            try:
+                writer.socket.sendall(frame(b"SET", key, b"new"))
+                until(captured.exists)
+                reader.socket.sendall(frame(b"GET", other))
+                same.socket.sendall(frame(b"GET", key))
+                tail = frame(b"SET", b"mixed", b"1") if two else frame(b"GET", key)
+                mixed.socket.sendall(frame(b"GET", other) + tail)
+                captured.unlink()
+                until(parked.exists)
+                held = [writer, same, mixed]
+                if two:
+                    assert select.select([reader.socket], [], [], 1)[0]
+                    exchange(reader, b"", bulk(b"safe"))
+                else:
+                    held.append(reader)
+                assert not select.select([c.socket for c in held], [], [], .03)[0]
+                if fail:
+                    (root / "fail-data").touch()
+            finally:
+                captured.unlink(missing_ok=True)
+                parked.unlink(missing_ok=True)
+            if fail:
+                for c in held:
+                    try:
+                        assert c.socket.recv(1) == b""
+                    except ConnectionResetError:
+                        pass
+                assert events(root)[-1] == "X"
+            else:
+                exchange(writer, b"", b"+OK\r\n")
+                exchange(same, b"", bulk(b"new"))
+                exchange(mixed, b"", bulk(b"safe") + (b"+OK\r\n" if two else bulk(b"new")))
+                if not two:
+                    exchange(reader, b"", bulk(b"safe"))
+                assert writer("WAITAOF 1 0 5000") == [b":1", b":0"]
+        print("mixed sync failure", fail, "second writer", two, "OK", flush=True)
+
+
 def everysec_offsets(binary):
     """Count binary SETs once, including across policy changes and DB framing."""
     with server(binary, extra=AOF + ["--appendfsync", "everysec"]) as (c, _):
@@ -403,6 +459,8 @@ if __name__ == "__main__":
                     cuts(os.environ[name], policy, so, name == "BCACHE")
         for fail in (False, True):
             group_commit(candidate, so, fail)
+            for two in (True, False):
+                mixed_commit(candidate, so, fail, two)
             always_pipeline(candidate, so, fail)
             overlap(candidate, so, fail)
         everysec_offsets(candidate)

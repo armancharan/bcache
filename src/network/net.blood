@@ -182,6 +182,7 @@ pub struct Net {
     priv free: Vec<u64>, // empty slots
     priv spare: std.bytes.Bytes, // empty room for replies that no connection uses now
     priv closing: Vec<u64>, // slots with a deadline
+    priv reads: Vec<Answer>,
     priv owing: Vec<u64>, // slots that `settle` has to visit: every one with a reply that waits or is in doubt
     priv ready: std.bytes.Bytes, // short replies of this round, which go out together
     priv answered: Vec<Answer>, // whose they are
@@ -686,7 +687,7 @@ pub fn start(o: Opening) -> Option<Net> needs { Mac, std.os.Libc, std.sys.Dns } 
     }
     let slots = Vec.new<Slot>()
     slots.push(fresh(-1))
-    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, signal_fd: -1, sync_fd: -1, synced: false, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, linux_events: Vec.new<u64>(), changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, expired: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, swept_at: 0, revisit: false, retry_after: 0, polled: 0, holding: false, over: false, bound: -1 }
+    let net = Net { notify_fd: -1, notify_slot: 0, notify_id: 0, notify_deadline: 0, notified: false, line, doors: move doors, path: o.path.clone(), guarded: true, source: Option.None, cap: most, buses: Vec.new<i32>(), rung: false, probe: QUIET, most_input: 1073741824, wall: bcache.secure.wall(), feeds: Vec.new<Feed>(), carrying: 0, knock: false, flow: no_flow(), slots: slots, signal_fd: -1, sync_fd: -1, synced: false, called: 0, hushed: false, most: most, turn: Vec.new<u64>(), at: 0, free: Vec.new<u64>(), spare: std.bytes.Bytes.new(), closing: Vec.new<u64>(), reads: Vec.new<Answer>(), owing: Vec.new<u64>(), ready: std.bytes.Bytes.new(), answered: Vec.new<Answer>(), departed: Vec.new<Gone>(), alarm: 0, deaf: 0, queue: queue, linux_events: Vec.new<u64>(), changes: Vec.new<std.os.Kevent64>(), events: Vec.new<std.os.Kevent64>(), polls: Vec.new<std.os.PollFd>(), buf: std.bytes.Bytes.zeroed(BUF), size: 0, big: false, held: 0, room: 0, expired: 0, waiting: Vec.with_capacity<Waiter>(W), cur: 0, last: 0, link: 0, rounds: false, woke: 0, tops: Vec.filled<(u64,u64)>(TOPS,(0,0)), second: 0, swept_at: 0, revisit: false, retry_after: 0, polled: 0, holding: false, over: false, bound: -1 }
     want(mut net,0,std.os.POLLIN)
     Option.Some { value: net }
 }
@@ -1253,10 +1254,42 @@ pub fn extend_commit(mut t: Net) -> bool needs { Mac } {
 pub fn hold(mut t: Net, v: bool) { t.holding=v }
 pub fn holds(t: Net) -> bool { t.holding }
 pub fn doubt(mut t: Net) { let i = t.cur; t.slots[i].doubt=true; owe(mut t,i) }
+// Store only a reference to a single independent reply. Leave the slot
+// on the normal settlement list, including after a partial write.
+pub fn note_read(mut t: Net) {
+    let i=t.cur
+    if t.slots[i].fd >= 0 && pending(t.slots[i]) > 0 && pending(t.slots[i]) <= 4096 {
+        t.reads.push(Answer { slot: i, id: t.slots[i].id, from: t.slots[i].off, to: t.slots[i].out.len() })
+    }
+}
+// With a lone writer, early readers can keep the next write out of the
+// next turn. Require at least two distinct waiting writers.
+pub fn mixed_group(t: Net) -> bool {
+    if t.reads.len() == 0 { return false }
+    let found=false
+    for k in 0..t.owing.len() {
+        if t.slots[t.owing[k]].doubt {
+            if found { return true }
+            found=true
+        }
+    }
+    false
+}
+pub fn release_reads(mut t: Net) needs { Mac, std.os.Libc } {
+    for k in 0..t.reads.len() {
+        let x=t.reads[k]
+        let i=x.slot
+        if t.slots[i].fd < 0 || t.slots[i].id != x.id || t.slots[i].doubt ||
+            t.slots[i].phase != Phase.Open || !t.slots[i].owes || t.slots[i].muted ||
+            t.slots[i].off != x.from || t.slots[i].out.len() != x.to { continue }
+        flush(mut t,i)
+    }
+}
 // Sends the replies held. With `kept` false, connections in doubt are closed without theirs: their
 // changes were made but may not last, so neither success nor an error would be true.
 // Other servers go first, so that a follower is sent a change before its client hears that it was made.
 pub fn settle(mut t: Net, kept: bool) needs { Mac, std.os.Libc } {
+    t.reads.clear()
     let all=std.mem.replace(mut t.owing,Vec.new<u64>())
     for i in all { if (t.slots[i].role == Role.Follower || t.slots[i].role == Role.Member) && t.slots[i].fd >= 0 && pending(t.slots[i]) > 0 && !t.slots[i].role.making() && t.slots[i].phase == Phase.Open { flush(mut t,i) } }
     for i in all {
@@ -1285,6 +1318,12 @@ pub fn resume(mut t: Net, mut x: Parse) {
     if t.slots[t.cur].parse.todo > 0 { std.mem.swap(mut x,mut t.slots[t.cur].parse) }
 }
 // No client cleanup or saved parser state may precede a single-key turn.
+pub fn independent(t: Net) -> bool {
+    let i=t.cur
+    t.holding && standalone(t) && !t.slots[i].owes && !t.slots[i].doubt &&
+        t.slots[i].phase == Phase.Open && t.slots[i].line == 0 &&
+        !t.slots[i].muted && !stopped(t,i) && pending(t.slots[i]) == 0
+}
 pub fn standalone(t: Net) -> bool { t.departed.len() == 0 && t.slots[t.cur].parse.todo == 0 }
 pub fn proto(t: Net) -> u64 { t.slots[t.cur].proto }
 pub fn db(t: Net) -> u64 { t.slots[t.cur].db }
