@@ -382,21 +382,21 @@ priv fn hincr(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Byte
     let _ = set_field(mut s,h,i,arg(d,a,2),shown)
     integer(mut out,v+by)
 }
-priv fn hincr_float(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) {
-    let .Some(by) = float(arg(d,a,3)) else { out.push_str(NOT_FLOAT); return }
-    if by-by != 0.0 { out.push_str("-ERR value is NaN or Infinity\r\n"); return }
+priv fn hincr_float(d: [u8], a: std.Vec<u64>, mut s: Keyspace, mut out: std.bytes.Bytes, now: u64) needs { Lua } {
+    let .Some(by) = increment_float(arg(d,a,3)) else { out.push_str(NOT_FLOAT); return }
+    if !finite_wide(by) { out.push_str("-ERR value is NaN or Infinity\r\n"); return }
     let k=key(d,a,1)
     let .Some(h) = open_as(mut s,k,HASH,now,mut out) else { return }
     let i=find(s,h,arg(d,a,2))
-    let v: f64 = 0.0
+    let v = wide_zero()
     if i != NONE {
-        let .Some(x) = float(value_in(s,h,i)) else { out.push_str("-ERR hash value is not a float\r\n"); return }
+        let .Some(x) = increment_float(value_in(s,h,i)) else { out.push_str("-ERR hash value is not a float\r\n"); return }
         v=x
     }
-    v += by
-    if v-v != 0.0 { out.push_str("-ERR increment would produce NaN or Infinity\r\n"); return }
+    v = wide_sum(v,by,false)
+    if !finite_wide(v) { out.push_str("-ERR increment would produce NaN or Infinity\r\n"); return }
     if lacks(h) { h=make_as(mut s,k,HASH,now) }
-    let shown=float_text(v)
+    let shown=wide_text(v)
     let _ = put_hash(mut s,h,arg(d,a,2),shown)
     bulk(mut out,shown)
 }

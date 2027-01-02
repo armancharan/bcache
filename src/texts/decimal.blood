@@ -1,0 +1,40 @@
+namespace bcache;
+
+// Native long double is wider than f64 on both supported Linux targets.
+@derive(Copy) @repr(C)
+priv struct IncrementFloat { a: u64, b: u64 }
+
+priv fn wide_zero() -> IncrementFloat { IncrementFloat { a: 0, b: 0 } }
+priv fn increment_float(d: [u8]) -> Option<IncrementFloat> needs { Lua } {
+    let v = wide_zero()
+    if Lua.decimal_parse(d,mut v) == 0 { return .None }
+    .Some(v)
+}
+priv fn wide_limit(sign: i32) -> IncrementFloat needs { Lua } {
+    let v = wide_zero()
+    Lua.decimal_limit(sign,mut v)
+    v
+}
+priv fn finite_wide(a: IncrementFloat) -> bool needs { Lua } {
+    let x = a
+    Lua.decimal_finite(mut x) != 0
+}
+priv fn wide_less(a: IncrementFloat, b: IncrementFloat) -> bool needs { Lua } {
+    let x = a
+    let y = b
+    Lua.decimal_less(mut x,mut y) != 0
+}
+priv fn wide_sum(a: IncrementFloat, b: IncrementFloat, subtract: bool) -> IncrementFloat needs { Lua } {
+    let x = a
+    let y = b
+    Lua.decimal_add(mut x,mut y,if subtract { 1 } else { 0 })
+    x
+}
+priv fn wide_text(a: IncrementFloat) -> std.bytes.Bytes needs { Lua } {
+    let x = a
+    let out = std.bytes.Bytes.zeroed(5120)
+    let n = Lua.decimal_show(mut x,mut out.slice_mut(0,5120))
+    assert(n > 0)
+    out.truncate(n.to_u64())
+    out
+}
