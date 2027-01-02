@@ -307,15 +307,24 @@ priv fn filter_option(v: [u8], mut s: State, mut out: std.bytes.Bytes) -> bool {
 /// Only a regular ACK can move a follower online. FACK reports its durable offset.
 priv fn repl_ack(mut s: State, v: [u8], durable: bool) {
     let i = peer_at(s, s.client.id)
-    let at = int(v) ?? 0
-    if i == NONE || at < 0 { return }
+    let .Some(at) = int(v) else { return }
+    if i == NONE { return }
+    // A native walk can outlast the peer timeout. Its heartbeat carries
+    // no position in the new history and cannot satisfy a wait or failover.
+    if at < 0 {
+        if !durable && at == -1 && s.r.peers[i].native { s.r.peers[i].heard = s.k.wall / 1000 }
+        return
+    }
     if durable {
         if s.r.peers[i].step != .Online { return }
         s.r.peers[i].synced = .Some(at.to_u64())
     } else {
         s.r.peers[i].heard = s.k.wall / 1000
         match s.r.peers[i].step {
-            .Loading => { if !s.r.peers[i].asks.only { s.r.peers[i].step = .Online } }
+            .Loading => {
+                if s.r.peers[i].native && (at.to_u64() < s.r.peers[i].acked || at.to_u64() > s.r.offset) { return }
+                if !s.r.peers[i].asks.only { s.r.peers[i].step = .Online }
+            }
             .Sending { .. } => { s.r.peers[i].step = .Sending { found: true } }
             _ => {}
         }
@@ -602,7 +611,10 @@ priv fn online(s: State) -> u64 {
 }
 
 /// Translate a transfer phase to the name used in INFO.
-priv fn stage(p: Peer) -> str { match p.step { .Online | .Loading => "online", .Filling | .Sending { .. } => "send_bulk", _ => "wait_bgsave" } }
+priv fn stage(p: Peer) -> str {
+    if p.native && p.step == .Loading { return "send_bulk" }
+    match p.step { .Online | .Loading => "online", .Filling | .Sending { .. } => "send_bulk", _ => "wait_bgsave" }
+}
 
 /// First offset available for a partial resynchronization.
 priv fn first_kept(s: State) -> u64 { if s.r.feeding { s.r.offset + 1 - s.r.ring.len() } else { 0 } }
@@ -1033,10 +1045,12 @@ priv fn send_piece(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, b
 priv fn finish_supply(mut s: State, mut net: bcache.net.Net) needs { std.os.Libc, bcache.net.Mac } {
     for i in 0..s.r.peers.len() {
         if s.r.peers[i].step != .Filling { continue }
-        s.r.peers[i].step = .Online
+        // Keep streaming while the replica installs the walk. Count it
+        // only after it acknowledges at least the end of this copy.
+        s.r.peers[i].step = .Loading
         s.r.peers[i].fresh = true
         s.r.peers[i].synced = .None
-        s.r.peers[i].acked = 0
+        s.r.peers[i].acked = s.r.offset
         send_peer(mut s, mut net, i, words(["REPLCONF", "BCACHE", s.r.stream.clone(), "${s.r.offset}"]).view_of())
     }
     end_walk(mut s)
@@ -1234,7 +1248,13 @@ priv fn keep_following(mut s: State, mut net: bcache.net.Net, now: u64) needs { 
     if s.r.link != .Reply && (s.r.ack || now >= s.r.told + 1000) {
         s.r.ack = false
         s.r.told = now
-        let ack = if keeps_log(s) {
+        // Until the full copy is installed, offset still describes the
+        // previous leader. Redis uses a newline while receiving an RDB.
+        let ack = if s.r.link == .Fill {
+            words(["REPLCONF", "ACK", "-1"])
+        } else if s.r.link != .Live {
+            letters("\n")
+        } else if keeps_log(s) {
             words(["REPLCONF", "ACK", "${s.r.offset}", "FACK", "${s.save.reach}"])
         } else {
             words(["REPLCONF", "ACK", "${s.r.offset}"])
@@ -1576,6 +1596,7 @@ priv fn begin_filling(mut s: State) needs { Lua, Outside } {
 priv fn complete_copy(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, Drive, bcache.net.Mac } {
     if s.save.on && !install_copy(mut s, now) { return false }
     s.r.filled = true
+    s.r.ack = true
     if s.save.on { landed(mut s) }
     go_live(mut s)
     true

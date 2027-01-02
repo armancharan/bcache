@@ -36,7 +36,7 @@ def transfer(native):
 
 
 @contextmanager
-def upstream(payload, gate=None, rejected=False):
+def upstream(payload, gate=None, rejected=False, heartbeat=None):
     # Both engines initiate PSYNC. Only Redis sends an initial PING.
     done = threading.Event()
     sent = threading.Event()
@@ -56,6 +56,8 @@ def upstream(payload, gate=None, rejected=False):
                 if gate is not None:
                     assert gate.wait(8)
                 c.sendall(payload)
+                if heartbeat is not None:
+                    heartbeat.append(read(f))
                 if rejected:
                     # A rejected history must disconnect, even with no more data arriving.
                     try:
@@ -137,6 +139,39 @@ def trial(binary, native, mode, retry, reference=False):
                 assert c("MGET old a b") == (NEW if retry else OLD)
 
 
+def acknowledgements(binary):
+    with server(binary) as (c, _):
+        first, last = transfer(False)
+        with follow(c, first.replace(b" 7\r\n", b" 4000000\r\n") + last):
+            until(lambda: b"master_link_status:up" in c("INFO replication"))
+            assert c("REPLICAOF NO ONE") == b"+OK"
+        seen = []
+        with upstream(transfer(True)[0], heartbeat=seen) as (port, sent):
+            assert c(f"REPLICAOF 127.0.0.1 {port}") == b"+OK"
+            assert sent.wait(10)
+            assert seen == [[b"REPLCONF", b"ACK", b"-1"]], seen
+
+    with server(binary) as (c, _), socket.create_connection(
+            ("127.0.0.1", c.port), timeout=3) as peer, peer.makefile("rb") as f:
+        peer.sendall(frame(b"REPLCONF", b"listening-port", b"12345", b"capa", b"bcache"))
+        assert read(f) == b"+OK"
+        peer.sendall(frame(b"PSYNC", b"?", b"-1"))
+        assert read(f).startswith(b"+FULLRESYNC")
+        assert f.readline() == b"$18\r\n"
+        assert len(f.read(18)) == 18
+        while True:
+            record = read(f)
+            if record[:2] == [b"REPLCONF", b"BCACHE"]:
+                break
+        for value in (b"-1", b"4000000"):
+            peer.sendall(frame(b"REPLCONF", b"ACK", value))
+        assert c("WAIT 1 50") == b":0"
+        assert c("ROLE")[2] == []
+        assert b"not online" in c("FAILOVER TO 127.0.0.1 12345")
+        peer.sendall(frame(b"REPLCONF", b"ACK", record[-1]))
+        until(lambda: len(c("ROLE")[2]) == 1)
+
+
 def cluster_cut(binary):
     with tempfile.TemporaryDirectory() as folder, socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
@@ -168,5 +203,6 @@ if __name__ == "__main__":
         for mode in ("none", "aof", "log"):
             for retry in (False, True):
                 trial(os.environ["BCACHE"], native, mode, retry)
+    acknowledgements(os.environ["BCACHE"])
     cluster_cut(os.environ["BCACHE"])
     print("full sync integrity OK")
