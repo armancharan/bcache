@@ -75,7 +75,7 @@ priv struct CopyProgress { total: u64, base: u64, input: u64, second: u64 }
 priv struct Replication {
     priv stream: str, priv before: str, priv until: u64, priv offset: u64, priv feeding: bool,
     priv ring: std.bytes.Bytes, priv room: u64, priv peers: std.Vec<Peer>, priv twins: std.Vec<(i32, u64)>, priv alone: u64,
-    priv asking: bool, priv waits: u64, priv pinged: u64, priv cuts: std.Vec<Peer>,
+    priv asking: bool, priv confirm: bool, priv waits: u64, priv pinged: u64, priv cuts: std.Vec<Peer>,
     priv host: str, priv port: u64, priv own: u64, priv link: Link, priv filled: bool, priv tried: u64, priv told: u64, priv heard: u64, priv down: u64, priv lost: u64,
     priv progress: CopyProgress,
     priv current_sync_attempts: u64, priv total_sync_attempts: u64,
@@ -102,7 +102,7 @@ priv const LOADING: str = "-LOADING Redis is loading the dataset in memory\r\n"
 priv fn new_replication(seed: std.crypto.SipKey) -> Replication {
     Replication {
         stream: "", before: "", until: 0, offset: 0, feeding: false, ring: std.bytes.Bytes.new(), room: 1048576, peers: std.Vec.new<Peer>(), twins: std.Vec.new<(i32, u64)>(), alone: 0,
-        asking: false, waits: 0, pinged: 0, cuts: std.Vec.new<Peer>(),
+        asking: false, confirm: false, waits: 0, pinged: 0, cuts: std.Vec.new<Peer>(),
         host: "", port: 0, own: 0, link: .Down, filled: true, tried: 0, told: 0, heard: 0, down: 0, lost: 0,
         progress: CopyProgress { total: NONE, base: 0, input: 0, second: 0 },
         current_sync_attempts: 0, total_sync_attempts: 0,
@@ -454,12 +454,15 @@ priv fn wait_command(d: [u8], a: std.Vec<u64>, mut s: State, mut out: std.bytes.
 
 /// Release clients whose replication requirements are met.
 priv fn settle_waits(mut s: State) {
+    // Reuse the existing pass to schedule only unsatisfied local WAITAOFs.
+    let confirm = false
     if s.r.waits == 0 { return }
     for at in 0..s.b.waits.len() {
         if s.b.waits[at].id == 0 { continue }
         match s.b.waits[at].reason {
             .Aof { acks, target, record, local } => {
-                if on_disks(s, target) < acks || (local && !is_safe(s, record)) { continue }
+                if local && !is_safe(s, record) { confirm = true; continue }
+                if on_disks(s, target) < acks { continue }
                 let out = std.bytes.Bytes.new()
                 say_logged(s, mut out, target, record)
                 answer_wait(mut s, at, false, move out)
@@ -474,6 +477,7 @@ priv fn settle_waits(mut s: State) {
             _ => (),
         }
     }
+    s.r.confirm = confirm
 }
 
 /// Change the upstream server or return to leading.

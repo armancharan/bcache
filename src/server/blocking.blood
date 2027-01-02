@@ -292,7 +292,7 @@ priv fn unwait(mut s: State, at: u64) {
         if s.b.lines.values_view()[q].len() == 0 { let _ = s.b.lines.remove(line) }
     }
     if w.lone { s.b.lone -= 1; retell(mut s) }
-    if counts_followers(w.reason) { s.r.waits -= 1 }
+    if counts_followers(w.reason) { s.r.waits -= 1; s.r.confirm = false }
     if w.claims { s.b.claims -= 1 }
     refund_aside(mut s.k,w.held)
     s.b.live -= 1
