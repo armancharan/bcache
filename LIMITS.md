@@ -269,7 +269,7 @@ The log, `BC_SAVE`:
 - While a file is loaded at the start, clients are answered after every 2 MB of it. One larger value holds them up for as long as it takes.
 - When the file cannot be written, writes are refused, reads go on, and a client whose write was not saved is disconnected without a reply. With `BC_SYNC=always` the server stops.
 - When the end of the file was cut short, that part is dropped and the rest is loaded. Damage anywhere else stops the start.
-- When the clock is changed while the server runs, keys keep the time they had left, but dates already in the file do not move. After a restart those keys expire early or late by the size of the change, unless the file was rewritten since.
+- The log stores absolute expiry dates. A restart preserves those dates. If the host clock is wrong, keys may expire earlier or later than intended.
 - When the server stops after a failed sync, the next start cannot tell whether everything in the file reached the disk.
 - After a restart, consumers of a stream count as last seen at the start.
 
@@ -386,7 +386,7 @@ Both:
 - The server yields between commands after producing 512 KiB of replies. It normally pauses a client with at least that much unsent output. When a newcomer needs a place, the server checks up to 16 KiB of buffered commands per paused pipeline. A complete, well-formed RESP pipeline without QUIT stays paused until the reader makes progress or more input arrives. For longer, inline, incomplete or potentially closing pipelines, the server can give one extra turn per 400 ms, up to a target of 4 MiB per client, to reach a possible error or end of input. These thresholds are approximate. The last command can produce a larger reply. The server goes on taking what it sends, up to 256 MB, or with a memory limit up to half of it for all such clients together. A client that sends more than that before it reads gets stuck. Redis goes on until memory runs out. Other clients are still served.
 - When another program already listens on every address (`0.0.0.0`) at the same port, bcache starts anyway and takes the connections made to `127.0.0.1`. A program listening on `127.0.0.1` itself is reported as a port in use.
 - When macOS runs out of memory for network traffic, bcache keeps the connection and tries again. 192 slow readers got every reply while macOS turned down thousands of requests for memory. On a busy Mac the test of slow readers still fails now and then, for a reason not yet found.
-- `EXPIREAT` and `PEXPIREAT` turn a date into time left as soon as they run. When the computer's clock is changed later, the key still lasts as long as it would have, while Redis follows the new clock. This comes from reading the code, not from a test.
+- `EXPIREAT` and `PEXPIREAT` keep absolute dates. Moving the host clock changes the time left. A read checks the deadline against the server’s sampled wall time, even if background cleanup has yet to run. An existing key remains visible at its exact deadline. Assigning a deadline at or before the current time deletes the key immediately. See the [Linux expiry and replay checks](bench/linux/calendar.md).
 - Not tested: more than one machine, this version for longer than 20 minutes at a time, or the whole system running out of file descriptors.
 
 [WORK.md](WORK.md) lists the weak spots that are open for work.
