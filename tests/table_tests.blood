@@ -453,7 +453,7 @@ test "shared offsets fit and dedicated entries keep their full capacity through 
 }
 
 test "shared row tags preserve name length, total length and kind at the page limit" {
-    assert SHORT_MOST <= 8191
+    assert SHORT_MOST <= 8191 && 2*SHORT_MOST+16 < DEDICATED_ROOM.to_u64()
     let spot=EntrySpot { page: 0, at: 4, room: SHORT_MOST.to_u16() }
     let pages=no_pages()
     for kind in 0u8..8 {
