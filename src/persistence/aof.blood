@@ -634,15 +634,18 @@ priv fn spans(name: str, d: [u8], a: std.Vec<u64>, n: u64) -> bool {
 priv fn gather_effects(mut s: State) -> bool needs { std.os.Libc } {
     pass_on(mut s)
     let from=s.save.told
-    if s.fx.out.len() <= from { return true }
+    if s.fx.out.len() <= from && s.fx.journal.len() == 0 { return true }
     s.save.told=s.fx.out.len()
+    let journal=std.mem.replace(mut s.fx.journal,std.bytes.Bytes.new())
+    if journal.len() > 0 { journal.push_bytes(s.fx.out.view_range(from,s.fx.out.len())) }
+    let effects=if journal.len() > 0 { journal.view_of() } else { s.fx.out.view_range(from,s.fx.out.len()) }
     s.save.records += 1
     let kept=std.bytes.Bytes.new()
     if s.fx.messages {
-        let .Some(rest) = pub_persisted(s.fx.out.view_range(from,s.fx.out.len())) else { bcache.net.say("${s.save.tag}: malformed effect stream\n"); return false }
+        let .Some(rest) = pub_persisted(effects) else { bcache.net.say("${s.save.tag}: malformed effect stream\n"); return false }
         kept=move rest
     }
-    let d=if s.fx.messages { kept.view_of() } else { s.fx.out.view_range(from,s.fx.out.len()) }
+    let d=if s.fx.messages { kept.view_of() } else { effects }
     if d.len() == 0 { return true }
     if s.aof.yes && !s.r.feeding && !follows(s) {
         s.r.offset += logged_commands(d)
@@ -999,6 +1002,7 @@ priv fn drop_file(mut s: State) needs { bcache.net.Mac } {
     let _ = bcache.net.Mac.close(s.save.fd)
     s.save.fd=-1
     s.save.on=false
+    s.fx.journal.clear()
     s.save.size=0
     s.save.dirty=false
     s.save.error=0
