@@ -295,7 +295,7 @@ The append-only files of Redis, `BC_APPENDONLY=yes` or `CONFIG SET appendonly ye
 - A rewrite works on a copy of the process, as a background save does.
 - The AOF directory and segment names are synced before publishing a replacement manifest. If the live manifest has been renamed but the final directory sync fails, bcache stops without deleting either generation. Check the storage error and preserve the entire directory before restarting.
 - For local durability use `appendfsync always` with `no-appendfsync-on-rewrite no`, or check that `WAITAOF 1 0 <timeout-ms>` reports one local sync on the writing connection. With `everysec`, an ordinary write reply alone can precede that sync. A local sync does not ensure that a promoted replica has caught up.
-- With `everysec` (including `BC_SYNC`), a blocked `WAITAOF` needing local confirmation can bring the next sync forward. Waiters share a sync. The minimum interval between sync starts adapts to the previous sync duration (ten times its cost, clamped to 10–1,000 ms). Frequent confirmations can increase disk traffic and delay other clients. Timeouts can still return zero local confirmations.
+- With `everysec` (including `BC_SYNC`), a blocked `WAITAOF` needing local confirmation can bring the next sync forward. Waiters share a sync. The minimum interval between sync starts adapts to the previous sync duration (four times its cost on the worker or ten times on the event loop, clamped to 10–1,000 ms). Frequent confirmations can increase disk traffic and delay other clients. Timeouts can still return zero local confirmations.
 
 Snapshots, `BC_SNAPSHOT`:
 
