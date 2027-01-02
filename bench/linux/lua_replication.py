@@ -139,8 +139,38 @@ def run(binary, log, replica):
                 check(a, "restart")
 
 
+def retire_backlog(binary):
+    # BC_SAVE normally uses one checksummed record instead of MULTI. Let the
+    # last replica leave and the backlog retire between slices of one script.
+    from unittest.mock import patch
+    print(binary, "BC_SAVE backlog retirement", flush=True)
+    script = """
+redis.set_repl(redis.REPL_REPLICA)
+redis.call('set','hidden','yes')
+local t = redis.call('time')
+repeat local now = redis.call('time') until tonumber(now[1])-tonumber(t[1]) > 3
+redis.set_repl(redis.REPL_AOF)
+return redis.call('set','shown','yes')
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        settings = {"BC_SAVE": os.path.join(folder, "log")}
+        extra = ["--repl-backlog-ttl", "1", "--lua-time-limit", "1"]
+        with patch.dict(os.environ, settings), server(binary, folder=folder, extra=extra) as (a, _):
+            with patch.dict(os.environ):
+                del os.environ["BC_SAVE"]
+                with server(binary, extra=["--replicaof", "127.0.0.1", str(a.port)]) as (b, _):
+                    barrier(a, b, "start")
+            assert b"repl_backlog_active:1" in a("INFO replication")
+            a.socket.settimeout(12)
+            assert a(["EVAL", script, "0"]) == OK
+            assert b"repl_backlog_active:0" in a("INFO replication")
+        with patch.dict(os.environ, settings), server(binary, folder=folder) as (a, _):
+            assert a("MGET hidden shown") == [NIL, b"yes"]
+
+
 if __name__ == "__main__":
     for binary in (os.environ["REDIS_SERVER"], os.environ["BCACHE"]):
         for config in [(True, True), (True, False), (False, True)]:
             run(binary, *config)
+    retire_backlog(os.environ["BCACHE"])
     print("Lua propagation OK")

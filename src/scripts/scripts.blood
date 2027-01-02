@@ -695,7 +695,9 @@ priv fn go_on(mut s: State, mut net: bcache.net.Net) needs { std.sys.Fs, Lua, Ou
         others.push_bytes(s.fx.out.view_of())
         if s.fx.out.len() > 0 { aimed=s.fx.db }
         std.mem.swap(mut others,mut s.fx.out)
-        if marks_groups(s) && s.fx.out.len() > from { finish_group(mut s,from) }
+        // The backlog may have retired while parked. BC_SAVE still needs
+        // its projection even though subsequent commands need no grouping.
+        if s.fx.routes.len() > 0 || (marks_groups(s) && s.fx.out.len() > from) { finish_group(mut s,from) }
         s.fx.messages=true // there may be some
     } else { std.mem.swap(mut others,mut s.fx.out) }
     s.fx.db=aimed
