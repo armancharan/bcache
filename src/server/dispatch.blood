@@ -733,7 +733,7 @@ priv fn overwrite_run(d: [u8], pos: u64, k0: u64, k1: u64, v0: u64, v1: u64, hin
     while n < 32 {
         let i=hints.rows[n]
         if i == NONE || s.k.cache.rows[i].tag != tag || s.k.cache.rows[i].len.to_u64() != total
-            || s.k.cache.rows[i].spot.room.to_u64() > 2*total+16 { break }
+            || entry_room(s.k.cache.pages,s.k.cache.rows[i].spot) > 2*total+16 { break }
         let off=n*width
         // The key and value can be arbitrary binary data. Compare everything else.
         if n != 0 && (d[pos+off..k0+off] != d[pos..k0] || d[k1+off..v0+off] != d[k1..v0]

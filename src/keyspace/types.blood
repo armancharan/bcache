@@ -292,7 +292,7 @@ priv fn store_text_at(mut s: Keyspace, row: u64, key: [u8], value: [u8], expiry:
         // memory charge. Preserve the normal change and eviction signals.
         if kind(s,i) == TEXT && expiry == 0 && date_of(s.cache,i) == 0
             && s.cache.rows[i].len.to_u64() == key.len()+value.len()
-            && s.cache.rows[i].spot.room.to_u64() <= 2*(key.len()+value.len())+16 {
+            && entry_room(s.cache.pages,s.cache.rows[i].spot) <= 2*(key.len()+value.len())+16 {
             mark_at(mut s,i)
             advance_table(mut s.cache)
             let spot=s.cache.rows[i].spot

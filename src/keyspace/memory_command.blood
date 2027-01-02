@@ -20,7 +20,7 @@ priv fn memory_diagnosis(s: State) -> std.bytes.Bytes {
 /// Count the memory occupied by blessings and their data.
 priv fn blessed_cost(t: Table) -> u64 {
     let n = 0u64
-    for x in t.rows { n = n + BLESSING_COST + spot_bytes(x.spot) }
+    for x in t.rows { n = n + BLESSING_COST + spot_bytes(t.pages,x.spot) }
     n
 }
 

@@ -178,7 +178,7 @@ priv fn value_of(t: Table, i: u64) -> [u8] from { t } {
     t.pages.all[t.rows[i].spot.page.to_u64()].data[at+head_of(t.rows[i].tag)..at+t.rows[i].len.to_u64()]
 }
 // What a row's name and value take, for the memory count.
-priv fn entry_bytes(t: Table, i: u64) -> u64 { spot_bytes(t.rows[i].spot) }
+priv fn entry_bytes(t: Table, i: u64) -> u64 { spot_bytes(t.pages,t.rows[i].spot) }
 // The row that holds a name, or NONE.
 priv fn seek(t: Table, name: [u8]) -> u64 { if t.rows.len() == 0 { NONE } else { seek_marked(t,name,marked(t,name)) } }
 // The same when the name's hash is known. The tables of one server share a seed.
@@ -311,7 +311,7 @@ priv fn refill(mut t: Table, i: u64, value: [u8]) {
     let head=head_of(t.rows[i].tag)
     let need=head+value.len()
     let spot=t.rows[i].spot
-    let room=spot.room.to_u64()
+    let room=entry_room(t.pages,spot)
     if (room < need && !stretch(mut t.pages,mut t.rows[i].spot,need)) || room > 2*need+16 {
         let name=owned(name_of(t,i))
         move_entry(mut t,i,name,value,need)
@@ -373,7 +373,6 @@ priv fn patch_long(mut t: Table, i: u64, at: u64, v: [u8]) {
     let _ = std.slice.copy_bytes(mut t.pages.all[page].data[at..at+over],v[0..over])
     t.pages.all[page].data.push_bytes(v[over..v.len()])
     t.rows[i].len=t.pages.all[page].data.len().to_u32()
-    t.rows[i].spot.room=t.pages.all[page].data.cap().to_u32()
 }
 // Gives back the room of rows that have gone. The rows keep their order, which a scan depends on.
 priv fn shorten(mut t: Table) {

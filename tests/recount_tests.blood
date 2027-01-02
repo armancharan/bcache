@@ -21,7 +21,7 @@ priv fn recount(mut s: State) -> u64 {
     let home=s.k.db
     for db in 0..shelves(s.k) {
         turn_to(mut s.k,db)
-        for x in s.k.blessed.rows { n=n+BLESSING_COST+spot_bytes(x.spot) }
+        for x in s.k.blessed.rows { n=n+BLESSING_COST+spot_bytes(s.k.blessed.pages,x.spot) }
         for i in 0..s.k.cache.rows.len() {
             n=n+OVER+entry_bytes(s.k.cache,i)
             let k=kind(s.k,i)
@@ -29,7 +29,7 @@ priv fn recount(mut s: State) -> u64 {
             let h=seat_at(s.k,i)
             if k == LIST {
                 let b=s.k.lists[h].big.to_u64()
-                n=n+PACK_HOLD+if b == 0 { spot_bytes(s.k.lists[h].spot) } else { HOLD+chain_recount(s.k.chains[b-1]) }
+                n=n+PACK_HOLD+if b == 0 { spot_bytes(s.k.list_pages,s.k.lists[h].spot) } else { HOLD+chain_recount(s.k.chains[b-1]) }
             }
             else if k == STREAM { n=n+HOLD+stream_recount(s.k.streams[h]) }
             else if k == VECTORS { n=n+HASH_HOLD+vectors_bytes(s.k.vectors[h]) }
@@ -37,10 +37,10 @@ priv fn recount(mut s: State) -> u64 {
             else if k == ARRAY { n=n+HASH_HOLD+array_bytes(s.k.arrays[h]) }
             else if k == ZSET {
                 let b=s.k.zsets[h].big.to_u64()
-                n=n+PACK_HOLD+if b == 0 { spot_bytes(s.k.zsets[h].spot) } else { HOLD+ranking_held(s.k.rankings[b-1])+s.k.rankings[b-1].slots.bytes+s.k.rankings[b-1].old.bytes }
+                n=n+PACK_HOLD+if b == 0 { spot_bytes(s.k.zset_pages,s.k.zsets[h].spot) } else { HOLD+ranking_held(s.k.rankings[b-1])+s.k.rankings[b-1].slots.bytes+s.k.rankings[b-1].old.bytes }
             } else {
                 let b=s.k.hashes[h].big.to_u64()
-                n=n+PACK_HOLD+if b == 0 { spot_bytes(s.k.hashes[h].spot) } else { weigh(s.k.bigs[b-1].table) }
+                n=n+PACK_HOLD+if b == 0 { spot_bytes(s.k.hash_pages,s.k.hashes[h].spot) } else { weigh(s.k.bigs[b-1].table) }
                 if is_dated(s.k,At<Hashes> { at: h }) {
                     let q=dates_of(s.k,At<Hashes> { at: h })
                     let column=0u64

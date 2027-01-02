@@ -28,7 +28,7 @@ priv fn new_zset() -> Zset { Zset { spot: no_spot(), len: 0, edits: 0, count: 0,
 priv fn new_ranking(s: Keyspace) -> Ranking { empty_ranking(s.seed,0) }
 priv fn zset_bytes(s: Keyspace, h: At<Zsets>) -> u64 {
     let b=s.zsets[h.at].big.to_u64()
-    if b == 0 { spot_bytes(s.zsets[h.at].spot) } else { ranking_bytes(s.rankings[b-1]) }
+    if b == 0 { spot_bytes(s.zset_pages,s.zsets[h.at].spot) } else { ranking_bytes(s.rankings[b-1]) }
 }
 // Counts a change to a sorted set, which took `before` until then.
 priv fn zset_changed(mut s: Keyspace, h: At<Zsets>, before: u64) {
