@@ -1,0 +1,100 @@
+name: Verify epoch ordering with TLS interop and both reference allocators
+on:
+  push:
+    branches: [bench/native-linux-cx16]
+permissions:
+  contents: read
+  actions: read
+env:
+  CC: clang-19
+  BLOOD_CC: clang-19
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 140
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: a22dbcb7951fb9ccb91e233a4a228afbc8089fbe
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86-64-candidate
+          run-id: 53306412255
+          github-token: ${{ github.token }}
+      - name: Check pinned build and run suite
+        run: |
+          set -euo pipefail
+          if ! command -v clang-19 || ! command -v lsof || ! command -v nc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang-19 lsof netcat-openbsd
+          fi
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz -o blood.tar.gz
+          echo '1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tar.gz' | sha256sum -c -
+          tar xzf blood.tar.gz
+          export PATH="$PWD:$PATH"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://download.redis.io/releases/redis-8.12.2.tar.gz -o redis.tar.gz
+          echo '4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00  redis.tar.gz' | sha256sum -c -
+          mkdir -p "$GITHUB_WORKSPACE/comparison"
+          (cd "$GITHUB_WORKSPACE"; git apply --include=bench/local/client.c bench/linux/local-arm64.patch; clang-19 -O3 -shared -fPIC -I. bench/local/client.c -o bench/local/client.dylib)
+          rc_all=0
+          for allocator in jemalloc libc; do
+            mkdir "$RUNNER_TEMP/$allocator"
+            cd "$RUNNER_TEMP/$allocator"
+            cp "$RUNNER_TEMP/redis.tar.gz" .
+            tar xzf redis.tar.gz
+            make -C redis-8.12.2 -j4 MALLOC=$allocator redis-server > redis-build.log 2>&1 || { tail -40 redis-build.log; exit 1; }
+            make -C redis-8.12.2 -j4 MALLOC=$allocator redis-cli >> redis-build.log 2>&1 || { tail -40 redis-build.log; exit 1; }
+            make -C redis-8.12.2 -j4 MALLOC=$allocator redis-benchmark >> redis-build.log 2>&1 || { tail -40 redis-build.log; exit 1; }
+            export PATH="$PWD/redis-8.12.2/src:$PATH"
+            cd "$GITHUB_WORKSPACE"
+            lscpu
+            export REDIS_SERVER="$(command -v redis-server)" BCACHE="$PWD/bcache" BIN=./bcache PYTHONPATH=bench/local BLOOD_NO_VERDICT_CACHE=1
+            mkdir -p evidence
+            redis-server --version |tee evidence/version
+            git rev-parse HEAD
+            sha256sum "$REDIS_SERVER"
+            mkdir -p evidence
+            findmnt -no SOURCE,FSTYPE,OPTIONS -T /tmp
+            mkdir package
+            tar xzf candidate.tar.gz -C package
+            test "$(cat package/SOURCE)" = "a54aa96fa2961efe47c3e11e443e86cc7eb5d88d"
+            cp package/bcache .
+            echo "2db6b1701499c6898828939e8ae7ec5e11b73f8783ab965f6b3153cc02edb8dd  bcache" | sha256sum -c -
+            sha256sum -c package/SHA256SUMS
+            sha256sum bcache |tee evidence/binary
+            python3 bench/linux/preflight.py |tee evidence/preflight
+            ulimit -n
+            set +e
+            for exe in redis-server ./bcache; do "$exe" --check-system >evidence/${exe##*/}.out 2>evidence/${exe##*/}.err; echo "$exe $?" >>evidence/exits; done
+            blood test --timeout 180 --slowest 12 >evidence/suite 2>&1
+            rc=$?
+            set -e
+            grep -B1 -A3 'fail cases\|refused cases' evidence/suite |cut -c1-200 |tail -100 || true
+            tail -18 evidence/suite
+            sha256sum -c package/SHA256SUMS
+
+            echo "$rc" >evidence/exit
+            if [ "$rc" -ne 0 ]; then rc_all=1; fi
+            if [ "$allocator" = jemalloc ]; then
+              mkdir "$RUNNER_TEMP/tls"
+              tar xzf "$RUNNER_TEMP/redis.tar.gz" -C "$RUNNER_TEMP/tls"
+              make -C "$RUNNER_TEMP/tls/redis-8.12.2" -j4 BUILD_TLS=yes redis-server > "$RUNNER_TEMP/tls-build.log" 2>&1 || { tail -40 "$RUNNER_TEMP/tls-build.log"; exit 1; }
+              for trial in 1 2 3; do
+                REDIS_TLS_SERVER="$RUNNER_TEMP/tls/redis-8.12.2/src/redis-server" blood test 'bcache.tls_lines.slots move over TLS' --engine native --timeout 180 >"evidence/interop-$trial" 2>&1 || rc_all=1
+                grep 'picked=1 executed=1 passed=1 failed=0' "evidence/interop-$trial" || rc_all=1
+              done
+            fi
+            mv evidence "$GITHUB_WORKSPACE/comparison/$allocator"
+            mv package "$RUNNER_TEMP/$allocator/package"
+          done
+          exit "$rc_all"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reference-results
+          path: comparison/
+          retention-days: 7
