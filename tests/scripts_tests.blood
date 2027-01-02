@@ -250,6 +250,7 @@ test "an error with a metatable of its own cannot end, hold or confuse the serve
 test "a number that is none, odd headers, and names that differ in case are taken as Redis takes them" {
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
         let lines = ["EVAL 'redis.call(\"set\",\"a\",0/0) redis.call(\"rpush\",\"n\",0/0,1/0) return {redis.call(\"get\",\"a\"),redis.pcall(\"zadd\",\"z\",0/0,\"m\")}' 0","LRANGE n 0 -1","EVAL 'redis.setresp(3) return {double=0/0}' 0",
+            "EVAL 'local x=0/0 redis.call(\"rpush\",\"signs\",x,-x,0,-1/0) return redis.call(\"lrange\",\"signs\",0,-1)' 0",
             "FUNCTION LOAD '#!lua name=a\\x00b\nredis.register_function(\"f\",function() return 1 end)'","FUNCTION LIST","FUNCTION LOAD '#!lua name=a\nredis.register_function(\"x\",function() return 1 end) redis.register_function(\"X\",function() return 2 end)'","FUNCTION LIST","FCALL x 0","FCALL X 0","FUNCTION STATS"]
         for proto in [2u64,3] { bcache.compat.both(proto,|mut p: bcache.compat.Pair| -> () { bcache.compat.compare(mut p,"",lines)? })? }
     }
