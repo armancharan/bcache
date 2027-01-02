@@ -52,6 +52,14 @@ fn placing(mut r: std.rand.Rng) -> str {
         _ => "GEOSEARCH ${k} ${searched(mut r)} ${pick(mut r,["ASC","DESC"])}${pick(mut r,[""," COUNT 5"," COUNT 1"])} WITHDIST WITHCOORD WITHHASH",
     }
 }
+test "GEO coordinates match Redis for ordinary and out-of-range sorted set scores" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let lines=["GEOADD places 1 1 origin","GEOPOS places origin",
+            "ZADD mixed -0.5 a -5 b -9223372036854775808 c -inf d 18446744073709551616 e inf f 1e300 g",
+            "GEOPOS mixed a b c d e f g","GEOHASH mixed a b c d e f g"]
+        for proto in [2u64,3] { bcache.compat.both(proto,|mut p: bcache.compat.Pair| -> () { bcache.compat.compare(mut p,"",lines)? })? }
+    }
+}
 test "geo commands match Redis on edge cases" (seed: u64) {
     provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } { edges_on(2+seed%2,PLACED,geo_edges(),["TYPE out","ZRANGE out 0 -1 WITHSCORES","TTL out","ZRANGE k 0 -1 WITHSCORES","TYPE k","DBSIZE"])? }
 }

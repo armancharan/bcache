@@ -66,7 +66,18 @@ priv fn area_of(q: Square) -> Area {
 priv struct Place { long: f64, lat: f64 }
 priv fn held(x: f64, most: f64) -> f64 { if x > most { most } else if x < 0.0-most { 0.0-most } else { x } }
 // A score of an ordinary sorted set may be anything.
-priv fn as_bits(x: f64) -> u64 { if !(x > 0.0) { 0 } else if x >= 18446744073709551616.0 { NONE } else { x.to_u64() } }
+priv fn as_bits(x: f64) -> u64 {
+    if x >= 0.0 && x < 18446744073709551616.0 { return x.to_u64() }
+    // Non-GEO sorted sets may contain negative scores or infinities.
+    // Model the observed conversions explicitly. Avoid an out-of-range
+    // float cast, whose result depends on the native Redis build.
+    if std.os.host_cpu() is .X86_64 {
+        if x <= -9223372036854775808.0 || x >= 18446744073709551616.0 { return 9223372036854775808 }
+        if x <= -1.0 { return NONE-((0.0-x).to_u64()-1) }
+        return 0
+    }
+    if x > 0.0 { NONE } else { 0 }
+}
 priv fn spot_of(score: f64) -> Place {
     let a=area_of(Square { bits: as_bits(score), step: FINEST, none: false })
     Place { long: held((a.west+a.east)/2.0,LONG_MOST), lat: held((a.south+a.north)/2.0,LAT_MOST) }
