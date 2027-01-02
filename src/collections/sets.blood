@@ -6,7 +6,7 @@ namespace bcache;
 // Redis scans compact sets whole. Once converted, a set stays paged even
 // when removal lets our own member table fit in a small buffer again.
 priv const INTSET_CAP: u64 = 1073741824
-priv enum SetLayout { Unset, Integers, Packed, Paged }
+priv enum SetLayout { Unset, Integers, Bits, Packed, Paged }
 priv struct SetLimits { integers: u64, packed: u64, bytes: u64 }
 
 /// Mixed members follow in a set of integers.
@@ -24,6 +24,7 @@ priv fn prepare_set(mut s: Keyspace, h: At<Hashes>, first: [u8], hint: u64) {
             } else if hint <= s.set_limits.packed { .Packed } else { .Paged }
         }
         .Integers => { if hint > s.set_limits.integers { spell_out(mut s, h, .Paged) } }
+        .Bits => { if hint > s.set_limits.integers { spell_out(mut s, h, .Paged) } }
         .Packed => { if hint > s.set_limits.packed { s.hashes[h.at].layout = .Paged } }
         .Paged => {}
     }
@@ -122,6 +123,18 @@ priv fn send_members(mut out: std.bytes.Bytes, s: Keyspace, h: At<Hashes>, mark:
     if is_numeric(s, h) {
         let flat = hash_flat(s, h)
         let width = number_width(s, h)
+        if width == 0 {
+            for j in 0u64..16 {
+                let word=std.bytes.load_u64_le(flat,8+j*8)
+                while word != 0 {
+                    let digits=no_digits()
+                    bulk(mut out,number_text(bit_number(flat,j*64+word.trailing_zeros()),mut digits))
+                    if huge(mut out,mark) { return }
+                    word=word&(word-1)
+                }
+            }
+            return
+        }
         for i in 0..members(s, h) {
             let digits = no_digits()
             bulk(mut out, number_text(number_at(flat, width, i), mut digits))

@@ -168,7 +168,10 @@ priv fn cut_value(mut s: Keyspace, h: At<Hashes>, i: u64) {
         let to = after(s, h, i)
         if is_numeric(s, h) {
             let width = number_width(s, h)
-            hash_gap(mut s, h, i * width, to * width, 0)
+            if width == 0 {
+                let bit=bit_position(hash_flat(s,h),i)
+                flip_number(mut s,h,bit)
+            } else { hash_gap(mut s, h, i * width, to * width, 0) }
         } else { hash_gap(mut s, h, i, to, 0) }
     } else {
         let had = frame(s.bigs[b - 1].table)
@@ -177,6 +180,7 @@ priv fn cut_value(mut s: Keyspace, h: At<Hashes>, i: u64) {
         s.bigs[b - 1].bytes = s.bigs[b - 1].bytes + frame(s.bigs[b - 1].table) - had - old
     }
     s.hashes[h.at].count -= 1
+    if s.hashes[h.at].layout is .Bits && members(s,h) == 16 { expand_number_bits(mut s,h) }
     hash_changed(mut s, h, before)
 }
 

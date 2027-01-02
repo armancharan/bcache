@@ -11,7 +11,7 @@
 #include <time.h>
 #include <sys/time.h>
 
-enum { COUNTER, SMALL, SESSION, LARGE, HASH, SET, ZSET, LIST };
+enum { COUNTER, SMALL, SESSION, LARGE, HASH, SET, ZSET, LIST, LOCAL_ID, WIDE_ID, SPARSE_ID };
 enum { WIDTH = 64, OPS = 262144 };
 static int kind, keys, fields, length;
 static uint64_t samples[OPS/WIDTH];
@@ -34,10 +34,12 @@ static void payload(char *dst, int index, int rev) {
     }
 }
 
+static int is_set(void) { return kind==SET || kind>=LOCAL_ID; }
+
 static void issue(redisContext *c,int index,int rev,int fill,int write) {
     int k=index/fields, f=index%fields, rc;
     char value[1024];
-    if (write && kind!=COUNTER && kind!=ZSET && kind!=SET) payload(value,index,rev);
+    if (write && kind!=COUNTER && kind!=ZSET && !is_set()) payload(value,index,rev);
     if (kind==COUNTER)
         rc=redisAppendCommand(c,fill?"SET obj:%08d 0":write?"INCR obj:%08d":"GET obj:%08d",k);
     else if (kind<=LARGE)
@@ -46,6 +48,14 @@ static void issue(redisContext *c,int index,int rev,int fill,int write) {
     else if (kind==HASH)
         rc=redisAppendCommand(c,write?"HSET obj:%08d f:%06d %b":"HGET obj:%08d f:%06d",
                               k,f,value,(size_t)length);
+    else if (kind>=LOCAL_ID) {
+        // Permute insert order. All tested cardinalities are powers of two.
+        long long id=(f*73)%fields;
+        if (kind==WIDE_ID) id+=5000000000LL+(long long)k*4096;
+        if (kind==SPARSE_ID) id=id*1000000007LL+k;
+        rc=redisAppendCommand(c,!write?"SISMEMBER obj:%08d %lld":
+                              rev%2?"SREM obj:%08d %lld":"SADD obj:%08d %lld",k,id);
+    }
     else if (kind==SET)
         rc=redisAppendCommand(c,!write?"SISMEMBER obj:%08d m:%06d":
                               rev%2?"SREM obj:%08d m:%06d":"SADD obj:%08d m:%06d",k,f);
@@ -63,8 +73,8 @@ static void check(redisContext *c,int index,int rev,int fill,int write) {
     assert(redisGetReply(c,&raw)==REDIS_OK && raw);
     redisReply *r=raw;
     if (r->type==REDIS_REPLY_ERROR) fprintf(stderr,"%s\n",r->str);
-    if (kind==SET || (write && (kind==HASH || kind==ZSET)))
-        assert(r->type==REDIS_REPLY_INTEGER && r->integer==(kind==SET?(write || !(rev%2)):fill));
+    if (is_set() || (write && (kind==HASH || kind==ZSET)))
+        assert(r->type==REDIS_REPLY_INTEGER && r->integer==(is_set()?(write || !(rev%2)):fill));
     else if (fill && kind==LIST)
         assert(r->type==REDIS_REPLY_INTEGER && r->integer==index%fields+1);
     else if (kind==COUNTER && write && !fill)
@@ -91,8 +101,9 @@ int main(int argc,char **argv) {
     assert(!clock_getcpuclockid(atoi(argv[2]),&cpu));
     kind=atoi(argv[3]); keys=atoi(argv[4]); fields=atoi(argv[5]);
     uint32_t seed=atoi(argv[6]);
-    assert(seed && kind>=0 && kind<=LIST && keys>0 && keys<=1000000);
+    assert(seed && kind>=0 && kind<=SPARSE_ID && keys>0 && keys<=1000000);
     assert((fields==1 && kind<HASH) || (kind>=HASH && (fields>=8 && fields<=8192)));
+    if (kind>=LOCAL_ID) assert((fields&(fields-1))==0);
     assert(keys<=2000000/fields);
     int count=keys*fields;
     assert(count%WIDTH==0 && count<=2000000);
@@ -112,7 +123,7 @@ int main(int argc,char **argv) {
                     seed^=seed<<13; seed^=seed>>17; seed^=seed<<5;
                     idx[j]=seed%count;
                     write[j]=(i+j)%5==0;
-                    if(kind==SET && write[j] && idx[j]%fields==0) idx[j]++;
+                    if(is_set() && write[j] && idx[j]%fields==0) idx[j]++;
                     versions[idx[j]]+=write[j];
                 }
                 rev[j]=versions[idx[j]];
@@ -128,6 +139,23 @@ int main(int argc,char **argv) {
                    (unsigned long long)used,(unsigned long long)samples[OPS/WIDTH*99/100]);
         }
         if(phase<2) { puts("sample"); fflush(stdout); assert(getchar()=='\n'); }
+    }
+    // Full membership readback above plus cardinality rules out phantom members.
+    if (is_set()) {
+        for (int i=0;i<keys;i+=WIDTH) {
+            int end=keys-i<WIDTH?keys:i+WIDTH;
+            for (int j=i;j<end;j++)
+                assert(redisAppendCommand(c,"SCARD obj:%08d",j)==REDIS_OK);
+            for (int j=i;j<end;j++) {
+                int n=0;
+                for (int f=0;f<fields;f++) n+=!(versions[j*fields+f]%2);
+                void *raw=NULL;
+                assert(redisGetReply(c,&raw)==REDIS_OK && raw);
+                redisReply *r=raw;
+                assert(r->type==REDIS_REPLY_INTEGER && r->integer==n);
+                freeReplyObject(r);
+            }
+        }
     }
     free(versions);
     redisFree(c);

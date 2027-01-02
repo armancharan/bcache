@@ -330,3 +330,33 @@ test "small sets of integers stay in order through every change" (seed: u64) {
         })?
     }
 }
+
+test "integer set boundaries preserve membership and order through copy and expansion" {
+    provide { std.os.Libc, bcache.client.Sys, std.sys.SystemProcess, std.sys.Clock.Live } {
+        both(2, |mut p: Pair| -> () {
+            for start in [-256i64,5000000000,9223372036854775296,-9223372036854775807] {
+                let cmds=std.Vec.new<str>()
+                cmds.push("FLUSHALL")
+                cmds.push("SADD k${many_words(0,512,|i: u64| -> str { "${start+((i*73)%512).to_i64()}" })}")
+                cmds.push("SMEMBERS k")
+                cmds.push("SSCAN k 0")
+                cmds.push("COPY k j")
+                cmds.push("SREM k ${start} ${start+63} ${start+64} ${start+511}")
+                cmds.push("SMEMBERS k")
+                cmds.push("SADD k ${start+63} ${start+64} ${start+64}")
+                cmds.push("SADD k -9223372036854775808 9223372036854775807")
+                cmds.push("SMEMBERS k")
+                cmds.push("SREM j${many_words(0,500,|i: u64| -> str { "${start+i.to_i64()}" })}")
+                cmds.push("SMEMBERS j")
+                cmds.push("SADD j 001 -0 word")
+                cmds.push("SMISMEMBER j 001 1 -0 0 word ${start+511}")
+                for cmd in cmds {
+                    let ours=bcache.client.ask(mut p.ours,cmd)?
+                    let theirs=bcache.client.ask(mut p.theirs,cmd)?
+                    bcache.client.same(bcache.client.short(cmd),ours,theirs)
+                    p.compared += 1
+                }
+            }
+        })?
+    }
+}

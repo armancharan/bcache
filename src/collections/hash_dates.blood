@@ -130,10 +130,10 @@ priv fn unhide(mut s: Keyspace, h: At<Hashes>, name: [u8]) -> bool {
 priv fn start_dates(mut s: Keyspace, key: [u8], h: At<Hashes>) -> u64 {
     // Integer sets cannot hold member deadlines. Redis converts them
     // to dated listpacks only if a signed integer is guaranteed to fit.
-    if s.hashes[h.at].layout is .Integers || s.hashes[h.at].layout is .Packed {
+    if is_numeric(s,h) || s.hashes[h.at].layout is .Packed {
         let fits = members(s, h) <= s.set_limits.packed && (s.hashes[h.at].layout is .Packed || s.set_limits.bytes >= 20)
         let layout = if fits { SetLayout.Packed } else { SetLayout.Paged }
-        if s.hashes[h.at].layout is .Integers { spell_out(mut s, h, move layout) } else { s.hashes[h.at].layout = move layout }
+        if is_numeric(s,h) { spell_out(mut s, h, move layout) } else { s.hashes[h.at].layout = move layout }
     }
     let fresh = no_dates(h.at, key)
     let at = match s.dates.idle.try_pop() {
