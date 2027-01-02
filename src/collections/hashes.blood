@@ -26,11 +26,15 @@ priv impl Entered for Hash {
 @inline(always)
 priv fn hash_flat(s: Keyspace, h: At<Hashes>) -> [u8] from { s } { entry_view(s.hash_pages,s.hashes[h.at]) }
 priv fn hash_gap(mut s: Keyspace, h: At<Hashes>, from: u64, to: u64, size: u64) { open_gap(mut s.hash_pages,mut s.hashes,h.at,from,to,size) }
-/// Writes a name and its value as packed members at a place, for which there is a gap.
+// Only hashes keep the unset layout after their first insertion. Packed
+// sets store names alone, including when a paged set shrinks back to bytes.
+@inline(always)
+priv fn keeps_values(s: Keyspace, h: At<Hashes>) -> bool { s.hashes[h.at].layout is .Unset }
+/// Writes a packed name and, for hashes, its value.
 priv fn hash_pair(mut s: Keyspace, h: At<Hashes>, at: u64, name: [u8], value: [u8]) {
     let spot=s.hashes[h.at].spot
     let next=write_packed(mut s.hash_pages,spot,at,name)
-    let _ = write_packed(mut s.hash_pages,spot,next,value)
+    if keeps_values(s,h) { let _ = write_packed(mut s.hash_pages,spot,next,value) }
 }
 
 priv fn new_hash() -> Hash { Hash { spot: no_spot(), len: 0, edits: 0, count: 0, big: 0, dates: 0, layout: .Unset } }
@@ -107,7 +111,7 @@ priv fn put_at(mut s: Keyspace, h: At<Hashes>, i: u64, name: [u8], value: [u8], 
     let before=hash_bytes(s,h)
     if s.hashes[h.at].big == 0 {
         let len=s.hashes[h.at].len.to_u64()
-        let more=head_size(value.len())+value.len()
+        let more=if keeps_values(s,h) { head_size(value.len())+value.len() } else { 0 }
         if i != NONE {
             let from=past(hash_flat(s,h),i)
             let to=past(hash_flat(s,h),from)
@@ -198,7 +202,7 @@ priv fn tidy_limited(mut s: Keyspace, key: [u8], h: At<Hashes>, most: u64, bytes
     if len <= most/2 { for i in 0..len { size=size+6+member_len(s.bigs[b-1].table,i) } }
     if len <= most/2 && size <= bytes/2 {
         let flat=std.Vec.with_capacity<u8>(size)
-        for i in 0..len { pack(mut flat,name_in(s,h,i)); pack(mut flat,value_in(s,h,i)) }
+        for i in 0..len { pack(mut flat,name_in(s,h,i)); if keeps_values(s,h) { pack(mut flat,value_in(s,h,i)) } }
         let (count,dates)=(s.hashes[h.at].count,s.hashes[h.at].dates)
         let layout = s.hashes[h.at].layout.clone()
         fields_free(mut s,h)
@@ -215,7 +219,7 @@ priv fn tidy_limited(mut s: Keyspace, key: [u8], h: At<Hashes>, most: u64, bytes
 priv fn find(s: Keyspace, h: At<Hashes>, name: [u8]) -> u64 {
     if lacks(h) { return NONE }
     let b=s.hashes[h.at].big.to_u64()
-    if b == 0 { if is_numeric(s,h) { seek_number(s,h,name) } else { pack_find(hash_flat(s,h),name) } } else { seek_member(s.bigs[b-1].table,name) }
+    if b == 0 { if is_numeric(s,h) { seek_number(s,h,name) } else { pack_find(hash_flat(s,h),name,keeps_values(s,h)) } } else { seek_member(s.bigs[b-1].table,name) }
 }
 priv fn members(s: Keyspace, h: At<Hashes>) -> u64 { if lacks(h) { 0 } else { s.hashes[h.at].count.to_u64() } }
 /// The name at a place, but for numeric sets, which hold no text.
@@ -230,13 +234,14 @@ priv fn value_in(s: Keyspace, h: At<Hashes>, i: u64) -> [u8] from { s } {
     let b=s.hashes[h.at].big.to_u64()
     if b != 0 { return member_value(s.bigs[b-1].table,i) }
     let d=hash_flat(s,h)
-    body(d,past(d,i))
+    if keeps_values(s,h) { body(d,past(d,i)) } else { d[0..0] }
 }
 // The place after another. The first is 0.
 priv fn after(s: Keyspace, h: At<Hashes>, i: u64) -> u64 {
     if s.hashes[h.at].big != 0 || is_numeric(s,h) { return i+1 }
     let d=hash_flat(s,h)
-    past(d,past(d,i))
+    let next=past(d,i)
+    if keeps_values(s,h) { past(d,next) } else { next }
 }
 // The places of a packed hash, to pick from by number. None for a table or a numeric set, where a number is a place.
 priv fn places(s: Keyspace, h: At<Hashes>) -> std.Vec<u64> {
