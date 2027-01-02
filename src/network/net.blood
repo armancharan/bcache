@@ -1223,6 +1223,32 @@ pub fn next(mut t: Net, work: bool) -> Turn needs { Mac, std.os.Libc } {
         if attend(mut t,i) { return Turn.Input }
     }
 }
+// One nonblocking look for other clients that became readable during
+// execution. The original turn stays listed. Never revisit a reply
+// awaiting durability: attend can flush output before reading input.
+// All other events remain level-triggered for the normal round.
+pub fn extend_commit(mut t: Net) -> bool needs { Mac } {
+    if !LINUX || t.queue < 0 || !t.holding || t.called != 0 || t.rounds ||
+        t.turn.len()+1+t.free.len() >= t.slots.len() || t.linux_events.len() == 0 ||
+        (t.alarm > 0 && ms() >= t.alarm) { return false }
+    let n=Mac.ready_wait(t.queue,mut t.linux_events,0)
+    if n <= 0 { return false }
+    let before=t.turn.len()
+    for k in 0..n.to_u64() {
+        let v=t.linux_events[k]
+        let i=v>>16
+        if i == 0 || i >= t.slots.len() || (v&65535).to_i16() != std.os.POLLIN { continue }
+        if t.slots[i].listed || t.slots[i].owes || t.slots[i].fd < 0 ||
+            !t.slots[i].role.client() || t.slots[i].line != 0 || stopped(t,i) ||
+            t.slots[i].phase != Phase.Open || pending(t.slots[i]) != 0 { continue }
+        report(mut t,i,std.os.POLLIN)
+        if t.turn.len() >= before+32 { break }
+    }
+    if t.turn.len() == before { return false }
+    t.over=false
+    true
+}
+
 // From here on replies wait for settle.
 pub fn hold(mut t: Net, v: bool) { t.holding=v }
 pub fn holds(t: Net) -> bool { t.holding }

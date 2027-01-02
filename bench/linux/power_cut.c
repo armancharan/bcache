@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -52,6 +53,23 @@ static void contents(int fd, unsigned long ino) {
     record(buf);
 }
 
+static void pause_at(const char *arm, const char *paused) {
+    if (access(arm, F_OK)) return;
+    if (rename(arm, paused)) abort();
+    for (int i = 0; !access(paused, F_OK); ++i) {
+        if (i >= 10000) abort();
+        usleep(1000);
+    }
+}
+
+// Freeze the first readiness snapshot so the next writer is guaranteed
+// to arrive after it, independently of client and server scheduling.
+int epoll_wait(int fd, struct epoll_event *events, int max, int timeout) {
+    int n = syscall(SYS_epoll_pwait, fd, events, max, timeout, NULL, 0);
+    if (n > 0) pause_at("../snapshot", "../captured");
+    return n;
+}
+
 static int synced(int fd, int call) {
     struct stat st;
     if (fstat(fd, &st)) return -1;
@@ -74,13 +92,7 @@ static int synced(int fd, int call) {
     else if (S_ISREG(st.st_mode)) {
         contents(fd, st.st_ino);
         // Hold the result after capturing exactly what this sync covered.
-        if (!access("../pause", F_OK)) {
-            if (rename("../pause", "../parked")) abort();
-            for (int i = 0; !access("../parked", F_OK); ++i) {
-                if (i >= 10000) abort();
-                usleep(1000);
-            }
-        }
+        pause_at("../pause", "../parked");
     }
     return 0;
 }

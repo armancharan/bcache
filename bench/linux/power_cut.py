@@ -232,6 +232,46 @@ def error(binary, stub, when):
         print("directory failure", when, "OK", flush=True)
 
 
+def group_commit(binary, stub, fail):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        live = root / "live"
+        live.mkdir()
+        captured, parked = root / "captured", root / "parked"
+        with patch.dict(os.environ, LD_PRELOAD=str(stub)), server(
+                binary, folder=live, extra=AOF + ["--appendfsync", "always"]) as (a, b):
+            assert b("PING") == b"+PONG"
+            start = len(events(root))
+            (root / ("fail-data" if fail else "pause")).touch()
+            (root / "snapshot").touch()
+            try:
+                a.socket.sendall(frame(b"SET", b"a", b"one"))
+                until(captured.exists)
+                b.socket.sendall(frame(b"SET", b"b", b"two") + frame(b"GET", b"a"))
+                captured.unlink()
+                if fail:
+                    for client in (a, b):
+                        try:
+                            assert client.socket.recv(1) == b""
+                        except ConnectionResetError:
+                            pass
+                    assert events(root)[start:] == ["X"]
+                    print("group sync failure withheld both replies OK", flush=True)
+                    return
+                until(parked.exists)
+                assert not select.select([a.socket, b.socket], [], [], .03)[0]
+                assert len(events(root)) == start + 1
+                image = list(projections(root))[-1][-1]
+            finally:
+                captured.unlink(missing_ok=True)
+                parked.unlink(missing_ok=True)
+            exchange(a, b"", b"+OK\r\n")
+            exchange(b, b"", b"+OK\r\n" + bulk(b"one"))
+            assert len(events(root)) == start + 1
+        assert replay(binary, image) == [b"one", b"two", NIL]
+        print("two readiness snapshots, one sync, ordered replies and replay OK", flush=True)
+
+
 def always_pipeline(binary, stub, fail):
     """Hold the sync result and check both reply release and the actual log."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -341,6 +381,7 @@ if __name__ == "__main__":
                 for policy in ("always", "everysec", "no"):
                     cuts(os.environ[name], policy, so, name == "BCACHE")
         for fail in (False, True):
+            group_commit(candidate, so, fail)
             always_pipeline(candidate, so, fail)
             overlap(candidate, so, fail)
         replacement(candidate, so)

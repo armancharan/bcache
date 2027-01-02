@@ -433,6 +433,7 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
     let turned = false
     let pending=[0u8;30720]
     let backlog=false
+    let extended=false
     loop {
         let turn=bcache.net.next(mut net,backlog)
         let input=turn is .Input
@@ -503,6 +504,13 @@ priv fn turns(mut s: State, mut net: bcache.net.Net, filling: bool) needs { Lua,
                 .Bus => hear_servers(mut s, mut net)?,
             }
         } else if !filling {
+            if !extended && s.save.sync == Sync.Always && s.save.on && s.save.plain &&
+                s.fx.out.len() > s.save.told && !s.l.busy && !s.z.paused && !s.c.on && !replicating(s) &&
+                bcache.net.extend_commit(mut net) {
+                extended=true
+                continue
+            }
+            extended=false
             between_inputs(mut s, mut net)?
         } else if turned || s.z.ends_by.is_some() {
             back_to_filling(mut s, mut net)
