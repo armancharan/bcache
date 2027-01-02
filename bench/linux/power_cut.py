@@ -7,6 +7,7 @@ Models loss of unsynced data and names, plus early persistence of a manifest
 rename. It does not model torn sectors, reordered device flushes or firmware.
 """
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -15,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from full_sync import NIL, server, transfer, until
-from harness import frame, read
+from harness import bulk, exchange, frame, read
 
 MANIFEST = "appendonly.aof.manifest"
 AOF = ["--appendonly", "yes", "--auto-aof-rewrite-percentage", "0"]
@@ -231,6 +232,66 @@ def error(binary, stub, when):
         print("directory failure", when, "OK", flush=True)
 
 
+def always_pipeline(binary, stub, fail):
+    """Hold the sync result and check both reply release and the actual log."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        live = root / "live"
+        live.mkdir()
+        parked = root / "parked"
+        keys = [b"k\0%04d" % i for i in range(1536)]
+        values = [b"\r\n*2\r\n$3\r\nGET\r\n" + k for k in keys]
+        seed = b"".join(frame(b"SET", k, b"x" * len(v)) for k, v in zip(keys, values))
+        writes = [frame(b"SET", k, v) for k, v in zip(keys, values)]
+        writes += [frame(b"SET", keys[0], v) for v in values[-12:]]
+        values[0] = values[-1]
+        batch = b"".join(writes)
+        with patch.dict(os.environ, LD_PRELOAD=str(stub)), server(
+                binary, folder=live, extra=AOF + ["--appendfsync", "always"]) as (c, _):
+            assert c("SELECT 2") == b"+OK"
+            exchange(c, seed, b"+OK\r\n" * len(keys))
+            if fail:
+                (root / "fail-data").touch()
+                c.socket.sendall(batch[:4096])
+                try:
+                    assert c.socket.recv(1) == b""
+                except ConnectionResetError:
+                    pass
+                assert "X" in events(root)
+                print("always failed sync withheld replies OK", flush=True)
+                return
+            (root / "pause").touch()
+            try:
+                # The last command is intentionally incomplete.
+                c.socket.sendall(batch[:-1])
+                until(parked.exists)
+                assert not select.select([c.socket], [], [], .04)[0]
+            finally:
+                parked.unlink(missing_ok=True)
+            exchange(c, b"", b"+OK\r\n" * (len(writes) - 1))
+            assert not select.select([c.socket], [], [], .02)[0]
+            tail = frame(b"GET", keys[0]) + frame(b"SET", keys[0], b"no", b"NX")
+            tail += frame(b"set", b"lower", b"case") + frame(b"SET", b"after", b"ok")
+            exchange(c, batch[-1:] + tail, b"+OK\r\n" + bulk(values[0]) + b"$-1\r\n+OK\r\n+OK\r\n")
+            state = list(projections(root))[-1][-1]
+            expected = seed + batch + frame(b"SET", b"lower", b"case") + frame(b"SET", b"after", b"ok")
+            assert any(data.endswith(expected) for data in state.values())
+        for reader in {binary, os.getenv("REDIS_SERVER", binary)}:
+            with tempfile.TemporaryDirectory() as dest:
+                folder = Path(dest) / "appendonlydir"
+                folder.mkdir()
+                for name, data in state.items():
+                    (folder / name).write_bytes(data)
+                with server(reader, folder=dest, extra=AOF) as (c, _):
+                    assert c("DBSIZE") == b":0"
+                    assert c("SELECT 2") == b"+OK"
+                    assert c("DBSIZE") == b":1538"
+                    assert c("MGET lower after") == [b"case", b"ok"]
+                    exchange(c, b"".join(frame(b"GET", k) for k in keys),
+                             b"".join(bulk(v) for v in values))
+        print("always pipeline sync, exact log and replay OK", flush=True)
+
+
 def overlap(binary, stub, fail):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -280,6 +341,7 @@ if __name__ == "__main__":
                 for policy in ("always", "everysec", "no"):
                     cuts(os.environ[name], policy, so, name == "BCACHE")
         for fail in (False, True):
+            always_pipeline(candidate, so, fail)
             overlap(candidate, so, fail)
         replacement(candidate, so)
         export_error(candidate, so)

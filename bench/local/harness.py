@@ -69,7 +69,14 @@ def server(binary="bcache", folder=None, extra=[], fd=None, notify=None):
                     break
                 except OSError:
                     time.sleep(0.01)
-            assert a("PING") == b"+PONG"
+            # Redis can accept TCP during AOF replay. Only LOADING is transient.
+            reply = a("PING")
+            for _ in range(150):
+                if not reply.startswith(b"-LOADING "):
+                    break
+                time.sleep(0.01)
+                reply = a("PING")
+            assert reply == b"+PONG", reply
             a.pid = p.pid
             yield a, conn(port)
         finally:

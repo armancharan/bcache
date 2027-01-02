@@ -545,15 +545,29 @@ priv fn batch(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.bytes
 /// Ordinary client batches only. Leave routing, propagation, notifications and
 /// delayed replies to serve whenever any of those can be needed.
 priv fn plain_strings(s: State, now: u64) -> bool {
+    !s.fx.on && !s.save.on && s.b.live == 0 && ordinary_strings(s,now)
+}
+
+// An unconditional SET is its own canonical AOF effect. Exclude states
+// that can add losses, route effects elsewhere or require a second copy.
+// Only replication waiters may be parked, never clients watching a key.
+priv fn logged_sets(s: State, now: u64) -> bool {
+    s.fx.on && s.save.on && s.save.plain && s.aof.stand == Stand.On
+        && !s.r.feeding && !s.copy.busy && s.b.live == s.r.waits
+        && s.k.limit == NONE && s.k.cache.dated == 0 && can_overwrite(s)
+        && ordinary_strings(s,now)
+}
+
+priv fn ordinary_strings(s: State, now: u64) -> bool {
     s.client.entered && s.client.free && s.client.quiet == 0 && s.client.subscribed == 0
         && !s.commands.touched && s.client.db == s.k.db && !s.c.on && s.c.loads == 0
         && !s.z.paused && !s.z.filling.on && !s.l.busy && !s.l.inside && !s.o.inside
         && !s.tx.whole && s.tx.sessions.len() == 0 && !s.k.applying && !s.fx.replaying
-        && !s.fx.on && !s.save.on && s.save.error == 0 && !s.snap.failed
+        && s.save.error == 0 && !s.snap.failed
         && !follows(s) && s.r.quorum == 0 && !s.r.strict && s.r.filled
         && s.p.live == 0 && s.p.cuts.len() == 0 && s.p.held == 0 && s.p.own.len() == 0 && s.p.lines[PUB_MONITOR].len() == 0
         && s.t.on.len() == 0 && s.t.own.bodies.len() == 0 && !s.k.traced
-        && !s.b.again && s.b.live == 0 && !s.b.ask.on && !must_pause(s)
+        && !s.b.again && !s.b.ask.on && !must_pause(s)
         && s.k.hears == 0 && s.k.dates.soonest > date_now(s.k,now) && !by_change(s.k.policy)
 }
 
@@ -800,6 +814,7 @@ priv fn string_run(d: [u8], start: u64, mut a: Vec<u64>, mut s: State, mut out: 
     if limit < 3 { return pos }
     while pos+19 <= d.len() && out.len() < PAUSE && !full(s.k) {
         let head=d[pos..pos+13]
+        if s.fx.on && head[8] != 'S' { break }
         let read=head == b"*2\r\n\x243\r\nGET\r\n" || head == b"*2\r\n\x243\r\nget\r\n"
         if !read && head != b"*3\r\n\x243\r\nSET\r\n" && head != b"*3\r\n\x243\r\nset\r\n" { break }
         let (k0,k1)=string_bulk(d,pos+13,limit)
@@ -938,8 +953,17 @@ priv fn run_all(d: [u8], mut x: bcache.net.Parse, mut s: State, mut out: std.byt
     let pos: u64 = 0
     let typed = std.bytes.Bytes.new() // the words of a line that somebody typed
     while pos < d.len() && out.len() < PAUSE {
-        if x.todo == 0 && pos+19 <= d.len() && d[pos] == '*' && ((d[pos+8] | 32) == 'g' || (d[pos+8] | 32) == 's') && plain_strings(s,now) {
+        if x.todo == 0 && pos+19 <= d.len() && d[pos] == '*' && ((d[pos+8] | 32) == 'g' || (d[pos+8] | 32) == 's') &&
+            (plain_strings(s,now) || (d[pos+8] == 'S' && logged_sets(s,now))) {
+            let from=pos
             pos=string_run(d,pos,mut x.args,mut s,mut out,now)
+            // Only completed frames enter the log. Keep selection, ordering,
+            // offsets, failure handling and reply release on the normal path.
+            if s.fx.on && pos > from {
+                aim(mut s)
+                s.fx.out.push_bytes(d[from..pos])
+                s.fx.wrote=true
+            }
             if pos == d.len() || out.len() >= PAUSE { break }
         }
         let start = pos
