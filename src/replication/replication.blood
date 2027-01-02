@@ -797,12 +797,12 @@ priv fn together(mut out: std.bytes.Bytes, from: u64) {
         after = from + f + 4 + num(d[sets.len() + 1..f])
     }
     if !several(out.view_range(after, out.len())) { return }
-    let rest = std.bytes.Bytes.with_capacity(out.len() - from)
-    rest.push_bytes(out.view_range(from, out.len()))
-    out.truncate(from)
-    array(mut out, 1)
-    word(mut out, "MULTI")
-    out.push_bytes(rest.view_of())
+    // Make room for MULTI without retaining a second copy of the group.
+    let head = "*1\r\n$$5\r\nMULTI\r\n"
+    let end = out.len()
+    out.resize(end + head.len(), 0)
+    out.copy_within(from + head.len(), from, end - from)
+    out.copy_from_str(from, head, 0, head.len())
     array(mut out, 1)
     word(mut out, "EXEC")
 }
@@ -811,10 +811,16 @@ priv fn together(mut out: std.bytes.Bytes, from: u64) {
 priv fn feed(mut s: State, mut net: bcache.net.Net, p: [u8]) needs { std.os.Libc, bcache.net.Mac } {
     if p.len() == 0 { return }
     s.r.offset += p.len()
-    s.r.ring.push_bytes(p)
-    if s.r.ring.len() > 2 * s.r.room {
-        let over = s.r.ring.len() - s.r.room
-        s.r.ring.consume(over)
+    // Retain the same suffix without growing the backlog to the size of a
+    // transaction that would immediately be trimmed. Live peers get all of p.
+    if s.r.ring.len() + p.len() <= 2 * s.r.room {
+        s.r.ring.push_bytes(p)
+    } else if p.len() >= s.r.room {
+        s.r.ring.clear()
+        s.r.ring.push_bytes(p[p.len()-s.r.room..p.len()])
+    } else {
+        s.r.ring.consume(s.r.ring.len() + p.len() - s.r.room)
+        s.r.ring.push_bytes(p)
     }
     for i in 0..s.r.peers.len() { if takes(s.r.peers[i]) { send_peer(mut s, mut net, i, p) } }
 }

@@ -638,6 +638,13 @@ priv fn gather_effects(mut s: State) -> bool needs { std.os.Libc } {
     s.save.told=s.fx.out.len()
     let journal=std.mem.replace(mut s.fx.journal,std.bytes.Bytes.new())
     if journal.len() > 0 { journal.push_bytes(s.fx.out.view_range(from,s.fx.out.len())) }
+    // A split script has already assembled the log. If nothing must be
+    // prepended or filtered, give the writer ownership of that buffer.
+    if journal.len() > 0 && s.save.plain && s.save.held.len() == 0 && !s.aof.stamps && !s.fx.messages && s.r.feeding {
+        s.save.records += 1
+        std.mem.swap(mut s.save.held,mut journal)
+        return true
+    }
     let effects=if journal.len() > 0 { journal.view_of() } else { s.fx.out.view_range(from,s.fx.out.len()) }
     s.save.records += 1
     let kept=std.bytes.Bytes.new()
