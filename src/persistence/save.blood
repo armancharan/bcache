@@ -19,6 +19,7 @@ extern service Disk {
     fn link(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link";
     fn realpath(path: std.ffi.CStr, mut out: [u8]) -> u64 = "realpath";
     fn getcwd(mut out: [u8]) -> u64 = "getcwd";
+    fn writeback(fd: i32, before: u64, after: u64) -> i32 = "bc_stage_writeback";
     fn nap(us: u32) -> i32 = "usleep";
     // See unshared.blood.
     fn regions(pid: i32, what: i32, from: u64, mut found: [u8]) -> i32 = "bc_process_region";
@@ -505,6 +506,15 @@ priv fn write_held(mut s: State, now: u64) -> bool needs { std.os.Libc, Disk, bc
     s.save.held.clear()
     s.aof.at = s.fx.db
     s.aof.torn = false
+    if !s.r.filled && s.save.plain && std.os.linux() {
+        let error = Disk.writeback(s.save.fd, s.save.size - done, s.save.size)
+        if error != 0 {
+            // A later successful sync cannot clear an earlier writeback error.
+            s.save.suspect = true
+            failing(mut s, error, "writeback", now)
+            return false
+        }
+    }
     if s.save.held.cap() > 4*PIECE { s.save.held = std.bytes.Bytes.new() }
     true
 }
