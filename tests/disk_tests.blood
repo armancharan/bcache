@@ -204,3 +204,44 @@ test "a failed full copy sync cannot publish or promote its prefix" {
         let _ = bcache.client.run("rm -rf '${dir}'")
     }
 }
+
+test "only outstanding local confirmations bring the everysec sync forward" {
+    provide { Lua, Outside.Still, std.os.Libc, Disk, bcache.net.Mac, std.sys.SystemProcess, std.sys.Random.Live, Drive.Broken } {
+        assert sync_spacing(0) == 10
+        assert sync_spacing(8100001) == 82
+        assert sync_spacing(200000000) == 1000
+        let dir=scratch()
+        let s=state_on("${dir}/log",Sync.Second)?
+        s.save.dirty=true
+        s.save.records=1
+        s.save.safe=0
+        let w=no_wait()
+        w.id=1
+        w.reason=.Aof { local: false, record: 1, acks: 1, target: 42 }
+        s.b.waits.push(move w)
+        s.r.waits=1
+        settle_waits(mut s)
+        assert !sync_due(s,1999)
+        assert sync_due(s,2000)
+        s.b.waits[0].reason=.Aof { local: true, record: 1, acks: 1, target: 42 }
+        settle_waits(mut s)
+        assert !sync_due(s,1009)
+        assert sync_due(s,1010)
+        s.save.sync=Sync.No
+        assert !sync_due(s,2000)
+        s.save.sync=Sync.Second
+        s.r.filled=false
+        assert !sync_due(s,1010)
+        s.r.filled=true
+        s.save.safe=1
+        settle_waits(mut s)
+        assert !sync_due(s,1010)
+        s.save.safe=0
+        settle_waits(mut s)
+        put_down(mut s,1010)
+        assert s.save.error == std.os.EIO
+        assert !is_safe(s,1)
+        settle_waits(mut s)
+        assert s.r.waits == 1
+    }
+}
