@@ -1,0 +1,19 @@
+ubuntu:22.04 sha256:8e9535ad1abbecf1f8f7b41afd69df511aea86a0b908a53c73118c21e6c4c50f
+glibc 2.35
+/bcache: /lib/x86_64-linux-gnu/libm.so.6: version `GLIBC_2.38' not found (required by /bcache)
+/bcache: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found (required by /bcache)
+/bcache: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_ABI_DT_RELR' not found (required by /bcache)
+failed ubuntu:22.04 1
+ubuntu:24.04 sha256:6226d003cc97b3276d3822186efd8a17356b0c186e7210dd1fd8fc71d2ec1969
+glibc 2.39
+bcache server v=0.1.0 redis=8.12.2 bits=64
+started ubuntu:24.04
+debian:bookworm-slim sha256:362aa3ebc3336239c844bb33a137240ce164844f65d8eb37d07be8a4e5618482
+glibc 2.36
+/bcache: /lib/x86_64-linux-gnu/libm.so.6: version `GLIBC_2.38' not found (required by /bcache)
+/bcache: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found (required by /bcache)
+failed debian:bookworm-slim 1
+debian:trixie-slim sha256:f1952adcbdce8c2687d152ce5685ae0e541bdbd73963e8a255f8f629ebf71b23
+glibc 2.41
+bcache server v=0.1.0 redis=8.12.2 bits=64
+started debian:trixie-slim

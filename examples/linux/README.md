@@ -6,6 +6,39 @@ no ports. The build needs network access for Debian packages and the
 checksum-verified Blood 0.0.19 compiler. Debian packages can change
 between builds.
 
+The Docker trial builds from your checkout. Its executable can differ
+from the [Linux performance build](../../bench/linux/pinned/rc2/runtime/README.md)
+even at the same source revision. The measured executable requires
+GLIBC_2.38 symbols missing from Ubuntu 22.04 and Debian 12. The trial
+image provides its own runtime libraries.
+
+## Reproduce the measured x86-64 executable
+
+For the [RC2 measurements](../../bench/linux/pinned/rc2/README.md),
+use this separate rehearsal on a disposable Ubuntu 24.04 x86-64 host.
+It checks the SHA-256 of the executable before packaging it and again
+inside Docker before testing recovery. A mismatch stops the trial.
+Four Linux compatibility tests still fail. This is an evaluation build.
+
+Use a trusted checkout containing commit
+`a54aa96fa2961efe47c3e11e443e86cc7eb5d88d`. The script extracts that
+revision into a temporary directory, ignoring local edits and later
+server changes. A shallow clone may lack the commit. Use a host with
+Docker, Git, Bash, curl, GNU build tools, Clang 19 and LLD available.
+The temporary directory must allow execution. From the repository root
+run
+
+```sh
+bash examples/linux/reproduce-rc2.sh
+```
+
+The script downloads and checks Blood 0.0.19. It uses the runtime
+and trial stages from that revision with the verified server binary.
+Expect both digest checks and the two recovery messages below. The
+script removes the temporary directory. Docker can retain an untagged
+image and cached layers. See the [verified tool versions and runtime
+limits](../../bench/linux/pinned/rc2/runtime/README.md).
+
 ## Verify a restart
 
 Run from the repository root with a POSIX shell and Docker.

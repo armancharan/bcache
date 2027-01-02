@@ -25,6 +25,7 @@ built bcache once with Blood in release mode from
 `a54aa96fa2961efe47c3e11e443e86cc7eb5d88d`.
 The SHA-256 of the executable is
 `2db6b1701499c6898828939e8ae7ec5e11b73f8783ab965f6b3153cc02edb8dd`.
+See the [rebuild and runtime checks](runtime/README.md) before using this binary.
 Each job recorded the digest. Redis 8.12.2 with jemalloc 5.3.0 was
 built locally on each hosted runner. Throughput tests use loopback TCP,
 no persistence and separate client and server processes. Hardware and
