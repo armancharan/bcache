@@ -700,7 +700,7 @@ priv fn hear_servers(mut s: State, mut net: bcache.net.Net) needs { Lua, Outside
 
 // A single ordinary GET can finish before a pending group of canonical
 // SETs to other keys. Reject unknown effects and bound the scan.
-priv fn independent_get(s: State, net: bcache.net.Net, now: u64) -> bool {
+priv fn independent_get(s: State, mut net: bcache.net.Net, now: u64) -> bool {
     let d=bcache.net.input(net)
     if !std.os.linux() || s.save.sync != Sync.Always || d.len() < 19 || d[8] != 'G' ||
         !bcache.net.independent(net) || !logged_sets(s,now) || s.save.dirty || s.save.syncing ||
@@ -714,7 +714,11 @@ priv fn independent_get(s: State, net: bcache.net.Net, now: u64) -> bool {
     while at < log.len() {
         let frame=log[at..log.len()]
         let (k0,k1,end)=string_prefix(frame,NONE)
-        if end == 0 || frame[8] != 'S' || frame[k0..k1] == d[from..to] { return false }
+        if end == 0 || frame[8] != 'S' { return false }
+        if frame[k0..k1] == d[from..to] {
+            bcache.net.note_conflict(mut net)
+            return false
+        }
         at+=end
     }
     true
@@ -732,7 +736,7 @@ priv fn serve_client(mut s: State, mut net: bcache.net.Net, mut parse: bcache.ne
         return
     }
     let now = tell_time(mut s.k)
-    let early=independent_get(s,net,now)
+    let early=independent_get(s,mut net,now)
     let mark=s.fx.out.len()
     bcache.net.resume(mut net, mut parse)
     if s.c.on { take_marks(mut s, net, now) }
