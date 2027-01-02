@@ -205,8 +205,9 @@ priv fn seal_backup(mut s: State, now: u64) -> Option<str> needs { std.os.Libc, 
     let code=settle_file(mut s,now)
     if code != 0 { backup_failed(mut s,"failed to fsync incr file: ${reason(code)}",now); return .Some("Can't fsync the INCR file for the backup") }
     let at=s.aof.list.rows.len()-1
-    s.aof.list.rows[at].end=.Some(s.r.offset.to_i64())
-    if put_listing(s.aof.folder,listing_name(s),s.aof.list) != 0 { backup_failed(mut s,"failed to record backup offset",now); return .Some("Cannot record the backup offset") }
+    // The live offset is advisory. Sealing still requires the backup's
+    // own durable manifest and rotation of any active incremental file.
+    mark_end(mut s)
     let name=s.aof.list.rows[at].name.clone()
     if !pin(s,name) { backup_failed(mut s,"failed to pin INCR AOF",now); return .Some("Can't pin the INCR AOF for the backup") }
     s.backup.row=name
